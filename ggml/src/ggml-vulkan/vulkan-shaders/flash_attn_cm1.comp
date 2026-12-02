@@ -17,6 +17,7 @@
 #extension GL_KHR_cooperative_matrix : enable
 
 #include "types.glsl"
+#define FA_KV_ROWS_SHMEM
 #include "flash_attn_base.glsl"
 #if !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
@@ -321,14 +322,14 @@ void fa_main() {
                     uint32_t c = (idx + tid) / (Br / 4);
                     uint32_t r = (idx + tid) % (Br / 4);
                     if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
-                        uint32_t kcol;
-                        bool kv_active = fa_tile_kv(j, c, kcol);
-                        if (USE_BIAS && kv_active && p.gqa_ratio > 1 && GQA_TOK == 1 && mask_opt_bits != MASK_OPT_ALL_ZERO) {
+                        uint32_t mcol;
+                        bool m_active = fa_mask_index(j * Bc + c, mcol);
+                        if (USE_BIAS && m_active && p.gqa_ratio > 1 && GQA_TOK == 1 && mask_opt_bits != MASK_OPT_ALL_ZERO) {
                             // GQA, one token per tile: the rows share one mask value and one bias index
                             uint32_t bq, bh0;
                             fa_bias_row(0, bq, bh0);
-                            const float mv = float(data_m[m_offset + kcol]);
-                            const uint32_t bin = fa_bias_bin(bq, kcol);
+                            const float mv = float(data_m[m_offset + mcol]);
+                            const uint32_t bin = fa_bias_bin(bq, mcol);
                             vec4 mb = vec4(mv);
                             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                 uint32_t q, h;
@@ -341,7 +342,7 @@ void fa_main() {
                             if (DEADV_ZERO && mv > NEG_FLT_MAX_OVER_2) {
                                 colLiveSh[c] = j + 1;
                             }
-                        } else if (kv_active) {
+                        } else if (m_active) {
                             f16vec4 m;
                             if (USE_BIAS && mask_opt_bits == MASK_OPT_ALL_ZERO) {
                                 m = f16vec4(0.0);
@@ -354,7 +355,7 @@ void fa_main() {
                                 max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
                             } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
-                                FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + kcol]);
+                                FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + mcol]);
                                 m = f16vec4(mv);
                                 max_mask = max(max_mask, float(mv));
                             } else if (!nem1_bounds_check || i * Br + r * 4 + 3 < p.nem1) {
@@ -396,7 +397,7 @@ void fa_main() {
                                 }
                                 uint32_t bin[4];
                                 if (USE_BIAS_BANDED) {
-                                    const int32_t kp = data_bias_idx[kcol];
+                                    const int32_t kp = data_bias_idx[mcol];
                                     const uint32_t extent = BiasBins - 1u;
                                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                         const int32_t qp = data_bias_idx[p.KV + bq[k]];
@@ -405,7 +406,7 @@ void fa_main() {
                                     }
                                 } else {
                                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                                        bin[k] = uint32_t(data_bias_idx[bq[k] * p.KV + kcol]);
+                                        bin[k] = uint32_t(data_bias_idx[bq[k] * p.KV + mcol]);
                                     }
                                 }
                                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
@@ -451,6 +452,8 @@ void fa_main() {
                 }
             }
         }
+
+        fa_kv_rows_load(j);
 
         if (SHMEM_STAGING != 0) {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * HSK_pad / 4; idx += gl_WorkGroupSize.x) {
@@ -500,6 +503,14 @@ void fa_main() {
                 kpre[e] = k_slice_load(kpre_act[e], kpre_col[e], 0, idx % (MatBr / 4), k_offset);
             }
         }
+        uint32_t k_rows[(Bc * MatBr / 4 + WorkGroupSize - 1) / WorkGroupSize];
+        bool k_act[k_rows.length()];
+        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
+            [[unroll]] for (uint32_t i = 0; i < k_rows.length(); ++i) {
+                const uint32_t row = (i * WorkGroupSize + tid) / (MatBr / 4);
+                k_act[i] = row < Bc && fa_kv_index(j * Bc + row, k_rows[i]);
+            }
+        }
 
         [[unroll]] for (uint32_t d = 0; d < d_tiles; ++d) {
             // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
@@ -509,7 +520,7 @@ void fa_main() {
             if (SHMEM_STAGING == 0) {
             // For quants we always need to dequant into kvsh; for f16/bf16 we can load
             // directly from global memory when alignment / bounds allow it.
-            const bool stage_k = USE_DECODE_K || KV_bounds_check || USE_SPARSE || d * 16 + 16 > HSK;
+            const bool stage_k = USE_DECODE_K || KV_bounds_check || GATHER_KV || d * 16 + 16 > HSK;
             if (K_DBUF) {
                 // buffer d&1 was last read in slice d-2, before every thread passed slice d-1's barrier
                 const uint32_t kbuf = (d & 1) * Bc * kvsh_stride;
@@ -534,8 +545,11 @@ void fa_main() {
                     uint32_t row = (idx + tid) / (MatBr / 4);
                     if (idx + tid < Bc * MatBr / 4) {
                         FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
-                        uint32_t kcol;
-                        bool kv_active = fa_tile_kv(j, row, kcol);
+                        uint32_t kcol = k_rows[idx / WorkGroupSize];
+                        bool kv_active = k_act[idx / WorkGroupSize];
+                        if (!USE_KV_ROWS) {
+                            kv_active = fa_tile_kv(j, row, kcol);
+                        }
                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
                             if (USE_DECODE_K) {
@@ -707,7 +721,15 @@ void fa_main() {
                                  (!DEADV_TILE_GATE || deadTileSh == j + 1);
         // For quants we always preload via kvsh. For f16/bf16 we only preload when
         // alignment / bounds / dead-V zeroing force it (otherwise we coopMatLoad direct from data_vv4).
-        const bool stage_v = USE_DECODE_V || KV_bounds_check || USE_SPARSE || zero_dead_v;
+        const bool stage_v = USE_DECODE_V || KV_bounds_check || GATHER_KV || zero_dead_v;
+
+        uint32_t v_rows_c[Bc * v_cols / WorkGroupSize];
+        bool v_act[v_rows_c.length()];
+        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
+            [[unroll]] for (uint32_t i = 0; i < v_rows_c.length(); ++i) {
+                v_act[i] = fa_kv_index(j * Bc + (i * WorkGroupSize + tid) / v_cols, v_rows_c[i]);
+            }
+        }
 
         // Each subgroup handles HSV/4 columns
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
@@ -732,15 +754,18 @@ void fa_main() {
                     const uint row = idx / v_cols;
                     const uint col = idx % v_cols;
 
-                    uint32_t v_row;
-                    bool kv_active = fa_tile_kv(j, row, v_row);
+                    uint32_t v_row = v_rows_c[i];
+                    bool kv_active = v_act[i];
+                    if (!USE_KV_ROWS) {
+                        kv_active = fa_tile_kv(j, row, v_row);
+                    }
                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
 
                     const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
                     const uint ib = coord / BLOCK_SIZE_V;
                     const uint iqs = coord % BLOCK_SIZE_V;
 
-                    if ((USE_SPARSE ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) &&
+                    if ((GATHER_KV ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) &&
                         (!zero_dead_v || colLiveSh[row] == j + 1)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
