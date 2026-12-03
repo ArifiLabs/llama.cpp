@@ -20,6 +20,7 @@ Everyone says you need an H100 or dual RTX 5090s to run massive frontier LLMs.
 - **763B `DeepSeek-V4.1-Flash`** (`231.7 GB`) → **`14.1 t/s`** warm chat · **`16.1 t/s`** peak — **zero manual flags** (auto NVMe MoE streaming + lazy disk Engram)
 - **220B `Tencent Hy4-Flash`** (`108.3 GB`) → **`12.3 t/s`** C++20 coding (`+40%`) · **`22.2 t/s`** peak (`2.55×`) — **world-first native Vulkan 0-KV `DFly2`**
 - **460B `GLM-5.3-Flash`** (`85–109 GB`) → **`10.8–12.0 t/s`** on Maya · **`8.6 t/s`** off NVMe (`2.9×` faster, `10.4×` prefill) — **zero extra draft KV**
+- **39.8B `Flint 1.1` Native `NVFP4`** (`21.1 GiB`) → **`33.7 t/s`** coding · **`34.9 t/s`** peak plain (**`+20%` speed & `-21.8%` lower PPL** than `Q4_K_M`, 0 env vars; upstream `b12898` crashes on Windows AMD Vulkan — [full report](./docs/arifi/FLINT-V11-BENCHMARK.md))
 - **Daily Drivers on iGPU** → **Ornith 35B `42.3 t/s` coding / `61.4` peak** · **Inkling-2-Mini `36.1 t/s` (`50.6` peak)** · **Flash-Next 125B `27.7 t/s` (`258` pp2k)** · **Qwen3.8-27B Dense `14.0 t/s` (`98.5%` DDR5 bandwidth)**
 
 <p align="center">
@@ -97,11 +98,19 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -c 4096
 ```
 
+### 8. RecursiveSI Flint 1.1 39.8B Native `NVFP4` (`33.72` coding · `34.39` chat · `34.89` peak plain · 0 env vars)
+```bash
+# Native QAD+OPD NVFP4 beats PTQ Q4_K_M by +20% speed AND -21.8% WikiText-2 PPL (full report: docs/arifi/FLINT-V11-BENCHMARK.md)
+llama-server -m Flint-v1.1-NVFP4.gguf \
+  -dev Vulkan0 -ngl 999 -np 1 -c 4096 \
+  -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048
+```
+
 ---
 
 ## Models, Quants, Drafters & Adapters (Exact Sources)
 
-All 10 base models are **100% stock HuggingFace GGUFs** (zero custom base quants). Only 3 drafters were locally converted/quantized from official safetensors/BF16 checkpoints — exact commands noted below.
+All 11 base models are **100% stock HuggingFace GGUFs** (zero custom base quants). Only 3 drafters were locally converted/quantized from official safetensors/BF16 checkpoints — exact commands noted below.
 
 | Model | Base Quant & HuggingFace Source | Drafter / Adapter & Source | Locally Converted? |
 |---|---|---|---|
@@ -112,6 +121,7 @@ All 10 base models are **100% stock HuggingFace GGUFs** (zero custom base quants
 | **Qwen3.8-Flash-Next (125B)** | `GSQ-RCO IQ3_S` (2 shards) · [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | **Chat/code:** `Q8_0` (stock) · **Ceil/pp2k:** `Q4_0` quantized from BF16 · [`incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF) | **Yes (`Q4_0` only)** — `llama-quantize BF16 → Q4_0` (stock `Q4_K_M`/`Q8_0` also work directly) |
 | **Qwen3.8-Flash-Next Looped (T=2/T=3)** | Same `ISTA-DASLab` `IQ3_S` base | **Loop Adapter:** `ckpt_final.safetensors` + `ckpt_final.json` (268 MB) · [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) + stock `incoai` DFlash2 | No — raw safetensors loaded natively via `--loop-adapter` |
 | **Ornith-1.5-35B-A3B (35B)** | `Ornith-1.5-35B-Q4_K_M.gguf` · [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | `Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf` · [`jzinno/Ornith-1.5-35B-A3B-DFlash2`](https://huggingface.co/jzinno/Ornith-1.5-35B-A3B-DFlash2) | No — stock HF |
+| **RecursiveSI Flint 1.1 (39.8B MoE)** | `Flint-v1.1-NVFP4.gguf` (21.07 GiB, native QAD+OPD from [`RecursiveSI/flint-v1.1-nvfp4`](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4)) & `Flint-v1.1-Q4_K_M.gguf` (21.78 GiB) · [`ggml-org/Flint-v1.1-GGUF`](https://huggingface.co/ggml-org/Flint-v1.1-GGUF) | None yet (plain decode; text-only source) | No — stock HF |
 | **Inkling-2-Mini (26B)** | `Inkling-2-Mini-Ora-2.6bpw.gguf` (8.4 GB) · [`oracomputing/Inkling-2-Mini-Ora-GGUF`](https://huggingface.co/oracomputing/Inkling-2-Mini-Ora-GGUF) | `DFlash2 Q8_0` · [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (prebuilt GGUF also at [`magnitudedev/Inkling-2-Mini-DFlash2-GGUF`](https://huggingface.co/magnitudedev/Inkling-2-Mini-DFlash2-GGUF)) | Converted to `Q8_0` GGUF from `incoai` safetensors (or grab prebuilt GGUF) |
 | **Qwen3.8-27B Dense (27B)** | `Qwen3.8-27B-UD-Q4_K_XL.gguf` · [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | **Chat/long/ceil:** [`incoai/Qwen3.8-27B-DFlash2-GGUF-r0829`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF-r0829) (`Q4_K_M`) · **Coding/pp2k:** [`1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF) (`q4k`) | No — stock HF |
 | **Nemotron-3.5-Bolt-E4B** | `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | `Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash) | No — stock HF |
@@ -136,7 +146,7 @@ python convert_hf_to_gguf.py /path/to/Inkling-2-Mini-DFlash2 --outtype q8_0 --ou
 
 ---
 
-## Full Verified Benchmark Table (All 10 Models · Zero Blanks)
+## Full Verified Benchmark Table (All 11 Models · Zero Blanks)
 
 > **Radical Transparency Rule:** Every number below was measured on a quiet, settled **Minisforum AI X1 Pro** (Ryzen AI 9 HX 370 · **AMD Radeon 890M iGPU** · 96 GB DDR5-5600 UMA · Gen4 NVMe · `ggml-vulkan` · `b12898`) with `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`). We **never** mix prompts: **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** are always reported separately.
 
@@ -149,6 +159,7 @@ python convert_hf_to_gguf.py /path/to/Inkling-2-Mini-DFlash2 --outtype q8_0 --ou
 | **Qwen3.8-Flash-Next 125B** (`GSQ-RCO IQ3_S`) | `DFlash2 Q8_0` (chat/code) / `Q4_0` (ceil/pp) | **23.81** | **27.68** | **23.43** | **35.37** peak | **253.5** plain *(257.9 peak)* | **`+38.4%`** vs `v0.1.3.2` (`20.0`) · **`+13.1%`** pp2k vs Strata HIP (`224.2`) |
 | **Qwen3.8-Flash-Next Looped T=2** (64 eff. layers) | `--loop-adapter` (`F16` / `Q8_0`) + `DFlash2` | **16.92** warm | **21.40** | **16.04** | **26.82** peak | **173.3** peak | Native Vulkan `--loop-adapter` + `LoopCD-Hidden` |
 | **Ornith-1.5-35B-A3B** (`Q4_K_M`) | `DFlash2 Q4_K_M n5` (`p0.55` + Bellman DP) | **41.87** *(42.34 peak)* | **44.05** *(44.4 peak)* | **37.62** | **61.38** *(61.65 peak)* | **739.4** plain *(749 peak)* | **`+25.9%`** vs `v0.1.3.2` (`35.0`) · **`+2.5%`** pp2k w/ `#32528` |
+| **RecursiveSI Flint 1.1 39.8B** (`NVFP4` vs `Q4_K_M`, 21.1 GiB) | Plain (RDNA3.5 `NVFP4` FP16-WMMA, 0 env vars) | **33.72** *(NVFP4)* / 28.16 *(Q4)* | **34.39** *(34.89 peak)* / 28.48 *(Q4)* | **33.21** *(NVFP4)* / 27.87 *(Q4)* | **34.69** *(NVFP4)* / 28.66 *(Q4)* | **538.0** *(NVFP4)* / **588.2** *(Q4)* | **`+20%` speed & `-21.8%` PPL** (`66.98` vs `85.65`) · **`~6.8×`** upstream CPU (`4.97`; upstream Vulkan crashes on load) |
 | **Inkling-2-Mini** (`Ora-2.6bpw`, 7.87 GB) | 5 Vulkan Fusions + `DFlash2 Q8_0 n5` (`p0.50`) | **26.21** warm | **36.14** *(36.4 peak)* | **35.14** *(35.2 peak)* | **50.58** peak *(n7 p55)* | **337.0** peak | **`+34.4%`** chat · **`+104.8%`** long vs ungated |
 | **Qwen3.8-27B Dense** (`UD-Q4_K_XL`) | `DFlash2 Q4_K_M n15` (`p0.45 / 0.55`) | **9.48** *(1bit-MONSTER)* / **9.20** *(incoai)* | **14.01** *(73.0% acc)* | **10.44** | **20.30** peak *(4.40×)* | **131.6** peak | Plain `4.69` = **`98.5%` DDR5 BW** · **`+15.8%`** vs `v0.1.3.2` (`12.1`) |
 | **Nemotron-3.5-Bolt-E4B** (`Q4_K_M`) | `DFlash BF16 n3` / Plain | **37.46** *(63.3% acc)* | **43.09** *(73.8% acc)* | **26.10** | **52.49** peak | **1,033.1** plain / **918.8** drafted | **`+76%`** pp2k vs upstream `b12898` (`521.8`) |
@@ -172,6 +183,7 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 ---
 
 ## Engineering Docs & Guides
+- **[Flint 1.1 NVFP4 Benchmark & Upstream Windows UMA Report](./docs/arifi/FLINT-V11-BENCHMARK.md)** — Full `NVFP4` vs `Q4_K_M` speed, WikiText-2 PPL, C++20 diff, and upstream `b12898` Windows WDDM root cause
 - **[Win Inventory](./docs/arifi/WIN-INVENTORY.md)** — Full map of every ArifiLabs engine innovation above upstream `b12898`
 - **[Platforms & Portability](./docs/arifi/PLATFORMS.md)** — Windows + Linux Vulkan parity & OS boundary map
 - **[Rebase Playbook](./docs/arifi/REBASE-PLAYBOOK.md)** — Clean upstream sync & regression gate procedure
