@@ -1,0 +1,92 @@
+name: ArifiLabs CI (Windows + Linux Vulkan)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: arifi-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  os-portability-guard:
+    name: OS Portability Guard (Windows / Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify OS-specific APIs stay inside guarded boundaries
+        run: python3 scripts/os-check.py
+
+  linux-vulkan:
+    name: Linux x64 (Vulkan + Unit Tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libcurl4-openssl-dev \
+            libvulkan-dev glslc spirv-tools
+
+      - name: Configure (Linux x64 Vulkan)
+        run: |
+          cmake -S . -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=ON
+
+      - name: Build core binaries & unit tests
+        run: |
+          cmake --build build-linux --target \
+            llama-server llama-cli llama-bench llama-quantize \
+            arifi-mmv-width test-speculative-adaptive test-quantize-fns -j$(nproc)
+
+      - name: Run portable CPU unit tests
+        run: |
+          ./build-linux/bin/test-speculative-adaptive
+          ./build-linux/bin/test-quantize-fns
+
+  windows-vulkan:
+    name: Windows x64 (Vulkan + Unit Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.4.0
+        with:
+          vulkan-version: 1.4.304.0
+          vulkan-components: Shader_Toolchain_Debug_Symbols
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure (Windows x64 Vulkan)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=ON
+
+      - name: Build core binaries & unit tests
+        shell: pwsh
+        run: |
+          cmake --build build-win --target `
+            llama-server llama-cli llama-bench llama-quantize `
+            arifi-mmv-width test-speculative-adaptive test-quantize-fns -j
+
+      - name: Run portable CPU unit tests
+        shell: pwsh
+        run: |
+          .\build-win\bin\test-speculative-adaptive.exe
+          .\build-win\bin\test-quantize-fns.exe

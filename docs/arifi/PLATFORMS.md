@@ -1,0 +1,70 @@
+# ArifiLabs `llama.cpp` — Platforms & Portability (Windows + Linux)
+
+> **Goal:** One codebase (`ArifiLabs/llama.cpp`), one release train, identical Vulkan kernels and speculative decoding on **Windows x64** and **Linux x64** — zero regressions on either OS, verified automatically on every commit in GitHub Actions CI.
+
+---
+
+## Target Platforms
+
+| Platform | Reference Hardware | Vulkan Driver / Runtime | Status |
+|---|---|---|---|
+| **Windows 11 x64** | Minisforum AI X1 Pro (Ryzen AI 9 HX 370, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Gen4 NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (10/10 models settled GREEN)** |
+| **Linux x64** | AMD RDNA 3 / 3.5 iGPU (CachyOS / Arch / Ubuntu 24.04) | Mesa RADV Vulkan (`Vulkan0`) | **First-class CI target (build + unit tests gated on every push)** |
+
+---
+
+## Portable Core (~98% of ArifiLabs Code)
+Everything below is **100% OS-independent C++17 / GLSL Vulkan**:
+- All custom GLSL compute shaders (`mul_mat_vec_*`, `mul_mmq_cm1`, `flash_attn*`, `inkling2_*`, `soft_max_short`, `sum_rows_short`, `gated_delta_net`, `rms_norm_partials`)
+- Native 0-KV `DFly2` (`dfly2-glm53.cpp`, `dfly2-hy4.cpp`) + GPU top-1 softmax `p_min` gating
+- `DFlash2` + UBTree Option-A + Exact Expected-Length Bellman DP
+- Native `--loop-adapter` (`F16` / `Q8_0`) + `LoopCD-Hidden`
+- `Inkling-2-Mini` 5-op fusions + 1D banded FA + PQSink
+- UMA device-local-first allocator, lazy pipeline compile, KV-zero freed cells, `arifi-op-probe`
+
+---
+
+## OS-Specific Boundaries (Guarded by `scripts/os-check.py`)
+
+Only **4 small boundaries** touch OS APIs directly, and every single one has a clean `#ifdef _WIN32` / POSIX split:
+
+| Boundary | File(s) | Windows Implementation | Linux Implementation |
+|---|---|---|---|
+| **1. Direct NVMe I/O (MoE Pool)** | `src/llama-moe-disk.h`, `src/llama-moe-pool.cpp` | `CreateFileW` + `FILE_FLAG_OVERLAPPED` / `FILE_FLAG_NO_BUFFERING` async batch reads | POSIX `open` + `pread` (and optional `O_DIRECT` / `io_uring` path) |
+| **2. Timer Resolution & EcoQoS** | `src/llama-arifi-power.cpp` | Win32 RAII `timeBeginPeriod(1)` + `SetProcessInformation(ProcessPowerThrottling)` | Clean no-op (Linux scheduler / `gamemoderun` / CPU governor handles latency) |
+| **3. On-Disk `VkPipelineCache` Path** | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | `%LOCALAPPDATA%\arifi-llama\vk-cache` (or `GGML_VK_PIPELINE_CACHE_DIR`) | `$XDG_CACHE_HOME/arifi-llama/vk-cache` or `$HOME/.cache/...` |
+| **4. Host RAM / WDDM Headroom Query** | `src/llama-moe-pool.cpp` | `GlobalMemoryStatusEx` | `/proc/meminfo` (`MemAvailable`) |
+
+**Portability Law:** `scripts/os-check.py` runs in CI on every push/PR and fails the build if any **new** ArifiLabs file outside the allowlisted boundary files imports `<windows.h>`, Win32 APIs, or Linux-only `/proc` paths without proper `#ifdef _WIN32` / `#ifdef __linux__` guards.
+
+---
+
+## Build Commands
+
+### Windows x64 (Vulkan · MSVC + Ninja)
+```powershell
+cmake -S source -B build-win -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DGGML_VULKAN=ON `
+  -DGGML_NATIVE=OFF `
+  -DLLAMA_BUILD_TESTS=ON
+cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize arifi-mmv-width test-speculative-adaptive -j
+```
+
+### Linux x64 (Vulkan · Clang/GCC + Ninja)
+```bash
+cmake -S source -B build-linux -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_VULKAN=ON \
+  -DGGML_NATIVE=OFF \
+  -DLLAMA_BUILD_TESTS=ON
+cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize arifi-mmv-width test-speculative-adaptive -j$(nproc)
+```
+
+---
+
+## Cross-Platform Parity (Windows ↔ Linux)
+When switching or dual-booting between Windows and Linux:
+1. **Code & binaries:** Compiles natively on both OSes via the exact commands above (CI-verified on `windows-latest` and `ubuntu-24.04`).
+2. **Benchmarks:** Same 5-prompt suite across Windows and Linux (Adrenalin vs. Mesa RADV) for apples-to-apples comparisons.
+3. **Models:** GGUF files are byte-identical across Windows and Linux — zero re-quantization required.

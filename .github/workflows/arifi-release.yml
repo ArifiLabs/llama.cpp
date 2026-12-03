@@ -1,0 +1,123 @@
+name: ArifiLabs Release (Windows + Linux Vulkan)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.0.0-b12898)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Vulkan ZIP
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK
+        uses: humbletim/setup-vulkan-sdk@v1.4.0
+        with:
+          vulkan-version: 1.4.304.0
+          vulkan-components: Shader_Toolchain_Debug_Symbols
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure & Build
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize -j
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag_name }}") { "${{ inputs.tag_name }}" } else { "${{ github.ref_name }}" }
+          $stage = "stage-win"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/*.dll $stage/
+          Copy-Item README.md, LICENSE $stage/
+          $zip = "arifilabs-llama.cpp-$tag-win-x64-vulkan.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content "$zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            arifilabs-llama.cpp-*-win-x64-vulkan.zip
+            arifilabs-llama.cpp-*-win-x64-vulkan.zip.sha256
+
+  build-linux:
+    name: Build Linux x64 Vulkan tar.gz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libcurl4-openssl-dev \
+            libvulkan-dev glslc spirv-tools
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_VULKAN=ON \
+            -DGGML_NATIVE=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize -j$(nproc)
+
+      - name: Package Linux tar.gz
+        run: |
+          TAG="${{ inputs.tag_name || github.ref_name }}"
+          STAGE="stage-linux"
+          mkdir -p "$STAGE"
+          cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize "$STAGE/"
+          cp build-linux/bin/*.so* "$STAGE/" 2>/dev/null || true
+          cp README.md LICENSE "$STAGE/"
+          TAR="arifilabs-llama.cpp-${TAG}-linux-x64-vulkan.tar.gz"
+          tar -czf "$TAR" -C "$STAGE" .
+          sha256sum "$TAR" > "${TAR}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            arifilabs-llama.cpp-*-linux-x64-vulkan.tar.gz
+            arifilabs-llama.cpp-*-linux-x64-vulkan.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: cat dist/*.sha256 > dist/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
