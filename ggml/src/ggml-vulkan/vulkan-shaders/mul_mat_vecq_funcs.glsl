@@ -195,6 +195,45 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, a.d, cache_b_ds, 2);
 }
+#elif defined(DATA_A_NVFP4)
+// ArifiLabs v1.1.0: NVFP4 hardware DP4A (q8_1) MMVQ (16 weights = 1 UE4M3 sub-block per iter).
+// Coalesced 2x uint32 loads + 1x UE4M3 LUT lookup + 4x dotPacked4x8EXT per 16 weights.
+struct mmvq_a_t {
+    i32vec4 qs_a;
+    FLOAT_TYPE d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    const uint ib_nv = ib_a >> 1u;
+    const uint sub   = ((ib_a & 1u) << 1u) | iqs;
+    const uint q0    = data_a_packed32[ib_nv].qs[sub * 2u];
+    const uint q1    = data_a_packed32[ib_nv].qs[sub * 2u + 1u];
+
+    const u8vec4 lo0 = unpack8( q0        & 0x0F0F0F0Fu);
+    const u8vec4 lo1 = unpack8( q1        & 0x0F0F0F0Fu);
+    const u8vec4 hi0 = unpack8((q0 >> 4u) & 0x0F0F0F0Fu);
+    const u8vec4 hi1 = unpack8((q1 >> 4u) & 0x0F0F0F0Fu);
+
+    mmvq_a_t a;
+    a.qs_a = i32vec4(
+        pack32(i8vec4(kvalues_mxfp4[lo0.x], kvalues_mxfp4[lo0.y], kvalues_mxfp4[lo0.z], kvalues_mxfp4[lo0.w])),
+        pack32(i8vec4(kvalues_mxfp4[lo1.x], kvalues_mxfp4[lo1.y], kvalues_mxfp4[lo1.z], kvalues_mxfp4[lo1.w])),
+        pack32(i8vec4(kvalues_mxfp4[hi0.x], kvalues_mxfp4[hi0.y], kvalues_mxfp4[hi0.z], kvalues_mxfp4[hi0.w])),
+        pack32(i8vec4(kvalues_mxfp4[hi1.x], kvalues_mxfp4[hi1.y], kvalues_mxfp4[hi1.z], kvalues_mxfp4[hi1.w]))
+    );
+    a.d = FLOAT_TYPE(ue4m3_to_fp32(data_a[ib_nv].d[sub]));
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum) * 0.5);
+}
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
 struct mmvq_a_t {
     i32vec2 qs_a;
