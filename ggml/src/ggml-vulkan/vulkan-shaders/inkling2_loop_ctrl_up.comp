@@ -1,0 +1,66 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Cur  { float data_cur[]; };
+layout(binding = 1) readonly buffer Msg  { float data_msg[]; };
+layout(binding = 2) readonly buffer Gt   { float data_gate[]; };
+layout(binding = 3) readonly buffer Wg   { float data_wg[]; };
+layout(binding = 4) readonly buffer Wf   { float data_wf[]; };
+layout(binding = 5) writeonly buffer Dst { float data_dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint rank;
+    uint cur_s1;
+    uint msg_s1;
+    uint gate_s1;
+    uint wg_s1;
+    uint wf_s1;
+    uint dst_s1;
+    uint cur_off;
+    uint msg_off;
+    uint gate_off;
+    uint wg_off;
+    uint wf_off;
+    uint dst_off;
+} p;
+
+shared vec2 s_red[8][32];
+
+void main() {
+    const uint ly   = gl_LocalInvocationID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint i    = gl_WorkGroupID.x * 8u + ly;
+    const uint t    = gl_WorkGroupID.y;
+
+    float g = 0.0;
+    float f = 0.0;
+    if (i < p.n) {
+        const uint gt_base = p.gate_off + t * p.gate_s1;
+        const uint wg_base = p.wg_off   + i * p.wg_s1;
+        const uint wf_base = p.wf_off   + i * p.wf_s1;
+        for (uint k = lane; k < p.rank; k += 32u) {
+            const float x = data_gate[gt_base + k];
+            g += data_wg[wg_base + k] * x;
+            f += data_wf[wf_base + k] * x;
+        }
+    }
+    s_red[ly][lane] = vec2(g, f);
+    barrier();
+
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            s_red[ly][lane] += s_red[ly][lane + s];
+        }
+        barrier();
+    }
+
+    if (lane == 0u && i < p.n) {
+        const float c = data_cur[p.cur_off + t * p.cur_s1 + i];
+        const float m = data_msg[p.msg_off + t * p.msg_s1 + i];
+        const vec2 gf = s_red[ly][0];
+        const float a = c - tanh(gf.y) * c;
+        data_dst[p.dst_off + t * p.dst_s1 + i] = a + tanh(gf.x) * m;
+    }
+}

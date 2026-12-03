@@ -1,9 +1,14 @@
 #include "ggml-vulkan-common.h"
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
@@ -50,7 +55,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
-static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
+static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::vector<vk::MemoryPropertyFlags> & req_flags_list,
                                        void *import_ptr = nullptr) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
@@ -64,7 +69,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         return buf;
     }
 
-    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eIndirectBuffer;
     vk::MemoryAllocateFlags mem_flags {};
     if (device->buffer_device_address) {
         usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
@@ -217,34 +222,548 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
-vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+// lane-304 D234 (HQ122 22:0x + 22:1x, PL-LI-287 fix A): the device placement chain is a pure function of
+// what the device reports at runtime (its memory types and their flags) plus whether it is integrated.
+// No vendor id and no device id anywhere in placement: the old 0x150e gate left the 780M (0x15bf, RADV)
+// on the legacy chain although its memory table has the same shape as the 890M's. Order = the fastest
+// GPU-readable type first, then the next GPU-readable type (the GPU computes from every tier; CPU
+// compute is never the overflow). "Fastest" is read from the flags (plain DEVICE_LOCAL = carve or VRAM
+// first): ASSUMED-fastest until the per-type GB/s probe (test-backend-ops memtype) says otherwise.
+struct vk_placement_inputs {
+    bool uma               = false;
+    bool prefer_host       = false;   // GGML_VK_PREFER_HOST_MEMORY
+    bool no_hv_vidmem      = false;   // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM
+    bool rebar             = true;    // official b12679: DL|HV|HC first on a discrete card only with ReBAR
+    bool sysmem_fallback   = true;    // GGML_VK_ALLOW_SYSMEM_FALLBACK=0 turns the host overflow off (default ON)
+    int  uma_mode          = 1;       // GGML_VK_UMA_PLACEMENT: 1 legacy (default, HQ138 +3.3-4.3% faster on X1), 0 table/auto, 2 device-local
+};
+
+// HQ145 (2026-11-30): default on UMA with plain DL carve = plain DL first with capped DL|HV|HC overflow
+// ({DL, DL|HV|HC, HV|HC}, mode 3): gives +2.1% on Q27 (4.689 vs 4.594), +2.7% on GLM (6.37 vs 6.28),
+// and +8.4% on Nemotron-4B while keeping -fa off overflow on fast capped DL|HV|HC (<=50% shared heap).
+static int ggml_vk_uma_placement_mode() {
+    static const int mode = [] {
+        const char * s = getenv("GGML_VK_UMA_PLACEMENT");
+        if (s == nullptr || strcmp(s, "dl-first") == 0) return 3;
+        if (strcmp(s, "legacy") == 0)                   return 1;
+        if (strcmp(s, "table") == 0 || strcmp(s, "auto") == 0) return 0;
+        if (strcmp(s, "device-local") == 0)             return 2;
+        fprintf(stderr, "ggml_vulkan: GGML_VK_UMA_PLACEMENT='%s' is not dl-first|legacy|table|auto|device-local; using dl-first\n", s);
+        return 3;
+    }();
+    return mode;
+}
+
+static vk_placement_inputs ggml_vk_placement_inputs_of(const vk_device & device) {
+    vk_placement_inputs in;
+    in.uma             = device->uma;
+    in.prefer_host     = device->prefer_host_memory;
+    in.no_hv_vidmem    = device->disable_host_visible_vidmem;
+    in.rebar           = device->rebar;
+    in.sysmem_fallback = device->allow_sysmem_fallback;
+    in.uma_mode        = ggml_vk_uma_placement_mode();
+    return in;
+}
+
+static std::vector<vk::MemoryPropertyFlags> ggml_vk_placement_chain(const vk::PhysicalDeviceMemoryProperties & mp,
+                                                                     const vk_placement_inputs & in) {
+    const auto DL = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto HV = vk::MemoryPropertyFlagBits::eHostVisible;
+    const auto HC = vk::MemoryPropertyFlagBits::eHostCoherent;
+
+    if (in.prefer_host) {
+        return { HV | HC, DL };
+    }
+    bool plain_dl = false;   // a DEVICE_LOCAL type the host cannot map: the carve on a UMA box, VRAM on a card
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const vk::MemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        plain_dl = plain_dl || ((f & DL) && !(f & HV));
+    }
+    if (in.uma) {
+        if (in.uma_mode == 3 && plain_dl) {
+            return { DL, DL | HV | HC, HV | HC };
+        }
+        const bool carve = in.uma_mode == 2 || (in.uma_mode == 0 && plain_dl);
+        // x1-first-contact: on the carve shape DL|HV|HC is left out ON PURPOSE. The ledger charges it to the
+        // DEVICE_LOCAL heap while the WDDM driver bills the shared segment, so as a fallback it re-opened the
+        // first-submit death with bytes the host-split bound never sees. Overflow goes to HV|HC.
+        return carve ? std::vector<vk::MemoryPropertyFlags>{ DL, HV | HC }
+                     : std::vector<vk::MemoryPropertyFlags>{ DL | HV | HC, DL, HV | HC };
+    }
+    // Discrete: VRAM first; past it the GPU reads host-visible system RAM over the bus (sysmem fallback is
+    // the default now: the overflow tier is GPU compute from RAM, never a failed load or CPU layers).
+    if (in.no_hv_vidmem || !in.rebar) {
+        return in.sysmem_fallback ? std::vector<vk::MemoryPropertyFlags>{ DL, HV | HC }
+                                  : std::vector<vk::MemoryPropertyFlags>{ DL };
+    }
+    return in.sysmem_fallback ? std::vector<vk::MemoryPropertyFlags>{ DL | HV | HC, DL, HV | HC }
+                              : std::vector<vk::MemoryPropertyFlags>{ DL | HV | HC, DL };
+}
+
+static std::string ggml_vk_flags_str(vk::MemoryPropertyFlags f) {
+    std::string s;
+    if (f & vk::MemoryPropertyFlagBits::eDeviceLocal)  s += s.empty() ? "DL" : "|DL";
+    if (f & vk::MemoryPropertyFlagBits::eHostVisible)  s += s.empty() ? "HV" : "|HV";
+    if (f & vk::MemoryPropertyFlagBits::eHostCoherent) s += s.empty() ? "HC" : "|HC";
+    return s;
+}
+
+// One stderr line per device at init: the chain is visible on every device, never silent.
+std::string ggml_vk_placement_describe(const vk_device & device) {
+    const vk_placement_inputs in = ggml_vk_placement_inputs_of(device);
+    std::string s = "{";
+    for (const auto & f : ggml_vk_placement_chain(device->physical_device.getMemoryProperties(), in)) {
+        s += (s.size() > 1 ? ", " : "") + ggml_vk_flags_str(f);
+    }
+    return s + "}";
+}
+
+// Synthetic memory tables (test-backend-ops placement): the three shapes HQ122 22:1x named, plus the two
+// boxes' real tables (CHECKED vulkaninfo 2026-10-27: X1 890M heap1 72.00 GiB DL / heap0 11.82 GiB host,
+// SER7 780M heap1 16.97 GiB DL / heap0 8.49 GiB host). Returns the number of failed cases.
+extern "C" { GGML_BACKEND_API int ggml_vk_placement_selftest(void); }   // GGML_BACKEND_API already carries 'extern'
+int ggml_vk_placement_selftest(void) {
+    const auto DL = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto HV = vk::MemoryPropertyFlagBits::eHostVisible;
+    const auto HC = vk::MemoryPropertyFlagBits::eHostCoherent;
+    const auto CA = vk::MemoryPropertyFlagBits::eHostCached;
+    auto table = [](std::initializer_list<std::pair<uint32_t, vk::MemoryPropertyFlags>> types, std::initializer_list<uint64_t> heaps) {
+        vk::PhysicalDeviceMemoryProperties mp{};
+        for (const auto & t : types) { mp.memoryTypes[mp.memoryTypeCount++] = vk::MemoryType(t.second, t.first); }
+        for (uint64_t h : heaps)     { mp.memoryHeaps[mp.memoryHeapCount++] = vk::MemoryHeap(h); }
+        return mp;
+    };
+    const uint64_t G = 1ull << 30;
+    // AMD UMA, RADV 780M shape (SER7): type 0 DL on heap1, DL|HV|HC on heap1, HV|HC(+cached) on heap0
+    const auto ser7 = table({ {1, DL}, {0, HV | HC}, {0, HV | HC}, {1, DL | HV | HC}, {0, HV | HC | CA} }, { 9111494656ull, 18222989312ull });
+    // AMD UMA, Windows 890M shape (X1): the same shape on a 72 GiB carve
+    const auto x1   = table({ {1, DL}, {0, HV | HC}, {1, DL | HV | HC}, {0, HV | HC | CA} }, { 12688162816ull, 72 * G });
+    // Intel UMA shape: one heap, every type host-visible, no plain DEVICE_LOCAL type
+    const auto intel = table({ {0, DL | HV | HC}, {0, DL | HV | HC | CA} }, { 30 * G });
+    // Discrete card with a small DEVICE_LOCAL heap and a big host heap (8 GiB VRAM, ReBAR type present)
+    const auto card = table({ {1, DL}, {0, HV | HC}, {0, HV | HC | CA}, {1, DL | HV | HC} }, { 64 * G, 8 * G });
+
+    using C = std::vector<vk::MemoryPropertyFlags>;
+    struct tc { const char * name; const vk::PhysicalDeviceMemoryProperties * mp; vk_placement_inputs in; C want; };
+    vk_placement_inputs uma;   uma.uma = true; uma.uma_mode = 0; // GGML_VK_UMA_PLACEMENT=table (memory-table carve rule)
+    vk_placement_inputs legacy = uma; legacy.uma_mode = 1;       // GGML_VK_UMA_PLACEMENT=legacy (default on X1)
+    vk_placement_inputs dgpu;  // discrete defaults: sysmem fallback ON
+    vk_placement_inputs dgpu_off = dgpu; dgpu_off.sysmem_fallback = false;
+    vk_placement_inputs dgpu_nobar = dgpu; dgpu_nobar.rebar = false;
+    const tc cases[] = {
+        { "ser7 780M UMA table (was legacy under the 0x150e gate)", &ser7,  uma,      { DL, HV | HC } },
+        { "x1 890M UMA table",                                      &x1,    uma,      { DL, HV | HC } },
+        { "intel UMA table, no plain DL type",                      &intel, uma,      { DL | HV | HC, DL, HV | HC } },
+        { "ser7 with GGML_VK_UMA_PLACEMENT=legacy (default)",       &ser7,  legacy,   { DL | HV | HC, DL, HV | HC } },
+        { "x1 890M with GGML_VK_UMA_PLACEMENT=legacy (default)",    &x1,    legacy,   { DL | HV | HC, DL, HV | HC } },
+        { "discrete 8 GiB card spills to host RAM",                 &card,  dgpu,     { DL | HV | HC, DL, HV | HC } },
+        { "discrete, GGML_VK_ALLOW_SYSMEM_FALLBACK=0",              &card,  dgpu_off, { DL | HV | HC, DL } },
+        { "discrete without ReBAR: VRAM, then host RAM",            &card,  dgpu_nobar, { DL, HV | HC } },
+    };
+    // RED half of this selfcheck: GGML_VK_PLACEMENT_PLANT=1 reverses the first case's want, so exactly 1 must FAIL
+    const bool plant = getenv("GGML_VK_PLACEMENT_PLANT") != nullptr;
+    int fails = 0;
+    for (const tc & c : cases) {
+        const C got = ggml_vk_placement_chain(*c.mp, c.in);
+        C want = c.want;
+        if (plant && &c == &cases[0]) { std::reverse(want.begin(), want.end()); }
+        std::string gs, ws;
+        for (auto f : got)  { gs += ggml_vk_flags_str(f) + " "; }
+        for (auto f : want) { ws += ggml_vk_flags_str(f) + " "; }
+        const bool ok = got == want;
+        fails += ok ? 0 : 1;
+        printf("placement %s: %s got { %s} want { %s}\n", ok ? "OK  " : "FAIL", c.name, gs.c_str(), ws.c_str());
+    }
+    return fails;
+}
+
+#ifdef __linux__
+#include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <mutex>
+// lane-304 D246 (PL-LI-287): on a host with more than one memory node, the kernel's GPU page pool takes the node of the
+// CPU that asks (GPU numa_node -1), whatever the process policy says. On the SER7 (32 + 16 GB) the CPUs sit on the
+// single-channel node: GPU read 37 GB/s there vs 72.8 GB/s from the dual-channel node (c79-hnode). So bulk host-visible
+// weight memory is mapped by us, bound to a node, and imported (VK_EXT_external_memory_host). Ranking = largest node
+// first, read from the device's host (/sys), no probe; a node is skipped when its free memory is short. One line per node.
+struct vk_numa_node { int id; uint64_t total_kb; };
+
+static uint64_t ggml_vk_numa_meminfo_kb(int id, const char * key) {
+    char path[96]; snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", id);
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) { return 0; }
+    char line[256]; uint64_t v = 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char * p = strstr(line, key);
+        if (p != nullptr && p[strlen(key)] == ':') { v = strtoull(p + strlen(key) + 1, nullptr, 10); break; }
+    }
+    fclose(f);
+    return v;
+}
+
+static const std::vector<vk_numa_node> & ggml_vk_numa_nodes() {
+    static const std::vector<vk_numa_node> nodes = [] {
+        std::vector<vk_numa_node> out;
+        for (int id = 0; id < 64; ++id) {
+            const uint64_t t = ggml_vk_numa_meminfo_kb(id, "MemTotal");
+            if (t > 0) { out.push_back({ id, t }); }
+        }
+        std::stable_sort(out.begin(), out.end(), [](const vk_numa_node & a, const vk_numa_node & b) { return a.total_kb > b.total_kb; });
+        // lane-branch test seam only (planted RED / A-B): GGML_L304_NUMA_FIRST=<id> moves that node to the front.
+        if (const char * s = getenv("GGML_L304_NUMA_FIRST")) {
+            const int want = atoi(s);
+            std::stable_partition(out.begin(), out.end(), [want](const vk_numa_node & n) { return n.id == want; });
+        }
+        return out;
+    }();
+    return nodes;
+}
+
+static uint64_t ggml_vk_anon_huge_kb() {
+    uint64_t ah = 0;
+    if (FILE * f = fopen("/proc/self/smaps_rollup", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) { if (strncmp(line, "AnonHugePages:", 14) == 0) { ah = strtoull(line + 14, nullptr, 10); } }
+        fclose(f);
+    }
+    return ah;
+}
+
+// lane-304 D300: host-import ranges waiting for their weights; collapsed to huge pages once, at the first graph compute.
+// ponytail: a range freed before that is still collapsed (MADV_COLLAPSE keeps contents; a reused address is only hinted).
+static std::mutex ggml_vk_collapse_mtx;
+static std::vector<std::pair<void *, size_t>> ggml_vk_collapse_queue;
+
+void ggml_vk_numa_collapse_pending() {
+    std::vector<std::pair<void *, size_t>> q;
+    {
+        std::lock_guard<std::mutex> lk(ggml_vk_collapse_mtx);
+        if (ggml_vk_collapse_queue.empty()) { return; }
+        q.swap(ggml_vk_collapse_queue);
+    }
+    const int64_t t0 = ggml_time_us();
+    size_t bytes = 0; int fails = 0;
+    for (const auto & r : q) { bytes += r.second; fails += madvise(r.first, r.second, 25 /* MADV_COLLAPSE */) != 0; }
+    if (getenv("GGML_VK_ALLOC_TRACE") != nullptr) {
+        fprintf(stderr, "ggml_vulkan: host import collapse %zu ranges %zu MiB, %d not fully huge, %lld ms, process AnonHugePages %llu MiB\n",
+                q.size(), bytes >> 20, fails, (long long) ((ggml_time_us() - t0) / 1000), (unsigned long long) (ggml_vk_anon_huge_kb() >> 10));
+    }
+}
+
+static bool ggml_vk_numa_host_applies(const vk_device & device) {
+    return device->uma && device->external_memory_host && ggml_vk_numa_nodes().size() > 1;
+}
+
+static vk_buffer ggml_vk_numa_host_buffer(vk_device & device, size_t size, int only_node = -1, bool quiet = false) {
+    const size_t align = std::max<size_t>(device->min_imported_host_pointer_alignment, (size_t) sysconf(_SC_PAGESIZE));
+    const size_t mapped = (size + align - 1) / align * align;
+    for (const vk_numa_node & n : ggml_vk_numa_nodes()) {
+        if (only_node >= 0 && n.id != only_node) {
+            continue;
+        }
+        const uint64_t free_b = ggml_vk_numa_meminfo_kb(n.id, "MemFree") * 1024ull;
+        if (free_b < (uint64_t) mapped + (1ull << 30)) {
+            continue;   // binding past a node's free memory would OOM-kill instead of falling to the next node
+        }
+        // lane-304 D291/D300: the GPU imports these pages as a userptr object; 780M decode tracks the range's huge-page
+        // coverage (0.3 GB -> 0.82 t/s, 15.9 GB -> 1.57). The range is 2 MB aligned and MADV_HUGEPAGE. Until the weights
+        // are written it is all zeros, and a kernel that splits 'underused' THPs (max_ptes_none < 511, CachyOS 409)
+        // splits it under memory pressure (SER7: 251764 of 252783 splits were thp_underused). So the range is queued and
+        // collapsed again at the first graph compute, when the weights are in (ggml_vk_numa_collapse_pending). Locked
+        // when the memlock limit allows. Every call is a hint: on failure the 4 KB layout stays. No numerics change.
+        const size_t huge = 2ull << 20;
+        uint8_t * raw = (uint8_t *) mmap(nullptr, mapped + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == (uint8_t *) MAP_FAILED) { return {}; }
+        uint8_t * p = (uint8_t *) (((uintptr_t) raw + huge - 1) & ~(uintptr_t) (huge - 1));
+        if (p > raw) { munmap(raw, p - raw); }
+        if (raw + mapped + huge > p + mapped) { munmap(p + mapped, raw + mapped + huge - (p + mapped)); }
+        unsigned long mask = 1ul << n.id;
+        if (syscall(SYS_mbind, p, (unsigned long) mapped, 2 /* MPOL_BIND */, &mask, sizeof(mask) * 8, 0) != 0) {
+            munmap(p, mapped);
+            continue;
+        }
+        madvise(p, mapped, 14 /* MADV_HUGEPAGE */);
+        const int lck = mlock(p, mapped);
+        if (getenv("GGML_VK_ALLOC_TRACE") != nullptr) {
+            fprintf(stderr, "ggml_vulkan: host import %zu MiB node %d: mlock %d, process AnonHugePages %llu MiB\n",
+                    mapped >> 20, n.id, lck, (unsigned long long) (ggml_vk_anon_huge_kb() >> 10));
+        }
+        vk_buffer buf = ggml_vk_buffer_from_host_ptr(device, p, mapped);
+        if (!buf) {
+            munmap(p, mapped);
+            return {};   // the import itself is refused: the device chain takes over
+        }
+        buf->owned_map = p;
+        buf->owned_map_size = mapped;
+        {
+            std::lock_guard<std::mutex> lk(ggml_vk_collapse_mtx);
+            ggml_vk_collapse_queue.emplace_back(p, mapped);
+        }
+        static std::atomic<uint64_t> logged{0};
+        if (!quiet && !(logged.fetch_or(1ull << n.id) & (1ull << n.id))) {
+            int page_node = -1;
+            syscall(SYS_get_mempolicy, &page_node, nullptr, 0, p, 3 /* MPOL_F_NODE | MPOL_F_ADDR */);
+            std::string order;
+            for (const auto & m : ggml_vk_numa_nodes()) { order += (order.empty() ? "" : ", ") + std::to_string(m.id) + ":" + std::to_string(m.total_kb >> 20) + " GiB"; }
+            fprintf(stderr, "ggml_vulkan: NUMA host placement: nodes {%s}, weights imported from node %d (first page on node %d)\n",
+                    order.c_str(), n.id, page_node);
+        }
+        return buf;
+    }
+    return {};
+}
+
+// Tier ids for the measured order: >= 0 = host memory imported from that NUMA node.
+enum { VK_TIER_CARVE = -1, VK_TIER_KPOOL = -2 };
+
+static vk_buffer ggml_vk_tier_buffer(vk_device & device, size_t size, int tier, bool quiet) {
+    const auto DL = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto HV = vk::MemoryPropertyFlagBits::eHostVisible;
+    const auto HC = vk::MemoryPropertyFlagBits::eHostCoherent;
+    if (tier >= 0) {
+        return ggml_vk_numa_host_buffer(device, size, tier, quiet);
+    }
+    try {
+        return ggml_vk_create_buffer(device, size, { tier == VK_TIER_CARVE ? vk::MemoryPropertyFlags(DL) : (HV | HC) });
+    } catch (const vk::SystemError &) {
+        return {};
+    }
+}
+
+// HQ122 10:5x ruling (PL-LI-288): every weight buffer goes in the fastest GPU-readable memory, measured at runtime. Probe =
+// read 64 MiB of each candidate tier with the GPU (one compute-queue copy of 1 MiB regions into one 1 MiB buffer, so the
+// reads dominate), best of 3; the result is cached for the process. Only on hosts where the import candidates exist
+// (UMA + external_memory_host + more than one memory node); every other device keeps the table chain.
+static double ggml_vk_tier_read_gbs(vk_device & device, vk_buffer & src, vk_buffer & dst, size_t span) {
+    std::vector<vk::BufferCopy> regions;
+    for (size_t off = 0; off + dst->size <= span; off += dst->size) { regions.push_back(vk::BufferCopy{ off, 0, dst->size }); }
+    double best = 0.0;
+    for (int rep = 0; rep < 4; ++rep) {
+        std::lock_guard<std::recursive_mutex> guard(device->mutex);
+        const int64_t t0 = ggml_time_us();
+        vk_context subctx = ggml_vk_create_temporary_context(device->compute_queue->cmd_pool);
+        ggml_vk_ctx_begin(device, subctx);
+        subctx->s->buffer->buf.copyBuffer(src->buffer, dst->buffer, regions);
+        ggml_vk_ctx_end(subctx);
+        ggml_vk_submit(subctx, device->fence);
+        VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "tier probe waitForFences", device);
+        device->device.resetFences({ device->fence });
+        ggml_vk_queue_command_pools_cleanup(device);
+        const int64_t t1 = ggml_time_us();
+        if (rep > 0) { best = std::max(best, (double) (regions.size() * dst->size) / ((double) (t1 - t0) * 1e-6) / 1e9); }
+    }
+    return best;
+}
+
+// HQ122 10:5x: the measured order is cached per device + driver. File = the device's pipeline-cache path + ".tiers"
+// (device UUID + driverVersion); one line "tiers v1 span=<MiB> nodes=<id:kB,...> order=<t,...>". A different span or
+// node table re-probes; no pipeline-cache path (disabled) = probe once per process, as before.
+static std::string ggml_vk_tier_key(size_t span) {
+    std::string k = "tiers v1 span=" + std::to_string(span >> 20) + " nodes=";
+    for (const auto & n : ggml_vk_numa_nodes()) { k += std::to_string(n.id) + ":" + std::to_string(n.total_kb) + ","; }
+    return k;
+}
+
+static bool ggml_vk_tier_cache_load(const std::string & file, const std::string & key, std::vector<int> & order) {
+    std::ifstream in(file);
+    std::string line;
+    if (file.empty() || !in || !std::getline(in, line) || line.rfind(key + " order=", 0) != 0) { return false; }
+    std::stringstream ss(line.substr(key.size() + 7));
+    for (std::string t; std::getline(ss, t, ',');) { if (!t.empty()) { order.push_back(atoi(t.c_str())); } }
+    return !order.empty();
+}
+
+static void ggml_vk_tier_cache_save(const std::string & file, const std::string & key, const std::vector<int> & order) {
+    if (file.empty() || order.empty()) { return; }
+    std::string line = key + " order=";
+    for (int t : order) { line += std::to_string(t) + ","; }
+    const std::string tmp = file + ".tmp" + std::to_string(getpid());
+    { std::ofstream out(tmp, std::ios::trunc); if (!out) { return; } out << line << "\n"; }
+    std::rename(tmp.c_str(), file.c_str());   // atomic on POSIX; a lost race leaves the other process's identical order
+}
+
+static const std::vector<int> & ggml_vk_tier_order(vk_device & device) {
+    static std::mutex mu;
+    static std::map<size_t, std::vector<int>> orders;   // per device (idx)
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = orders.find(device->idx); it != orders.end()) { return it->second; }
+    std::vector<int> & order = orders[device->idx];
+    const int64_t t0 = ggml_time_us();
+    // D249/D251: 1 GiB read the same as 64 MiB (node 1 ~20, rest ~16 GB/s vs 72.8/~37.5 from a mul_mat read) at 1.4 s per
+    // load: copy time = read + a ~28 GB/s write of the 1 MiB target, so the order holds but the contrast shrinks (method,
+    // not size). Default stays 64 MiB; lane seam GGML_L304_TIER_PROBE_MIB compares sizes in one binary (never cached).
+    const char * pm = getenv("GGML_L304_TIER_PROBE_MIB");
+    const size_t span = (size_t) (pm ? std::max(1, atoi(pm)) : 64) << 20;
+    // shortcut: official b12679 has no pipeline-cache path, so the order is probed once per process; key the file on lane 310 P1's cache path when it lands on base-v7.
+    const std::string cfile;
+    const std::string key = ggml_vk_tier_key(span);
+    if (ggml_vk_tier_cache_load(cfile, key, order)) {
+        if (const char * s = getenv("GGML_L304_TIER_FIRST")) {
+            const int want = strcmp(s, "carve") == 0 ? VK_TIER_CARVE : strcmp(s, "kpool") == 0 ? VK_TIER_KPOOL : atoi(s);
+            std::stable_partition(order.begin(), order.end(), [want](int t) { return t == want; });
+        }
+        fprintf(stderr, "ggml_vulkan: weight placement measured (cached %s): order {", cfile.c_str());
+        for (size_t i = 0; i < order.size(); ++i) {
+            const int t = order[i];
+            fprintf(stderr, "%s%s", i ? ", " : "", t == VK_TIER_CARVE ? "device-local" : t == VK_TIER_KPOOL ? "kernel host pool" : ("node " + std::to_string(t)).c_str());
+        }
+        fprintf(stderr, "}, %.1f ms\n", (ggml_time_us() - t0) / 1000.0);
+        return order;
+    }
+    std::vector<int> cands;
+    const auto mp = device->physical_device.getMemoryProperties();
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const auto f = mp.memoryTypes[i].propertyFlags;
+        if ((f & vk::MemoryPropertyFlagBits::eDeviceLocal) && !(f & vk::MemoryPropertyFlagBits::eHostVisible)) { cands.push_back(VK_TIER_CARVE); break; }
+    }
+    for (const auto & n : ggml_vk_numa_nodes()) { cands.push_back(n.id); }
+    cands.push_back(VK_TIER_KPOOL);
+    std::vector<std::pair<double, int>> rated;
+    vk_buffer dst;
+    try { dst = ggml_vk_create_buffer(device, 1ull << 20, { vk::MemoryPropertyFlagBits::eDeviceLocal, vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent }); } catch (const vk::SystemError &) {}
+    std::string line;
+    for (int t : cands) {
+        vk_buffer src = dst ? ggml_vk_tier_buffer(device, span, t, true) : vk_buffer{};
+        const double gbs = src ? ggml_vk_tier_read_gbs(device, src, dst, span) : 0.0;
+        rated.push_back({ gbs, t });
+        line += (line.empty() ? "" : ", ") + std::string(t == VK_TIER_CARVE ? "device-local" : t == VK_TIER_KPOOL ? "kernel host pool" : "node " + std::to_string(t) + " import")
+              + " " + (src ? std::to_string((int) (gbs * 10 + 0.5) / 10) + "." + std::to_string((int) (gbs * 10 + 0.5) % 10) + " GB/s" : "n/a");
+    }
+    std::stable_sort(rated.begin(), rated.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    for (const auto & r : rated) { if (r.first > 0.0) { order.push_back(r.second); } }
+    ggml_vk_tier_cache_save(cfile, key, order);   // the measured order, before any test seam
+    // lane-branch test seam only (planted RED): GGML_L304_TIER_FIRST=carve|kpool|<node> moves that tier to the front.
+    if (const char * s = getenv("GGML_L304_TIER_FIRST")) {
+        const int want = strcmp(s, "carve") == 0 ? VK_TIER_CARVE : strcmp(s, "kpool") == 0 ? VK_TIER_KPOOL : atoi(s);
+        std::stable_partition(order.begin(), order.end(), [want](int t) { return t == want; });
+    }
+    fprintf(stderr, "ggml_vulkan: weight placement measured (GPU read, %zu MiB): %s -> order {", span >> 20, line.c_str());
+    for (size_t i = 0; i < order.size(); ++i) {
+        const int t = order[i];
+        fprintf(stderr, "%s%s", i ? ", " : "", t == VK_TIER_CARVE ? "device-local" : t == VK_TIER_KPOOL ? "kernel host pool" : ("node " + std::to_string(t)).c_str());
+    }
+    fprintf(stderr, "}, probe %.1f ms\n", (ggml_time_us() - t0) / 1000.0);
+    return order;
+}
+
+// lane-304 D259 (zbig, 780M Linux, carve 4 GB): node imports and the kernel host pool all count against the kernel's one
+// GPU page limit (GTT), so the measured order filled GTT to its limit before the device-local carve took any overflow. A
+// host tier is skipped when the free budget of the host-visible, non-device-local heap would fall under the reserve; the
+// buffer then goes to the next tier. Free = VK_EXT_memory_budget heapBudget - heapUsage (driver view, every vendor).
+// Reserve = max(1 GiB, heap / 16); lane seam GGML_L304_GTT_RESERVE_MIB overrides it (planted test: a huge reserve sends
+// every weight buffer to the carve first).
+static bool ggml_vk_host_tier_fits(vk_device & device, size_t size) {
+    if (device->idx >= vk_instance.device_supports_membudget.size() || !vk_instance.device_supports_membudget[device->idx]) {
+        return true;
+    }
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT bp;
+    vk::PhysicalDeviceMemoryProperties2 mp2 = {};
+    mp2.pNext = &bp;
+    device->physical_device.getMemoryProperties2(&mp2);
+    // D259b (zbud SB1, RADV 780M): the driver splits ONE kernel page pool into a host heap (budget 9.1 GB) and a device-local
+    // heap (18.2 GB). The host heap alone stopped imports at 15.8 of 23.04 GB used and pushed the rest onto node 0; the sum
+    // of free over all heaps (1.69 + 5.58 GB) equalled the kernel's free (23.04 - 15.77). This path runs on UMA hosts only.
+    const auto & mp = mp2.memoryProperties;
+    uint64_t freeb = 0, total = 0;
+    for (uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
+        freeb += bp.heapBudget[h] > bp.heapUsage[h] ? bp.heapBudget[h] - bp.heapUsage[h] : 0;
+        total += mp.memoryHeaps[h].size;
+    }
+    const char * rs = getenv("GGML_L304_GTT_RESERVE_MIB");
+    const uint64_t reserve = rs ? (uint64_t) std::max(0, atoi(rs)) << 20 : std::max<uint64_t>(1ull << 30, total / 16);
+    if (freeb >= size + reserve) {
+        return true;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        fprintf(stderr, "ggml_vulkan: host tiers full: free %.2f GB over %u heaps < %.2f GB buffer + %.2f GB reserve; next tier takes it\n",
+                freeb / 1e9, mp.memoryHeapCount, size / 1e9, reserve / 1e9);
+    }
+    return false;
+}
+
+// lane-304 D246: a bulk (weight) buffer on a host with more than one memory node goes to the tier the GPU reads fastest;
+// an empty result = no tier took it, the table chain takes over.
+static vk_buffer ggml_vk_create_buffer_bulk(vk_device & device, size_t size) {
+    if (!ggml_vk_numa_host_applies(device)) {
+        return {};
+    }
+    for (int t : ggml_vk_tier_order(device)) {
+        if (t != VK_TIER_CARVE && !ggml_vk_host_tier_fits(device, size)) {
+            continue;
+        }
+        vk_buffer b = ggml_vk_tier_buffer(device, size, t, false);
+        if (b) {
+            return b;
+        }
+    }
+    return {};
+}
+#endif
+
+// HQ145 WDDM shared-segment cap (pure memory-table rule, zero device-ID gating):
+// On UMA devices with BOTH a plain DEVICE_LOCAL carve (e.g. 72 GiB) and a smaller host-visible
+// non-DL shared heap (e.g. 11.82 GiB WDDM shared segment), allocating > ~50% of the shared heap
+// as DL|HV|HC triggers vk::Queue::submit ErrorUnknown on large models (e.g. 51 GiB Flash-Next),
+// while small models (<= 50% of shared heap, e.g. 4B Nemotron/Qwen3.5) keep the +3-4% legacy path.
+static std::mutex s_uma_dl_hv_mutex;
+static std::unordered_map<const vk_device_struct *, size_t> s_uma_dl_hv_bytes;
+
+static size_t ggml_vk_uma_shared_cap(const vk::PhysicalDeviceMemoryProperties & mp) {
+    const auto DL = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    const auto HV = vk::MemoryPropertyFlagBits::eHostVisible;
+    const auto HC = vk::MemoryPropertyFlagBits::eHostCoherent;
+    bool plain_dl = false;
+    size_t host_heap_max = 0;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const auto f = mp.memoryTypes[i].propertyFlags;
+        if ((f & DL) && !(f & HV)) {
+            plain_dl = true;
+        }
+        if (!(f & DL) && (f & HV) && (f & HC)) {
+            const uint32_t hi = mp.memoryTypes[i].heapIndex;
+            if (hi < mp.memoryHeapCount) {
+                host_heap_max = std::max<size_t>(host_heap_max, (size_t) mp.memoryHeaps[hi].size);
+            }
+        }
+    }
+    return (plain_dl && host_heap_max > 0) ? (host_heap_max / 2) : 0;
+}
+
+vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool bulk) {
     vk_buffer buf;
     try {
-        if (device->prefer_host_memory) {
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
-        } else if (device->uma) {
-            // On UMA, prefer host-visible memory so direct tensor borrowing works.
-            // If unavailable, fall back to device-local memory.
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
-        } else if (!device->rebar || device->disable_host_visible_vidmem) {
-            if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
-            } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+#ifdef __linux__
+        if (bulk) {
+            buf = ggml_vk_create_buffer_bulk(device, size);
+            if (buf) {
+                return buf;
             }
-        } else {
-            // use rebar if available, otherwise fallback to device only visible memory
-            if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
-            } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal});
+        }
+#else
+        GGML_UNUSED(bulk);
+#endif
+        // lane-304 D234: one chain, read from the device memory table (ggml_vk_placement_chain); no device id.
+        const auto mp = device->physical_device.getMemoryProperties();
+        vk_placement_inputs in = ggml_vk_placement_inputs_of(device);
+        static const bool placement_explicit = getenv("GGML_VK_UMA_PLACEMENT") != nullptr;
+        if (device->uma && !placement_explicit && (in.uma_mode == 1 || in.uma_mode == 3)) {
+            const size_t cap = ggml_vk_uma_shared_cap(mp);
+            if (cap > 0) {
+                std::lock_guard<std::mutex> lock(s_uma_dl_hv_mutex);
+                const size_t cur = s_uma_dl_hv_bytes[device.get()];
+                if (cur + size > cap) {
+                    in.uma_mode = 0; // cap DL|HV|HC at 50% of shared heap -> spill cleanly into {DL, HV|HC}
+                }
+            }
+        }
+        buf = ggml_vk_create_buffer(device, size, ggml_vk_placement_chain(mp, in));
+        if (buf && device->uma) {
+            const auto DL_HV = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible;
+            if ((buf->memory_property_flags & DL_HV) == DL_HV) {
+                std::lock_guard<std::mutex> lock(s_uma_dl_hv_mutex);
+                s_uma_dl_hv_bytes[device.get()] += buf->size;
             }
         }
     } catch (const vk::SystemError& e) {
@@ -262,6 +781,16 @@ void ggml_vk_destroy_buffer(vk_buffer& buf) {
     }
 
     if (buf->device != nullptr) {
+        if (buf->device->uma) {
+            const auto DL_HV = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible;
+            if ((buf->memory_property_flags & DL_HV) == DL_HV) {
+                std::lock_guard<std::mutex> lock(s_uma_dl_hv_mutex);
+                auto it = s_uma_dl_hv_bytes.find(buf->device.get());
+                if (it != s_uma_dl_hv_bytes.end()) {
+                    it->second = it->second >= buf->size ? (it->second - buf->size) : 0;
+                }
+            }
+        }
         buf->device->memory_logger->log_deallocation(buf);
     }
 

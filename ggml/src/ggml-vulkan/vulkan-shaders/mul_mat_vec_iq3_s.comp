@@ -7,9 +7,47 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+// arifi lane-249 / R61 (row 35): IQ3_S sign-application hoist behind spec constant 3.
+// 1 (v2, default on all GPUs) = apply sign bits once per (l, row) outside the NUM_COLS loop
+// (bit-identical by construction; 1229 -> 349 SPIR-V instr/col for non-hoisting drivers).
+// 0 (legacy, opt-out: GGML_ARIFI_IQ3_MMVQ=legacy) = shipped loop verbatim.
+layout (constant_id = 3) const uint ARIFI_IQ3_SIGN_HOIST = 0;
+
+vec4 iq3s_sign_lo(const vec4 g, const uint sign) {
+    return vec4((sign &   1) != 0 ? -g.x : g.x,
+                (sign &   2) != 0 ? -g.y : g.y,
+                (sign &   4) != 0 ? -g.z : g.z,
+                (sign &   8) != 0 ? -g.w : g.w);
+}
+vec4 iq3s_sign_hi(const vec4 g, const uint sign) {
+    return vec4((sign &  16) != 0 ? -g.x : g.x,
+                (sign &  32) != 0 ? -g.y : g.y,
+                (sign &  64) != 0 ? -g.z : g.z,
+                (sign & 128) != 0 ? -g.w : g.w);
+}
+FLOAT_TYPE iq3s_col_dot(const vec4 b0, const vec4 b4, const vec4 s0, const vec4 s1) {
+    return fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(s0.x),
+           fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(s0.y),
+           fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(s0.z),
+           fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(s0.w),
+           fma(FLOAT_TYPE(b4.x), FLOAT_TYPE(s1.x),
+           fma(FLOAT_TYPE(b4.y), FLOAT_TYPE(s1.y),
+           fma(FLOAT_TYPE(b4.z), FLOAT_TYPE(s1.z),
+           fma(FLOAT_TYPE(b4.w), FLOAT_TYPE(s1.w),
+           FLOAT_TYPE(0.0)))))))));
+}
+
 // invocations per superblock. with many columns, 8 invocations need too many
 // registers and spill, so use 16 to halve the per-invocation B working set
+#ifdef ARIFI_IQ3S_TPB8
+// lane-304 F4: GGML_ARIFI_MMV_EXACT keeps n=1's split at every width, so column j sums in n=1's order.
+const uint TPB = 8;
+#elif defined(ARIFI_IQ3S_TPB16)
+// lane-304 D996: GGML_ARIFI_IQ3S_TPB16 uses official's width-5..8 split at widths 1-4 too, so every width sums in one order.
+const uint TPB = 16;
+#else
 const uint TPB = NUM_COLS <= 4 ? 8 : 16;
+#endif
 const uint NL  = 32 / TPB; // l steps per invocation
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
@@ -30,22 +68,34 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const vec4 grid0 = vec4(unpack8(iq3s_grid[qs.x | ((qh << (8 - 2*l)) & 0x100)]));
             const vec4 grid1 = vec4(unpack8(iq3s_grid[qs.y | ((qh << (7 - 2*l)) & 0x100)]));
 
-            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
-                const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
+            if (ARIFI_IQ3_SIGN_HOIST != 0) {
+                const vec4 s0 = iq3s_sign_lo(grid0, sign);
+                const vec4 s1 = iq3s_sign_hi(grid1, sign);
 
-                const FLOAT_TYPE sum =
-                      fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
-                      fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2) != 0 ? -grid0.y : grid0.y),
-                      fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4) != 0 ? -grid0.z : grid0.z),
-                      fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8) != 0 ? -grid0.w : grid0.w),
-                      fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16) != 0 ? -grid1.x : grid1.x),
-                      fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32) != 0 ? -grid1.y : grid1.y),
-                      fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64) != 0 ? -grid1.z : grid1.z),
-                      fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign & 128) != 0 ? -grid1.w : grid1.w),
-                      FLOAT_TYPE(0.0)))))))));
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
+                    const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
 
-                temp[j][n] = fma(dscale, sum, temp[j][n]);
+                    temp[j][n] = fma(dscale, iq3s_col_dot(b0, b4, s0, s1), temp[j][n]);
+                }
+            } else {
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
+                    const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
+
+                    const FLOAT_TYPE sum =
+                          fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
+                          fma(FLOAT_TYPE(b0.y), FLOAT_TYPE((sign &   2) != 0 ? -grid0.y : grid0.y),
+                          fma(FLOAT_TYPE(b0.z), FLOAT_TYPE((sign &   4) != 0 ? -grid0.z : grid0.z),
+                          fma(FLOAT_TYPE(b0.w), FLOAT_TYPE((sign &   8) != 0 ? -grid0.w : grid0.w),
+                          fma(FLOAT_TYPE(b4.x), FLOAT_TYPE((sign &  16) != 0 ? -grid1.x : grid1.x),
+                          fma(FLOAT_TYPE(b4.y), FLOAT_TYPE((sign &  32) != 0 ? -grid1.y : grid1.y),
+                          fma(FLOAT_TYPE(b4.z), FLOAT_TYPE((sign &  64) != 0 ? -grid1.z : grid1.z),
+                          fma(FLOAT_TYPE(b4.w), FLOAT_TYPE((sign & 128) != 0 ? -grid1.w : grid1.w),
+                          FLOAT_TYPE(0.0)))))))));
+
+                    temp[j][n] = fma(dscale, sum, temp[j][n]);
+                }
             }
         }
         ibi += num_blocks_per_row;
@@ -59,8 +109,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
     // TPB invocations are used to process each block
-    const uint blocks_per_wg = gl_WorkGroupSize.x/TPB;
-    const uint tid = gl_LocalInvocationID.x;
+    const uint blocks_per_wg = ROW_WG/TPB;
+    const uint tid = ROW_TID;
     const uint itid = tid % TPB;
     const uint ix = tid / TPB;
 
@@ -77,7 +127,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK;
 
     init_iq_shmem(gl_WorkGroupSize);
 

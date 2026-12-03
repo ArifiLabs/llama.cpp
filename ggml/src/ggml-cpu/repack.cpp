@@ -15,6 +15,13 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstdlib> // for std::getenv (GGML_ARIFI_VNNI_REPACK toggle)
+
+// lane-110E dual residency (GGML_ARIFI_VNNI_REPACK=2): the repacked shadow store.
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
 #include "repack.h"
 
@@ -1492,6 +1499,71 @@ void ggml_gemv_q1_0_4x8_q8_0_generic(int                        n,
     }
 }
 
+void ggml_gemv_q2_0_4x8_q8_0_generic(int                        n,
+                                     float * GGML_RESTRICT      s,
+                                     size_t                     bs,
+                                     const void * GGML_RESTRICT vx,
+                                     const void * GGML_RESTRICT vy,
+                                     int                        nr,
+                                     int                        nc) {
+    const int qk                = QK2_0;
+    const int nb                = n / qk;
+    const int ncols_interleaved = 4;
+
+    assert(nr == 1);
+    assert(n % qk == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    float sumf[4];
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (x * nb);
+
+        for (int j = 0; j < ncols_interleaved; j++) {
+            sumf[j] = 0.0f;
+        }
+
+        for (int l = 0; l < nb; l++) {
+            const float d0[4] = {
+                GGML_CPU_FP16_TO_FP32(b_ptr[l].d[0]),
+                GGML_CPU_FP16_TO_FP32(b_ptr[l].d[1]),
+                GGML_CPU_FP16_TO_FP32(b_ptr[l].d[2]),
+                GGML_CPU_FP16_TO_FP32(b_ptr[l].d[3]),
+            };
+
+            for (int k = 0; k < QK2_0 / QK8_0; ++k) {
+                const block_q8_0 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
+                const float d1 = GGML_CPU_FP16_TO_FP32(a_blk->d);
+
+                for (int j = 0; j < ncols_interleaved; ++j) {
+                    // 8 packed bytes per row per 32-value sub-block
+                    const uint8_t * GGML_RESTRICT qs = (const uint8_t *) b_ptr[l].qs + k * 32 + j * 8;
+                    int sumi = 0;
+
+                    for (int b = 0; b < 8; ++b) {
+                        const uint8_t byte = qs[b];
+                        // Extract 4 two-bit codes, map {0,1,2,3} -> {-1,0,1,2}
+                        sumi += ((int) ((byte >> 0) & 3) - 1) * a_blk->qs[b * 4 + 0];
+                        sumi += ((int) ((byte >> 2) & 3) - 1) * a_blk->qs[b * 4 + 1];
+                        sumi += ((int) ((byte >> 4) & 3) - 1) * a_blk->qs[b * 4 + 2];
+                        sumi += ((int) ((byte >> 6) & 3) - 1) * a_blk->qs[b * 4 + 3];
+                    }
+
+                    sumf[j] += sumi * d0[j] * d1;
+                }
+            }
+        }
+
+        for (int j = 0; j < ncols_interleaved; j++) {
+            s[x * ncols_interleaved + j] = sumf[j];
+        }
+    }
+}
+
 // Only enable these for RISC-V.
 #if defined __riscv_zvfh
 void ggml_gemv_q4_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -2680,6 +2752,88 @@ void ggml_gemm_q1_0_4x8_q8_0_generic(int                        n,
     }
 }
 
+void ggml_gemm_q2_0_4x8_q8_0_generic(int                        n,
+                                     float * GGML_RESTRICT      s,
+                                     size_t                     bs,
+                                     const void * GGML_RESTRICT vx,
+                                     const void * GGML_RESTRICT vy,
+                                     int                        nr,
+                                     int                        nc) {
+    const int qk                = QK2_0;
+    const int nb                = n / qk;
+    const int ncols_interleaved = 4;
+
+    assert(n % qk == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    float sumf[4][4];
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb * (QK2_0 / QK8_0));
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_q2_0x4 * b_ptr = (const block_q2_0x4 *) vx + (x * nb);
+
+            for (int m = 0; m < 4; m++) {
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    sumf[m][j] = 0.0f;
+                }
+            }
+
+            for (int l = 0; l < nb; l++) {
+                const float d0[4] = {
+                    GGML_CPU_FP16_TO_FP32(b_ptr[l].d[0]),
+                    GGML_CPU_FP16_TO_FP32(b_ptr[l].d[1]),
+                    GGML_CPU_FP16_TO_FP32(b_ptr[l].d[2]),
+                    GGML_CPU_FP16_TO_FP32(b_ptr[l].d[3]),
+                };
+
+                for (int k = 0; k < QK2_0 / QK8_0; ++k) {
+                    const block_q8_0x4 * GGML_RESTRICT a_blk = a_ptr + l * (QK2_0 / QK8_0) + k;
+                    const float a_d[4] = {
+                        GGML_CPU_FP16_TO_FP32(a_blk->d[0]),
+                        GGML_CPU_FP16_TO_FP32(a_blk->d[1]),
+                        GGML_CPU_FP16_TO_FP32(a_blk->d[2]),
+                        GGML_CPU_FP16_TO_FP32(a_blk->d[3]),
+                    };
+
+                    for (int j = 0; j < ncols_interleaved; ++j) {
+                        // 8 packed bytes per row per 32-value sub-block
+                        const uint8_t * GGML_RESTRICT qs = (const uint8_t *) b_ptr[l].qs + k * 32 + j * 8;
+                        int sumi[4] = { 0, 0, 0, 0 };
+
+                        for (int b = 0; b < 8; ++b) {
+                            const uint8_t byte = qs[b];
+                            // Extract 4 two-bit codes, map {0,1,2,3} -> {-1,0,1,2}
+                            const int w[4] = {
+                                (int) ((byte >> 0) & 3) - 1,
+                                (int) ((byte >> 2) & 3) - 1,
+                                (int) ((byte >> 4) & 3) - 1,
+                                (int) ((byte >> 6) & 3) - 1,
+                            };
+
+                            for (int m = 0; m < 4; ++m) {
+                                const int8_t * GGML_RESTRICT qy = a_blk->qs + (b / 2) * 32 + m * 8 + (b % 2) * 4;
+                                sumi[m] += w[0] * qy[0] + w[1] * qy[1] + w[2] * qy[2] + w[3] * qy[3];
+                            }
+                        }
+
+                        for (int m = 0; m < 4; ++m) {
+                            sumf[m][j] += sumi[m] * d0[j] * a_d[m];
+                        }
+                    }
+                }
+            }
+
+            for (int m = 0; m < 4; m++) {
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] = sumf[m][j];
+                }
+            }
+        }
+    }
+}
+
 // Only enable these for RISC-V.
 #if defined __riscv_zvfh
 void ggml_gemm_q4_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -3075,6 +3229,26 @@ static block_q1_0x4 make_block_q1_0x4(block_q1_0 * in, unsigned int blck_size_in
         out.qs[byte_idx * 4 + 1] = in[1].qs[byte_idx];
         out.qs[byte_idx * 4 + 2] = in[2].qs[byte_idx];
         out.qs[byte_idx * 4 + 3] = in[3].qs[byte_idx];
+    }
+
+    return out;
+}
+
+static block_q2_0x4 make_block_q2_0x4(block_q2_0 * in, unsigned int blck_size_interleave) {
+    block_q2_0x4 out;
+
+    for (int i = 0; i < 4; i++) {
+        out.d[i] = in[i].d;
+    }
+
+    // Interleave rows in 8-byte chunks (32 two-bit values each, i.e. one QK8_0
+    // sub-block per row): qs[k*32 + j*8 + b] = row j, bytes [k*8 + b].
+    GGML_ASSERT(blck_size_interleave == 8);
+
+    for (int k = 0; k < QK2_0 / 32; ++k) {
+        for (int j = 0; j < 4; ++j) {
+            memcpy(&out.qs[k * 32 + j * 8], &in[j].qs[k * 8], 8);
+        }
     }
 
     return out;
@@ -3882,6 +4056,38 @@ static int repack_q1_0_to_q1_0_4_bl(struct ggml_tensor *       t,
     return 0;
 }
 
+static int repack_q2_0_to_q2_0_4_bl(struct ggml_tensor *       t,
+                                    int                        interleave_block,
+                                    const void * GGML_RESTRICT data,
+                                    size_t                     data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_Q2_0);
+    GGML_ASSERT(interleave_block == 8);
+    constexpr int nrows_interleaved = 4;
+
+    block_q2_0x4 *     dst = (block_q2_0x4 *) t->data;
+    const block_q2_0 * src = (const block_q2_0 *) data;
+    block_q2_0         dst_tmp[4];
+    int                nrow    = ggml_nrows(t);
+    int                nblocks = t->ne[0] / QK2_0;
+
+    GGML_ASSERT(data_size == (size_t) nrow * nblocks * sizeof(block_q2_0));
+
+    if (t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    for (int b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            for (int i = 0; i < nrows_interleaved; i++) {
+                dst_tmp[i] = src[x + (int64_t) i * nblocks];
+            }
+            *dst++ = make_block_q2_0x4(dst_tmp, interleave_block);
+        }
+        src += nrows_interleaved * nblocks;
+    }
+    return 0;
+}
+
 static block_q8_0x16 make_block_q8_0x16(block_q8_0 * in, unsigned int blck_size_interleave) {
     block_q8_0x16 out;
 
@@ -4246,6 +4452,10 @@ template <> int repack<block_q1_0, 8, 4>(struct ggml_tensor * t, const void * da
     return repack_q1_0_to_q1_0_4_bl(t, 8, data, data_size);
 }
 
+template <> int repack<block_q2_0, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_q2_0_to_q2_0_4_bl(t, 8, data, data_size);
+}
+
 template <> int repack<block_q4_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_0_to_q4_0_4_bl(t, 4, data, data_size);
 }
@@ -4347,6 +4557,10 @@ template <> void gemv<block_q1_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
 
 template <> void gemv<block_q1_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q1_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<block_q2_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q2_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemv<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4454,6 +4668,10 @@ template <> void gemm<block_q1_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
     ggml_gemm_q1_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
+template <> void gemm<block_q2_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q2_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
 template <> void gemm<block_q4_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
 }
@@ -4552,6 +4770,50 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
+}  // namespace ggml::cpu::repack
+
+// ─── lane-110E — DUAL RESIDENCY (GGML_ARIFI_VNNI_REPACK=2) ────────────────────────────────────
+//
+// Mode 2 leaves Q1_0/Q2_0 weights in their plain host buffer so large-batch prefill stays GPU-
+// offloaded (matching mode 0 placement), while serving CPU single-token decode from a separately
+// allocated repacked shadow via get_tensor_traits + cached tensor->extra pointer.
+static bool ggml_arifi_vnni_repack_dual_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("GGML_ARIFI_VNNI_REPACK");
+        return value != nullptr && value[0] == '2' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+struct ggml_arifi_dual_shadow {
+    void *       data     = nullptr;  // the repacked copy
+    size_t       size     = 0;
+    const void * src_data = nullptr;  // provenance: the plain bytes it was built from
+    ggml_type    type     = GGML_TYPE_COUNT;
+    int64_t      ne[4]    = { 0, 0, 0, 0 };
+    const ggml::cpu::tensor_traits * traits = nullptr;
+};
+
+static std::unordered_map<const ggml_tensor *, ggml_arifi_dual_shadow> g_arifi_dual_shadows;
+static std::shared_mutex                                              g_arifi_dual_mutex;
+static size_t                                                         g_arifi_dual_bytes = 0;
+
+// Hot path (per MUL_MAT per worker thread): single cached pointer load from tensor->extra.
+static const char * ggml_arifi_repack_weight_base(const struct ggml_tensor * t) {
+    if (ggml_arifi_vnni_repack_dual_enabled() && t->buffer &&
+        t->buffer->buft != ggml_backend_cpu_repack_buffer_type()) {
+        const auto * shadow = (const ggml_arifi_dual_shadow *) t->extra;
+        GGML_ASSERT(shadow != nullptr &&
+                    "dual residency: interleaved kernel reached a tensor with no repacked shadow");
+        GGML_ASSERT(shadow->src_data == t->data && shadow->type == t->type &&
+                    "dual residency: shadow does not belong to this tensor");
+        return (const char *) shadow->data;
+    }
+    return (const char *) t->data;
+}
+
+namespace ggml::cpu::repack {
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -4625,7 +4887,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const int64_t i1 = i11;
         const int64_t i2 = i12;
 
-        const char * src0_ptr = (const char *) src0->data + i02 * nb02;
+        // lane-110E: in dual residency the interleaved bytes live in a shadow, not in src0->data.
+        const char * src0_ptr = ggml_arifi_repack_weight_base(src0) + i02 * nb02;
         const char * src1_ptr = (const char *) params->wdata + (i11 + i12 * ne11) * src1_col_stride;
         char *       dst_ptr  = ((char *) dst->data + (i1 * nb1 + i2 * nb2));
 
@@ -4878,7 +5141,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 continue;
             }
 
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
+            const auto * src0_cur = ggml_arifi_repack_weight_base(src0) + cur_a*nb02;  // lane-110E: shadow in dual mode
 
             //const int64_t nr0 = ne01; // src0 rows
             const int64_t nr1 = cne1; // src1 rows
@@ -4927,10 +5190,27 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 }  // namespace ggml::cpu::repack
 
-static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+// lane-110C VNNI-repack slot — runtime-toggled, DEFAULT OFF.
+// Only an exact "1" enables CPU_REPACK for Q1_0/Q2_0; unset, "0", or anything else leaves it
+// disabled so Q1_0 and Q2_0 stay eligible for large-batch GPU offload on Vulkan builds (avoids
+// the measured -77.1% / -88.1% prompt regression on GPU-offloaded builds while preserving
+// +326.7% / +441.8% prompt and +19.9% / +23.6% decode on CPU-only paths via =1).
+static bool ggml_arifi_vnni_repack_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("GGML_ARIFI_VNNI_REPACK");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur,
+                                                                           bool for_dual = false) {
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+
+    // instance for Q2_0
+    static const ggml::cpu::repack::tensor_traits<block_q2_0, 8, 4, GGML_TYPE_Q8_0> q2_0_4x8_q8_0;
 
     // instance for Q4
     static const ggml::cpu::repack::tensor_traits<block_q4_0, 4, 4, GGML_TYPE_Q8_0> q4_0_4x4_q8_0;
@@ -5148,19 +5428,112 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_Q1_0) {
-        if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
-            if (cur->ne[1] % 4 == 0) {
-                return &q1_0_4x8_q8_0;
+        // lane-110C/E: gated by GGML_ARIFI_VNNI_REPACK (1 = CPU_REPACK, 2 = dual residency shadow).
+        if (for_dual ? ggml_arifi_vnni_repack_dual_enabled() : ggml_arifi_vnni_repack_enabled()) {
+            if (ggml_cpu_has_avx512() && ggml_cpu_has_avx512_vnni()) {
+                if (cur->ne[1] % 4 == 0) {
+                    return &q1_0_4x8_q8_0;
+                }
+            }
+            if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
+                if (cur->ne[1] % 4 == 0) {
+                    return &q1_0_4x8_q8_0;
+                }
+            }
+            if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
+                if (cur->ne[1] % 4 == 0) {
+                    return &q1_0_4x4_q8_0;
+                }
             }
         }
-        if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
-            if (cur->ne[1] % 4 == 0) {
-                return &q1_0_4x4_q8_0;
+    } else if (cur->type == GGML_TYPE_Q2_0) {
+        // lane-110C/E: canonical 64-value-block Q2_0 only, gated by GGML_ARIFI_VNNI_REPACK.
+        if (for_dual ? ggml_arifi_vnni_repack_dual_enabled() : ggml_arifi_vnni_repack_enabled()) {
+            if (ggml_cpu_has_avx512() && ggml_cpu_has_avx512_vnni()) {
+                if (cur->ne[1] % 4 == 0) {
+                    return &q2_0_4x8_q8_0;
+                }
             }
         }
     }
 
     return nullptr;
+}
+
+// ─── lane-110E — dual residency: building and owning the shadow ───────────────────────────────
+static_assert(sizeof(block_q1_0x4) == 4 * sizeof(block_q1_0),
+              "dual residency assumes block_q1_0x4 is exactly 4 plain blocks");
+static_assert(sizeof(block_q2_0x4) == 4 * sizeof(block_q2_0),
+              "dual residency assumes block_q2_0x4 is exactly 4 plain blocks");
+
+static bool ggml_arifi_dual_candidate(const struct ggml_tensor * src0) {
+    return ggml_arifi_vnni_repack_dual_enabled() && src0 && src0->buffer &&
+           (src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_Q2_0) &&
+           src0->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           ggml_backend_buft_is_host(src0->buffer->buft) &&
+           src0->buffer->buft != ggml_backend_cpu_repack_buffer_type();
+}
+
+static const ggml::cpu::tensor_traits * ggml_arifi_dual_shadow_ensure(const struct ggml_tensor * src0) {
+    const ggml::cpu::tensor_traits * traits = ggml_repack_get_optimal_repack_type(src0, /* for_dual = */ true);
+    if (traits == nullptr) {
+        return nullptr;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(g_arifi_dual_mutex);
+
+    auto it = g_arifi_dual_shadows.find(src0);
+    if (it != g_arifi_dual_shadows.end()) {
+        const ggml_arifi_dual_shadow & s = it->second;
+        if (s.src_data == src0->data && s.type == src0->type && s.ne[0] == src0->ne[0] &&
+            s.ne[1] == src0->ne[1] && s.ne[2] == src0->ne[2] && s.ne[3] == src0->ne[3]) {
+            return traits;
+        }
+        const_cast<ggml_tensor *>(src0)->extra = nullptr;
+        ggml_aligned_free(s.data, s.size);
+        g_arifi_dual_bytes -= s.size;
+        g_arifi_dual_shadows.erase(it);
+    }
+
+    const size_t size   = ggml_nbytes(src0);
+    void *       shadow = ggml_aligned_malloc(size);
+    if (shadow == nullptr) {
+        GGML_LOG_ERROR("%s: dual residency: out of memory for a %zu byte shadow of %s — keeping scalar path\n",
+                       __func__, size, src0->name);
+        return nullptr;
+    }
+
+    ggml_tensor into = *src0;
+    into.data        = shadow;
+
+    auto * packer = (ggml::cpu::repack::tensor_traits_base *) const_cast<ggml::cpu::tensor_traits *>(traits);
+    if (packer->repack(&into, src0->data, size) != 0) {
+        GGML_LOG_ERROR("%s: dual residency: repack refused %s — keeping scalar path\n", __func__, src0->name);
+        ggml_aligned_free(shadow, size);
+        return nullptr;
+    }
+
+    ggml_arifi_dual_shadow rec;
+    rec.data     = shadow;
+    rec.size     = size;
+    rec.src_data = src0->data;
+    rec.type     = src0->type;
+    rec.traits   = traits;
+    for (int i = 0; i < 4; i++) {
+        rec.ne[i] = src0->ne[i];
+    }
+    const auto & stored = g_arifi_dual_shadows.emplace(src0, rec).first->second;
+    const_cast<ggml_tensor *>(src0)->extra = (void *) &stored;
+
+    const size_t before = g_arifi_dual_bytes;
+    g_arifi_dual_bytes += size;
+    GGML_LOG_DEBUG("%s: CPU_REPACK_DUAL shadow for %s (%zu bytes, total %.2f MiB)\n", __func__,
+                   src0->name, size, g_arifi_dual_bytes / 1024.0 / 1024.0);
+    if (before == 0 || (before >> 26) != (g_arifi_dual_bytes >> 26)) {
+        GGML_LOG_INFO("%s: CPU_REPACK_DUAL shadow buffer size = %8.2f MiB (%zu tensors so far)\n",
+                      __func__, g_arifi_dual_bytes / 1024.0 / 1024.0, g_arifi_dual_shadows.size());
+    }
+    return traits;
 }
 
 static enum ggml_status ggml_backend_cpu_repack_buffer_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
@@ -5251,6 +5624,19 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+            }
+            // lane-110E dual residency: weight stays in host buffer for GPU prefill offload;
+            // serve CPU MUL_MAT (decode) from the cached repacked shadow. MUL_MAT_ID excluded.
+            if (op->op == GGML_OP_MUL_MAT &&
+                ggml_arifi_dual_candidate(op->src[0]) &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                (!op->src[1]->buffer || ggml_backend_buft_is_host(op->src[1]->buffer->buft)) &&
+                ggml_n_dims(op->src[0]) == 2) {
+                if (const auto * s = (const ggml_arifi_dual_shadow *) op->src[0]->extra) {
+                    return const_cast<ggml::cpu::tensor_traits *>(s->traits);
+                }
+                return const_cast<ggml::cpu::tensor_traits *>(
+                    ggml_arifi_dual_shadow_ensure(op->src[0]));
             }
         }
         return nullptr;

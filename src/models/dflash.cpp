@@ -53,6 +53,35 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         load_hparams_lilicorr(ml);
     }
 
+    {
+        std::vector<int32_t> kv_layers_i;
+        std::vector<uint32_t> kv_layers_u;
+        bool has_kv = false;
+        try { has_kv = ml.get_arr(LLM_KV_DFLASH_TARGET_KV_LAYERS, kv_layers_i, false) && !kv_layers_i.empty(); } catch (...) {}
+        if (!has_kv) {
+            try { has_kv = ml.get_arr(LLM_KV_DFLASH_TARGET_KV_LAYERS, kv_layers_u, false) && !kv_layers_u.empty(); } catch (...) {}
+        }
+        if (has_kv) {
+            const uint32_t n_kv_l = (uint32_t) std::min<size_t>(!kv_layers_i.empty() ? kv_layers_i.size() : kv_layers_u.size(), LLAMA_MAX_LAYERS);
+            hparams.n_dflash_target_kv_layers = n_kv_l;
+            for (uint32_t i = 0; i < n_kv_l; ++i) {
+                hparams.dflash_target_kv_layers[i] = !kv_layers_i.empty() ? kv_layers_i[i] : (int32_t) kv_layers_u[i];
+            }
+            variant = VARIANT_DFLY2;
+            if (arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+                backbone = BACKBONE_HY4_DFLY2;
+                load_hparams_dfly2_hy4(ml);
+            } else {
+                backbone = BACKBONE_GLM53_DFLY2;
+                load_hparams_dfly2_glm53(ml);
+            }
+            hparams.n_embd_inp_enc_impl = hparams.n_embd;
+            ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
+            type = LLM_TYPE_UNKNOWN;
+            return;
+        }
+    }
+
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
@@ -68,8 +97,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
-    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
-    if (hparams.dsv4_hc_mult > 0) {
+    if (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false) && hparams.dsv4_hc_mult > 0) {
         load_hparams_dsv4(ml);
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
@@ -109,11 +137,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
-        case VARIANT_DFLASH:                                       break;
+        case VARIANT_DFLASH:
+        case VARIANT_DFLY2:                                        break;
     }
 
-    // drafts with per-layer context K/V (ctx_mix) have no shared fc
-    const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
+    // drafts with per-layer context K/V (ctx_mix) or DFly2 target KV reuse have no shared fc
+    const int fc_flags = (backbone == BACKBONE_GLM53_DFLY2 || backbone == BACKBONE_HY4_DFLY2 || ml->get_tensor_meta("blk.0.ctx_mix.weight")) ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
@@ -131,12 +160,17 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_DSV4:
         case BACKBONE_DSV41:          load_tensors_layers_dsv4();           break;
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
+        case BACKBONE_GLM53_DFLY2:    load_tensors_dfly2_glm53();           break;
+        case BACKBONE_HY4_DFLY2:      load_tensors_dfly2_hy4();             break;
     }
 }
 
 uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
     if (hparams.dsv4_hc_mult > 0) {
         return 32;
+    }
+    if (backbone == BACKBONE_HY4_DFLY2) {
+        return 24;
     }
     if (hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
@@ -623,12 +657,15 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
+                case BACKBONE_GLM53_DFLY2:    return std::make_unique<graph_dfly2_glm53>(params);
+                case BACKBONE_HY4_DFLY2:      return std::make_unique<graph_dfly2_hy4>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);
                 case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);
                 case VARIANT_LILICORR: return std::make_unique<graph_lilicorr>(params);
+                case VARIANT_DFLY2:    return std::make_unique<graph_dfly2_glm53>(params);
             }
             GGML_ABORT("invalid DFlash variant");
         default:

@@ -221,13 +221,32 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
-    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
-    bool prune_shared = !needs_unmasked_nextn &&
-                        hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings;
-    for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
-        prune_shared = !cparams.embeddings_layer_inp[il];
+    const int      kv0   = (int) hparams.n_layer_kv_from_start;
+    const uint32_t n_win = cparams.embeddings_layer_inp_rows;
+    int il_hi = -1;
+    for (int il = 0; il < n_layer; ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            il_hi = il;
+        }
     }
+
+    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer;
+    // with layer-input extraction (e.g. a DFlash drafter) prune at the highest extracted shared layer, whose input is
+    // captured before the prune, instead of not pruning at all
+    int prune_il = -1;
+    if (!needs_unmasked_nextn &&
+        kv0 > 0 && kv0 < n_layer &&
+        !cparams.embeddings && !cparams.embeddings_layer_inp[n_layer]) {
+        prune_il = std::max(kv0, il_hi);
+    }
+
+    // row window (cparams.embeddings_layer_inp_rows): when a KV-shared layer past kv0 is extracted (DFlash features),
+    // run layers kv0 .. il_hi-1 only for the last n_win rows plus the output rows, then prune to output rows at il_hi
+    const bool win = prune_il >= 0 && il_hi > kv0 && n_win > 0 &&
+                     n_tokens > (int64_t) (n_win + n_outputs) &&
+                     n_tokens >= (int64_t) cparams.embeddings_layer_inp_min_rows &&
+                     inp_attn->self_attn_mask.raw->ne[2] == 1 && inp_attn->self_attn_mask.raw->ne[3] == 1;
+    const bool prune_shared = !win && prune_il >= 0;
 
     int64_t n_rows = n_tokens;
 
@@ -235,8 +254,55 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_prune_keep = nullptr;
     ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
 
+    llm_graph_input_win_ids * inp_win = win ? build_inp_win_ids() : nullptr;
+    auto inp_attn_win = *inp_attn;
+    ggml_tensor * inp_full = nullptr;
+
     for (int il = 0; il < n_layer; ++il) {
-        if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
+        if (win && il == kv0) {
+            inp_full = inpL;
+
+            inpL    = ggml_get_rows(ctx0, inpL, inp_win->win_ids);
+            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_win->win_ids), n_win + n_outputs);
+
+            ggml_tensor * full     = inp_attn->self_attn_mask.raw;
+            ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
+            inp_attn_win.self_attn_mask.raw = ggml_cast(ctx0, ggml_get_rows(ctx0, full, inp_win->win_ids), full->type);
+            if (full_swa) {
+                inp_attn_win.self_attn_mask_swa.raw = ggml_cast(ctx0, ggml_get_rows(ctx0, full_swa, inp_win->win_ids), full_swa->type);
+            }
+            inp_attn = &inp_attn_win;
+
+            n_rows = n_win + n_outputs;
+        }
+
+        if (win && il == kv0) {
+            res->t_layer_inp[il] = inp_full;
+        } else if (win && il > kv0 && cparams.embeddings_layer_inp[il]) {
+            // keep one row per token for the extractor; rows before the window hold the layer-kv0 input, not features
+            res->t_layer_inp[il] = ggml_concat(ctx0,
+                    ggml_view_2d(ctx0, inp_full, inp_full->ne[0], n_tokens - n_win, inp_full->nb[1], 0),
+                    ggml_view_2d(ctx0, inpL,     inpL->ne[0],     n_win,            inpL->nb[1],     0), 1);
+        } else {
+            res->t_layer_inp[il] = inpL;
+        }
+
+        if (win && il == il_hi) {
+            inpL    = ggml_get_rows(ctx0, inpL, inp_win->out_in_win);
+            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_win + n_outputs), inp_win->out_in_win), n_outputs);
+
+            ggml_tensor * wmask     = inp_attn->self_attn_mask.raw;
+            ggml_tensor * wmask_swa = inp_attn->self_attn_mask_swa.raw;
+            inp_attn_win.self_attn_mask.raw = ggml_cast(ctx0, ggml_get_rows(ctx0, wmask, inp_win->out_in_win), wmask->type);
+            if (wmask_swa) {
+                inp_attn_win.self_attn_mask_swa.raw = ggml_cast(ctx0, ggml_get_rows(ctx0, wmask_swa, inp_win->out_in_win), wmask_swa->type);
+            }
+            inp_attn = &inp_attn_win;
+
+            n_rows = n_outputs;
+        }
+
+        if (prune_shared && il == prune_il) {
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
             ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
 
@@ -276,8 +342,6 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         const int64_t n_head    = hparams.n_head(il);
         const int64_t n_head_kv = hparams.n_head_kv(il);
-
-        res->t_layer_inp[il] = inpL;
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -351,7 +415,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (!prune_shared && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (!prune_shared && !win && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -447,9 +511,13 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
-            if (prune_shared && !hparams.has_kv(il)) {
+            if (prune_shared && il >= prune_il) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_prune_ids);
-            } else if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            } else if (win && il >= prune_il) {
+                inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
+            } else if (win && il >= kv0) {
+                inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_win->win_ids);
+            } else if (!prune_shared && !win && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -491,6 +559,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     res->t_h_nextn = cur;
 
     if (crop_after_nextn(inp_out_ids)) {
+        GGML_ASSERT(!win); // unmasked nextn keeps every row, so the window is off
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 

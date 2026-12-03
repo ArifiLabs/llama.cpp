@@ -1,11 +1,35 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#ifdef ARIFI_SUBROW
+#define IQ_NO_SHMEM
+#endif
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// lane-308 D300/D349 (row 105) + hq145, spec constant 3, set on the MUL_MAT_ID/IDG pipelines:
+//   0 = legacy body + LDS grid
+//   1 = each sign bit goes straight into the float sign bit of its grid value (grid bytes are > 0, so setting bit 31
+//       IS -g), two qs bytes in one u16 load, LDS grid. Byte-identical by construction.
+//   2 = PLANTED WRONG arm 1 (bit 0 flipped, test only).
+//   3 = arm 1 body, grid read directly from global const iq2xxs_grid_const[qs], no LDS copy/init/barrier (byte-identical).
+//   4 = PLANTED WRONG arm 3 (grid index qs ^ 1, test only).
+layout (constant_id = 3) const uint ARIFI_IQ2XXS_SIGN = 0;
+
+FLOAT_TYPE iq2xxs_col_dot(const vec4 b0, const vec4 b4, const vec4 sg0, const vec4 sg1) {
+    return fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(sg0.x),
+           fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(sg0.y),
+           fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(sg0.z),
+           fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(sg0.w),
+           fma(FLOAT_TYPE(b4.x), FLOAT_TYPE(sg1.x),
+           fma(FLOAT_TYPE(b4.y), FLOAT_TYPE(sg1.y),
+           fma(FLOAT_TYPE(b4.z), FLOAT_TYPE(sg1.z),
+           fma(FLOAT_TYPE(b4.w), FLOAT_TYPE(sg1.w),
+           FLOAT_TYPE(0.0)))))))));
+}
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 16 * itid;
@@ -18,6 +42,36 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             data_a_packed16[ibi].qs[4 * ib32 + 2],
             data_a_packed16[ibi].qs[4 * ib32 + 3]));
         const float db = d * 0.25 * (0.5 + (signscale >> 28));
+        if (ARIFI_IQ2XXS_SIGN != 0) {
+            const uint qs2 = uint(data_a_packed16[ibi].qs[4 * ib32 + (itid & 1)]);
+            [[unroll]] for (uint l = 0; l < 2; ++l) {
+                const uint qs = (qs2 >> (8 * l)) & 0xFFu;
+                const uint sign = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
+                const uint s8 = (sign | ((bitCount(sign) & 1u) << 7)) ^ (ARIFI_IQ2XXS_SIGN == 2 ? 1u : 0u);
+                const uvec2 g =
+#ifdef IQ_NO_SHMEM
+                                ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs ^ 1u)] : iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs)];
+#else
+                                ARIFI_IQ2XXS_SIGN == 3 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs)]
+                              : ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs ^ 1u)]
+                              : iq2xxs_grid[qs];
+#endif
+                const vec4 sg0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g.x))) |
+                                 (uvec4(s8 << 31, s8 << 30, s8 << 29, s8 << 28) & 0x80000000u));
+                const vec4 sg1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g.y))) |
+                                 (uvec4(s8 << 27, s8 << 26, s8 << 25, s8 << 24) & 0x80000000u));
+
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
+                    const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
+
+                    temp[j][n] = fma(db, iq2xxs_col_dot(b0, b4, sg0, sg1), temp[j][n]);
+                }
+            }
+            ibi += num_blocks_per_row;
+            continue;
+        }
+#ifndef IQ_NO_SHMEM
         [[unroll]] for (uint l = 0; l < 2; ++l) {
             const uint qs = data_a[ibi].qs[8 * ib32 + 2 * (itid & 1) + l];
             const uint sign = bitfieldExtract(signscale, 7 * int(2 * (itid & 1) + l), 7);
@@ -42,7 +96,68 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                 temp[j][n] = fma(db, sum, temp[j][n]);
             }
         }
+#endif
         ibi += num_blocks_per_row;
+    }
+}
+
+// hq145: Continuous depth-2 ring pipeline for NUM_ROWS == 1 (ARIFI_IQ2XXS_SIGN != 0):
+// keeps 2 future superblocks always in flight from DRAM while executing LUT + sign-bit merge + FMA on the oldest
+// superblock, eliminating stop-and-go DRAM bubbles with fewer live VGPRs (100% bit-identical sequential order).
+struct iq2xxs_raw_block {
+    float d;
+    uint  signscale;
+    uint  qs2;
+};
+
+iq2xxs_raw_block load_iq2xxs_block(const uint ibi, const uint ib32, const uint itid_lo) {
+    iq2xxs_raw_block r;
+    r.d         = float(data_a[ibi].d);
+    r.signscale = pack32(u16vec2(
+        data_a_packed16[ibi].qs[4 * ib32 + 2],
+        data_a_packed16[ibi].qs[4 * ib32 + 3]));
+    r.qs2       = uint(data_a_packed16[ibi].qs[4 * ib32 + itid_lo]);
+    return r;
+}
+
+void accum_iq2xxs_block(const uint b_offset, const uint y_idx, const uint itid_lo, const iq2xxs_raw_block blk) {
+    const uint qs0 = blk.qs2 & 0xFFu;
+    const uint qs1 = (blk.qs2 >> 8) & 0xFFu;
+#ifdef IQ_NO_SHMEM
+    const uvec2 g0 = ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0 ^ 1u)] : iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0)];
+    const uvec2 g1 = ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1 ^ 1u)] : iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1)];
+#else
+    const uvec2 g0 = ARIFI_IQ2XXS_SIGN == 3 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0)]
+                   : ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0 ^ 1u)]
+                   : iq2xxs_grid[qs0];
+    const uvec2 g1 = ARIFI_IQ2XXS_SIGN == 3 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1)]
+                   : ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1 ^ 1u)]
+                   : iq2xxs_grid[qs1];
+#endif
+    const float db = blk.d * 0.25 * (0.5 + (blk.signscale >> 28));
+    const uint sign_flip = ARIFI_IQ2XXS_SIGN == 2 ? 1u : 0u;
+    const uint sign0 = bitfieldExtract(blk.signscale, 7 * int(2 * itid_lo),     7);
+    const uint s8_0  = (sign0 | ((bitCount(sign0) & 1u) << 7)) ^ sign_flip;
+    const uint sign1 = bitfieldExtract(blk.signscale, 7 * int(2 * itid_lo + 1), 7);
+    const uint s8_1  = (sign1 | ((bitCount(sign1) & 1u) << 7)) ^ sign_flip;
+
+    const vec4 sg0_0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0.x))) |
+                       (uvec4(s8_0 << 31, s8_0 << 30, s8_0 << 29, s8_0 << 28) & 0x80000000u));
+    const vec4 sg1_0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0.y))) |
+                       (uvec4(s8_0 << 27, s8_0 << 26, s8_0 << 25, s8_0 << 24) & 0x80000000u));
+    const vec4 sg0_1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1.x))) |
+                       (uvec4(s8_1 << 31, s8_1 << 30, s8_1 << 29, s8_1 << 28) & 0x80000000u));
+    const vec4 sg1_1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1.y))) |
+                       (uvec4(s8_1 << 27, s8_1 << 26, s8_1 << 25, s8_1 << 24) & 0x80000000u));
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint bbase = (j * p.batch_stride_b + b_offset + y_idx) / 4;
+        const vec4 b0_0 = vec4(data_b_v4[bbase + 0]);
+        const vec4 b4_0 = vec4(data_b_v4[bbase + 1]);
+        const vec4 b0_1 = vec4(data_b_v4[bbase + 2]);
+        const vec4 b4_1 = vec4(data_b_v4[bbase + 3]);
+        temp[j][0] = fma(db, iq2xxs_col_dot(b0_0, b4_0, sg0_0, sg1_0), temp[j][0]);
+        temp[j][0] = fma(db, iq2xxs_col_dot(b0_1, b4_1, sg0_1, sg1_1), temp[j][0]);
     }
 }
 
@@ -53,8 +168,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
     // 16 threads are used to process each block
-    const uint blocks_per_wg = gl_WorkGroupSize.x/16;
-    const uint tid = gl_LocalInvocationID.x;
+    const uint blocks_per_wg = ROW_WG/16;
+    const uint tid = ROW_TID;
     const uint itid = tid % 16;  // 0...15
     const uint ix = tid / 16;
 
@@ -64,16 +179,93 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    if (ARIFI_IQ2XXS_SIGN != 0 && NUM_ROWS == 1) {
+        const uint ib_base = a_offset + first_row * num_blocks_per_row;
+        const uint ib32    = itid / 2u;
+        const uint itid_lo = itid & 1u;
+        if (ix + blocks_per_wg < num_blocks_per_row) {
+            iq2xxs_raw_block b0 = load_iq2xxs_block(ib_base + ix, ib32, itid_lo);
+            iq2xxs_raw_block b1 = load_iq2xxs_block(ib_base + ix + blocks_per_wg, ib32, itid_lo);
+            uint i0 = ix;
+            uint i1 = ix + blocks_per_wg;
+            for (uint inxt = ix + 2u * blocks_per_wg; inxt < num_blocks_per_row; inxt += blocks_per_wg) {
+                iq2xxs_raw_block b2 = load_iq2xxs_block(ib_base + inxt, ib32, itid_lo);
+                accum_iq2xxs_block(b_offset, i0 * QUANT_K + 16u * itid, itid_lo, b0);
+                b0 = b1; i0 = i1;
+                b1 = b2; i1 = inxt;
+            }
+            accum_iq2xxs_block(b_offset, i0 * QUANT_K + 16u * itid, itid_lo, b0);
+            accum_iq2xxs_block(b_offset, i1 * QUANT_K + 16u * itid, itid_lo, b1);
+        } else if (ix < num_blocks_per_row) {
+            iq2xxs_raw_block b0 = load_iq2xxs_block(ib_base + ix, ib32, itid_lo);
+            accum_iq2xxs_block(b_offset, ix * QUANT_K + 16u * itid, itid_lo, b0);
+        }
+    } else if (ARIFI_IQ2XXS_SIGN != 0 && NUM_COLS == 1 && num_rows == NUM_ROWS) {
+        // hq145 rc15: 2-phase across-row A-weight load-ahead + shared B-vector hoist across all NUM_ROWS rows
+        // (4x fewer B loads, 4x DRAM MLP across rows, no outer [[unroll]] VGPR blowup; 100% bit-identical).
+        const uint ib_base   = a_offset + first_row * num_blocks_per_row;
+        const uint ib32      = itid / 2u;
+        const uint itid_lo   = itid & 1u;
+        const uint sign_flip = ARIFI_IQ2XXS_SIGN == 2 ? 1u : 0u;
+        for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+            iq2xxs_raw_block blk[NUM_ROWS];
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                blk[n] = load_iq2xxs_block(ib_base + n * num_blocks_per_row + i, ib32, itid_lo);
+            }
+            const uint bbase = (b_offset + i * QUANT_K + 16u * itid) / 4u;
+            const vec4 b0_0 = vec4(data_b_v4[bbase + 0]);
+            const vec4 b4_0 = vec4(data_b_v4[bbase + 1]);
+            const vec4 b0_1 = vec4(data_b_v4[bbase + 2]);
+            const vec4 b4_1 = vec4(data_b_v4[bbase + 3]);
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                const uint qs0 = blk[n].qs2 & 0xFFu;
+                const uint qs1 = (blk[n].qs2 >> 8) & 0xFFu;
+#ifdef IQ_NO_SHMEM
+                const uvec2 g0 = ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0 ^ 1u)] : iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0)];
+                const uvec2 g1 = ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1 ^ 1u)] : iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1)];
+#else
+                const uvec2 g0 = ARIFI_IQ2XXS_SIGN == 3 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0)]
+                               : ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs0 ^ 1u)]
+                               : iq2xxs_grid[qs0];
+                const uvec2 g1 = ARIFI_IQ2XXS_SIGN == 3 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1)]
+                               : ARIFI_IQ2XXS_SIGN == 4 ? iq_grid[IQ2XXS_GRID_OFFSET / 8 + (qs1 ^ 1u)]
+                               : iq2xxs_grid[qs1];
+#endif
+                const float db = blk[n].d * 0.25 * (0.5 + (blk[n].signscale >> 28));
+                const uint sign0 = bitfieldExtract(blk[n].signscale, 7 * int(2 * itid_lo),     7);
+                const uint s8_0  = (sign0 | ((bitCount(sign0) & 1u) << 7)) ^ sign_flip;
+                const uint sign1 = bitfieldExtract(blk[n].signscale, 7 * int(2 * itid_lo + 1), 7);
+                const uint s8_1  = (sign1 | ((bitCount(sign1) & 1u) << 7)) ^ sign_flip;
+
+                const vec4 sg0_0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0.x))) |
+                                   (uvec4(s8_0 << 31, s8_0 << 30, s8_0 << 29, s8_0 << 28) & 0x80000000u));
+                const vec4 sg1_0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0.y))) |
+                                   (uvec4(s8_0 << 27, s8_0 << 26, s8_0 << 25, s8_0 << 24) & 0x80000000u));
+                const vec4 sg0_1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1.x))) |
+                                   (uvec4(s8_1 << 31, s8_1 << 30, s8_1 << 29, s8_1 << 28) & 0x80000000u));
+                const vec4 sg1_1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1.y))) |
+                                   (uvec4(s8_1 << 27, s8_1 << 26, s8_1 << 25, s8_1 << 24) & 0x80000000u));
+
+                temp[0][n] = fma(db, iq2xxs_col_dot(b0_0, b4_0, sg0_0, sg1_0), temp[0][n]);
+                temp[0][n] = fma(db, iq2xxs_col_dot(b0_1, b4_1, sg0_1, sg1_1), temp[0][n]);
+            }
+        }
+    } else {
+        for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK;
 
-    init_iq_shmem(gl_WorkGroupSize);
+#ifndef IQ_NO_SHMEM
+    if (ARIFI_IQ2XXS_SIGN != 3 && ARIFI_IQ2XXS_SIGN != 4) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+#endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

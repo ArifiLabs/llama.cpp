@@ -1,0 +1,74 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X   { float data_x[]; };
+layout(binding = 1) readonly buffer W   { float data_w[]; };
+layout(binding = 2) readonly buffer F   { float data_f[]; };
+layout(binding = 3) writeonly buffer D  { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint ne3;
+    uint s01;
+    uint s02;
+    uint s03;
+    uint ws1;
+    uint ws2;
+    uint ws3;
+    uint fs2;
+    uint fs3;
+    uint x_off;
+    uint w_off;
+    uint f_off;
+    uint d_off;
+    uint flags; // bit 0 = has_w, bit 1 = has_f
+    float eps;
+    float scale;
+    float bias;
+} p;
+
+shared float s_sum[256];
+
+void main() {
+    const uint row   = gl_WorkGroupID.x;
+    const uint tid   = gl_LocalInvocationID.x;
+    const bool has_w = (p.flags & 1u) != 0u;
+    const bool has_f = (p.flags & 2u) != 0u;
+
+    for (uint sample_idx = gl_WorkGroupID.z; sample_idx < p.ne3; sample_idx += gl_NumWorkGroups.z) {
+        for (uint ch = gl_WorkGroupID.y; ch < p.ne2; ch += gl_NumWorkGroups.y) {
+            const uint x_base = p.x_off + sample_idx * p.s03 + ch * p.s02 + row * p.s01;
+            const uint w_base = has_w ? (p.w_off + sample_idx * p.ws3 + ch * p.ws2 + row * p.ws1) : 0u;
+            const uint d_base = p.d_off + ((sample_idx * p.ne2 + ch) * p.ne1 + row) * p.ne0;
+
+            float tmp = 0.0;
+            for (uint col = tid; col < p.ne0; col += 256u) {
+                const float xi = has_w ? (data_x[x_base + col] * data_w[w_base + col]) : data_x[x_base + col];
+                tmp += xi * xi;
+            }
+            s_sum[tid] = tmp;
+            barrier();
+
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    s_sum[tid] += s_sum[tid + s];
+                }
+                barrier();
+            }
+
+            const float l2 = 1.0 / max(sqrt(s_sum[0]), p.eps);
+            const float fc = has_f ? data_f[p.f_off + sample_idx * p.fs3 + ch * p.fs2] : 1.0;
+
+            for (uint col = tid; col < p.ne0; col += 256u) {
+                const float xi = has_w ? (data_x[x_base + col] * data_w[w_base + col]) : data_x[x_base + col];
+                precise float lx = l2 * xi;
+                precise float yi = lx * p.scale + p.bias;
+                data_d[d_base + col] = has_f ? (yi * fc) : yi;
+            }
+            barrier();
+        }
+    }
+}

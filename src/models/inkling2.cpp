@@ -375,15 +375,22 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        // hq145 Lane 3B: pass per-query sinks directly to FLASH_ATTN_EXT (eliminates 48x [n_extent+1, n_head, n_tokens] SUB + zero_sinks; opt-out GGML_ARIFI_INKLING2_PQSINK=0).
+        static const bool pq_sink_on = [] {
+            const char * e = getenv("GGML_ARIFI_INKLING2_PQSINK");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (!pq_sink_on || !cparams.flash_attn) {
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            // one zero tensor per head count for the whole graph
+            ggml_tensor *& zero = zero_sinks[n_head];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            }
+            sinks = zero;
         }
-        sinks = zero;
 
         cur = build_attn(inp,
                 nullptr, nullptr,

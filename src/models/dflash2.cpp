@@ -6,9 +6,11 @@ void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
     const int64_t rank = hparams.dflash_selector_rank;
+    const bool has_conv_k = hparams.dflash_conv_kernel_size > 0;
+    const bool has_conv_g = hparams.dflash_conv_group_size  > 0;
     if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
-            hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
-        throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
+            has_conv_k != has_conv_g) {
+        throw std::runtime_error("DFlash2 model is missing selector metadata or has incomplete conv metadata");
     }
     if (n_embd < hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1)) {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
@@ -18,11 +20,18 @@ void llama_model_dflash::load_tensors_dflash2() {
     dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
     dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
+    const int64_t n_depths = (int64_t) hparams.dflash_block_size - 1;
+    if (n_depths > 0) {
+        dflash_selector_unary_scale = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_UNARY_SCALE, "weight"), { n_depths }, TENSOR_NOT_REQUIRED);
+        dflash_selector_corr_scale  = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_CORR_SCALE,  "weight"), { n_depths }, TENSOR_NOT_REQUIRED);
+    }
+
     load_tensors_dflash2_conv();
 
-    LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
+    LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u, depth_scales = %d\n", __func__,
             hparams.dflash_conv_kernel_size, hparams.dflash_conv_group_size,
-            hparams.dflash_selector_rank, hparams.dflash_selector_top_k);
+            hparams.dflash_selector_rank, hparams.dflash_selector_top_k,
+            (int) (dflash_selector_unary_scale != nullptr || dflash_selector_corr_scale != nullptr));
 }
 
 void llama_model_dflash::load_tensors_dflash2_conv() {
@@ -172,10 +181,24 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
+        if (model.dflash_selector_corr_scale) {
+            ggml_tensor * c_scale = ggml_reshape_4d(ctx0,
+                    ggml_view_1d(ctx0, model.dflash_selector_corr_scale, n_pos,
+                            (beg_pos - 1) * model.dflash_selector_corr_scale->nb[0]),
+                    1, 1, n_pos, 1);
+            score = ggml_mul(ctx0, score, ggml_repeat(ctx0, c_scale, score));
+        }
         if (n_pred == 1) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
+        if (model.dflash_selector_unary_scale) {
+            ggml_tensor * u_scale = ggml_reshape_4d(ctx0,
+                    ggml_view_1d(ctx0, model.dflash_selector_unary_scale, n_pos,
+                            (beg_pos - 1) * model.dflash_selector_unary_scale->nb[0]),
+                    1, 1, n_pos, 1);
+            unary_bcast = ggml_mul(ctx0, unary_bcast, ggml_repeat(ctx0, u_scale, unary_bcast));
+        }
         score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
         if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;

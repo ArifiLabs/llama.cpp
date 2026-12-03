@@ -356,6 +356,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-speculative-adaptive.cpp LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
@@ -372,6 +373,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_VULKAN AND TARGET ggml-vulkan AND NOT GGML_BACKEND_DL)
+    # lane-304 D243: the "placement" mode calls ggml_vk_placement_selftest
+    target_compile_definitions(test-backend-ops PRIVATE GGML_USE_VULKAN)
+    target_link_libraries(test-backend-ops PRIVATE ggml-vulkan)
+endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

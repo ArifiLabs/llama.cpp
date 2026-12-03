@@ -1,0 +1,123 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Past  { float data_past[]; };
+layout(binding = 1) readonly buffer Cur   { float data_cur[]; };
+layout(binding = 2) readonly buffer W     { float data_w[]; };
+layout(binding = 3) readonly buffer Dyn   { float data_dyn[]; };
+layout(binding = 4) readonly buffer Res   { float data_res[]; };
+layout(binding = 5) writeonly buffer Dst  { float data_dst[]; };
+layout(binding = 6) writeonly buffer St   { float data_state[]; };
+
+layout(push_constant) uniform parameter {
+    uint past_s1;
+    uint past_s2;
+    uint dyn_s1;
+    uint n_heads;
+    uint state_slot_s;
+    uint state_ch_s;
+    uint state_seq_s;
+    uint kw;
+    uint run;
+    uint C;
+    uint K;
+    uint Ts;
+    uint S;
+    uint past_off;
+    uint cur_off;
+    uint w_off;
+    uint dyn_off;
+    uint res_off;
+    uint dst_off;
+    uint state_off;
+    uint flags; // bit 0 = has_dyn, bit 1 = has_res
+    float scale;
+    float bias;
+} p;
+
+const uint MAX_K = 8u;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.C) {
+        return;
+    }
+
+    const uint K  = p.K;
+    const uint K1 = K - 1u;
+    const bool has_dyn = (p.flags & 1u) != 0u;
+    const bool has_res = (p.flags & 2u) != 0u;
+    const uint head_idx = has_dyn ? (c / (p.C / p.n_heads)) : 0u;
+
+    float w[MAX_K];
+    [[unroll]] for (uint m = 0u; m < MAX_K; ++m) {
+        w[m] = (m >= MAX_K - K) ? data_w[p.w_off + c * K + m - (MAX_K - K)] : 0.0;
+    }
+
+    const uint n_runs = (p.Ts + p.run - 1u) / p.run;
+    const uint total_runs = p.S * n_runs;
+    for (uint r = gl_WorkGroupID.y; r < total_runs; r += gl_NumWorkGroups.y) {
+        const uint s  = r / n_runs;
+        const uint t0 = (r - s * n_runs) * p.run;
+        const uint t1 = min(t0 + p.run, p.Ts);
+
+        const uint past_base = p.past_off + c * p.past_s1 + s * p.past_s2;
+        const uint cur_base  = p.cur_off + s * p.Ts * p.C + c;
+
+        float x[MAX_K];
+        [[unroll]] for (uint m = 0u; m < MAX_K - 1u; ++m) {
+            const int j = int(t0) + int(m) - int(MAX_K - K);
+            if (j < 0) {
+                x[m] = 0.0;
+            } else if (uint(j) < K1) {
+                x[m] = data_past[past_base + uint(j)];
+            } else {
+                x[m] = data_cur[cur_base + (uint(j) - K1) * p.C];
+            }
+        }
+
+        for (uint ts = t0; ts < t1; ++ts) {
+            const uint t = s * p.Ts + ts;
+            x[MAX_K - 1u] = data_cur[cur_base + ts * p.C];
+
+            float y = 0.0;
+            [[unroll]] for (uint m = 0u; m < MAX_K; ++m) {
+                y += x[m] * w[m];
+            }
+
+            if (has_dyn) {
+                const uint d_base = p.dyn_off + t * p.dyn_s1 + head_idx * K;
+                [[unroll]] for (uint lag = 0u; lag < MAX_K; ++lag) {
+                    if (lag < K) {
+                        precise float dm = x[MAX_K - 1u - lag] * data_dyn[d_base + lag];
+                        precise float ny = y + dm;
+                        y = ny;
+                    }
+                }
+            }
+
+            precise float sr = x[MAX_K - 1u] + y;
+            precise float o = sr * p.scale + p.bias;
+            if (has_res) {
+                precise float ro = data_res[p.res_off + t * p.C + c] + o;
+                o = ro;
+            }
+            data_dst[p.dst_off + t * p.C + c] = o;
+
+            [[unroll]] for (uint m = 0u; m < MAX_K - 1u; ++m) {
+                x[m] = x[m + 1u];
+            }
+
+            if (ts + p.kw >= p.Ts) {
+                const uint st_base = p.state_off + (p.Ts - 1u - ts) * p.state_slot_s + c * p.state_ch_s + s * p.state_seq_s;
+                [[unroll]] for (uint m = 0u; m < MAX_K - 1u; ++m) {
+                    if (m >= MAX_K - K) {
+                        data_state[st_base + m - (MAX_K - K)] = x[m];
+                    }
+                }
+            }
+        }
+    }
+}

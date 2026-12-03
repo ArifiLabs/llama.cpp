@@ -11,6 +11,9 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#if defined(DATA_A_F32) && !defined(A_TYPEV4)
+#define A_TYPEV4 vec4
+#endif
 #if defined(A_TYPEV4)
 layout (binding = 0) readonly buffer AV4 {A_TYPEV4 data_a_v4[];};
 #endif

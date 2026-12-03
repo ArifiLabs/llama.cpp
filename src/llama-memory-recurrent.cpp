@@ -28,7 +28,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
-    const int32_t n_layer = hparams.n_layer();
+    const uint32_t n_loop_extra = model.loop_extra_layers();
+    const int32_t  n_layer      = n_loop_extra > 0 ? (int32_t)(hparams.n_layer_all + n_loop_extra) : (int32_t)hparams.n_layer();
 
     head = 0;
     size = mem_size;
@@ -91,7 +92,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(i);
+            auto * dev = model.dev_layer(model.loop_mem_to_phys(i));
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -137,7 +138,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
-        if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
+        if (hparams.ple_conv_state() > 0 && i < (int) hparams.n_layer() && hparams.is_ple(i)) {
             // rs_replay: [channels, window + n_pend], like r
             const int64_t n_win_p  = (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
             const int64_t n_embd_p = this->rs_replay ? hparams.ple_conv_state()/n_win_p*(n_win_p + n_pend) : hparams.ple_conv_state();
@@ -980,7 +981,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
     const uint32_t s_trans = 0;
-    const uint32_t n_layer = hparams.n_layer();
+    const uint32_t n_layer = (uint32_t) r_l.size();
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -1211,8 +1212,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     io.read(&s_trans, sizeof(s_trans));
     io.read(&n_layer, sizeof(n_layer));
 
-    if (n_layer != hparams.n_layer()) {
-        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer());
+    if (n_layer != r_l.size()) {
+        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %zu)\n", __func__, n_layer, r_l.size());
         return false;
     }
     if (cell_count > size) {
@@ -1377,7 +1378,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         return;
     }
 
-    const uint32_t n_layer = hparams.n_layer();
+    const uint32_t n_layer = (uint32_t) r_l.size();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {

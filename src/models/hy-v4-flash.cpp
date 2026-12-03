@@ -786,6 +786,19 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // DFly2 O(1) compact sparse indexer capture (<= 2048 I32 cell IDs = <= 8 KB/row even at 1M context!)
+    if ((size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il]) {
+        ggml_tensor * dfly_idx = ggml_get_rows(ctx0, inp_pool->pool_idxs,
+                ggml_reshape_1d(ctx0, ggml_cont(ctx0, top_k), n_top_pool * n_tokens)); // [kpool, n_top_pool * n_tokens] I32
+        dfly_idx = ggml_reshape_2d(ctx0, dfly_idx, kpool * n_top_pool, n_tokens);
+        if (tail) {
+            dfly_idx = ggml_concat(ctx0, dfly_idx, tail, 0); // [n_sel <= 2048, n_tokens] I32
+        }
+        ggml_set_output(dfly_idx);
+        res->t_dfly_sel[il] = dfly_idx;
+        ggml_build_forward_expand(gf, dfly_idx);
+    }
+
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);

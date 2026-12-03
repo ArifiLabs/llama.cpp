@@ -7,6 +7,8 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-pool.h"
+#include "llama-loop-adapter.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -34,6 +36,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -384,6 +387,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_EAGLE3:
             return new llama_model_eagle3(params);
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
             return new llama_model_dflash(params);
         case LLM_ARCH_MIMO2:
             return new llama_model_mimo2(params);
@@ -1444,6 +1448,10 @@ struct llama_model::impl {
     impl() = default;
     ~impl() = default;
 
+    // d2t_host(): filled once, under the flag, after the weights are loaded
+    std::once_flag     d2t_once;
+    std::vector<float> d2t_f32;
+
     uint64_t n_elements = 0;
 
     size_t n_bytes = 0;
@@ -1555,6 +1563,34 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+}
+
+const std::vector<float> & llama_model::d2t_host() const {
+    std::call_once(pimpl->d2t_once, [this]() {
+        if (d2t == nullptr) {
+            return;
+        }
+        const size_t n = (size_t) ggml_nelements(d2t);
+        pimpl->d2t_f32.resize(n);
+        if (d2t->type == GGML_TYPE_I64) {
+            std::vector<int64_t> ids(n);
+            ggml_backend_tensor_get(d2t, ids.data(), 0, ggml_nbytes(d2t));
+            for (size_t i = 0; i < n; ++i) {
+                GGML_ASSERT(ids[i] >= 0 && ids[i] < (1 << 24) && "d2t target id not exact in f32");
+                pimpl->d2t_f32[i] = (float) ids[i];
+            }
+        } else if (d2t->type == GGML_TYPE_I32) {
+            std::vector<int32_t> ids(n);
+            ggml_backend_tensor_get(d2t, ids.data(), 0, ggml_nbytes(d2t));
+            for (size_t i = 0; i < n; ++i) {
+                GGML_ASSERT(ids[i] >= 0 && ids[i] < (1 << 24) && "d2t target id not exact in f32");
+                pimpl->d2t_f32[i] = (float) ids[i];
+            }
+        } else {
+            GGML_ABORT("d2t_host: unsupported d2t type");
+        }
+    });
+    return pimpl->d2t_f32;
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -1855,13 +1891,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
+    // resolve AUTO on systems without mmap support (e.g. iGPUs): per tensor in lazy_read::add unless mmap is in use;
+    // see #28160, #31943, lane-304 D385
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
             if (!props.caps.mmap_support) {
-                ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
+                ml.lazy.no_mmap_dev = true;
                 break;
             }
         }
@@ -2160,7 +2197,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    llama_moe_pool_build(*this); // lane-308 S1: the GPU expert pool takes this model's registered NVMe experts (no-op otherwise)
+
     load_tensors_hadamard();
+
+    if (params.loop_adapter_path && params.loop_adapter_path[0] != '\0') {
+        loop_adapter = llama_loop_adapter_load(*this, params.loop_adapter_path, params.loop_passes, params.loop_cd_omega);
+    }
 
     return true;
 }
@@ -3355,7 +3398,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 }
             } break;
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
             {
+                // DFly2 reads the target model's cached MLA latents directly (zero extra draft KV cache)
+                if (hparams.n_dflash_target_kv_layers > 0) {
+                    res = nullptr;
+                    break;
+                }
                 // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
                 if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
                     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -3439,25 +3488,40 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                arch == LLM_ARCH_ZONOS3) {
                         filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                            if (il < hparams.n_layer()) {
+                                return !hparams.is_recr(il);
+                            }
+                            if (loop_extra_layers() > 0 && il >= hparams.n_layer_all) {
+                                return !hparams.is_recr(loop_mem_to_phys(il));
+                            }
+                            return false;
                         };
                         filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                            if (il < hparams.n_layer()) {
+                                return hparams.is_recr(il);
+                            }
+                            if (loop_extra_layers() > 0 && il >= hparams.n_layer_all) {
+                                return hparams.is_recr(loop_mem_to_phys(il));
+                            }
+                            return false;
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
-                            };
+                            filter_idx = filter_attn;
                         }
 
-                        // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+                        // the MTP draft context holds the MTP block alone: its attention and indexer (when present), no recurrent layer
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                const bool has_mtp_idx = hparams.n_layer() < layers.size() && layers[hparams.n_layer()].index_k_proj != nullptr;
+                                if (has_mtp_idx) {
+                                    filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                } else {
+                                    filter_idx = nullptr;
+                                }
                             }
                         }
                     }
@@ -3660,6 +3724,14 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 // interface implementation
 //
 
+uint32_t llama_model::loop_extra_layers() const {
+    return (loop_adapter && loop_adapter->active()) ? loop_adapter->extra_layers() : 0u;
+}
+
+uint32_t llama_model::loop_mem_to_phys(uint32_t il) const {
+    return (loop_adapter && loop_adapter->active()) ? loop_adapter->mem_to_phys(il, hparams.n_layer_all) : il;
+}
+
 llama_model_params llama_model_default_params() {
     llama_model_params result = {
         /*.devices                     =*/ nullptr,
@@ -3679,6 +3751,9 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.loop_adapter_path           =*/ nullptr,
+        /*.loop_passes                 =*/ 0,
+        /*.loop_cd_omega               =*/ 0.0f,
     };
 
     return result;
@@ -3727,6 +3802,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DFLASH2:  return LLAMA_DFLASH_VARIANT_DFLASH2;
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
+        case llama_model_dflash::VARIANT_DFLY2:    return LLAMA_DFLASH_VARIANT_DFLY2;
     }
 
     return LLAMA_DFLASH_VARIANT_NONE;
@@ -3734,6 +3810,10 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+bool llama_model_dflash_selector_has_depth_scales(const llama_model * model) {
+    return model->dflash_selector_unary_scale != nullptr || model->dflash_selector_corr_scale != nullptr;
 }
 
 int32_t llama_model_n_head(const llama_model * model) {
@@ -3870,6 +3950,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // HY_V4_FLASH keeps the interleaved rope rows and reorders them in the graph for M-RoPE (see src/models/hy-v4-flash.cpp)
         case LLM_ARCH_HY_V4_FLASH:
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
+            return LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2
         case LLM_ARCH_FALCON:

@@ -1,0 +1,59 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Cur  { float data_cur[]; };
+layout(binding = 1) readonly buffer Msg  { float data_msg[]; };
+layout(binding = 2) readonly buffer Wd   { float data_w[]; };
+layout(binding = 3) writeonly buffer Gt  { float data_gate[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint cur_s1;
+    uint msg_s1;
+    uint w_s1;
+    uint gate_s1;
+    uint cur_off;
+    uint msg_off;
+    uint w_off;
+    uint gate_off;
+    float eps;
+} p;
+
+shared vec4 s_red[256];
+
+void main() {
+    const uint r   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint xc_base = p.cur_off + t * p.cur_s1;
+    const uint xm_base = p.msg_off + t * p.msg_s1;
+    const uint wr_base = p.w_off   + r * p.w_s1;
+
+    vec4 v = vec4(0.0);
+    for (uint i = tid; i < p.n; i += 256u) {
+        const float c = data_cur[xc_base + i];
+        const float m = data_msg[xm_base + i];
+        v.x += c * c;
+        v.y += m * m;
+        v.z += data_w[wr_base + i] * c;
+        v.w += data_w[wr_base + p.n + i] * m;
+    }
+    s_red[tid] = v;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const vec4 tot = s_red[0];
+        data_gate[p.gate_off + t * p.gate_s1 + r] =
+            (1.0 / sqrt(tot.x / float(p.n) + p.eps)) * tot.z +
+            (1.0 / sqrt(tot.y / float(p.n) + p.eps)) * tot.w;
+    }
+}

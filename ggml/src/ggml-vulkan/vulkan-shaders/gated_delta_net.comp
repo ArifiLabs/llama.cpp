@@ -47,6 +47,7 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    uint wrow0; // GDN_BANK: cache row of state / snapshot slot 0; unused otherwise
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -54,7 +55,14 @@ layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+#if GDN_BANK
+// lane-299 c474cc1d93: s0 is read from cache row ridx[seq]; state/snapshots go to cache rows in place
+// (the state GET_ROWS and the state CPY around the op are skipped). Each thread reads its own state elements
+// once before writing the same element indices, so a read row that is also a written row is safe.
+layout(binding = 5)           buffer StateBuf { FLOAT_TYPE data_state[]; };
+#else
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
+#endif
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
@@ -62,6 +70,9 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+#if GDN_BANK
+layout(binding = 11) readonly buffer RIdxBuf  { int        data_ridx[];  };
+#endif
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -124,7 +135,19 @@ void main() {
 
     const uint state_size = S_V * S_V;
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
+#if GDN_BANK
+    const uint bank_row            = state_size * H;
+    const bool direct_rrow         = (keep & 0x40000000u) != 0u;
+    const uint bank_rrow           = direct_rrow ? ((wrow0 >> 16u) + seq_id) : uint(data_ridx[seq_id]);
+    const uint bank_wrow0          = direct_rrow ? (wrow0 & 0xFFFFu) : wrow0;
+    const uint state_in_base       = bank_rrow * bank_row + head_id * state_size;
+    const uint bank_n_written      = (keep >> 1u) & 0x7FFFu;
+    const uint bank_wstride        = (keep >> 16u) & 0x3FFFu;
+    const FLOAT_TYPE bank_wsign    = (keep & 0x80000000u) != 0u ? FLOAT_TYPE(-1.0) : FLOAT_TYPE(1.0);
+#else
     const uint state_in_base       = (seq_id * H + head_id) * state_size;
+#endif
+    const bool keep_state          = (keep & 1u) != 0u;
     // output state layout per slot: same per-(seq,head) offset as the single-slot case.
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;
@@ -176,10 +199,17 @@ void main() {
             }
         }
 
-        if (keep != 0) {
+        if (keep_state) {
+#if GDN_BANK
+            const uint slot_base = bank_wrow0 * bank_row + head_id * state_size;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_state[slot_base + col * S_V + row_index(r, lane)] = bank_wsign * s_shard[r];
+            }
+#else
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
             }
+#endif
         }
     }
 
@@ -242,19 +272,35 @@ void main() {
 
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
+#if GDN_BANK
+            if (target_slot >= 0 && target_slot < int(bank_n_written)) {
+                const uint slot_base = (bank_wrow0 + uint(target_slot) * bank_wstride) * bank_row + head_id * state_size;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_state[slot_base + col * S_V + row_index(r, lane)] = bank_wsign * s_shard[r];
+                }
+            }
+#else
             if (target_slot >= 0 && target_slot < int(K)) {
                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                     data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
                 }
             }
+#endif
         }
     }
 
     // replay with keep: the state output is the state after the replay
-    if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+    if (K == 1u && !(REPLAY != 0 && keep_state)) {
+#if GDN_BANK
+        const uint slot_base = bank_wrow0 * bank_row + head_id * state_size;
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            data_state[slot_base + col * S_V + row_index(r, lane)] = bank_wsign * s_shard[r];
+        }
+#else
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
         }
+#endif
     }
 }

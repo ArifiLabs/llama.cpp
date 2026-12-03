@@ -72,6 +72,9 @@ const std::vector<std::string> type_names = {
     "iq4_nl",
     "mxfp4",
     "nvfp4",
+#if defined(GGML_ARIFI_ROCMFPX_FORMATS)
+    "rocmfp4_fast",
+#endif
     "tq1_0",
     "tq2_0",
     "bf16",
@@ -233,6 +236,11 @@ bool string_ends_with(const std::string& str, const std::string& suffix) {
 
 bool is_quantized_type(const std::string& type_name) {
     return type_name != "f32" && type_name != "f16" && type_name != "bf16";
+}
+
+// arifi lane-302: types with a MUL_MAT_ID expert-gather mat-vec (ggml-vulkan.cpp creates the idg pipelines for these).
+bool is_moe_gather_type(const std::string& type_name) {
+    return type_name == "iq4_nl" || type_name == "iq2_xxs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs";
 }
 
 bool is_legacy_quant(const std::string& type_name) {
@@ -597,6 +605,12 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                 string_to_spv(shader_name + "_bf16", source_name, merge_maps(merge_maps(base_dict, float_type_dict_bf16), {{"TO_FLOAT_TYPE", to_float_type}, {"DATA_A_BF16", "1"}, {"LOAD_VEC_A", load_vec_a}, {"LOAD_VEC_B", "4"}, {"B_TYPE", coopmat2 ? "bfloat16_t" : "u16vec4"}, {"B_TYPE_SCALAR", coopmat2 ? "bfloat16_t" : "uint16_t"}, {"B_TYPEV4", "bf16vec4"}, {"D_TYPE", "float"}, {"B_IS_FLOAT", "1"}, {"DATA_B_BF16", "1"}}), fp16, coopmat, coopmat2, f16acc);
             }
         }
+        // hq145: FP16-WMMA BF16 matmul (F32/F16 B) for coopmat1 devices without VK_KHR_shader_bfloat16 (e.g. AMD Windows RDNA 3.5).
+        // Avoids slow scalar FP32 matmul fallback AND eliminates the F32->BF16 B staging copy!
+        if (coopmat && !coopmat2 && !f16acc && !dot2) {
+            string_to_spv(shader_name + "_bf16_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict_f16), {{"TO_FLOAT_TYPE", "bf16_to_fp32"}, {"DATA_A_BF16", "1"}, {"FLOAT16_BF16", "1"}, {"LOAD_VEC_A", "4"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+            string_to_spv(shader_name + "_bf16_f16", source_name, merge_maps(merge_maps(base_dict, float_type_dict_f16), {{"TO_FLOAT_TYPE", "bf16_to_fp32"}, {"DATA_A_BF16", "1"}, {"FLOAT16_BF16", "1"}, {"LOAD_VEC_A", "4"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+        }
     }
 
     for (const auto& tname : type_names) {
@@ -820,6 +834,24 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
+        // lane-304 F4: IQ3_S with n=1's TPB at every width (GGML_ARIFI_MMV_EXACT), own SPIR-V so default codegen is untouched.
+        // lane-304 D996: and with TPB 16 at every width (GGML_ARIFI_IQ3S_TPB16).
+        if (tname == "iq3_s") {
+            for (const std::string tpb : {"8", "16"}) {
+            for (const std::string bt : {"f32", "f16"}) {
+                for (const std::string sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
+                    std::map<std::string, std::string> d = merge_maps(base_dict, {{data_a_key, "1"}, {"ARIFI_IQ3S_TPB" + tpb, "1"}, {"D_TYPE", "float"}});
+                    d["B_TYPE"] = bt == "f32" ? "float" : "float16_t";
+                    d["B_TYPEV2"] = bt == "f32" ? "vec2" : "f16vec2";
+                    d["B_TYPEV4"] = bt == "f32" ? "vec4" : "f16vec4";
+                    if (sfx == "_subgroup") d["USE_SUBGROUP_ADD"] = "1";
+                    if (sfx == "_subgroup_no_shmem") d["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
+                    string_to_spv("mul_mat_vec_iq3_s_tpb" + tpb + "_" + bt + "_f32" + sfx, shader, d);
+                }
+            }
+            }
+        }
+
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
         if (tname == "mxfp4" || tname == "nvfp4") {
             string_to_spv("mul_mat_vec_" + tname + "_f32_f32_ocp", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
@@ -838,9 +870,50 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
+        // arifi lane-302: MUL_MAT_ID expert-gather variants (mul_mat_vec_base.glsl MUL_MAT_ID_GATHER)
+        if (is_moe_gather_type(tname)) {
+            for (const std::string sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GATHER", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+                if (sfx == "_subgroup") d["USE_SUBGROUP_ADD"] = "1";
+                if (sfx == "_subgroup_no_shmem") d["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
+                string_to_spv("mul_mat_vec_idg_" + tname + "_f32_f32" + sfx, shader, d);
+            }
+        }
+        // arifi lane-306 D21/D23/D51 (rows 65/66/70) + hq145 (iq2_xxs): Strata's sub-warp rows (ARIFI_SUBROW) on the f32-activation
+        // id / gather path (exact arithmetic, float reduction order only). q2_0 uses id only (not a gather type).
+        if (tname == "iq2_xxs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "q2_0") {
+            for (const std::string v : {"id", "idg"}) {
+                if (v == "idg" && !is_moe_gather_type(tname)) continue;
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"ARIFI_SUBROW", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+                if (v == "idg") d["MUL_MAT_ID_GATHER"] = "1";
+                string_to_spv("mul_mat_vec_" + v + "_" + tname + "_f32_f32_sub", shader, d);
+            }
+        }
+        // hq145: Q6_K short-K sub-warp rows (ARIFI_SUBROW) for MUL_MAT (f32 and f16 B activations).
+        if (tname == "q6_k") {
+            for (const std::string bt : {"f32", "f16"}) {
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{"ARIFI_SUBROW", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+                d["B_TYPE"]   = bt == "f32" ? "float" : "float16_t";
+                d["B_TYPEV2"] = bt == "f32" ? "vec2"  : "f16vec2";
+                d["B_TYPEV4"] = bt == "f32" ? "vec4"  : "f16vec4";
+                string_to_spv("mul_mat_vec_q6_k_" + bt + "_f32_sub", shader, d);
+            }
+        }
+        // hq145: Q8_0 ultra-short-K (k <= 256) 16-lane sub-warp rows (ARIFI_SUBROW) for MUL_MAT (f32 and f16 B).
+        if (tname == "q8_0") {
+            for (const std::string bt : {"f32", "f16"}) {
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{"ARIFI_SUBROW", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+                d["B_TYPE"]   = bt == "f32" ? "float" : "float16_t";
+                d["B_TYPEV2"] = bt == "f32" ? "vec2"  : "f16vec2";
+                d["B_TYPEV4"] = bt == "f32" ? "vec4"  : "f16vec4";
+                string_to_spv("mul_mat_vec_q8_0_" + bt + "_f32_sub", shader, d);
+            }
+        }
+
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
+        // arifi lane-209 (row 19): rocmfp4_fast q8_1 MMVQ (taken-from rocmfpx/main), emitted when GGML_ARIFI_ROCMFPX_FORMATS is ON
+        if (is_legacy_quant(tname) || tname == "mxfp4" || tname == "rocmfp4_fast" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
@@ -848,6 +921,19 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            // arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column-split MMVQ variants for Q4_K / Q5_K.
+            if (tname == "q4_k" || tname == "q5_k") {
+                string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));
+            }
+        }
+        // lane-304 F2: `precise` Q4_K/Q5_K MMVQ dot as its own SPIR-V (GGML_ARIFI_MMV_EXACT); a spec-constant branch moved default codegen (lane-300 cell 25).
+        if (tname == "q4_k" || tname == "q5_k") {
+            for (const std::string sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{data_a_key, "1"}, {"ARIFI_MMVQ_PRECISE", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}});
+                if (sfx == "_subgroup") d["USE_SUBGROUP_ADD"] = "1";
+                if (sfx == "_subgroup_no_shmem") d["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
+                string_to_spv("mul_mat_vec_" + tname + "_prec_q8_1_f32" + sfx, "mul_mat_vecq.comp", d);
+            }
         }
 #endif
 
@@ -1059,6 +1145,8 @@ void process_shaders() {
 
     string_to_spv("soft_max_f32", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_f32_f16", "soft_max.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
+    string_to_spv("soft_max_short_f32", "soft_max_short.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("soft_max_short_f32_f16", "soft_max_short.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_back_f32", "soft_max_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
 
     string_to_spv("soft_max_large1_f32", "soft_max_large1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
@@ -1093,6 +1181,7 @@ void process_shaders() {
 
     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("sum_rows_short_f32", "sum_rows_short.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
@@ -1134,6 +1223,14 @@ void process_shaders() {
     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
 
+    // hq145 Lane 3A: Inkling-2 fused op chains (port of CUDA #33060)
+    string_to_spv("inkling2_situ_f32",           "inkling2_situ.comp",           {});
+    string_to_spv("inkling2_l2_clip_f32",        "inkling2_l2_clip.comp",        {});
+    string_to_spv("inkling2_short_conv_f32",     "inkling2_short_conv.comp",     {});
+    string_to_spv("inkling2_depth_mix_f32",      "inkling2_depth_mix.comp",      {});
+    string_to_spv("inkling2_loop_ctrl_down_f32", "inkling2_loop_ctrl_down.comp", {});
+    string_to_spv("inkling2_loop_ctrl_up_f32",   "inkling2_loop_ctrl_up.comp",   {});
+
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool2d_subgroup_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP", "1"}}));
@@ -1149,9 +1246,13 @@ void process_shaders() {
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
-    string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
-    string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
-    string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+    for (const std::string bank : {"0", "1"}) {
+        // GDN_BANK = 1 (lane-299 c474cc1d93): state read from / written to the recurrent cache in place
+        const std::string sfx = bank == "1" ? "_bank" : "";
+        string_to_spv("gated_delta_net" + sfx + "_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_BANK", bank}}));
+        string_to_spv("gated_delta_net" + sfx + "_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}}));
+        string_to_spv("gated_delta_net" + sfx + "_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}}));
+    }
 
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
@@ -1362,7 +1463,7 @@ void write_output_files() {
 
     for (const std::string& btype : btypes) {
     for (const auto& tname : type_names) {
-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs") {
+        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && tname != "rocmfp4_fast" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs") {
             continue;
         }
         hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";
@@ -1370,6 +1471,16 @@ void write_output_files() {
         if (basename(input_filepath) == "mul_mat_vec.comp") {
             src << "const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_" << tname << "_" << btype << "_f32_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
             src << "const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
+        }
+        // lane-304 F4: the IQ3_S fixed-TPB variants (float B only).
+        if (tname == "iq3_s" && (btype == "f32" || btype == "f16")) for (const std::string tpb : {"8", "16"}) {
+            const std::string np = "iq3_s_tpb" + tpb + "_" + btype + "_f32";
+            hdr << "extern const void * arr_dmmv_"   << np << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << np << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << np << "_data[3] = {mul_mat_vec_" << np << "_data, mul_mat_vec_" << np << "_subgroup_data, mul_mat_vec_" << np << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << np << "_len[3] = {mul_mat_vec_" << np << "_len, mul_mat_vec_" << np << "_subgroup_len, mul_mat_vec_" << np << "_subgroup_no_shmem_len};\n";
+            }
         }
 
         if (btype == "f16") {
@@ -1381,7 +1492,31 @@ void write_output_files() {
             src << "const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_id_" << tname << "_" << btype << "_f32_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
             src << "const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_id_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_id_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
+        // lane-304 F2: the precise Q4_K/Q5_K MMVQ variants (q8_1 only).
+        if (btype == "q8_1" && (tname == "q4_k" || tname == "q5_k")) {
+            const std::string np = tname + "_prec_q8_1_f32";
+            hdr << "extern const void * arr_dmmv_"   << np << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << np << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << np << "_data[3] = {mul_mat_vec_" << np << "_data, mul_mat_vec_" << np << "_subgroup_data, mul_mat_vec_" << np << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << np << "_len[3] = {mul_mat_vec_" << np << "_len, mul_mat_vec_" << np << "_subgroup_len, mul_mat_vec_" << np << "_subgroup_no_shmem_len};\n";
+            }
+        }
     }
+    }
+
+    // arifi lane-302: the MUL_MAT_ID expert-gather variants generated above
+    for (const auto& tname : type_names) {
+        if (!is_moe_gather_type(tname)) {
+            continue;
+        }
+        const std::string n = "idg_" + tname + "_f32_f32";
+        hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+        }
     }
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)

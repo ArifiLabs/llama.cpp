@@ -6,26 +6,176 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+// ArifiLabs lane-209 R7 + hq145 - DIRECT SCALES & LOAD-AHEAD (MLP).
+//   0 = upstream LDS sccache + per-row barrier() path (non-ARIFI_SUBROW only)
+//   1 (default) = direct register reads of scales[s_offset+{0,2,4,6}], no sccache/barrier()
+//   2 = 2-phase across-row load-ahead: loads ql0, ql32, qh, packed16 scales, and d for all
+//       num_rows before dequant+FMA (doubles MLP across rows; 100% bit-identical to arms 0/1).
+//   3 = U=2 K-superblock load-ahead when NUM_ROWS == 1, or arm 2 (2-phase across-row load-ahead)
+//       when NUM_ROWS > 1: issues all packed16 loads for K-blocks i and i+it_size (or all num_rows)
+//       before dequant+FMA (doubles LPDDR5X MLP; 100% bit-identical to arms 0/1/2).
+layout (constant_id = 3) const uint ARIFI_Q6K_DIRECT_SCALES = 1;
+
+// ArifiLabs lane-236 R48c + lane-300 + hq145 - ACTIVATION HOIST + (-32) FOLD.
+// Hoists the four row-independent data_b_v4 loads out of the row loop, and folds q6_K's -32 weight
+// bias into one fma(-32.0, sum_l b[l], raw_sum) per sub-block per column instead of 16 subtractions
+// per row. Pairwise summation (x + y) + (z + w) pins the activation-sum rounding order.
+//   0 = upstream order (per-row data_b_v4 loads, u - 32 per weight per row)
+//   1 = hoist at every width + (-32) fold at NUM_COLS <= 3
+//   2 (default) = hoist + (-32) fold at every width (row-stable: column j rounds bit-equal to n=1 for n=1..8)
+layout (constant_id = 4) const uint ARIFI_Q6K_XFOLD = 2;
+
+#ifndef ARIFI_SUBROW
 shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
+uint csel = 0;
+#endif
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
-uint csel = 0;
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint ix, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool all_threads) {
+#ifdef ARIFI_SUBROW
+    if (i >= num_blocks_per_row) {
+        return;
+    }
+#else
+    if (ARIFI_Q6K_DIRECT_SCALES != 0 && i >= num_blocks_per_row) {
+        // no cross-thread exchange to join, so a thread with no block simply has no work
+        return;
+    }
+#endif
+
     const uint y_idx = i * QUANT_K + y_offset;
+
+    // Hoisted activation tile + its per-sub-block sum. Row-independent, so loaded once per
+    // superblock and reused across all num_rows rows. Dead when ARIFI_Q6K_XFOLD == 0.
+    // The i < num_blocks_per_row guard matters in the DIRECT_SCALES == 0 arm (threads with no
+    // block still enter calc_superblock to reach barrier() below). No barrier is inside this block.
+    vec4 bc0[NUM_COLS], bc32[NUM_COLS], bc64[NUM_COLS], bc96[NUM_COLS];
+    FLOAT_TYPE xs0[NUM_COLS], xs32[NUM_COLS], xs64[NUM_COLS], xs96[NUM_COLS];
+    if (ARIFI_Q6K_XFOLD != 0 && i < num_blocks_per_row) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            bc0[j]  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+            bc32[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+            bc64[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+            bc96[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+
+            // Fold removes 16 v_sub per row and adds 4 fma per row per column (wins at NUM_COLS <= 3;
+            // ARIFI_Q6K_XFOLD == 2 applies at every width for row-stability under GGML_ARIFI_MMV_EXACT).
+            if (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2) {
+                xs0[j]  = (FLOAT_TYPE(bc0[j].x)  + FLOAT_TYPE(bc0[j].y))  + (FLOAT_TYPE(bc0[j].z)  + FLOAT_TYPE(bc0[j].w));
+                xs32[j] = (FLOAT_TYPE(bc32[j].x) + FLOAT_TYPE(bc32[j].y)) + (FLOAT_TYPE(bc32[j].z) + FLOAT_TYPE(bc32[j].w));
+                xs64[j] = (FLOAT_TYPE(bc64[j].x) + FLOAT_TYPE(bc64[j].y)) + (FLOAT_TYPE(bc64[j].z) + FLOAT_TYPE(bc64[j].w));
+                xs96[j] = (FLOAT_TYPE(bc96[j].x) + FLOAT_TYPE(bc96[j].y)) + (FLOAT_TYPE(bc96[j].z) + FLOAT_TYPE(bc96[j].w));
+            }
+        }
+    }
+
+    if (ARIFI_Q6K_DIRECT_SCALES == 2 || (ARIFI_Q6K_DIRECT_SCALES >= 3 && NUM_ROWS > 1)) {
+        uint32_t p_ql0[NUM_ROWS];
+        uint32_t p_ql32[NUM_ROWS];
+        uint32_t p_qh[NUM_ROWS];
+        int32_t  p_sc01[NUM_ROWS];
+        int32_t  p_sc23[NUM_ROWS];
+        FLOAT_TYPE p_d[NUM_ROWS];
+
+        const uint sc_base = 4u * (s_offset / 8u);
+        const int  sc_shift = int((s_offset & 1u) * 8u);
+
+        // Phase 1: issue all global loads for all rows before dequant + FMA (4x MLP across rows; pack32 cuts shift+or)
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+            p_ql0[n]  = pack32(u16vec2(data_a_packed16[ib].ql[ql_offset / 2],      data_a_packed16[ib].ql[ql_offset / 2 + 1]));
+            p_ql32[n] = pack32(u16vec2(data_a_packed16[ib].ql[ql_offset / 2 + 16], data_a_packed16[ib].ql[ql_offset / 2 + 17]));
+            p_qh[n]   = pack32(u16vec2(data_a_packed16[ib].qh[qh_offset / 2],      data_a_packed16[ib].qh[qh_offset / 2 + 1]));
+            p_sc01[n] = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib].scales[sc_base    ]), uint16_t(data_a_packed16[ib].scales[sc_base + 1]))));
+            p_sc23[n] = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib].scales[sc_base + 2]), uint16_t(data_a_packed16[ib].scales[sc_base + 3]))));
+            p_d[n]    = FLOAT_TYPE(data_a_packed16[ib].d);
+        }
+
+        // Phase 2: dequantize + FMA per row (bit-identical to arm 1)
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint32_t ql0_u32  = p_ql0[n];
+            const uint32_t ql32_u32 = p_ql32[n];
+            const uint32_t qh_u32   = p_qh[n];
+
+            const uint32_t ql0_u32_lo4  = ql0_u32 & 0x0F0F0F0F;
+            const uint32_t ql0_u32_hi4  = (ql0_u32 >> 4) & 0x0F0F0F0F;
+            const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
+            const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
+
+            const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
+            const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
+            const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
+            const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
+
+            const uint32_t q0_u32 = ql0_u32_lo4  | qh0_u32;
+            const uint32_t q1_u32 = ql32_u32_lo4 | qh2_u32;
+            const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
+            const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
+
+            const vec4 u0 = vec4(unpack8(q0_u32));
+            const vec4 u1 = vec4(unpack8(q1_u32));
+            const vec4 u2 = vec4(unpack8(q2_u32));
+            const vec4 u3 = vec4(unpack8(q3_u32));
+
+            const vec4 q0 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u0 : (u0 - 32);
+            const vec4 q1 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u1 : (u1 - 32);
+            const vec4 q2 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u2 : (u2 - 32);
+            const vec4 q3 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u3 : (u3 - 32);
+
+            const FLOAT_TYPE sc0 = FLOAT_TYPE(bitfieldExtract(p_sc01[n], sc_shift,      8));
+            const FLOAT_TYPE sc2 = FLOAT_TYPE(bitfieldExtract(p_sc01[n], sc_shift + 16, 8));
+            const FLOAT_TYPE sc4 = FLOAT_TYPE(bitfieldExtract(p_sc23[n], sc_shift,      8));
+            const FLOAT_TYPE sc6 = FLOAT_TYPE(bitfieldExtract(p_sc23[n], sc_shift + 16, 8));
+            const FLOAT_TYPE d   = p_d[n];
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                vec4 by0, by32, by64, by96;
+                if (ARIFI_Q6K_XFOLD != 0) {
+                    by0 = bc0[j]; by32 = bc32[j]; by64 = bc64[j]; by96 = bc96[j];
+                } else {
+                    by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+                    by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+                    by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+                    by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+                }
+
+                FLOAT_TYPE sum[4] = {0, 0, 0, 0};
+                [[unroll]] for (uint l = 0; l < 4; ++l) {
+                    sum[0] = fma(FLOAT_TYPE(by0[l]), q0[l], sum[0]);
+                    sum[1] = fma(FLOAT_TYPE(by32[l]), q1[l], sum[1]);
+                    sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
+                    sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
+                }
+                if (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) {
+                    sum[0] = fma(FLOAT_TYPE(-32.0), xs0[j],  sum[0]);
+                    sum[1] = fma(FLOAT_TYPE(-32.0), xs32[j], sum[1]);
+                    sum[2] = fma(FLOAT_TYPE(-32.0), xs64[j], sum[2]);
+                    sum[3] = fma(FLOAT_TYPE(-32.0), xs96[j], sum[3]);
+                }
+                temp[j][n] = fma(fma(sum[0], sc0, fma(sum[1], sc2, fma(sum[2], sc4, sum[3] * sc6))), d, temp[j][n]);
+            }
+        }
+        return;
+    }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
-        csel ^= 1;
 
-        if (!all_threads) { // when we don't have enough blocks to use all threads
-            if (i < num_blocks_per_row)
-                sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
-            barrier();
+#ifndef ARIFI_SUBROW
+        if (ARIFI_Q6K_DIRECT_SCALES == 0) {
+            csel ^= 1;
 
-            if (i >= num_blocks_per_row)
-                continue;
+            if (!all_threads) { // when we don't have enough blocks to use all threads
+                if (i < num_blocks_per_row)
+                    sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
+                barrier();
+
+                if (i >= num_blocks_per_row)
+                    continue;
+            }
         }
+#endif
 
         const uint32_t ql0_u32 =  uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 1]) << 16);
         const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib0 + i].ql[ql_offset / 2 + 17]) << 16);
@@ -46,23 +196,48 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
         const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
 
-        const vec4 q0 = vec4(unpack8(q0_u32)) - 32;
-        const vec4 q1 = vec4(unpack8(q1_u32)) - 32;
-        const vec4 q2 = vec4(unpack8(q2_u32)) - 32;
-        const vec4 q3 = vec4(unpack8(q3_u32)) - 32;
+        const vec4 u0 = vec4(unpack8(q0_u32));
+        const vec4 u1 = vec4(unpack8(q1_u32));
+        const vec4 u2 = vec4(unpack8(q2_u32));
+        const vec4 u3 = vec4(unpack8(q3_u32));
 
-        if (all_threads) {
-            sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
-            barrier();
+        const vec4 q0 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u0 : (u0 - 32);
+        const vec4 q1 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u1 : (u1 - 32);
+        const vec4 q2 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u2 : (u2 - 32);
+        const vec4 q3 = (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) ? u3 : (u3 - 32);
+
+        FLOAT_TYPE sc0, sc2, sc4, sc6;
+#ifndef ARIFI_SUBROW
+        if (ARIFI_Q6K_DIRECT_SCALES == 0) {
+            if (all_threads) {
+                sccache[csel][ix][itid] = FLOAT_TYPE(data_a[ib0 + i].scales[itid]);
+                barrier();
+            }
+            sc0 = sccache[csel][ix][s_offset    ];
+            sc2 = sccache[csel][ix][s_offset + 2];
+            sc4 = sccache[csel][ix][s_offset + 4];
+            sc6 = sccache[csel][ix][s_offset + 6];
+        } else
+#endif
+        {
+            sc0 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset    ]);
+            sc2 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 2]);
+            sc4 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 4]);
+            sc6 = FLOAT_TYPE(data_a[ib0 + i].scales[s_offset + 6]);
         }
 
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib0 + i].d);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec4 by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
-            vec4 by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
-            vec4 by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
-            vec4 by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+            vec4 by0, by32, by64, by96;
+            if (ARIFI_Q6K_XFOLD != 0) {
+                by0 = bc0[j]; by32 = bc32[j]; by64 = bc64[j]; by96 = bc96[j];
+            } else {
+                by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+                by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+                by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+                by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+            }
 
             FLOAT_TYPE sum[4] = {0, 0, 0, 0};
             [[unroll]] for (uint l = 0; l < 4; ++l) {
@@ -71,9 +246,200 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                 sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
                 sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
             }
-            temp[j][n] = fma(fma(sum[0], sccache[csel][ix][s_offset], fma(sum[1], sccache[csel][ix][s_offset + 2], fma(sum[2], sccache[csel][ix][s_offset + 4], sum[3] * sccache[csel][ix][s_offset + 6]))), d, temp[j][n]);
+            if (ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2)) {
+                sum[0] = fma(FLOAT_TYPE(-32.0), xs0[j],  sum[0]);
+                sum[1] = fma(FLOAT_TYPE(-32.0), xs32[j], sum[1]);
+                sum[2] = fma(FLOAT_TYPE(-32.0), xs64[j], sum[2]);
+                sum[3] = fma(FLOAT_TYPE(-32.0), xs96[j], sum[3]);
+            }
+            temp[j][n] = fma(fma(sum[0], sc0, fma(sum[1], sc2, fma(sum[2], sc4, sum[3] * sc6))), d, temp[j][n]);
         }
     }
+}
+
+void accumulate_superblock_row0(
+    const uint b_offset, const uint y_idx, const int sc_shift,
+    const uint32_t ql0_u32, const uint32_t ql32_u32, const uint32_t qh_u32,
+    const int32_t sc01, const int32_t sc23, const FLOAT_TYPE d) {
+    const uint32_t ql0_u32_lo4  = ql0_u32 & 0x0F0F0F0F;
+    const uint32_t ql0_u32_hi4  = (ql0_u32 >> 4) & 0x0F0F0F0F;
+    const uint32_t ql32_u32_lo4 = ql32_u32 & 0x0F0F0F0F;
+    const uint32_t ql32_u32_hi4 = (ql32_u32 >> 4) & 0x0F0F0F0F;
+
+    const uint32_t qh0_u32 = (qh_u32 & 0x03030303) << 4;
+    const uint32_t qh2_u32 = (qh_u32 & 0x0C0C0C0C) << 2;
+    const uint32_t qh4_u32 = (qh_u32 & 0x30303030);
+    const uint32_t qh6_u32 = (qh_u32 & 0xC0C0C0C0) >> 2;
+
+    const uint32_t q0_u32 = ql0_u32_lo4  | qh0_u32;
+    const uint32_t q1_u32 = ql32_u32_lo4 | qh2_u32;
+    const uint32_t q2_u32 = ql0_u32_hi4  | qh4_u32;
+    const uint32_t q3_u32 = ql32_u32_hi4 | qh6_u32;
+
+    const vec4 u0 = vec4(unpack8(q0_u32));
+    const vec4 u1 = vec4(unpack8(q1_u32));
+    const vec4 u2 = vec4(unpack8(q2_u32));
+    const vec4 u3 = vec4(unpack8(q3_u32));
+
+    const bool use_fold = ARIFI_Q6K_XFOLD != 0 && (NUM_COLS <= 3 || ARIFI_Q6K_XFOLD == 2);
+    const vec4 q0 = use_fold ? u0 : (u0 - 32);
+    const vec4 q1 = use_fold ? u1 : (u1 - 32);
+    const vec4 q2 = use_fold ? u2 : (u2 - 32);
+    const vec4 q3 = use_fold ? u3 : (u3 - 32);
+
+    const FLOAT_TYPE sc0 = FLOAT_TYPE(bitfieldExtract(sc01, sc_shift,      8));
+    const FLOAT_TYPE sc2 = FLOAT_TYPE(bitfieldExtract(sc01, sc_shift + 16, 8));
+    const FLOAT_TYPE sc4 = FLOAT_TYPE(bitfieldExtract(sc23, sc_shift,      8));
+    const FLOAT_TYPE sc6 = FLOAT_TYPE(bitfieldExtract(sc23, sc_shift + 16, 8));
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const vec4 by0  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4     ]);
+        const vec4 by32 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 +  8]);
+        const vec4 by64 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 16]);
+        const vec4 by96 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 24]);
+
+        FLOAT_TYPE sum[4] = {0, 0, 0, 0};
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            sum[0] = fma(FLOAT_TYPE(by0[l]),  q0[l], sum[0]);
+            sum[1] = fma(FLOAT_TYPE(by32[l]), q1[l], sum[1]);
+            sum[2] = fma(FLOAT_TYPE(by64[l]), q2[l], sum[2]);
+            sum[3] = fma(FLOAT_TYPE(by96[l]), q3[l], sum[3]);
+        }
+        if (use_fold) {
+            const FLOAT_TYPE xs0  = (FLOAT_TYPE(by0.x)  + FLOAT_TYPE(by0.y))  + (FLOAT_TYPE(by0.z)  + FLOAT_TYPE(by0.w));
+            const FLOAT_TYPE xs32 = (FLOAT_TYPE(by32.x) + FLOAT_TYPE(by32.y)) + (FLOAT_TYPE(by32.z) + FLOAT_TYPE(by32.w));
+            const FLOAT_TYPE xs64 = (FLOAT_TYPE(by64.x) + FLOAT_TYPE(by64.y)) + (FLOAT_TYPE(by64.z) + FLOAT_TYPE(by64.w));
+            const FLOAT_TYPE xs96 = (FLOAT_TYPE(by96.x) + FLOAT_TYPE(by96.y)) + (FLOAT_TYPE(by96.z) + FLOAT_TYPE(by96.w));
+            sum[0] = fma(FLOAT_TYPE(-32.0), xs0,  sum[0]);
+            sum[1] = fma(FLOAT_TYPE(-32.0), xs32, sum[1]);
+            sum[2] = fma(FLOAT_TYPE(-32.0), xs64, sum[2]);
+            sum[3] = fma(FLOAT_TYPE(-32.0), xs96, sum[3]);
+        }
+        temp[j][0] = fma(fma(sum[0], sc0, fma(sum[1], sc2, fma(sum[2], sc4, sum[3] * sc6))), d, temp[j][0]);
+    }
+}
+
+struct q6k_raw_block {
+    uint32_t ql0;
+    uint32_t ql32;
+    uint32_t qh;
+    int32_t  sc01;
+    int32_t  sc23;
+    FLOAT_TYPE d;
+};
+
+q6k_raw_block load_q6k_block(const uint ib, const uint ql_offset, const uint qh_offset, const uint sc_base) {
+    q6k_raw_block r;
+    r.ql0  = pack32(u16vec2(data_a_packed16[ib].ql[ql_offset / 2],      data_a_packed16[ib].ql[ql_offset / 2 + 1]));
+    r.ql32 = pack32(u16vec2(data_a_packed16[ib].ql[ql_offset / 2 + 16], data_a_packed16[ib].ql[ql_offset / 2 + 17]));
+    r.qh   = pack32(u16vec2(data_a_packed16[ib].qh[qh_offset / 2],      data_a_packed16[ib].qh[qh_offset / 2 + 1]));
+    r.sc01 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib].scales[sc_base    ]), uint16_t(data_a_packed16[ib].scales[sc_base + 1]))));
+    r.sc23 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib].scales[sc_base + 2]), uint16_t(data_a_packed16[ib].scales[sc_base + 3]))));
+    r.d    = FLOAT_TYPE(data_a_packed16[ib].d);
+    return r;
+}
+
+void run_q6k_pipelined_row0(
+    const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset,
+    const uint s_offset, const uint y_offset, const uint ix, const uint it_size,
+    const uint num_blocks_per_row, const uint first_row, const uint itid, const uint num_rows) {
+    const uint ib_base  = a_offset + first_row * num_blocks_per_row;
+    const uint sc_base  = 4u * (s_offset / 8u);
+    const int  sc_shift = int((s_offset & 1u) * 8u);
+
+    if (ARIFI_Q6K_DIRECT_SCALES == 4) {
+        // Depth-1 software pipeline: prefetch next block before computing current block (100% bit-identical)
+        if (ix < num_blocks_per_row) {
+            q6k_raw_block cur = load_q6k_block(ib_base + ix, ql_offset, qh_offset, sc_base);
+            uint i = ix;
+            for (; i + it_size < num_blocks_per_row; i += it_size) {
+                q6k_raw_block nxt = load_q6k_block(ib_base + i + it_size, ql_offset, qh_offset, sc_base);
+                accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, cur.ql0, cur.ql32, cur.qh, cur.sc01, cur.sc23, cur.d);
+                cur = nxt;
+            }
+            accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, cur.ql0, cur.ql32, cur.qh, cur.sc01, cur.sc23, cur.d);
+        }
+    } else if (ARIFI_Q6K_DIRECT_SCALES == 5) {
+        // Double-buffered pair pipeline: issue loads for next pair (n0, n1) before computing current pair (p0, p1)
+        uint i = ix;
+        if (i + it_size < num_blocks_per_row) {
+            q6k_raw_block p0 = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            q6k_raw_block p1 = load_q6k_block(ib_base + i + it_size, ql_offset, qh_offset, sc_base);
+            uint ip = i;
+            i += 2u * it_size;
+            for (; i + it_size < num_blocks_per_row; i += 2u * it_size) {
+                q6k_raw_block n0 = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+                q6k_raw_block n1 = load_q6k_block(ib_base + i + it_size, ql_offset, qh_offset, sc_base);
+                accumulate_superblock_row0(b_offset, ip * QUANT_K + y_offset, sc_shift, p0.ql0, p0.ql32, p0.qh, p0.sc01, p0.sc23, p0.d);
+                accumulate_superblock_row0(b_offset, (ip + it_size) * QUANT_K + y_offset, sc_shift, p1.ql0, p1.ql32, p1.qh, p1.sc01, p1.sc23, p1.d);
+                p0 = n0;
+                p1 = n1;
+                ip = i;
+            }
+            if (i < num_blocks_per_row) {
+                q6k_raw_block tail = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+                accumulate_superblock_row0(b_offset, ip * QUANT_K + y_offset, sc_shift, p0.ql0, p0.ql32, p0.qh, p0.sc01, p0.sc23, p0.d);
+                accumulate_superblock_row0(b_offset, (ip + it_size) * QUANT_K + y_offset, sc_shift, p1.ql0, p1.ql32, p1.qh, p1.sc01, p1.sc23, p1.d);
+                accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, tail.ql0, tail.ql32, tail.qh, tail.sc01, tail.sc23, tail.d);
+            } else {
+                accumulate_superblock_row0(b_offset, ip * QUANT_K + y_offset, sc_shift, p0.ql0, p0.ql32, p0.qh, p0.sc01, p0.sc23, p0.d);
+                accumulate_superblock_row0(b_offset, (ip + it_size) * QUANT_K + y_offset, sc_shift, p1.ql0, p1.ql32, p1.qh, p1.sc01, p1.sc23, p1.d);
+            }
+        } else if (i < num_blocks_per_row) {
+            q6k_raw_block tail = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, tail.ql0, tail.ql32, tail.qh, tail.sc01, tail.sc23, tail.d);
+        }
+    } else {
+        // ARIFI_Q6K_DIRECT_SCALES == 6: continuous depth-2 ring pipeline (2 future blocks always in flight, 18 VGPRs)
+        uint i = ix;
+        if (i + it_size < num_blocks_per_row) {
+            q6k_raw_block b0 = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            q6k_raw_block b1 = load_q6k_block(ib_base + i + it_size, ql_offset, qh_offset, sc_base);
+            uint i0 = i;
+            uint i1 = i + it_size;
+            for (uint inxt = i + 2u * it_size; inxt < num_blocks_per_row; inxt += it_size) {
+                q6k_raw_block b2 = load_q6k_block(ib_base + inxt, ql_offset, qh_offset, sc_base);
+                accumulate_superblock_row0(b_offset, i0 * QUANT_K + y_offset, sc_shift, b0.ql0, b0.ql32, b0.qh, b0.sc01, b0.sc23, b0.d);
+                b0 = b1; i0 = i1;
+                b1 = b2; i1 = inxt;
+            }
+            accumulate_superblock_row0(b_offset, i0 * QUANT_K + y_offset, sc_shift, b0.ql0, b0.ql32, b0.qh, b0.sc01, b0.sc23, b0.d);
+            accumulate_superblock_row0(b_offset, i1 * QUANT_K + y_offset, sc_shift, b1.ql0, b1.ql32, b1.qh, b1.sc01, b1.sc23, b1.d);
+        } else if (i < num_blocks_per_row) {
+            q6k_raw_block tail = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, tail.ql0, tail.ql32, tail.qh, tail.sc01, tail.sc23, tail.d);
+        }
+    }
+}
+
+void calc_superblock_pair(
+    const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset,
+    const uint s_offset, const uint y_offset, const uint i0, const uint i1,
+    const uint num_blocks_per_row, const uint first_row) {
+    const uint ib_base  = a_offset + first_row * num_blocks_per_row;
+    const uint ib0      = ib_base + i0;
+    const uint ib1      = ib_base + i1;
+    const uint sc_base  = 4u * (s_offset / 8u);
+    const int  sc_shift = int((s_offset & 1u) * 8u);
+
+    // Phase 1: issue ALL packed16 loads for BOTH K-blocks i0 and i1 before any dequant/FMA (pack32 cuts shift+or)
+    const uint32_t ql0_0  = pack32(u16vec2(data_a_packed16[ib0].ql[ql_offset / 2],      data_a_packed16[ib0].ql[ql_offset / 2 + 1]));
+    const uint32_t ql32_0 = pack32(u16vec2(data_a_packed16[ib0].ql[ql_offset / 2 + 16], data_a_packed16[ib0].ql[ql_offset / 2 + 17]));
+    const uint32_t qh_0   = pack32(u16vec2(data_a_packed16[ib0].qh[qh_offset / 2],      data_a_packed16[ib0].qh[qh_offset / 2 + 1]));
+    const int32_t  sc01_0 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib0].scales[sc_base    ]), uint16_t(data_a_packed16[ib0].scales[sc_base + 1]))));
+    const int32_t  sc23_0 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib0].scales[sc_base + 2]), uint16_t(data_a_packed16[ib0].scales[sc_base + 3]))));
+    const FLOAT_TYPE d_0  = FLOAT_TYPE(data_a_packed16[ib0].d);
+
+    const uint32_t ql0_1  = pack32(u16vec2(data_a_packed16[ib1].ql[ql_offset / 2],      data_a_packed16[ib1].ql[ql_offset / 2 + 1]));
+    const uint32_t ql32_1 = pack32(u16vec2(data_a_packed16[ib1].ql[ql_offset / 2 + 16], data_a_packed16[ib1].ql[ql_offset / 2 + 17]));
+    const uint32_t qh_1   = pack32(u16vec2(data_a_packed16[ib1].qh[qh_offset / 2],      data_a_packed16[ib1].qh[qh_offset / 2 + 1]));
+    const int32_t  sc01_1 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib1].scales[sc_base    ]), uint16_t(data_a_packed16[ib1].scales[sc_base + 1]))));
+    const int32_t  sc23_1 = int32_t(pack32(u16vec2(uint16_t(data_a_packed16[ib1].scales[sc_base + 2]), uint16_t(data_a_packed16[ib1].scales[sc_base + 3]))));
+    const FLOAT_TYPE d_1  = FLOAT_TYPE(data_a_packed16[ib1].d);
+
+    // Phase 2: dequantize + XFOLD + FMA for block i0, then block i1 in exact sequential order
+    accumulate_superblock_row0(b_offset, i0 * QUANT_K + y_offset, sc_shift, ql0_0, ql32_0, qh_0, sc01_0, sc23_0, d_0);
+    accumulate_superblock_row0(b_offset, i1 * QUANT_K + y_offset, sc_shift, ql0_1, ql32_1, qh_1, sc01_1, sc23_1, d_1);
 }
 
 void compute_outputs(const uint first_row, const uint num_rows) {
@@ -83,8 +449,8 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
     // 16 threads are used to process each block
-    const uint it_size = gl_WorkGroupSize.x/16;
-    const uint tid = gl_LocalInvocationID.x;
+    const uint it_size = ROW_WG/16;
+    const uint tid = ROW_TID;
     const uint itid = tid%16;  // 0...15
     const uint ix = tid/16;
 
@@ -105,18 +471,56 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         }
     }
 
-    const uint nbr_par_th = num_blocks_per_row%it_size;
-    const uint nbr_all_th = num_blocks_per_row - nbr_par_th;
-    uint i0 = 0;
-    [[unroll]] for (; i0 < nbr_all_th; i0 += it_size)
-        calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, true);
-    calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, false);
+#ifdef ARIFI_SUBROW
+    if (ARIFI_Q6K_DIRECT_SCALES >= 4 && NUM_ROWS == 1) {
+        run_q6k_pipelined_row0(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, ix, it_size, num_blocks_per_row, first_row, itid, num_rows);
+    } else if (ARIFI_Q6K_DIRECT_SCALES == 3 && NUM_ROWS == 1) {
+        uint i = ix;
+        for (; i + it_size < num_blocks_per_row; i += 2 * it_size)
+            calc_superblock_pair(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, i, i + it_size, num_blocks_per_row, first_row);
+        if (i < num_blocks_per_row) {
+            const uint ib_base  = a_offset + first_row * num_blocks_per_row;
+            const uint sc_base  = 4u * (s_offset / 8u);
+            const int  sc_shift = int((s_offset & 1u) * 8u);
+            q6k_raw_block tail  = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, tail.ql0, tail.ql32, tail.qh, tail.sc01, tail.sc23, tail.d);
+        }
+    } else {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, true);
+    }
+#else
+    if (ARIFI_Q6K_DIRECT_SCALES >= 4 && NUM_ROWS == 1) {
+        run_q6k_pipelined_row0(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, ix, it_size, num_blocks_per_row, first_row, itid, num_rows);
+    } else if (ARIFI_Q6K_DIRECT_SCALES == 3 && NUM_ROWS == 1) {
+        uint i = ix;
+        for (; i + it_size < num_blocks_per_row; i += 2 * it_size)
+            calc_superblock_pair(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, i, i + it_size, num_blocks_per_row, first_row);
+        if (i < num_blocks_per_row) {
+            const uint ib_base  = a_offset + first_row * num_blocks_per_row;
+            const uint sc_base  = 4u * (s_offset / 8u);
+            const int  sc_shift = int((s_offset & 1u) * 8u);
+            q6k_raw_block tail  = load_q6k_block(ib_base + i, ql_offset, qh_offset, sc_base);
+            accumulate_superblock_row0(b_offset, i * QUANT_K + y_offset, sc_shift, tail.ql0, tail.ql32, tail.qh, tail.sc01, tail.sc23, tail.d);
+        }
+    } else if (ARIFI_Q6K_DIRECT_SCALES != 0) {
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, true);
+    } else {
+        const uint nbr_par_th = num_blocks_per_row%it_size;
+        const uint nbr_all_th = num_blocks_per_row - nbr_par_th;
+        uint i0 = 0;
+        [[unroll]] for (; i0 < nbr_all_th; i0 += it_size)
+            calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, true);
+        calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, i0 + ix, num_blocks_per_row, first_row, num_rows, false);
+    }
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK;
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

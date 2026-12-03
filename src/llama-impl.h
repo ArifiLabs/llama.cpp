@@ -77,6 +77,9 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 
+// Drop mapped host pages holding [p, p+n) from the working set (Windows VirtualUnlock to standby).
+bool llama_release_mapped_pages(const void * p, size_t n);
+
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);
     ~time_meas();

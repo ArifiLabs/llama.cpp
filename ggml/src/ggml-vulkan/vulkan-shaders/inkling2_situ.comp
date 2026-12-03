@@ -1,0 +1,57 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Gate { float data_g[]; };
+layout(binding = 1) readonly buffer Up   { float data_u[]; };
+layout(binding = 2) writeonly buffer Dst { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint nrows;
+    uint g_s1;
+    uint g_s2;
+    uint g_s3;
+    uint u_s1;
+    uint u_s2;
+    uint u_s3;
+    uint g_off;
+    uint u_off;
+    uint d_off;
+    float s0;
+    float b0;
+    float s1;
+    float b1;
+    float s2;
+    float b2;
+    float s3;
+    float b3;
+} p;
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    if (i0 >= p.ne0) {
+        return;
+    }
+
+    const uint ne12 = p.ne1 * p.ne2;
+    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+        const uint i1 = row % p.ne1;
+        const uint i2 = (row / p.ne1) % p.ne2;
+        const uint i3 = row / ne12;
+
+        const float g = data_g[p.g_off + i3 * p.g_s3 + i2 * p.g_s2 + i1 * p.g_s1 + i0];
+        const float u = data_u[p.u_off + i3 * p.u_s3 + i2 * p.u_s2 + i1 * p.u_s1 + i0];
+
+        precise float g0 = g * p.s0 + p.b0;
+        precise float act = tanh(g0) * p.s1 + p.b1;
+        precise float sig = 1.0 / (1.0 + exp(-g));
+        precise float u0 = u * p.s2 + p.b2;
+        precise float lin = tanh(u0) * p.s3 + p.b3;
+        precise float m0 = act * sig;
+
+        data_d[p.d_off + row * p.ne0 + i0] = m0 * lin;
+    }
+}

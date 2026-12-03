@@ -39,6 +39,10 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
     llama_prefetch(std::move(mr));
 }
 
+bool llama_release_mapped_pages(const void * p, size_t n) {
+    return llama_mmap::release_mapped_pages(p, n);
+}
+
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 
 time_meas::~time_meas() {

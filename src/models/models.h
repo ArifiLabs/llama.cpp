@@ -1640,6 +1640,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_DFLASH2,
         VARIANT_DSPARK,
         VARIANT_LILICORR,
+        VARIANT_DFLY2,
     };
 
     enum backbone_type {
@@ -1647,6 +1648,8 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_DSV4,
         BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
+        BACKBONE_GLM53_DFLY2,
+        BACKBONE_HY4_DFLY2,
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1655,6 +1658,8 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);
+    void load_hparams_dfly2_glm53(llama_model_loader & ml);
+    void load_hparams_dfly2_hy4(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1662,6 +1667,8 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_dfly2_glm53();
+    void load_tensors_dfly2_hy4();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1720,6 +1727,16 @@ struct llama_model_dflash : public llama_model_base {
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
     struct graph_mistral_large4 : public llm_graph_context {
         graph_mistral_large4(const llm_graph_params & params);
+    };
+
+    // GLM-5.3-Flash DFly2: stateless 3-layer mHC + NoPE MLA + 128-expert MoE + MTP fusion + attentive hidden correction
+    struct graph_dfly2_glm53 : public llm_graph_context {
+        graph_dfly2_glm53(const llm_graph_params & params);
+    };
+
+    // Tencent Hy4-Flash DFly (hy_v4_next_dfly): stateless 5-layer gated MLA+sinks + dense SwiGLU + MTP fusion + SwiGLU hidden correction + confidence head
+    struct graph_dfly2_hy4 : public llm_graph_context {
+        graph_dfly2_hy4(const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones
@@ -2964,6 +2981,7 @@ struct llama_model_qwen35 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    bool supports_mtp_chain() const override { return true; }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3105,6 +3123,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    bool supports_mtp_chain() const override { return true; }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3141,7 +3160,9 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                            int   pass   = 0,
+                            int   il_mem = -1);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3163,16 +3184,43 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                            int   pass   = 0,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                            int   pass = 0);
+
+        ggml_tensor * add_loop_lora(
+                    ggml_tensor * y,
+                    ggml_tensor * x,
+                            int   pass,
+                            int   il,
+                            int   target);
+
+        ggml_tensor * build_loop_workspace_entry(
+                    ggml_tensor * anchor,
+                    ggml_tensor * m_prev,
+                            int   pass_idx);
+
+        ggml_tensor * build_loop_cross_pass_mixer(
+                    ggml_tensor * x,
+                    ggml_tensor * m_prev,
+                            int   pass_idx,
+                            int   core_step);
+
+        ggml_tensor * build_loop_cd_hidden(
+                    ggml_tensor * m_cur,
+                    ggml_tensor * m_ref,
+                          float   omega);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
@@ -3204,7 +3252,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
-                            int   il);
+                            int   il,
+                            int   pass = 0);
     };
 
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual

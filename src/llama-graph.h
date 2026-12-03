@@ -172,6 +172,24 @@ public:
     const int64_t n_embd_state = 0;
 };
 
+// chained MTP drafting (build_mtp_chain): the host history the in-graph pick penalizes,
+// and the reduced draft head's target ids
+class llm_graph_input_mtp_chain : public llm_graph_input_i {
+public:
+    llm_graph_input_mtp_chain(const llama_cparams & cparams, const std::vector<float> * d2t_host);
+    virtual ~llm_graph_input_mtp_chain() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * hist = nullptr; // F32 [pen_k, 1]      newest first, -1 for none
+    ggml_tensor * d2t  = nullptr; // F32 [1, n_head_vocab] target id per head row
+
+    llama_token hist_ids[LLAMA_MTP_CHAIN_HIST_MAX];
+    const std::vector<float> * d2t_host = nullptr;
+};
+
 // original batch index of each ubatch token, used as set_rows destination rows
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
@@ -281,6 +299,24 @@ public:
     ggml_tensor * ids = nullptr; // I32 [n_expert_used_max, n_tokens]
 
     const int64_t n_expert;
+};
+
+// row window for cparams.embeddings_layer_inp_rows: the last n_rows rows of the ubatch, then every output row
+// (an output row inside the last n_rows appears twice; the gather does not care)
+class llm_graph_input_win_ids : public llm_graph_input_i {
+public:
+    llm_graph_input_win_ids(uint32_t n_rows, uint32_t n_outputs) : n_rows(n_rows), n_outputs(n_outputs) {}
+    virtual ~llm_graph_input_win_ids() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * win_ids;    // I32 [n_rows + n_outputs]
+    ggml_tensor * out_in_win; // I32 [n_outputs]: output j is window row n_rows + j
+
+    const uint32_t n_rows;
+    const uint32_t n_outputs;
 };
 
 class llm_graph_input_mean : public llm_graph_input_i {
@@ -862,6 +898,17 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Per-call transient state for stateless single-graph DFly2 draft pass (backbone + unrolled correction slots)
+struct llm_dfly_step_state {
+    int32_t   n_draft = 5;           // number of draft tokens to produce (1..block_size-1)
+    int32_t   topk_lm_head = 0;      // 0 = full-vocab lm_head per slot; >0 = batched base lm_head + top-K candidate rerank
+    llama_pos anchor_pos = 0;        // position of slot 0 (anchor token); draft slots use anchor_pos + 1..n_draft
+    bool      has_h_prev = false;
+    const float * h_prev = nullptr;                  // [n_embd] target post-norm h_{a-1}
+    std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
+    std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] gathered cell indices into k_tgt_storage
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -885,6 +932,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    const llm_dfly_step_state * dfly_step = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -972,11 +1020,20 @@ struct llm_graph_params {
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
             return false;
         }
+        if (dfly_step != nullptr || other.dfly_step != nullptr) {
+            return false;
+        }
 
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.mtp_chain               == other.cparams.mtp_chain               &&
+            cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
+            cparams.mtp_chain_sub           == other.cparams.mtp_chain_sub           &&
+            cparams.mtp_chain_pen_k         == other.cparams.mtp_chain_pen_k         &&
+            cparams.mtp_chain_pen_strength  == other.cparams.mtp_chain_pen_strength  &&
+            cparams.mtp_chain_check         == other.cparams.mtp_chain_check         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1050,6 +1107,7 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::vector<ggml_tensor *> t_dfly_sel;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1104,6 +1162,21 @@ struct llm_graph_qkv {
 struct llm_graph_amax_src1 {
     ggml_tensor * res;     // cur rescaled
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
+};
+
+// what an architecture supplies to build_mtp_chain: its MTP block, split in three
+struct llm_mtp_chain_arch {
+    ggml_tensor * tok_embd_w = nullptr; // embedding table the chained rows read
+    ggml_tensor * d2t        = nullptr; // reduced draft head (I64 or I32 head row -> target id), or nullptr
+
+    // block input rows [n_feat, w] from token-embedding rows [n_embd_tok, w] and hidden rows [n_embd_h, w]
+    std::function<ggml_tensor * (ggml_tensor * tok, ggml_tensor * h)> proj;
+    // the MTP block over `width` rows starting at batch row `row0` (attention through
+    // build_attn_rows); returns the carry rows [n_embd_h, width]: what the next draft row
+    // reads as h, and what t_h_nextn exports
+    std::function<ggml_tensor * (ggml_tensor * x, int64_t row0, int64_t width)> block;
+    // draft-head logits [n_rows, 1] from one carry row; n_rows_max > 0 keeps only the first rows
+    std::function<ggml_tensor * (ggml_tensor * carry, int64_t n_rows_max)> head;
 };
 
 struct llm_graph_context {
@@ -1162,6 +1235,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+    const llm_dfly_step_state * dfly_step;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1333,6 +1407,7 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    llm_graph_input_win_ids * build_inp_win_ids() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
@@ -1391,6 +1466,40 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il) const;
+
+    // the K/V store of build_attn alone, for a ubatch whose rows only feed later rows through the cache
+    // (rows [row0, row0 + width), width < 0 = to the end)
+    void build_attn_store(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+                int       il,
+                int64_t   row0  = 0,
+                int64_t   width = -1) const;
+
+    // attention for `width` ubatch rows starting at `row0`: stores their K/V and attends through
+    // their rows of the KV mask. The full ubatch (row0 0, width n_tokens) is exactly build_attn.
+    ggml_tensor * build_attn_rows(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * q_cur,       // [n_embd_head_q, n_head_q, width]
+            ggml_tensor * k_cur,       // [n_embd_head_k, n_head_k, width]
+            ggml_tensor * v_cur,       // [n_embd_head_v, n_head_v, width]
+                int64_t   row0,
+                int64_t   width,
+                  float   kq_scale,
+                    int   il) const;
+
+    // ubatch positions of `width` rows from `row0` (section-major M-RoPE positions stay section-major)
+    ggml_tensor * build_pos_rows(ggml_tensor * inp_pos, int64_t row0, int64_t width) const;
+
+    // can this ubatch run the chained MTP draft graph (single sequence, token input)?
+    bool mtp_chain_active() const;
+
+    // chained MTP drafting: leading no-output rows are catch-up rows (K/V only); each output row
+    // drafts one token, the next row reading it and the carry in-graph. Sets t_logits to
+    // [token id, p] per output row ([id, p, id_reduced, id_full] with cparams.mtp_chain_check)
+    // and t_h_nextn to the carry rows.
+    void build_mtp_chain(const llm_mtp_chain_arch & arch, ggml_tensor * tok_embd, ggml_tensor * h_in, ggml_tensor * inp_out_ids);
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

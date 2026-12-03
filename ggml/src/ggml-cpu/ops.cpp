@@ -675,6 +675,14 @@ void ggml_compute_forward_add(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1132,6 +1140,14 @@ void ggml_compute_forward_add1(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1264,6 +1280,14 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5005,6 +5029,14 @@ void ggml_compute_forward_out_prod(
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5335,6 +5367,14 @@ void ggml_compute_forward_set(
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5561,6 +5601,14 @@ void ggml_compute_forward_get_rows(
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
+#endif
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -6268,6 +6316,16 @@ void ggml_compute_forward_clamp(
             } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        // Unconditional: this switch is exhaustive over ggml_type (it has no
+        // default:), so omitting these labels when GGML_ARIFI_ROCMFPX_FORMATS is
+        // OFF costs six -Wswitch warnings. The body is the reject branch, which is
+        // the correct behaviour in BOTH arms.
+        case GGML_TYPE_Q4_0_ROCMFP4:
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFPX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+        case GGML_TYPE_Q6_0_ROCMFPX:
+        case GGML_TYPE_Q8_0_ROCMFPX:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -9090,8 +9148,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
-        const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
-        const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
+        const float   * bias_row = bias ? (const float *) ((const char *) bias->data + (iq3*neq1 + iq1)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+        const bool      bias_banded = bias_idxs && mask && bias && bias_idxs->ne[1] == 1 && bias_idxs->ne[0] == mask->ne[0] + bias->ne[2];
+        const int32_t * k_pos    = bias_banded ? (const int32_t *) bias_idxs->data : nullptr;
+        const int32_t   q_pos    = bias_banded ? k_pos[mask->ne[0] + (iq3*neq1 + iq1)] : 0;
+        const int32_t * bins     = (bias_idxs && !bias_banded) ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1)*bias_idxs->nb[1]) : nullptr;
 
         // online softmax / attention
         // loop over n_kv and n_head_kv
@@ -9100,8 +9161,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
-                GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
-                mv += bias_row[bins[ic]];
+                int32_t bin;
+                if (bias_banded) {
+                    const int32_t kp = k_pos[ic];
+                    const int64_t dist = (kp == INT32_MIN) ? -1 : (int64_t) q_pos - (int64_t) kp;
+                    bin = (dist >= 0 && dist < n_bins - 1) ? (int32_t) dist : (int32_t) (n_bins - 1);
+                } else {
+                    bin = bins[ic];
+                }
+                GGML_ASSERT(bin >= 0 && bin < n_bins);
+                mv += bias_row[bin];
             }
             mv *= slope;
             if (mv == -INFINITY) {
@@ -9161,7 +9230,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
-            const float s = ((float *)((char *) sinks->data))[h];
+            const bool pq_sink = ggml_nelements(sinks) > neq2;
+            const float s = ((float *)((char *) sinks->data))[pq_sink ? (iq3*neq1 + iq1)*neq2 + h : h];
 
             float ms = 1.0f;
             float vs = 1.0f;
@@ -9363,13 +9433,24 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 bool can_skip = true;
                 for (int tq = 0; tq < tile_rows; tq++) {
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-                    const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
-                    const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
+                    const float   * bias_row = bias ? (const float *) ((const char *) bias->data + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+                    const bool      bias_banded = bias_idxs && bias && bias_idxs->ne[1] == 1 && bias_idxs->ne[0] == mask->ne[0] + bias->ne[2];
+                    const int32_t * k_pos    = bias_banded ? (const int32_t *) bias_idxs->data : nullptr;
+                    const int32_t   q_pos    = bias_banded ? k_pos[mask->ne[0] + (iq3*neq1 + iq1 + tq)] : 0;
+                    const int32_t * bins     = (bias_idxs && !bias_banded) ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
                     for (int tk = 0; tk < kv_tile; tk++) {
                         float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (bias_row) {
-                            GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
-                            m += bias_row[bins[ic + tk]];
+                            int32_t bin;
+                            if (bias_banded) {
+                                const int32_t kp = k_pos[ic + tk];
+                                const int64_t dist = (kp == INT32_MIN) ? -1 : (int64_t) q_pos - (int64_t) kp;
+                                bin = (dist >= 0 && dist < n_bins - 1) ? (int32_t) dist : (int32_t) (n_bins - 1);
+                            } else {
+                                bin = bins[ic + tk];
+                            }
+                            GGML_ASSERT(bin >= 0 && bin < n_bins);
+                            m += bias_row[bin];
                         }
                         mask32[tq * KV_TILE_SZ + tk] = slope * m;
                         if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
@@ -9472,9 +9553,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
         // sinks (apply only to valid rows in the tile)
         if (sinks) {
-            const float s = ((float *)((char *) sinks->data))[h];
-
+            const bool pq_sink = ggml_nelements(sinks) > neq2;
             for (int tq = 0; tq < tile_rows; tq++) {
+                const float s = ((float *)((char *) sinks->data))[pq_sink ? (iq3*neq1 + iq1 + tq)*neq2 + h : h];
                 float ms = 1.0f;
                 float vs = 1.0f;
 

@@ -1,0 +1,125 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Stack { float data_stack[]; };
+layout(binding = 1) readonly buffer Cur   { float data_cur[]; };
+layout(binding = 2) readonly buffer Query { float data_query[]; };
+layout(binding = 3) writeonly buffer Dst  { float data_dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint B;
+    uint Q;
+    uint T;
+    uint stack_s1;
+    uint stack_s2;
+    uint cur_s1;
+    uint query_s1;
+    uint stack_off;
+    uint cur_off;
+    uint query_off;
+    uint dst_off;
+    uint norm_cur;
+    float eps;
+    float scale;
+} p;
+
+const uint MAX_ROWS = 16u;
+shared float s_red[MAX_ROWS + 2u][64];
+
+void main() {
+    const uint q   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint q_base  = p.query_off + q * p.query_s1;
+    const uint st_base = p.stack_off + t * p.stack_s2;
+    const uint xc_base = p.cur_off   + t * p.cur_s1;
+
+    float acc[MAX_ROWS + 2u];
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
+        acc[r] = 0.0;
+    }
+
+    for (uint i = tid; i < p.n; i += 256u) {
+        const float qi = data_query[q_base + i];
+        [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                acc[r] += data_stack[st_base + r * p.stack_s1 + i] * qi;
+            }
+        }
+        const float xi = data_cur[xc_base + i];
+        acc[MAX_ROWS]      += xi * qi;
+        acc[MAX_ROWS + 1u] += xi * xi;
+    }
+
+    const uint lane64 = tid & 63u;
+    const uint grp64  = tid >> 6u;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
+        if (r < p.B || r >= MAX_ROWS) {
+            if (grp64 == 0u) {
+                s_red[r][lane64] = acc[r];
+            }
+        }
+    }
+    barrier();
+    for (uint g = 1u; g < 4u; ++g) {
+        if (grp64 == g) {
+            [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
+                if (r < p.B || r >= MAX_ROWS) {
+                    s_red[r][lane64] += acc[r];
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
+                if (r < p.B || r >= MAX_ROWS) {
+                    s_red[r][tid] += s_red[r][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+
+    const float sc = (p.norm_cur != 0u) ? (1.0 / sqrt(s_red[MAX_ROWS + 1u][0] / float(p.n) + p.eps)) : 1.0;
+    const float cur_logit = p.scale * (sc * s_red[MAX_ROWS][0]);
+    float mx = cur_logit;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            acc[r] = p.scale * s_red[r][0];
+            mx = max(mx, acc[r]);
+        }
+    }
+
+    float p_cur = exp(cur_logit - mx);
+    float sum = 0.0;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            acc[r] = exp(acc[r] - mx);
+            sum += acc[r];
+        }
+    }
+    sum += p_cur;
+
+    const float inv = 1.0 / sum;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        acc[r] *= inv;
+    }
+    p_cur *= inv * sc;
+
+    for (uint i = tid; i < p.n; i += 256u) {
+        float o = 0.0;
+        [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+            }
+        }
+        o += p_cur * data_cur[xc_base + i];
+        data_dst[p.dst_off + (t * p.n + i) * p.Q + q] = o;
+    }
+}

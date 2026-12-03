@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <vector>
@@ -36,6 +37,13 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    bool mtp_chain;               // chained MTP drafting (build_mtp_chain)
+    int32_t     mtp_chain_top_k;
+    int32_t     mtp_chain_sub;
+    int32_t     mtp_chain_pen_k;
+    float       mtp_chain_pen_strength;
+    bool        mtp_chain_check;
+    llama_token mtp_chain_hist[LLAMA_MTP_CHAIN_HIST_MAX];
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;
@@ -61,6 +69,8 @@ struct llama_cparams {
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+    uint32_t embeddings_layer_inp_rows; // > 0: extracted layer inputs past the first KV-shared layer are valid only for the last N rows of each ubatch
+    uint32_t embeddings_layer_inp_min_rows; // the row window applies only to a ubatch with at least this many rows (0 = any)
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 
     enum llama_context_type ctx_type;
@@ -74,4 +84,7 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // DFly2: [n_layer()] capture sparse indexer selection masks for paired target DSA layers
+    std::vector<bool> dfly_capture_sel;
 };

@@ -698,6 +698,13 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
+        // residual-stream capture for DFlash/EAGLE3 drafters (same convention as deepseek4)
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = build_hc_mean(inpL);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         ggml_tensor * residual = inpL;
         hc_pre attn_hc = build_hc_pre(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
         cur = attn_hc.cur;
@@ -762,6 +769,12 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+    }
+
+    if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
+        res->t_layer_inp[n_layer] = build_hc_mean(inpL);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }
 
     // narrow to the output tokens, then collapse the streams
@@ -943,6 +956,19 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
+        // DFly2 O(1) compact sparse indexer capture (<= 2051 I32 cell IDs = <= 8.2 KB/row even at 1M context!)
+        if ((size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il]) {
+            ggml_tensor * dfly_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+                    ggml_reshape_1d(ctx0, top_k, n_top_pool * n_tokens)); // [kpool, n_top_pool * n_tokens] I32
+            dfly_idx = ggml_reshape_2d(ctx0, dfly_idx, kpool * n_top_pool, n_tokens);
+            if (hparams.indexer_kpool_select_tail && inp_kpool->tail_idxs != nullptr) {
+                dfly_idx = ggml_concat(ctx0, dfly_idx, inp_kpool->tail_idxs, 0); // [n_sel <= 2051, n_tokens] I32
+            }
+            ggml_set_output(dfly_idx);
+            res->t_dfly_sel[il] = dfly_idx;
+            ggml_build_forward_expand(gf, dfly_idx);
+        }
+
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
         if (cparams.fused_top_k_mask) {
@@ -1064,6 +1090,14 @@ llama_model_glm5_next::graph::build_dsa_layer(
     ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, kv_cmpr, inp_attn->get_k_idxs(), il));
 
     cb(sel, "kq_mask_dsa", il);
+
+    // DFly2 fallback: if a shared-indexer target layer did not export compact I32 picks above, export its mask
+    if ((size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il] &&
+        res->t_dfly_sel[il] == nullptr && sel != nullptr) {
+        res->t_dfly_sel[il] = sel;
+        ggml_set_output(sel);
+        ggml_build_forward_expand(gf, sel);
+    }
 
     ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
     cb(out, "kqv_out", il);

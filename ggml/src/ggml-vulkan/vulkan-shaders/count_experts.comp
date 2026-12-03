@@ -26,6 +26,8 @@ layout (push_constant) uniform parameter
     uint32_t ne0_dst;
     uint32_t stride_dst;
     uint32_t batch_stride_dst;
+    uint32_t blocks_m;
+    uint32_t indirect_offset;
 } p;
 
 #define BLOCK_SIZE 256
@@ -179,9 +181,15 @@ void main() {
 
     if (tid == 0) {
         data_d[0] = total_tiles;
+        if (p.blocks_m != 0u) {
+            data_d[p.indirect_offset + 0u] = p.blocks_m;
+            data_d[p.indirect_offset + 1u] = total_tiles;
+            data_d[p.indirect_offset + 2u] = 1u;
+        }
     }
 
-    if (skipped_rows != 0) {
+    // arifi hq145: moe-pool prompt dual-source pass 2 sets ne0_dst = 0 so id == -1 preserves pass-1 hits.
+    if (skipped_rows != 0 && p.ne0_dst != 0) {
         zero_skipped_rows();
     }
 }

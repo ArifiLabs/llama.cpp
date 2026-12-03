@@ -1,5 +1,6 @@
 #include "arg.h"
 
+#include "arifi-profile.h"
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
@@ -349,9 +350,12 @@ common_models_handler common_models_handler_init(const common_params & params, l
     common_download_hf_plan plan_spec;
     common_download_opts opts;
 
-    const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
+    const bool spec_type_draft_mtp = std::any_of(params.speculative.types.begin(),
                                         params.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+                                        [](common_speculative_type t) {
+                                            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                                        });
 
     const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
@@ -364,6 +368,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
     const bool spec_type_draft_lilicorr = std::find(params.speculative.types.begin(),
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
+
+    const bool spec_type_draft_dfly2 = std::find(params.speculative.types.begin(),
+                                          params.speculative.types.end(),
+                                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params.speculative.types.end();
 
     const bool spec_type_draft_eagle3 = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
@@ -389,7 +397,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.offline         = params.offline;
     opts.download_mtp    = spec_type_draft_mtp;
     opts.download_eagle3 = spec_type_draft_eagle3;
-    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr;
+    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || spec_type_draft_dfly2;
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
@@ -903,6 +911,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+    // ArifiLabs: a build-time option set in the environment does nothing, and silently doing
+    // nothing is the failure docs/HARDWARE-PROFILES.md exists to prevent. Runs profile or not.
+    common_arifi_profile_warn_build_time_env();
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -1504,6 +1516,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP}));
+    // ArifiLabs: opt-in hardware profile. Applied here, during parsing, because the toggles it
+    // sets are latched the first time a tensor buffer is initialised - see arifi-profile.h.
+    add_opt(common_arg(
+        {"--arifi-profile"}, "NAME",
+        string_format(
+            "ArifiLabs hardware profile: %s (default: none). Sets a documented group of runtime "
+            "toggles and logs every one of them. An environment variable you set yourself always "
+            "wins, and no shipped default changes. See docs/HARDWARE-PROFILES.md",
+            common_arifi_profile_names().c_str()),
+        [](common_params &, const std::string & value) {
+            if (!common_arifi_profile_apply(value)) {
+                throw std::invalid_argument(string_format(
+                    "error: unknown --arifi-profile '%s' (known profiles: %s)\n",
+                    value.c_str(), common_arifi_profile_names().c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_ARIFI_PROFILE"));
     add_opt(common_arg(
         {"-t", "--threads"}, "N",
         string_format("number of CPU threads to use during generation (default: %d)", params.cpuparams.n_threads),
@@ -3016,6 +3045,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "load a looped recurrent-core adapter (.safetensors, e.g. Looped-Qwen3.8-Flash-Next)",
+        [](common_params & params, const std::string & value) {
+            params.loop_adapter_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "number of recurrent core passes when --loop-adapter is set (1 = off, 2..8 = looped; default: 2)",
+        [](common_params & params, int value) {
+            params.loop_passes = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-cd-omega"}, "F",
+        "optional LoopCD-Hidden contrastive decoding weight for --loop-adapter (default: 0.0)",
+        [](common_params & params, const std::string & value) {
+            params.loop_cd_omega = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {
@@ -4293,6 +4343,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-n-min-adaptive"}, "N",
+        string_format("minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: %d)", params.speculative.draft.n_min_adaptive),
+        [](common_params & params, int value) {
+            params.speculative.draft.n_min_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-chain"}, "0|1|N",
+        "chained MTP drafting: all draft tokens in one GPU decode (default: off). Use --spec-chain N to enable and set depth (e.g. --spec-chain 3).",
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.speculative.draft.chain = true;
+            } else if (is_falsey(value)) {
+                params.speculative.draft.chain = false;
+            } else {
+                int n = std::stoi(value);
+                if (n < 1) {
+                    throw std::invalid_argument("spec-chain depth must be >= 1");
+                }
+                params.speculative.draft.chain = true;
+                params.speculative.draft.n_max = n;
+                params.speculative.draft.n_max_set = true;
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_SPEC_CHAIN"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

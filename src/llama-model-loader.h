@@ -27,6 +27,8 @@ enum llama_fver {
 
 const char * llama_file_version_name(llama_fver version);
 
+struct moe_disk_source; // lane-308 S1: llama-moe-disk.h
+
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
@@ -62,6 +64,34 @@ struct llama_model_loader {
         }
     };
 
+    // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
+    struct ggml_backend_buft_comparator {
+        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+        }
+    };
+
+    // lazy tensors need dedicated context
+    struct ctx_key {
+        ggml_backend_buffer_type_t buft;
+        bool lazy;
+    };
+
+    struct ctx_key_comparator {
+        bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.lazy != rhs.lazy) {
+                return lhs.lazy < rhs.lazy;
+            }
+            return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
+        }
+    };
+
+    // byte range within a mapped file
+    struct mapping_range {
+        size_t first; // inclusive
+        size_t last;  // exclusive
+    };
+
     static const int TENSOR_NOT_REQUIRED    = 1 << 0;
     static const int TENSOR_DUPLICATED      = 1 << 1;
     static const int TENSOR_SKIP            = 1 << 2;
@@ -88,6 +118,8 @@ struct llama_model_loader {
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+        // a device lacks mmap_support (iGPU): AUTO loads a marked tensor into RAM only if it fits host RAM (#28326)
+        bool no_mmap_dev = false;
 
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
@@ -139,27 +171,9 @@ struct llama_model_loader {
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
-    // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
-    struct ggml_backend_buft_comparator {
-        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
-        }
-    };
-
-    // lazy tensors need dedicated context
-    struct ctx_key {
-        ggml_backend_buffer_type_t buft;
-        bool lazy;
-    };
-
-    struct ctx_key_comparator {
-        bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
-            if (lhs.lazy != rhs.lazy) {
-                return lhs.lazy < rhs.lazy;
-            }
-            return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
-        }
-    };
+    // lane-308 S1 (expert pool): direct-IO reader source per file (registered readers keep them alive) and the 8 MiB stage
+    std::unordered_map<uint16_t, std::shared_ptr<moe_disk_source>> moe_disk_sources;
+    std::vector<uint8_t> nvme_load_stage;
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
@@ -243,12 +257,6 @@ struct llama_model_loader {
     void done_getting_tensors(bool partial = false) const;
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
-
-    // byte range within a mapped file
-    struct mapping_range {
-        size_t first; // inclusive
-        size_t last;  // exclusive
-    };
 
     // sorted, non-overlapping ranges of file 'idx' that back the tensors of 'ctx'
     // ranges owned by other contexts are excluded, so that a buffer wrapping them won't pin

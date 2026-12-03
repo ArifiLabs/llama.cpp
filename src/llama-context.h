@@ -124,6 +124,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_rows(uint32_t n_rows, uint32_t min_rows);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -137,7 +138,23 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_mtp_chain(bool value);
+    void set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
+            const llama_token * hist, int32_t n_hist, bool check);
     void set_causal_attn(bool value);
+
+    // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
+    void set_dfly_capture(const int32_t * layers, int32_t n_layers);
+    int32_t dfly_draft(
+            llama_context * ctx_tgt,
+            llama_seq_id    seq_id,
+            llama_token     anchor_token,
+            llama_pos       anchor_pos,
+            const float   * h_prev,
+            int32_t         sel_row_idx,
+            int32_t         n_draft_max,
+            llama_token   * draft_out,
+            float         * draft_probs_out = nullptr);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -403,6 +420,22 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // lane-306 D60 / D89 (default code): keeps one sched + graph results per small multi-row width, so a
+    // draft width change (verify 4 -> 3 -> 4) reuses that width's split + allocation instead of re-planning the graph.
+    // The live members (sched, gf_res_prev, gf_res_prev_active) always hold the entry of key vsc_live; slot 0 parks main.
+    static constexpr uint32_t VSC_MAX_W = 16;
+    struct vsc_entry {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result *                  active = nullptr;
+    };
+    std::array<vsc_entry, VSC_MAX_W + 1> vsc;
+    uint32_t vsc_live      = 0;
+    bool     vsc_enabled   = false;
+    size_t   vsc_max_nodes = 0;
+    void vsc_switch(uint32_t key);
+    void vsc_clear();
+
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
@@ -488,6 +521,10 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // DFly2 transient graph step state (draft context) and captured sparse indexer picks (target context)
+    const llm_dfly_step_state * dfly_step_cur = nullptr;
+    std::map<int32_t, std::vector<std::vector<int32_t>>> dfly_sel_rows;
 
     bool has_evaluated_once = false;
 

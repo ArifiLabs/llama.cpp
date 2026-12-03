@@ -308,6 +308,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool same_pieces_done = false; // lane-304 D1331: LLAMA_ARIFI_PROMPT_SAME_PIECES rewound this task once
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -438,6 +439,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        same_pieces_done = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1235,9 +1237,12 @@ private:
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
-        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+        const bool spec_mtp = std::any_of(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+                                        [](common_speculative_type t) {
+                                            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                                        });
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -4280,6 +4285,13 @@ private:
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
+                        // lane-310 D1893 form (3), opt-in: DFlash row window only on a cache re-read
+                        // shortcut: one target context serves every slot, so only a single-slot server switches it; with more slots K stays as set
+                        if (slots.size() == 1) {
+                            common_speculative_dflash_reread(ctx_tgt, n_past > 0);
+                        }
+                        common_speculative_set_draft_window(slot.spec, slot.id, slot.task->n_tokens());
+
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
@@ -4420,6 +4432,35 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // lane-304 D1331 (HQ143 02:20 GO, form a2): LLAMA_ARIFI_PROMPT_SAME_PIECES=1. A repeat of this prompt restores the
+                    // checkpoint made in front of the final batch and resumes at max(pos_min + 1, pos_max) (server-slot-sched.cpp:53), so
+                    // with a SWA cache it re-runs the checkpoint's last position in a different batch than request 1 did. Request 1
+                    // makes that checkpoint here and cuts its own cache back to the same resume position, then the normal loop below
+                    // runs the rest exactly as the repeat will. Once per task; skipped when the task started from a cached prefix.
+                    // shortcut: text prompts only (positions == token index); -np > 1 batch sharing and prefix-only reuse not covered.
+                    {
+                        static const bool same_pieces = [] { const char * e = getenv("LLAMA_ARIFI_PROMPT_SAME_PIECES"); return e != nullptr && e[0] == '1'; }();
+                        const int32_t n_task = slot.task->n_tokens();
+                        if (same_pieces && do_checkpoint && !has_mtmd && !slot.same_pieces_done && slot.stats.n_prompt_cached == 0 &&
+                            !slot.need_embd() && n_decision_first < 0 && alora_scale <= 0 && !input_tokens.has_mtmd &&
+                            slot.prompt.n_tokens() > 0 && slot.prompt.n_tokens() == n_task - std::min<int32_t>(n_batch, 4)) {
+                            slot.same_pieces_done = true;
+                            const auto sp_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                            const auto sp_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                            const llama_pos resume = std::max(sp_min + 1, sp_max);
+                            if (sp_min >= 0 && resume >= 1 && resume <= sp_max && sp_max == slot.prompt.n_tokens() - 1) {
+                                create_checkpoint(slot, 0, sp_min, sp_max);
+                                const bool rm_ok = llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, resume, -1) &&
+                                    (ctx_dft == nullptr || llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, resume, -1));
+                                if (rm_ok) {
+                                    slot.prompt.tokens.keep_first(resume);
+                                    SLT_INF(slot, "same pieces as a repeat: checkpoint [%d, %d], resume at %d (LLAMA_ARIFI_PROMPT_SAME_PIECES)\n", sp_min, sp_max, resume);
+                                } else {
+                                    SLT_WRN(slot, "%s", "LLAMA_ARIFI_PROMPT_SAME_PIECES: seq_rm refused, request 1 keeps its own pieces\n");
+                                }
+                            }
+                        }
+                    }
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4446,6 +4487,16 @@ private:
                             break;
                         }
 
+                        // lane-304 D1312 (HQ142 00:0x GO, form a): LLAMA_ARIFI_LAST_TOKEN_ALONE=1 computes the last prompt token in its own
+                        // batch at width 1, the way a prompt-cache hit re-decodes it (n_past-- above), so request 1 and every repeat run the
+                        // same arithmetic for the token whose logits pick the first reply token. Embeddings and decisions keep one batch.
+                        // shortcut: width 1 only when no other slot adds a token to that batch (-np 1 exact); -np > 1 overlap is not covered.
+                        static const bool last_token_alone = [] { const char * e = getenv("LLAMA_ARIFI_LAST_TOKEN_ALONE"); return e != nullptr && e[0] == '1'; }();
+                        if (last_token_alone && batch.size() > n_tokens_prev && slot.prompt.n_tokens() == slot.task->n_tokens() - 1 &&
+                            !slot.need_embd() && n_decision_first < 0) {
+                            SLT_INF(slot, "last prompt token computed alone at width 1 (LLAMA_ARIFI_LAST_TOKEN_ALONE, pos %d)\n", slot.prompt.n_tokens());
+                            break;
+                        }
                         // embedding requires all tokens in the batch to be output;
                         // MTP also wants logits at every prompt position so the
                         // streaming hook can mirror t_h_nextn into ctx_dft.
@@ -4917,7 +4968,7 @@ private:
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
+                } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);

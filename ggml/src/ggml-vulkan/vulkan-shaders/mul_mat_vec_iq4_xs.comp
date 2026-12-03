@@ -1,16 +1,77 @@
 #version 450
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+// arifi lane-209 (row 17, 7062c67949): 16-thread K-quant-style IQ4_XS mat-vec behind spec constant 3.
+// 1 (default) = 16 threads per 256-superblock (2 packed32 qs words + packed32 scales_l load per thread,
+//               halving per-thread B working set vs upstream 8-thread df750f76bb at NUM_COLS >= 5;
+//               lane-296 df9ecc1f74 measured upstream 8-thread at 0.35-0.77x of this path at n=5..8).
+// 0 = upstream df750f76bb 8-thread path verbatim (opt-out: GGML_ARIFI_IQ4XS_16T=0).
+layout (constant_id = 3) const uint ARIFI_IQ4XS_16T = 1;
+
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-// dedicated iq4_xs mat-vec, mirrors mul_mat_vec_iq3_s.comp
-// one packed32 word per l, so the 6-bit subblock scale is hoisted to a single fma after register accumulation
+void calc_superblock_16t(const uint a_offset, const uint b_offset, const uint ib32, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y1_idx = i * QUANT_K + y_offset;   // low-nibble values
+    const uint y2_idx = y1_idx + 16;              // high-nibble values
 
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib].d);
+        const uint sl = (data_a_packed32[ib].scales_l >> (4 * ib32)) & 0xF;
+        const uint sh = (data_a[ib].scales_h >> (2 * ib32)) & 3;
+        const FLOAT_TYPE dl = d * FLOAT_TYPE(int(sl | (sh << 4)) - 32);
+
+        const uint32_t q0_u32 = data_a_packed32[ib].qs[q_offset];
+        const uint32_t q1_u32 = data_a_packed32[ib].qs[q_offset + 1];
+
+        const u8vec4 q0_lo = unpack8(q0_u32 & 0x0F0F0F0F);
+        const u8vec4 q1_lo = unpack8(q1_u32 & 0x0F0F0F0F);
+        const u8vec4 q0_hi = unpack8((q0_u32 >> 4) & 0x0F0F0F0F);
+        const u8vec4 q1_hi = unpack8((q1_u32 >> 4) & 0x0F0F0F0F);
+
+        const vec4 v0 = vec4(kvalues_iq4nl[q0_lo.x], kvalues_iq4nl[q0_lo.y], kvalues_iq4nl[q0_lo.z], kvalues_iq4nl[q0_lo.w]);
+        const vec4 v1 = vec4(kvalues_iq4nl[q1_lo.x], kvalues_iq4nl[q1_lo.y], kvalues_iq4nl[q1_lo.z], kvalues_iq4nl[q1_lo.w]);
+        const vec4 v2 = vec4(kvalues_iq4nl[q0_hi.x], kvalues_iq4nl[q0_hi.y], kvalues_iq4nl[q0_hi.z], kvalues_iq4nl[q0_hi.w]);
+        const vec4 v3 = vec4(kvalues_iq4nl[q1_hi.x], kvalues_iq4nl[q1_hi.y], kvalues_iq4nl[q1_hi.z], kvalues_iq4nl[q1_hi.w]);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const vec4 by10 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
+            const vec4 by11 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 1]);
+            const vec4 by20 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
+            const vec4 by21 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4 + 1]);
+
+            const FLOAT_TYPE sum =
+                fma(FLOAT_TYPE(by10.x), FLOAT_TYPE(v0.x),
+                fma(FLOAT_TYPE(by10.y), FLOAT_TYPE(v0.y),
+                fma(FLOAT_TYPE(by10.z), FLOAT_TYPE(v0.z),
+                fma(FLOAT_TYPE(by10.w), FLOAT_TYPE(v0.w),
+                fma(FLOAT_TYPE(by11.x), FLOAT_TYPE(v1.x),
+                fma(FLOAT_TYPE(by11.y), FLOAT_TYPE(v1.y),
+                fma(FLOAT_TYPE(by11.z), FLOAT_TYPE(v1.z),
+                fma(FLOAT_TYPE(by11.w), FLOAT_TYPE(v1.w),
+                fma(FLOAT_TYPE(by20.x), FLOAT_TYPE(v2.x),
+                fma(FLOAT_TYPE(by20.y), FLOAT_TYPE(v2.y),
+                fma(FLOAT_TYPE(by20.z), FLOAT_TYPE(v2.z),
+                fma(FLOAT_TYPE(by20.w), FLOAT_TYPE(v2.w),
+                fma(FLOAT_TYPE(by21.x), FLOAT_TYPE(v3.x),
+                fma(FLOAT_TYPE(by21.y), FLOAT_TYPE(v3.y),
+                fma(FLOAT_TYPE(by21.z), FLOAT_TYPE(v3.z),
+                    FLOAT_TYPE(by21.w) * FLOAT_TYPE(v3.w))))))))))))))));
+
+            temp[j][n] = fma(dl, sum, temp[j][n]);
+        }
+    }
+}
+
+// upstream df750f76bb 8-thread path (opt-out arm)
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 32 * ib32;
 
@@ -61,12 +122,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
-
-    // 8 threads are used to process each block
-    const uint blocks_per_wg = gl_WorkGroupSize.x/8;
-    const uint tid = gl_LocalInvocationID.x;
-    const uint itid = tid % 8;  // 0...7
-    const uint ix = tid / 8;
+    const uint tid = ROW_TID;
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
@@ -74,14 +130,33 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    if (ARIFI_IQ4XS_16T != 0) {
+        // 16 threads per superblock (K-quant style, 7062c67949)
+        const uint it_size  = ROW_WG / 16;
+        const uint itid     = tid % 16;   // 0..15
+        const uint ix       = tid / 16;
+        const uint ib32     = itid / 2;   // 0..7
+        const uint h        = itid % 2;   // byte half of the sub-block's 16 qs bytes
+        const uint q_offset = 4*ib32 + 2*h;
+        const uint y_offset = 32*ib32 + 8*h;
+
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock_16t(a_offset, b_offset, ib32, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+    } else {
+        // 8 threads per superblock (upstream df750f76bb)
+        const uint blocks_per_wg = ROW_WG / 8;
+        const uint itid = tid % 8;  // 0...7
+        const uint ix = tid / 8;
+
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK;
 
     init_iq_shmem(gl_WorkGroupSize);
 

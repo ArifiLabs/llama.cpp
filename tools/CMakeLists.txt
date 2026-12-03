@@ -28,6 +28,7 @@ else()
         add_subdirectory(server)
     endif()
     add_subdirectory(tokenize)
+    add_subdirectory(arifi-op-probe)   # lane-304 D840: width-identity census tool
     add_subdirectory(tts)
     add_subdirectory(mtmd)
     if (GGML_RPC)

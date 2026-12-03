@@ -1,0 +1,129 @@
+#pragma once
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct llama_model;
+
+enum llama_loop_target : int {
+    LLAMA_LOOP_TARGET_GDN_QKV = 0,
+    LLAMA_LOOP_TARGET_GDN_Z   = 1,
+    LLAMA_LOOP_TARGET_GDN_A   = 2,
+    LLAMA_LOOP_TARGET_GDN_B   = 3,
+    LLAMA_LOOP_TARGET_GDN_OUT = 4,
+    LLAMA_LOOP_TARGET_QSA_Q   = 5,
+    LLAMA_LOOP_TARGET_QSA_K   = 6,
+    LLAMA_LOOP_TARGET_QSA_V   = 7,
+    LLAMA_LOOP_TARGET_QSA_O   = 8,
+    LLAMA_LOOP_TARGET_MOE_GATE = 9,
+    LLAMA_LOOP_TARGET_SH_GATE  = 10,
+    LLAMA_LOOP_TARGET_SH_UP    = 11,
+    LLAMA_LOOP_TARGET_SH_DOWN  = 12,
+    LLAMA_LOOP_TARGET_COUNT    = 13,
+};
+
+struct llama_loop_lora_pair {
+    ggml_tensor * a     = nullptr; // [in_dim, rank] F32
+    ggml_tensor * b_eff = nullptr; // [rank, out_dim] F32 (alpha/rank * pass_gate pre-folded)
+    int in_dim  = 0;
+    int out_dim = 0;
+    int rank    = 0;
+
+    bool valid() const { return a != nullptr && b_eff != nullptr && rank > 0; }
+};
+
+struct llama_loop_workspace_entry {
+    ggml_tensor * norm_s_w = nullptr; // [n_embd, hc] F32
+    ggml_tensor * norm_a_w = nullptr; // [n_embd, hc] F32
+    ggml_tensor * entry_a  = nullptr; // [2 * hc_dim, entry_rank] F32
+    ggml_tensor * entry_b  = nullptr; // [entry_rank, hc_dim] F32
+    std::vector<ggml_tensor *> gs_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded)
+    std::vector<ggml_tensor *> gm_eff; // [extra_passes] -> [n_embd, hc] F32
+};
+
+struct llama_loop_cross_pass_mixer {
+    ggml_tensor * norm_w = nullptr; // [n_embd, hc] F32
+    ggml_tensor * mix_a  = nullptr; // [hc_dim, mixer_rank] F32
+    ggml_tensor * mix_b  = nullptr; // [mixer_rank, hc_dim] F32
+    std::vector<ggml_tensor *> g_eff;           // [extra_passes] -> [n_embd, hc] F32
+    std::vector<ggml_tensor *> one_plus_dk_eff; // [extra_passes] -> [n_embd, hc] F32 (1 + delta_kappa)
+};
+
+// Backend-agnostic looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next).
+// Loads FP32/BF16/F16 .safetensors + optional sibling .json into ggml backend buffers on the model's devices.
+struct llama_loop_adapter {
+    int   num_passes       = 1;     // T (2..8 when active)
+    int   core_start       = 16;    // inclusive physical layer
+    int   core_end         = 32;    // exclusive physical layer
+    int   coda_lora_layers = 8;     // layers [core_end, core_end + coda_lora_layers)
+    int   t_max            = -1;    // checkpoint trained T_max (< 2 => unclamped)
+    float lora_alpha       = 32.0f;
+    float cd_omega         = 0.0f;  // optional LoopCD-Hidden weight
+    bool  cd_ref_first     = false; // false = "prev" (m_{T-2}), true = "first" (m_0)
+    int64_t n_layers       = 48;
+    int64_t n_embd         = 2560;
+    int64_t hc             = 4;
+    int64_t hc_dim         = 10240;
+    int   entry_rank       = 0;
+    int   mixer_rank       = 0;
+    int   total_lora_hooks = 0;
+    std::string mode       = "gated_workspace";
+    std::string ckpt_path;
+
+    llama_loop_workspace_entry we;
+    std::vector<llama_loop_cross_pass_mixer> mixers; // [core_len]
+
+    // Core LoRAs: [(pass - 1) * core_len + (layer - core_start)] * COUNT + target
+    std::vector<llama_loop_lora_pair> core_loras;
+    // Coda LoRAs: [(layer - core_end)] * COUNT + target
+    std::vector<llama_loop_lora_pair> coda_loras;
+
+    // Backing ggml contexts & allocated backend buffers
+    std::vector<ggml_context *> ctxs;
+    std::vector<ggml_backend_buffer_t> bufs;
+
+    ~llama_loop_adapter();
+
+    bool active() const { return num_passes >= 2 && core_end > core_start; }
+    int core_len() const { return core_end - core_start; }
+    int extra_passes() const { return active() ? (num_passes - 1) : 0; }
+    uint32_t extra_layers() const { return active() ? (uint32_t) (extra_passes() * core_len()) : 0u; }
+
+    // Map virtual memory layer index (>= n_layer_all) back to its physical core layer [core_start, core_end).
+    uint32_t mem_to_phys(uint32_t il_mem, uint32_t n_layer_all) const {
+        if (!active() || il_mem < n_layer_all) {
+            return il_mem;
+        }
+        const uint32_t rel = il_mem - n_layer_all;
+        return (uint32_t) core_start + (rel % (uint32_t) core_len());
+    }
+
+    // Virtual memory layer index for (pass, physical layer).
+    int mem_layer(int pass, int il_phys, uint32_t n_layer_all) const {
+        if (pass <= 0 || !active()) {
+            return il_phys;
+        }
+        return (int) n_layer_all + (pass - 1) * core_len() + (il_phys - core_start);
+    }
+
+    const llama_loop_lora_pair * lora(int pass, int il_phys, llama_loop_target target) const;
+
+    bool has_sh_lora(int pass, int il_phys) const {
+        return lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_GATE) != nullptr ||
+               lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_UP)   != nullptr ||
+               lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_DOWN) != nullptr;
+    }
+};
+
+// Load a .safetensors loop adapter checkpoint onto the model's layer devices.
+// Throws std::runtime_error on error. Returns nullptr if path is empty or num_passes <= 1.
+std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
+        const llama_model & model,
+        const char        * safetensors_path,
+        int                 num_passes,
+        float               cd_omega);

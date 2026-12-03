@@ -35,6 +35,15 @@ const bool Q_IN_REGS       = (Flags & 32) != 0;
 const bool FLIP            = (Flags & 64) != 0;
 const bool FLIP_DIRECT     = (Flags & 128) != 0;
 const bool USE_BIAS        = BiasBins != 0;
+// lane-300 F-141 (rebased b12898: bit 256 is upstream FA_FLAG_BIAS_STAGE, shifted to bits 1024/2048):
+// coopmat1 zeroes V rows whose column is masked for every valid tile row, so stale or
+// foreign KV content cannot reach the P*V coopmat sum (RDNA3.5: +0 P times negative V perturbs live sums).
+const bool DEADV_ZERO      = (Flags & 1024) != 0;
+// lane-309 item 1 (row 74, default ON with bit 1024; GGML_ARIFI_FA_DEADV_TILE=0 opts out): stage+zero V only on tiles that have a dead column.
+const bool DEADV_TILE_GATE = (Flags & 2048) != 0;
+// hq145 Lane 3B: compact 1D banded relative-position bias ([k_pos(KV), q_pos(N_tok)]) and native per-query sinks ([n_head, N_tok]).
+const bool USE_BIAS_BANDED = (Flags & 4096) != 0;
+const bool PER_QUERY_SINK  = (Flags & 8192) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -82,6 +91,12 @@ layout (push_constant) uniform parameter {
     uint32_t split_kv;
     uint32_t k_num;
 } p;
+
+// lane-304 D927/D932: split-k partitions per workgroup G in mask_n_head_log2 bits 25-30 (0/1 = one; the 128-byte push block
+// is full), bit 31 = planted wrong arm. fa_gp = which partition of its group this pass computes (main() loops it).
+uint32_t fa_gp = 0;
+uint32_t fa_kgroup() { const uint32_t g = (p.mask_n_head_log2 >> 25) & 0x3Fu; return g > 1u ? g : 1u; }
+bool fa_kgroup_plant() { return (p.mask_n_head_log2 & 0x80000000u) != 0u; }
 
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
@@ -155,14 +170,6 @@ ACC_TYPE perElemOpComputeSlope(const in uint32_t r, const in uint32_t c, const i
     return ACC_TYPE(pow(base, ACC_TYPE(exph)));
 }
 
-// Load the sink value, indexed by Q's dimension 2.
-ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t iq2)
-{
-    const uint32_t h = iq2 + (r % p.gqa_ratio);
-
-    return ACC_TYPE(data_s[h]);
-}
-
 uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
          gqa_iq1, iq2, iq3, rk2, rk3, rv2, rv3, ik2, ik3, iv2, iv3,
          q_stride, k_stride, v_stride, m_stride, sparse_base;
@@ -173,15 +180,20 @@ void init_indices()
     KV = p.KV;
 
     if (p.k_num > 1) {
+        // lane-304 D927: with G partitions per workgroup the dispatch has ceil(k_num / G) groups per row; pass fa_gp of a
+        // workgroup computes partition group * G + fa_gp (the planted arm drops fa_gp: every pass redoes the first)
+        const uint32_t G = fa_kgroup();
+        const uint32_t kg = (p.k_num + G - 1u) / G;
+        const uint32_t gp = fa_kgroup_plant() ? 0u : fa_gp;
         if (p.gqa_ratio > 1) {
             i = 0;
             // batch and split_k share gl_WorkGroupID.x
-            gqa_iq1 = gl_WorkGroupID.x / p.k_num;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
+            gqa_iq1 = gl_WorkGroupID.x / kg;
+            split_k_index = (gl_WorkGroupID.x % kg) * G + gp;
         } else {
             gqa_iq1 = 0;
-            split_k_index = gl_WorkGroupID.x % p.k_num;
-            i = gl_WorkGroupID.x / p.k_num;
+            split_k_index = (gl_WorkGroupID.x % kg) * G + gp;
+            i = gl_WorkGroupID.x / kg;
         }
     } else if (p.gqa_ratio > 1) {
         i = 0;
@@ -282,9 +294,35 @@ bool fa_bias_row(const in uint32_t r, out uint32_t query, out uint32_t head) {
     return i * Br + r < N;
 }
 
+uint32_t fa_bias_bin(const in uint32_t query, const in uint32_t kv_col) {
+    if (USE_BIAS_BANDED) {
+        const int32_t kp = data_bias_idx[kv_col];
+        const int32_t qp = data_bias_idx[p.KV + query];
+        const int32_t dist = (kp == int32_t(0x80000000u)) ? -1 : (qp - kp);
+        const uint32_t extent = BiasBins - 1u;
+        return (dist >= 0 && uint32_t(dist) < extent) ? uint32_t(dist) : extent;
+    }
+    return uint32_t(data_bias_idx[query * p.KV + kv_col]);
+}
+
 float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t kv_col) {
-    const uint32_t bin = uint32_t(data_bias_idx[query * p.KV + kv_col]);
+    const uint32_t bin = fa_bias_bin(query, kv_col);
     return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
+}
+
+// Load the sink value, indexed by Q's dimension 2 (or per-query [n_head, n_tokens] when PER_QUERY_SINK).
+ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC_TYPE elem, const in uint32_t iq2)
+{
+    if (PER_QUERY_SINK) {
+        uint32_t q, h;
+        if (!fa_bias_row(r, q, h)) {
+            return ACC_TYPE(NEG_FLT_MAX_OVER_2);
+        }
+        return ACC_TYPE(data_s[q * p.neq2 + h]);
+    }
+    const uint32_t h = iq2 + (r % p.gqa_ratio);
+
+    return ACC_TYPE(data_s[h]);
 }
 
 // Bias applied to softmax to stay in fp16 range.

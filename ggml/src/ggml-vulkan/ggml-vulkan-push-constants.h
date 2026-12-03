@@ -302,6 +302,8 @@ struct vk_op_count_experts_push_constants {
     uint32_t ne0_dst;
     uint32_t stride_dst;
     uint32_t batch_stride_dst;
+    uint32_t blocks_m;
+    uint32_t indirect_offset;
 };
 
 struct vk_op_glu_push_constants {
@@ -614,7 +616,14 @@ struct vk_op_soft_max_push_constants {
     uint32_t n_head_log2;
     uint32_t nrows_x;
     uint32_t has_sinks;
+    uint32_t ne0_1mp, ne0_1L;
+    uint32_t ne0_12mp, ne0_12L;
 };
+
+template <> inline void init_pushconst_fastdiv(vk_op_soft_max_push_constants &p) {
+    init_fastdiv_values(p.ne01*p.ne02, p.ne0_12mp, p.ne0_12L);
+    init_fastdiv_values(p.ne01,        p.ne0_1mp,  p.ne0_1L);
+}
 
 struct vk_op_argsort_push_constants {
     uint32_t ncols;
@@ -807,11 +816,14 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
-    uint32_t n_pend, keep;     // replay: pending tokens per seq, write the state after the replay
+    uint32_t n_pend, keep;     // replay: pending tokens per seq, bit 0 = keep; GDN_BANK packs n_written [1..15], wstride [16..30], plant [31]
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t wrow0;            // GDN_BANK only (lane-299 c474cc1d93): first written cache row
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
@@ -1001,6 +1013,58 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t nbm3;
     uint32_t n_kv_max;
 };
+
+struct vk_op_inkling2_situ_push_constants {
+    uint32_t ne0, ne1, ne2, nrows;
+    uint32_t g_s1, g_s2, g_s3;
+    uint32_t u_s1, u_s2, u_s3;
+    uint32_t g_off, u_off, d_off;
+    float s0, b0, s1, b1, s2, b2, s3, b3;
+};
+static_assert(sizeof(vk_op_inkling2_situ_push_constants) <= 128, "inkling2_situ pc > 128B");
+
+struct vk_op_inkling2_l2_clip_push_constants {
+    uint32_t ne0, ne1, ne2, ne3;
+    uint32_t s01, s02, s03;
+    uint32_t ws1, ws2, ws3;
+    uint32_t fs2, fs3;
+    uint32_t x_off, w_off, f_off, d_off;
+    uint32_t flags;
+    float eps, scale, bias;
+};
+static_assert(sizeof(vk_op_inkling2_l2_clip_push_constants) <= 128, "inkling2_l2_clip pc > 128B");
+
+struct vk_op_inkling2_short_conv_push_constants {
+    uint32_t past_s1, past_s2, dyn_s1, n_heads;
+    uint32_t state_slot_s, state_ch_s, state_seq_s;
+    uint32_t kw, run, C, K, Ts, S;
+    uint32_t past_off, cur_off, w_off, dyn_off, res_off, dst_off, state_off;
+    uint32_t flags;
+    float scale, bias;
+};
+static_assert(sizeof(vk_op_inkling2_short_conv_push_constants) <= 128, "inkling2_short_conv pc > 128B");
+
+struct vk_op_inkling2_depth_mix_push_constants {
+    uint32_t n, B, Q, T;
+    uint32_t stack_s1, stack_s2, cur_s1, query_s1;
+    uint32_t stack_off, cur_off, query_off, dst_off;
+    uint32_t norm_cur;
+    float eps, scale;
+};
+static_assert(sizeof(vk_op_inkling2_depth_mix_push_constants) <= 128, "inkling2_depth_mix pc > 128B");
+
+struct vk_op_inkling2_loop_ctrl_down_push_constants {
+    uint32_t n, cur_s1, msg_s1, w_s1, gate_s1;
+    uint32_t cur_off, msg_off, w_off, gate_off;
+    float eps;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_down_push_constants) <= 128, "inkling2_loop_ctrl_down pc > 128B");
+
+struct vk_op_inkling2_loop_ctrl_up_push_constants {
+    uint32_t n, rank, cur_s1, msg_s1, gate_s1, wg_s1, wf_s1, dst_s1;
+    uint32_t cur_off, msg_off, gate_off, wg_off, wf_off, dst_off;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_up_push_constants) <= 128, "inkling2_loop_ctrl_up pc > 128B");
 
 template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, T &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     GGML_UNUSED(p);

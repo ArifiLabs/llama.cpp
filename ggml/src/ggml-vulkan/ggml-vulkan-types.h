@@ -8,6 +8,9 @@
 #include <chrono>
 #include "ggml-cpu.h"
 #endif
+#ifdef __linux__
+#include <sys/mman.h>   // lane-304 D246: vk_buffer_struct releases its owned host mapping
+#endif
 
 #define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1
 
@@ -82,6 +85,10 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <future>
 #include <condition_variable>
 #include <thread>
+#include <atomic>
+#include <string>
+#include <fstream>
+#include <filesystem>
 
 #if defined(_MSC_VER)
 # define NOMINMAX 1
@@ -234,6 +241,13 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define MAX_PARAMETER_COUNT 12
 
+// binding of the IQ1/IQ2/IQ3 grid tables (see vk_iq_grids), after the regular parameters.
+// It is written once per descriptor set and never changes.
+#define IQ_GRID_BINDING MAX_PARAMETER_COUNT
+
+// bindings in the descriptor set layout shared by all pipelines
+#define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
+
 #define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
 
 #define GGML_VK_GDN_CM_V 64u
@@ -307,6 +321,7 @@ using matmul_tile_selector_t = std::function<uint32_t(
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
+struct CompileTask;   // lane-308 D431: vk_device_struct::pipeline_tasks
 
 typedef std::shared_ptr<vk_device_struct> vk_device;
 
@@ -725,6 +740,15 @@ struct vk_device_struct {
     std::mutex compile_mutex;
     std::condition_variable compile_cv;
 
+    // lane-308 D431: each pipeline's create arguments, recorded on every table walk (under compile_mutex), so a lazy request
+    // compiles straight from here instead of re-walking the whole table.
+    std::unordered_map<const vk_pipeline_struct *, std::shared_ptr<CompileTask>> pipeline_tasks;
+
+    // lane-310 P1: on-disk pipeline cache (null when off); dirty = a pipeline was built since the last save
+    vk::PipelineCache pipeline_cache;
+    std::string pipeline_cache_path;
+    std::atomic<bool> pipeline_cache_dirty {false};
+
     uint32_t debug_cmdbuf_idx {};
 
     vk::PhysicalDevice physical_device;
@@ -784,6 +808,13 @@ struct vk_device_struct {
     // 0: default, 1: force mmvq, -1: disable mmvq
     int32_t mmvq_mode;
 
+    // arifi lane-235 / R48b (row 30): MMVQ A-side decode hoist (spec constant 3 of mul_mat_vecq.comp).
+    uint32_t mmvq_a_hoist = 1;
+    uint32_t mmvq_a_hoist_iq1 = 0;
+    // arifi lane-299 sweep-21 (row 61): NUM_COLS index (i = NUM_COLS-1) from which Q8_0 MMVQ uses 4 rows
+    // (8 = keep shader.default_rows at every width; 4 = upstream 4-row override at NUM_COLS >= 5).
+    uint32_t mmvq_wide_rows_from_q8_0 = 8;
+
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
@@ -814,6 +845,13 @@ struct vk_device_struct {
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
+
+    // arifi lane-296 N12 (row 38): coopmat1 int8 MMQ min-n width gate (0 = always, upstream).
+    uint32_t cm1_int_min_n = 0;
+    // arifi lane-296 N12: below cm1_int_min_n, IQ4_XS/Q6_K with k >= 2m still take int8 (default OFF).
+    bool cm1_int_smalln_down = false;
+    // arifi lane-296 N11/N12: coopmat1 f32->f16 B preference. 0 = auto (ne11 >= cm1_int_min_n), 1 = upstream, 2 = never.
+    uint32_t cm1_f16b_mode = 0;
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
@@ -871,9 +909,22 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    // hq145: Q6_K short-K sub-warp rows (ARIFI_SUBROW) (null when disabled / unsupported).
+    vk_pipeline pipeline_mul_mat_vec_q6_k_sub_f32[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q6_k_sub_f16[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q6_k_sub16_f32[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q6_k_sub16_f16[mul_mat_vec_max_cols];
+    // hq145: Q8_0 ultra-short-K (k <= 256) 16-lane sub-warp rows (100% lane util on k=128).
+    vk_pipeline pipeline_mul_mat_vec_q8_0_sub16_f32[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q8_0_sub16_f16[mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // arifi lane-302: MUL_MAT_ID expert-gather twins of the id pipelines above (one dispatch for every token)
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    // arifi lane-304 / lane-310 (rows 80, 81, 86): Q4_K / Q5_K q8_1 MMVQ cross-subgroup column split
+    // [0] = Q4_K, [1] = Q5_K; [0] = k <= 8192, [1] = k > 8192; null = fall through to per-thread pipeline.
+    vk_pipeline pipeline_mul_mat_vec_cs_q8_1[2][2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
@@ -971,6 +1022,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_silu_back_f32;
     vk_pipeline pipeline_soft_max_f32, pipeline_soft_max_f32_f16;
+    vk_pipeline pipeline_soft_max_short_f32, pipeline_soft_max_short_f32_f16;
     vk_pipeline pipeline_soft_max_f32_wg512, pipeline_soft_max_f32_f16_wg512;
     vk_pipeline pipeline_soft_max_back_f32;
 
@@ -988,6 +1040,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
+    vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
@@ -1018,6 +1071,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
+    vk_pipeline pipeline_inkling2_situ_f32;
+    vk_pipeline pipeline_inkling2_l2_clip_f32;
+    vk_pipeline pipeline_inkling2_short_conv_f32;
+    vk_pipeline pipeline_inkling2_depth_mix_f32;
+    vk_pipeline pipeline_inkling2_loop_ctrl_down_f32;
+    vk_pipeline pipeline_inkling2_loop_ctrl_up_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;
@@ -1027,6 +1086,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
+    vk_pipeline pipeline_gated_delta_net_bank[4][2][2]; // GDN_BANK: state read from / written to the cache in place
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -1069,6 +1129,8 @@ struct vk_device_struct {
 
     vk::Fence fence;
     vk_buffer sync_staging;
+
+    vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
 
@@ -1118,6 +1180,13 @@ struct vk_buffer_struct {
 
     vk_device device;
 
+    // lane-304 D246: host memory this buffer imported from its own mapping (NUMA host placement); the driver
+    // import is released first (freeMemory), then the mapping.
+#ifdef __linux__
+    void * owned_map = nullptr;
+    size_t owned_map_size = 0;
+#endif
+
     ~vk_buffer_struct() {
         if (size == 0) {
             return;
@@ -1128,6 +1197,11 @@ struct vk_buffer_struct {
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
         device->device.freeMemory(device_memory);
         device->device.destroyBuffer(buffer);
+#ifdef __linux__
+        if (owned_map != nullptr) {
+            munmap(owned_map, owned_map_size);
+        }
+#endif
     }
 };
 
@@ -1330,7 +1404,10 @@ struct ggml_backend_vk_context {
     size_t semaphore_idx, binary_semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
-    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // lane-308 (d3c419a017): n=1 (one-row) accounting of the ADD -> RMS partials budget, so every width admits the same pairs
+    size_t add_rms_partials_logical_offset {};
+    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, small_upload_buf;
+    size_t small_upload_off = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
@@ -1380,13 +1457,39 @@ struct ggml_backend_vk_context {
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
-    int fused_ops_write_mask {};
+    uint64_t fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    enum inkling2_fuse_mode {
+        INKLING2_FUSE_NONE = 0,
+        INKLING2_FUSE_SITU,
+        INKLING2_FUSE_L2_CLIP,
+        INKLING2_FUSE_SHORT_CONV,
+        INKLING2_FUSE_DEPTH_MIX,
+        INKLING2_FUSE_LOOP_CTRL,
+    };
+    inkling2_fuse_mode fused_inkling2_mode {INKLING2_FUSE_NONE};
+    struct inkling2_fuse_state {
+        const ggml_tensor * a {};
+        const ggml_tensor * b {};
+        const ggml_tensor * c {};
+        const ggml_tensor * d {};
+        const ggml_tensor * e {};
+        ggml_tensor * out0 {};
+        ggml_tensor * out1 {};
+        float f0 {}, f1 {}, f2 {}, f3 {}, f4 {}, f5 {}, f6 {}, f7 {};
+        int64_t i0 {}, i1 {}, i2 {}, i3 {}, i4 {}, i5 {}, i6 {}, i7 {};
+        bool flag0 {};
+    } fused_inkling2 {};
+    // GDN_BANK (lane-299 c474cc1d93): per graph, GDN nodes that read/write the recurrent state cache in place,
+    // and the state GET_ROWS / state CPY nodes they absorb (skipped)
+    struct gdn_bank_fusion { const ggml_tensor * bank; const ggml_tensor * ridx; uint32_t n_written, wrow0, wstride, rrow0; };
+    std::unordered_map<const ggml_tensor *, gdn_bank_fusion> gdn_bank;
+    std::set<const ggml_tensor *> gdn_bank_skip;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

@@ -6,6 +6,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#ifdef ARIFI_SUBROW
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #ifdef MUL_MAT_ID
 #define EXPERT_COUNT 8
@@ -45,9 +48,26 @@ uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 #endif
 
+#ifdef MUL_MAT_ID_GATHER
+// arifi lane-302 MUL_MAT_ID expert gather (width 1): one dispatch covers every (token, slot) = grid y, in slot-major
+// order: consecutive linear workgroup ids walk the slots of one row block, so slots sharing an expert read it while it
+// is in L2. A permutation of the per-token dispatches: each row keeps the per-token pipeline's arithmetic.
+uint gather_linear() {
+    return gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
+}
+#define WG_ROWBLOCK0 (gather_linear() / gl_NumWorkGroups.y)
+#else
+#define WG_ROWBLOCK0 (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z)
+#endif
+
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID_GATHER)
+    const uint slot = gather_linear() % gl_NumWorkGroups.y;
+    const uint expert_i1 = slot / p.nei0;
+    const uint expert_i0 = slot - expert_i1 * p.nei0;
+#elif defined(MUL_MAT_ID)
     const uint expert_i0 = gl_WorkGroupID.y;
+    const uint expert_i1 = p.expert_i1;
 #else
     const uint batch_idx = gl_WorkGroupID.y + p.base_work_group_y;
 #endif
@@ -64,7 +84,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
         batch_idx_a = i03 * p.ne02 + i02;
     }
 #else
-    const int expert = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
+    const int expert = data_ids[expert_i0 + expert_i1 * p.nbi1];
     expert_skip = expert == -1;
     expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
 #endif
@@ -77,13 +97,13 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #endif
     b_offset =
 #ifdef MUL_MAT_ID
-            (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
+            (expert_i0 % p.ne11) * p.stride_b + expert_i1 * p.batch_stride_b;
 #else
             batch_idx * p.batch_stride_b;
 #endif
     d_offset =
 #ifdef MUL_MAT_ID
-            expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
+            expert_i0 * p.stride_d + expert_i1 * p.batch_stride_d;
 #else
             batch_idx * p.batch_stride_d;
 #endif
@@ -92,6 +112,51 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
+
+#ifdef ARIFI_SUBROW
+// arifi lane-306 (rows 65/66/70): Strata's sub-warp rows. A subgroup holds SUB_ROWS rows of SUB_LANES lanes each;
+// a row's lanes, k steps and xor-butterfly reduction do not depend on n. SUB_ROWS is its own spec constant (no
+// spec-constant division at global scope). The host's row count per workgroup is NUM_ROWS * SUB_ROWS.
+layout (constant_id = 15) const uint SUB_LANES = 16;
+layout (constant_id = 16) const uint SUB_ROWS = 4;
+#define GCOL_IF(j)
+#define ROW_TID (gl_LocalInvocationID.x % SUB_LANES)
+#define ROW_WG SUB_LANES
+#define ROW_BS SUB_LANES
+#define B_COL(j) ((j)*p.batch_stride_b)
+#define D_COL(j) ((j)*p.batch_stride_d)
+#define FCOL(j) (j)
+#define GATHER_WRITE(j)
+#define WG_ROWBLOCK (WG_ROWBLOCK0 * SUB_ROWS + gl_LocalInvocationID.x / SUB_LANES)
+#elif defined(ARIFI_CSPLIT)
+// arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column split (own SPIR-V, MUL_MAT only).
+// The workgroup is ceil(CS_TOTAL / NUM_COLS) subgroups of CS_LANES lanes on the same rows; subgroup g
+// computes columns g*NUM_COLS .. min(g*NUM_COLS + NUM_COLS, CS_TOTAL) - 1. Each subgroup executes its
+// own subgroupAdd reduction independently, so every column keeps n=1's lane reduction geometry.
+layout (constant_id = 20) const uint CS_LANES = 64;
+layout (constant_id = 21) const uint CS_TOTAL = 8;
+layout (constant_id = 22) const uint CS_PLANT = 0;
+uint cs_c0 = 0;
+#define GCOL_IF(j) if (cs_c0 + (j) < CS_TOTAL)
+#define ROW_TID (gl_LocalInvocationID.x % CS_LANES)
+#define ROW_WG CS_LANES
+#define ROW_BS CS_LANES
+#define B_COL(j) (min(cs_c0 + (j) + CS_PLANT, CS_TOTAL - 1u)*p.batch_stride_b)
+#define D_COL(j) ((cs_c0 + (j))*p.batch_stride_d)
+#define FCOL(j) (cs_c0 + (j))
+#define GATHER_WRITE(j) if (cs_c0 + (j) < CS_TOTAL)
+#define WG_ROWBLOCK WG_ROWBLOCK0
+#else
+#define GCOL_IF(j)
+#define ROW_TID gl_LocalInvocationID.x
+#define ROW_WG gl_WorkGroupSize.x
+#define ROW_BS BLOCK_SIZE
+#define B_COL(j) ((j)*p.batch_stride_b)
+#define D_COL(j) ((j)*p.batch_stride_d)
+#define FCOL(j) (j)
+#define GATHER_WRITE(j)
+#define WG_ROWBLOCK WG_ROWBLOCK0
+#endif
 
 #ifdef MUL_MAT_ID
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
@@ -107,12 +172,19 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef ARIFI_SUBROW
+            for (uint o = 1; o < SUB_LANES; o <<= 1) {
+                temp[j][n] += subgroupShuffleXor(temp[j][n], o);
+            }
+#else
             temp[j][n] = subgroupAdd(temp[j][n]);
+#endif
         }
     }
 
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 APPLY_WEIGHT_SCALE(temp[j][n], first_row + n);
 #ifdef MUL_MAT_ID
@@ -132,13 +204,14 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 }
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse0[FCOL(j)*p.batch_stride_d + d_offset + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse1[FCOL(j)*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+            }
             }
         }
     }

@@ -29,6 +29,119 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "ggml-backend-moe-cache.h"
+#include <chrono>
+#include <mutex>
+#include <cstdlib>
+
+// lane-308 S1: NVMe disk-tensor registry (port of the fork's b61ddcec32 / 6b52a579d2 registry, disk subset only)
+struct ggml_moe_disk_entry {
+    ggml_moe_cache_tensor_desc desc;
+    void * reader;
+    ggml_moe_disk_read_fn read;
+    ggml_moe_disk_free_fn free;
+    ggml_moe_disk_batch_fn batch = nullptr;
+};
+static std::mutex g_moe_disk_mutex;
+static std::vector<ggml_moe_disk_entry> g_moe_disk_entries;
+
+int ggml_moe_disk_register(const ggml_moe_cache_tensor_desc * desc, void * reader,
+                         ggml_moe_disk_read_fn read, ggml_moe_disk_free_fn free_fn) {
+    if (!desc || !desc->data || !reader || !read || !free_fn || desc->n_expert <= 0 ||
+        desc->expert_size == 0 || uint64_t(desc->n_expert) > SIZE_MAX / desc->expert_size) { return 0; }
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    for (const auto & entry : g_moe_disk_entries) {
+        if (entry.desc.data == desc->data) { return 0; }
+    }
+    try { g_moe_disk_entries.push_back({*desc, reader, read, free_fn}); }
+    catch (...) { return 0; }
+    return 1;
+}
+
+void ggml_moe_disk_unregister_range(const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    const uintptr_t first = uintptr_t(base);
+    for (auto it = g_moe_disk_entries.begin(); it != g_moe_disk_entries.end();) {
+        const uintptr_t addr = uintptr_t(it->desc.data);
+        if (addr >= first && addr - first < size) {
+            it->free(it->reader);
+            it = g_moe_disk_entries.erase(it);
+        } else { ++it; }
+    }
+}
+
+int ggml_moe_disk_contains(const void * base) {
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    for (const auto & entry : g_moe_disk_entries) {
+        if (entry.desc.data == base) { return 1; }
+    }
+    return 0;
+}
+
+// x14: the registry mutex guards only the entries vector. IO runs after it is released (the reader serializes real
+// reads with its own source/lane mutexes), so a background sibling pre-read never blocks the per-node
+// ggml_moe_disk_contains() calls. ponytail: unregister during in-flight IO is not guarded (teardown only).
+static bool ggml_moe_disk_find(const void * base, ggml_moe_disk_entry & out) {
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    for (const auto & entry : g_moe_disk_entries) {
+        if (entry.desc.data == base) { out = entry; return true; }
+    }
+    return false;
+}
+
+int ggml_moe_disk_read(const void * base, size_t offset, void * dst, size_t bytes, uint64_t * physical) {
+    ggml_moe_disk_entry entry;
+    if (!ggml_moe_disk_find(base, entry)) { return 0; }
+    const size_t limit = entry.desc.expert_size * size_t(entry.desc.n_expert);
+    if (!dst || offset > limit || bytes > limit - offset) { return 0; }
+    return entry.read(entry.reader, offset, dst, bytes, physical);
+}
+
+int ggml_moe_disk_set_batch(const void * base, ggml_moe_disk_batch_fn batch) {
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    for (auto & entry : g_moe_disk_entries) {
+        if (entry.desc.data == base) { entry.batch = batch; return 1; }
+    }
+    return 0;
+}
+
+ggml_moe_disk_batch_fn ggml_moe_disk_batch_of(const void * base, void ** reader) {
+    ggml_moe_disk_entry entry;
+    if (!ggml_moe_disk_find(base, entry) || !entry.batch) { return nullptr; }
+    if (reader) { *reader = entry.reader; }
+    return entry.batch;
+}
+
+int ggml_moe_disk_read_batch(const void * base, const ggml_moe_disk_range * ranges, size_t n, uint64_t * physical) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ggml_moe_disk_entry entry;
+    const bool found = ggml_moe_disk_find(base, entry);
+    const double lock_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (lock_s > 0.001) { fprintf(stderr, "NVME_DISK_MUTEX_WAIT seconds=%.6f\n", lock_s); }
+    if (!found || !ranges || !n || n > 64) { return 0; }
+    const size_t limit = entry.desc.expert_size * size_t(entry.desc.n_expert);
+    for (size_t i = 0; i < n; ++i) {
+        if (!ranges[i].dst || ranges[i].offset > limit || ranges[i].bytes > limit - ranges[i].offset) { return 0; }
+    }
+    if (entry.batch) { return entry.batch(entry.reader, ranges, n, physical); }
+    uint64_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t bytes = 0;
+        if (!entry.read(entry.reader, ranges[i].offset, ranges[i].dst, ranges[i].bytes, &bytes)) { return 0; }
+        total += bytes;
+    }
+    if (physical) { *physical = total; }
+    return 1;
+}
+
+size_t ggml_moe_disk_descriptors(ggml_moe_cache_tensor_desc * out, size_t capacity) {
+    std::lock_guard<std::mutex> lock(g_moe_disk_mutex);
+    for (size_t i = 0; out && i < std::min(capacity, g_moe_disk_entries.size()); ++i) {
+        out[i] = g_moe_disk_entries[i].desc;
+    }
+    return g_moe_disk_entries.size();
+}
+
 
 // backend buffer type
 
@@ -1725,6 +1838,18 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // lane-308 S1: a streamed (disk-registered) expert tensor must never reach a graph node: the expert pool remaps every
+    // MUL_MAT_ID onto GPU slots. The base has no CPU disk-read path (the fork's streamed ggml-cpu MUL_MAT_ID is not ported),
+    // so a node that still reads one would compute on unread pages: abort loud instead (weights sit in src[0], as on the tip).
+    if (ggml_moe_disk_descriptors(nullptr, 0)) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            const ggml_tensor * node = graph->nodes[i];
+            if (node->src[0] && ggml_moe_disk_contains(node->src[0]->data)) {
+                GGML_ABORT("NVME_EXPERT_NOT_ON_POOL: node %s (%s) reads streamed tensor %s", node->name, ggml_op_name(node->op), node->src[0]->name);
+            }
+        }
+    }
+
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -2088,6 +2213,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+// lane-306 D60: GGML_SCHED_CENSUS=1 splits alloc time into split_graph vs alloc_splits (1 = reserve ran, 2 = backend ids moved)
+static int ggml_sched_census_reserved = 0;
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2137,6 +2265,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
+        ggml_sched_census_reserved = backend_ids_changed ? 2 : 1;
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
@@ -2157,7 +2286,8 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input,
+                                          bool * user_inputs_synced, bool * user_inputs_pending) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
@@ -2183,6 +2313,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        // lane-307: user inputs of one split are queued as async uploads and waited for once after the loop, instead of
+        // one blocking submit + wait per input (each costs ~0.1-0.2 ms on a UMA iGPU); the bytes and their order are unchanged.
+        // GGML_ARIFI_SCHED_ASYNC_INPUT=0 restores the legacy per-input blocking copy.
+        static const bool async_input_on = [] {
+            const char * s = getenv("GGML_ARIFI_SCHED_ASYNC_INPUT");
+            return !(s && s[0] == '0');
+        }();
+        if (async_input_on && user_inputs_synced && user_inputs_pending) {
+            // inputs from the user must be copied before this split executes, so the user cannot overwrite the
+            // data before the copy is done (the wait right after the loop)
+            if (!*user_inputs_synced) {
+                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+                } else {
+                    ggml_backend_synchronize(split_backend);
+                }
+                *user_inputs_synced = true;
+            }
+            if (split_backend->iface.set_tensor_async && input->buffer && ggml_backend_buffer_is_host(input->buffer)) {
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                *user_inputs_pending = true;
+            } else {
+                ggml_backend_tensor_copy(input, input_cpy);
+            }
+            return false;
+        }
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2208,13 +2364,32 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-        ggml_backend_synchronize(input_backend);
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+        // hq145 rc21: When copying device -> host for a CPU split (e.g. MoE-pool selected_ids 32 B 42x/tok),
+        // queue get_tensor_async on the source backend before synchronizing once instead of synchronizing twice
+        // (once on compute_queue + a second blocking transfer_queue submit/fence inside ggml_backend_tensor_copy).
+        // Opt-out: GGML_ARIFI_SCHED_ASYNC_GET=0.
+        static const bool async_get_on = [] {
+            const char * s = getenv("GGML_ARIFI_SCHED_ASYNC_GET");
+            return !(s && s[0] == '0');
+        }();
+        if (async_get_on && input_backend->iface.get_tensor_async != NULL &&
+            input_cpy->buffer != NULL && ggml_backend_buffer_is_host(input_cpy->buffer)) {
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
+            ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
+            ggml_backend_synchronize(input_backend);
         } else {
-            ggml_backend_synchronize(split_backend);
+            ggml_backend_synchronize(input_backend);
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
+            ggml_backend_tensor_copy(input, input_cpy);
         }
-        ggml_backend_tensor_copy(input, input_cpy);
     }
     return false;
 }
@@ -2303,16 +2478,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        bool host_read_pending = false;
+        bool user_inputs_synced  = false;
+        bool user_inputs_pending = false;
+        bool host_read_pending   = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
-        if (host_read_pending) {
+        if (host_read_pending || user_inputs_pending) {
             ggml_backend_synchronize(split_backend);
+            user_inputs_pending = false;
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -2320,8 +2498,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input);
+                ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending);
             }
+        }
+        if (user_inputs_pending) {
+            ggml_backend_synchronize(split_backend);
         }
 
         if (!sched->callback_eval) {
@@ -2534,10 +2715,20 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    static const bool census = getenv("GGML_SCHED_CENSUS") != nullptr;
+    const int64_t t0 = census ? ggml_time_us() : 0;
+    ggml_sched_census_reserved = 0;
+
     ggml_backend_sched_split_graph(sched, graph);
+    const int64_t t1 = census ? ggml_time_us() : 0;
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
+    }
+
+    if (census) {
+        GGML_LOG_WARN("sched_census %p nodes=%d splits=%d split_ms=%.3f alloc_ms=%.3f reserve=%d\n", (void *) sched,
+            graph->n_nodes, sched->n_splits, (t1 - t0) / 1000.0, (ggml_time_us() - t1) / 1000.0, ggml_sched_census_reserved);
     }
 
     sched->is_alloc = true;

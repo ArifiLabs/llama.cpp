@@ -79,7 +79,7 @@ shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM 
 #include "flash_attn_mmq_funcs.glsl"
 #endif
 
-void main() {
+void fa_main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
     if (fa_type_needs_shmem(FaTypeK) || fa_type_needs_shmem(FaTypeV)) {
         init_iq_shmem(gl_WorkGroupSize);
@@ -87,6 +87,10 @@ void main() {
 #endif
 
     init_indices();
+    // lane-304 D927: a grouped workgroup past the last partition skips this pass (uniform: every invocation has the same fa_gp)
+    if (p.k_num > 1 && split_k_index >= p.k_num) {
+        return;
+    }
 
     const uint32_t tid = gl_LocalInvocationIndex;
     const uint32_t threads_per_rowgroup = gl_WorkGroupSize.x / row_split;
@@ -228,7 +232,7 @@ void main() {
                         const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(r), p.nem1 - 1) * KV : (i * Br + r) * m_stride;
                         mv[it] = FLOAT_TYPE(data_m[mact[it] && !mask_zero ? m_offset + m_row + kcol : 0]);
                         bin_base[it] = (bq * p.neq2 + bh) * BiasBins;
-                        bin[it] = data_bias_idx[bact[it] ? bq * p.KV + kcol : 0];
+                        bin[it] = bact[it] ? int32_t(fa_bias_bin(bq, kcol)) : 0;
                     }
                     [[unroll]] for (uint32_t it = 0; it < mask_iters; ++it) {
                         const float t = data_bias_table[bact[it] ? bin_base[it] + uint32_t(bin[it]) : 0];
@@ -573,7 +577,10 @@ void main() {
                     Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
                 }
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+                    // lane-304 D1262/D1271: a masked column (P == 0) multiplies a zeroed V, so a NaN/Inf stale pad cell cannot reach a live row;
+                    // the select is on the operand, not the product, so live columns keep the unguarded multiply-add (c236 gate b)
+                    const FLOAT_TYPEV4 Vg = (DEADV_ZERO && Pf[r] == FLOAT_TYPE(0)) ? FLOAT_TYPEV4(0) : Vf;
+                    Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vg);
                 }
             }
         }
@@ -803,5 +810,15 @@ void main() {
                 }
             }
         }
+    }
+}
+
+// lane-304 D927: one workgroup walks fa_kgroup() consecutive split-k partitions; each pass is the whole old main()
+// (fresh state, own partial write), so every partial is bit-identical to the one-partition-per-workgroup dispatch.
+void main() {
+    const uint32_t G = fa_kgroup();
+    for (fa_gp = 0; fa_gp < G; ++fa_gp) {
+        fa_main();
+        barrier();
     }
 }

@@ -108,6 +108,34 @@ const float FL_TAU = 8.0;
 uvec4 fl_kr[FL_KLD];
 uvec4 fl_vr[FL_VLD];
 
+// lane-304 D1239 (F-218 port to flip, opt-in GGML_ARIFI_FA_FLIP_DEADV): flColLive[c] = 1 when KV column c of the staged tile has a
+// live mask value in some valid row of the workgroup; dead columns get V = 0 so stale KV cannot reach the P*V coopmat sum.
+shared uint flColLive[DEADV_ZERO ? Bc : 1];
+
+void fl_zero_dead_v(const uint32_t j, const uint32_t m_offset) {
+    [[unroll]] for (uint32_t c0 = 0; c0 < Bc; c0 += WorkGroupSize) {
+        const uint32_t c = c0 + gl_LocalInvocationIndex;
+        if (c < Bc) {
+            bool live = false;
+            for (uint32_t r = 0; r < Br; ++r) {
+                const uint32_t row = i * Br + r;
+                if (row < N && row < p.nem1) {
+                    live = live || float(data_m[m_offset + row * KV + j * Bc + c]) > NEG_FLT_MAX_OVER_2;
+                }
+            }
+            flColLive[c] = live ? 1u : 0u;
+        }
+    }
+    barrier();
+    [[unroll]] for (uint32_t l = 0; l < FL_VLD; ++l) {
+        const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
+        const uint32_t c = FL_VT ? (gl_LocalInvocationIndex / (HSV_pad / 8)) * FL_VLD + l : idx / (HSV_pad / 8);
+        if ((FL_VT || idx < Bc * HSV_pad / 8) && flColLive[c] == 0u) {
+            fl_vr[l] = uvec4(0);
+        }
+    }
+}
+
 uint32_t fl_mo_offset, fl_mo_idx, fl_mo_word;
 
 uint32_t fl_mask_bits(const uint32_t j) {
@@ -298,6 +326,10 @@ void main() {
 
         if (!FLIP_DIRECT) {
             barrier();
+            // workgroup-uniform: mask_bits depends only on the tile and the workgroup's row block
+            if (DEADV_ZERO && MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO) {
+                fl_zero_dead_v(j, m_offset);
+            }
             fl_store_k();
             fl_store_v(fl_kvbuf);
             barrier();

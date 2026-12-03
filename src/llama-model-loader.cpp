@@ -14,6 +14,16 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#include <mutex>
+#include <set>
+
+static bool moe_disk_enabled() {
+    const char * value = getenv("GGML_ARIFI_MOE_NVME");
+    return value && strcmp(value, "1") == 0;
+}
+
+#include "llama-moe-disk.h"
+#include "llama-moe-pool.h"
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -41,6 +51,27 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        // ROCmFPX file types. Named unconditionally, even when
+        // GGML_ARIFI_ROCMFPX_FORMATS is OFF: a file may carry the metadata value
+        // regardless of what this build can decode.
+        // Taken-from: charlie12345/ROCmFPX@3edc3d31e (src/llama-model-loader.cpp).
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4:      name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST: name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_FAST"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX:      name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX:      name = LLAMA_FTYPE_PREFIX "Q8_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX:      name = LLAMA_FTYPE_PREFIX "Q3_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX:      name = LLAMA_FTYPE_PREFIX "Q2_0_ROCMFPX"; break;
+        // ROCmFPX recipe file types - named only; no recipe logic is ported.
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN:          name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT:      name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_COHERENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT: name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_FAST_COHERENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX:         name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_STRIX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN:    name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_STRIX_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX_AGENT:         name = LLAMA_FTYPE_PREFIX "Q3_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT:         name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX_AGENT:         name = LLAMA_FTYPE_PREFIX "Q8_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN:          name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN:    name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_AGENT_LEAN"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -562,7 +593,10 @@ llama_model_loader::llama_model_loader(
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
-    this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO || moe_disk_enabled();
+    if (moe_disk_enabled() && (load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || !this->use_mmap)) {
+        throw std::runtime_error("NVME_REQUIRES_MMAP_IDENTITY: use -lm mmap");
+    }
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -867,6 +901,15 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+#ifdef GGML_ARIFI_ROCMFPX_FORMATS
+            // Taken-from: charlie12345/ROCmFPX@3edc3d31e (src/llama-model-loader.cpp).
+            case GGML_TYPE_Q4_0_ROCMFP4:      ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4;      break;
+            case GGML_TYPE_Q4_0_ROCMFP4_FAST: ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST; break;
+            case GGML_TYPE_Q3_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX;      break;
+            case GGML_TYPE_Q2_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX;      break;
+            case GGML_TYPE_Q6_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX;      break;
+            case GGML_TYPE_Q8_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX;      break;
+#endif
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1193,6 +1236,19 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
         return false;
     }
 
+    // lane-304 D385: #28326 loads marked tensors into RAM on iGPUs, but a table larger than half of host RAM cannot
+    // live there (Flash-Next PLE 27.5 GB on a 23.6 GiB host = load freeze). Total, not free: fit pass and load agree.
+    if (mode == LLAMA_LAZY_MODE_AUTO && no_mmap_dev) {
+        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        size_t free = 0, total = 0;
+        if (cpu_dev) {
+            ggml_backend_dev_memory(cpu_dev, &free, &total);
+        }
+        if (ggml_nbytes(t) <= total / 2) {
+            return false;
+        }
+    }
+
     if (!llama_mmap::SUPPORTED) {
         LLAMA_LOG_WARN("%s: mmap is not available, so tensor %s (size = %zu MiB) is loaded into RAM in full\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
@@ -1318,6 +1374,49 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             op = GGML_OP_MUL_MAT_ID;
         } else {
             op = info.op;
+        }
+
+        // lane-308 S1 (port of the fork pool placement, runtime-depth dc1eef30cd): with GGML_ARIFI_MOE_NVME=1 every routed expert
+        // stays a virtual NVMe tensor and the GPU expert pool serves it. shortcut: no expert-type gate here (test-backend-ops
+        // proved base Vulkan MUL_MAT_ID on GLM's five expert types, lane-308 D1071); widen when a new MoE file is proven.
+        if (moe_disk_enabled() && op == GGML_OP_MUL_MAT_ID && tn.suffix && strcmp(tn.suffix, "weight") == 0) {
+            auto pool_sizes = [&]() {
+                size_t ex = 0, other = 0, scratch = 0;
+                std::set<std::string> keys;
+                for (const auto & w : weights_map) {
+                    const ggml_tensor * x = w.second.tensor;
+                    const size_t nb = ggml_nbytes(x);
+                    // an unloaded NextN/MTP block is TENSOR_SKIP: count only what the pool will hold (GLM blk.45 Q2_K/Q3_K
+                    // experts added 2.44 GiB to both experts and scratch, lane-308 D86)
+                    int il = -1;
+                    if (!load_mtp && sscanf(w.first.c_str(), "blk.%d.", &il) == 1 && il >= (int) hparams.n_layer()) { continue; }
+                    // lane-308 S1 (D1096): a host-lazy table (PLE, created before the layers) takes no device memory; counting
+                    // it gave Flash-Next 'predicted pool 0.00 GiB' at a 32 GB cap while the pool really held 21 GiB
+                    if (lazy.has(x)) { continue; }
+                    const char * role = strstr(w.first.c_str(), "ffn_");
+                    if (!strstr(w.first.c_str(), "_exps.weight") || !role) { other += nb; continue; }
+                    ex += nb;
+                    const std::string key = std::string(role, strcspn(role, ".")) + ":" + std::to_string(x->type) + ":" +
+                            std::to_string(x->ne[0]) + ":" + std::to_string(x->ne[1]);
+                    if (keys.insert(key).second) { scratch += nb; }
+                }
+                return std::array<size_t, 3>{ ex, other, scratch };
+            };
+            if (llama_moe_pool_buft()) {
+                // lane-308 D248: a model loaded after the pool's owner (an MTP sidecar, a draft model with routed experts) is
+                // not served by the pool; its experts stay ordinary device-resident weights.
+                LLAMA_LOG_INFO("NVME_PLACEMENT sidecar expert resident on the device (pool owner exists): %s\n", tn.str().c_str());
+                return select_weight_buft(hparams, t_meta, nullptr, op, buft_list_layer);
+            }
+            static const auto ps = pool_sizes(); // the decision is once per process (first model with routed experts)
+            if (llama_moe_pool_choose(select_weight_buft(hparams, t_meta, nullptr, op, buft_list_layer), ps[0], ps[1], ps[2])) {
+                // GPU expert pool: every expert stays a virtual NVMe tensor; the pool is sized from the device later.
+                LLAMA_LOG_DEBUG("NVME_POOL_PLACEMENT tensor=%s\n", tn.str().c_str());
+                return ggml_backend_cpu_buffer_type(); // virtual address key, never CPU expert execution
+            }
+            // the base has no streamed CPU MUL_MAT_ID (the fork's whole-layer + LRU slab path is not ported): refuse loud
+            throw std::runtime_error("NVME_POOL_REFUSED: the expert pool did not take this model; unset GGML_ARIFI_MOE_NVME "
+                                     "(experts on the CPU: -cmoe) or give the device more memory");
         }
 
         // sanity checks
@@ -1556,7 +1655,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
     for (const auto & it : ctx_map) {
         for (ggml_tensor * t = ggml_get_first_tensor(it.second.get()); t; t = ggml_get_next_tensor(it.second.get(), t)) {
-            if (!ggml_needs_scale(t->type)) {
+            if (!ggml_needs_scale(t->type) || lazy.has(t)) {
                 continue;
             }
             std::string scale_name = ggml_get_name(t);
@@ -1607,7 +1706,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // lane-308 S1: with the pool the mapping is an address space only (experts are read by the direct reader)
+            const size_t prefetch_size = moe_disk_enabled() ? 0 : prefetch && use_mmap ? -1 : 0;
+            if (moe_disk_enabled()) { LLAMA_LOG_INFO("NVME_PREFETCH_DISABLED file=%u\n", idx); }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1744,6 +1845,12 @@ bool llama_model_loader::load_all_data(
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
+    auto disk_source = [&](uint16_t index) { // lane-308 S1: one direct-IO reader source per model file
+        auto & source = moe_disk_sources[index];
+        if (!source) { source = std::make_shared<moe_disk_source>(files.at(index)->path_name.c_str()); }
+        return source;
+    };
+
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
@@ -1878,6 +1985,51 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // lane-308 S1: a pool expert is a virtual NVMe tensor: its address is the file mapping (never touched, never prefetched),
+        // the pool reads misses from disk through the registered reader. shortcut: the fork's GGML_ARIFI_MOE_NVME_SIDECAR_MAP
+        // (experts read from another drive's copy) is not ported; port it when a second-drive reader is measured on the base.
+        if (moe_disk_enabled() && use_mmap && strstr(cur->name, "_exps.weight") && cur->ne[2] > 1 && !cur->data) {
+            uint8_t * data = (uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+            ggml_backend_buffer_t buf_virtual = nullptr;
+            for (const auto & buf : bufs) {
+                const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
+                if (base && base <= data && data + n_size <= base + ggml_backend_buffer_get_size(buf)) { buf_virtual = buf; break; }
+            }
+            if (!buf_virtual || !ggml_backend_buffer_is_host(buf_virtual)) { throw std::runtime_error("NVME_EXPERT_MUST_BE_VIRTUAL_MAPPING"); }
+            ggml_backend_tensor_alloc(buf_virtual, cur, data);
+            ggml_moe_cache_tensor_desc desc = {cur->name, cur->data, cur->nb[2], cur->ne[0], cur->ne[1], cur->ne[2], int32_t(cur->type), SIZE_MAX};
+            std::unique_ptr<moe_disk_reader> reader(new moe_disk_reader(disk_source(weight->idx), weight->offs));
+            if (!ggml_moe_disk_register(&desc, reader.get(), moe_disk_read, moe_disk_free)) {
+                throw std::runtime_error("NVME_REGISTRATION_FAILED");
+            }
+            reader.release();
+            if (!ggml_moe_disk_set_batch(cur->data, moe_disk_batch)) { throw std::runtime_error("NVME_BATCH_REGISTRATION_FAILED"); }
+            auto & used = mmaps_used[weight->idx];
+            used.first  = std::min(used.first,  weight->offs);
+            used.second = std::max(used.second, weight->offs + n_size);
+            LLAMA_LOG_INFO("NVME_EXPERT_REGISTERED %s bytes=%zu resident_host=0\n", cur->name, n_size);
+            size_done += n_size;
+            continue;
+        }
+
+        // lane-308 S1: with the pool, every device weight loads through the direct reader (8 MiB reusable stage), so the
+        // mapping's pages never enter the working set
+        if (moe_disk_enabled() && cur->buffer && !ggml_backend_buffer_is_host(cur->buffer)) {
+            moe_disk_reader reader(disk_source(weight->idx), weight->offs);
+            if (nvme_load_stage.empty()) {
+                nvme_load_stage.resize(8u << 20);
+                LLAMA_LOG_INFO("NVME_LOAD_STAGE bytes=%zu reusable=1\n", nvme_load_stage.size());
+            }
+            for (size_t done = 0; done < n_size;) {
+                const size_t count = std::min(nvme_load_stage.size(), n_size - done);
+                if (!moe_disk_read(&reader, done, nvme_load_stage.data(), count, nullptr)) { throw std::runtime_error("NVME_WEIGHT_LOAD_FAILED"); }
+                ggml_backend_tensor_set(cur, nvme_load_stage.data(), done, count);
+                done += count;
+            }
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

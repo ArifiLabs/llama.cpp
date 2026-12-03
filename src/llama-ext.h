@@ -125,6 +125,35 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// True when the model's MTP graph declares the chained-drafting capability
+// (llama_model::supports_mtp_chain, set by each architecture, not a whitelist here).
+LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
+
+// Run the DECODER_MTP graph in chained mode: leading rows without outputs are
+// catch-up rows (real inputs, K/V only); the first output row carries the real
+// (token, h) inputs and each following row's inputs come from the previous row's
+// in-graph pick and hidden state. One decode drafts n_outputs tokens. Logits come
+// back as [token id, p] float pairs per chained row ([id, p, id_reduced, id_full]
+// with the check flag).
+LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, bool value);
+
+#define LLAMA_MTP_CHAIN_HIST_MAX 16
+
+// How the chain picks each draft token in-graph.
+//   top_k == 0: legacy pick - argmax over the first `sub` head rows (sub <= 0: all), p = softmax over them.
+//   top_k >  0: sequential pick - top_k candidates, recent-token penalty over last pen_k tokens, argmax, p over top_k.
+// hist[0] is the last committed token, then older tokens; at most LLAMA_MTP_CHAIN_HIST_MAX (16) used.
+// check: also emit the reduced-head pick and the full-vocabulary (scattered) pick per row.
+LLAMA_API void llama_set_mtp_chain_pick(
+        struct llama_context * ctx,
+        int32_t                top_k,
+        int32_t                sub,
+        int32_t                pen_k,
+        float                  pen_strength,
+        const llama_token    * hist,
+        int32_t                n_hist,
+        bool                   check);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0

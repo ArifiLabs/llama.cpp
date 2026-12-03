@@ -570,6 +570,111 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     auto * inp_attn = build_attn_inp_kv();
 
+    // chained drafting (llm_graph_context::build_mtp_chain, row 67): this arch supplies its block
+    if (mtp_chain_active()) {
+        const float kq_scale = hparams.f_attention_scale == 0.0f
+                ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+        ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
+
+        llm_mtp_chain_arch chain;
+        chain.tok_embd_w = tok_embd_w;
+
+        chain.proj = [&](ggml_tensor * tok_in, ggml_tensor * h_in) -> ggml_tensor * {
+            ggml_tensor * h_norm_b = build_norm(h_in, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+            ggml_tensor * e_norm_b = build_norm(tok_in, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+
+            return build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm_b, h_norm_b, 0));
+        };
+
+        chain.block = [&](ggml_tensor * cur_in, int64_t row0, int64_t width) -> ggml_tensor * {
+            ggml_tensor * cur_b   = cur_in;
+            ggml_tensor * inpSA_b = cur_b;
+
+            cur_b = build_norm(cur_b, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+
+            // fused-QKV GGUF (create_tensor_qkv) leaves wq/wk/wv null; slice over `width` rows
+            ggml_tensor * Qfull_b, * K_b, * V_b;
+            if (layer.wqkv) {
+                ggml_tensor * qkv_b = build_lora_mm(layer.wqkv, cur_b);
+                if (layer.wqkv_b) {
+                    qkv_b = ggml_add(ctx0, qkv_b, layer.wqkv_b);
+                }
+                const int64_t n_q = n_embd_head * 2 * n_head;
+                const int64_t n_k = n_embd_head * n_head_kv;
+                Qfull_b = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_b, n_q, width, qkv_b->nb[1], 0));
+                K_b     = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_b, n_k, width, qkv_b->nb[1], ggml_row_size(qkv_b->type, n_q)));
+                V_b     = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_b, n_k, width, qkv_b->nb[1], ggml_row_size(qkv_b->type, n_q + n_k)));
+            } else {
+                Qfull_b = build_lora_mm(layer.wq, cur_b);
+                K_b     = build_lora_mm(layer.wk, cur_b);
+                V_b     = build_lora_mm(layer.wv, cur_b);
+            }
+
+            ggml_tensor * Q_b = ggml_view_3d(ctx0, Qfull_b,
+                    n_embd_head, n_head, width,
+                    ggml_element_size(Qfull_b) * n_embd_head * 2,
+                    ggml_element_size(Qfull_b) * n_embd_head * 2 * n_head,
+                    0);
+            Q_b = build_norm(Q_b, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+
+            ggml_tensor * gate_b = ggml_view_3d(ctx0, Qfull_b,
+                    n_embd_head, n_head, width,
+                    ggml_element_size(Qfull_b) * n_embd_head * 2,
+                    ggml_element_size(Qfull_b) * n_embd_head * 2 * n_head,
+                    ggml_element_size(Qfull_b) * n_embd_head);
+            gate_b = ggml_cont_2d(ctx0, gate_b, n_embd_head * n_head, width);
+
+            K_b = ggml_reshape_3d(ctx0, K_b, n_embd_head, n_head_kv, width);
+            K_b = build_norm(K_b, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+
+            V_b = ggml_reshape_3d(ctx0, V_b, n_embd_head, n_head_kv, width);
+
+            ggml_tensor * pos_b = build_pos_rows(inp_pos, row0, width);
+            Q_b = build_rope(Q_b, pos_b, il);
+            K_b = build_rope(K_b, pos_b, il);
+
+            cur_b = build_attn_rows(inp_attn, Q_b, K_b, V_b, row0, width, kq_scale, il);
+
+            cur_b = ggml_mul(ctx0, cur_b, ggml_sigmoid(ctx0, gate_b));
+            cur_b = build_lora_mm(layer.wo, cur_b);
+
+            cur_b = ggml_add(ctx0, cur_b, inpSA_b);
+
+            ggml_tensor * ffn_res_b = cur_b;
+            cur_b = build_norm(cur_b, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
+
+            cur_b = build_ffn(cur_b,
+                    layer.ffn_up,   nullptr,
+                    layer.ffn_gate, nullptr,
+                    layer.ffn_down, nullptr,
+                    nullptr,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+
+            cur_b = ggml_add(ctx0, cur_b, ffn_res_b);
+
+            ggml_tensor * head_norm_w2 = layer.nextn.shared_head_norm
+                    ? layer.nextn.shared_head_norm
+                    : model.output_norm;
+            GGML_ASSERT(head_norm_w2 && "QWEN35 MTP: missing both nextn.shared_head_norm and output_norm");
+
+            return build_norm(cur_b, head_norm_w2, nullptr, LLM_NORM_RMS, -1);
+        };
+
+        chain.head = [&](ggml_tensor * h_next, int64_t n_rows_max) -> ggml_tensor * {
+            ggml_tensor * head_w2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+
+            if (n_rows_max > 0 && n_rows_max < head_w2->ne[1]) {
+                ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w2,
+                        head_w2->ne[0], n_rows_max, head_w2->nb[1], 0);
+                return ggml_mul_mat(ctx0, head_sub, h_next);
+            }
+            return build_lora_mm(head_w2, h_next);
+        };
+
+        build_mtp_chain(chain, tok_embd, h_embd, inp_out_ids);
+        return;
+    }
+
     ggml_tensor * h_norm = build_norm(h_embd, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 

@@ -13,7 +13,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
-#if defined(DATA_A_BF16) && defined(COOPMAT)
+#if defined(DATA_A_BF16) && defined(COOPMAT) && !defined(FLOAT16_BF16)
 #extension GL_EXT_bfloat16 : enable
 #endif
 
@@ -34,6 +34,12 @@
 #ifdef MULMAT_QUANT
 #include "ggml_type_ids.glsl"
 layout (constant_id = 12) const uint MmTypeA = 0;
+#endif
+
+#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+// hq145 Wave 5 + MoE-Prefill: read small 1-2 KiB *_grid_const directly and omit unused shared grid arrays.
+// Note: IQ2_S has an 8 KiB (1024 x uvec2) grid that stalls under divergent constant-array indexing, so keep IQ2_S in LDS.
+#define IQ_NO_SHMEM
 #endif
 
 #include "types.glsl"
@@ -187,7 +193,7 @@ layout (constant_id = 8) const uint TN = 2;
 layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 
-#if defined(DATA_A_F32) || defined(DATA_A_F16)
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(FLOAT16_BF16)
 #define BK 32
 #define BK_STEP 4
 #else
@@ -431,9 +437,15 @@ void main() {
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef MUL_MAT_ID
+                    if (warp_c * WN + cm_col * TN < _ne1) {
+#endif
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+#ifdef MUL_MAT_ID
+                    }
+#endif
                 }
             }
         }
@@ -515,9 +527,10 @@ void main() {
 #ifdef MUL_MAT_ID
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            if (dc + cm_col * TN >= _ne1) { continue; }
             coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
 
-            barrier();
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             [[unroll]] for (uint col = 0; col < TN; col += storestride) {
                 const uint row_i = dc + cm_col * TN + col + store_c;
                 if (row_i >= _ne1) break;
@@ -528,7 +541,7 @@ void main() {
                     data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
                 }
             }
-            barrier();
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
     }
 #else

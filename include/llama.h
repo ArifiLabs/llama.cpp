@@ -160,6 +160,32 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
 
+        // ROCmFPX file types, adopted VERBATIM from charlie12345/ROCmFPX@3edc3d31e
+        // so that its artifacts report the same general.file_type we do.
+        // These are unconditional enum values (they may appear in any GGUF's
+        // metadata); the quantizer wiring behind them is compiled only when
+        // GGML_ARIFI_ROCMFPX_FORMATS is ON.
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4      = 100, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST = 103, // ROCmFP4 single-scale speed layout
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX      = 110, // ROCmFPX 6-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX      = 111, // ROCmFPX 8-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX      = 112, // ROCmFPX 3-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX      = 119, // ROCmFPX 2-bit S40 + dual UE4M3 scales
+        // The values below name ROCmFPX quantizer RECIPES: per-tensor type policies
+        // layered on top of the same wire formats. Named so artifacts carrying them
+        // report their true name instead of "unknown"; llama_ftype_get_default_type()
+        // returns GGML_TYPE_COUNT (fail-closed) and llama-quantize does not offer them.
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN          = 101, // ROCmFP4 + Q5_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT      = 102, // ROCmFP4 + Q6_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT = 104, // ROCmFP4 fast + Q6_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX         = 105, // ROCmFP4 Strix Halo quality/speed recipe
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN    = 106, // ROCmFP4 Strix Halo size-biased K/V recipe
+        LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX_AGENT         = 113, // ROCmFPX 3-bit agent/tool-call routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT         = 114, // ROCmFPX 6-bit agent/tool-call routing
+        LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX_AGENT         = 115, // ROCmFPX 8-bit agent/tool-call routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN          = 116, // ROCmFPX 6-bit size/speed-biased routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN    = 117, // ROCmFPX 6-bit agent routing, no Q8 boosts
+
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
 
@@ -235,6 +261,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
+        LLAMA_DFLASH_VARIANT_DFLY2    = 4,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -365,6 +392,11 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // Optional looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next .safetensors)
+        const char * loop_adapter_path; // NULL or empty disables
+        int32_t      loop_passes;       // T >= 2 enables looping (<= 1 disables)
+        float        loop_cd_omega;     // optional LoopCD-Hidden weight (0.0 disables)
     };
 
     struct llama_sampler_seq_config {
@@ -703,6 +735,9 @@ extern "C" {
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+    // DFlash2/UBTree selector: true if per-depth unary/correction scale tensors are loaded
+    LLAMA_API bool llama_model_dflash_selector_has_depth_scales(const struct llama_model * model);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
@@ -1208,6 +1243,12 @@ extern "C" {
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
 
+    // Row window for extracted layer inputs (0 = off). With n_rows > 0 an architecture with KV-shared layers may compute
+    // the layers between the first KV-shared layer and the highest extracted layer only for the last n_rows rows of each
+    // ubatch plus its output rows; extracted inputs past the first KV-shared layer are then valid only for those rows.
+    // min_rows > 0: the window applies only to a ubatch of at least min_rows rows (shorter ubatches run every row).
+    LLAMA_API void llama_set_embeddings_layer_inp_rows(struct llama_context * ctx, uint32_t n_rows, uint32_t min_rows);
+
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
@@ -1228,6 +1269,25 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache):
+    // Enable sparse indexer selection capture on target context for the listed target layers.
+    LLAMA_API void llama_set_dfly_capture(struct llama_context * ctx_tgt, const int32_t * layers, int32_t n_layers);
+    LLAMA_API void llama_set_dfly_capture_model(struct llama_context * ctx_tgt, const struct llama_model * model_dft);
+
+    // Run one DFly2 draft step (backbone + slot-by-slot hidden/attentive correction) directly against
+    // ctx_tgt's cached MLA latents & sparse indexer picks. Returns number of drafted tokens (0..n_draft_max).
+    LLAMA_API int32_t llama_dfly_draft(
+            struct llama_context * ctx_dft,
+            struct llama_context * ctx_tgt,
+            llama_seq_id           seq_id,
+            llama_token            anchor_token,
+            llama_pos              anchor_pos,
+            const float          * h_prev,
+            int32_t                sel_row_idx,
+            int32_t                n_draft_max,
+            llama_token          * draft_out,
+            float                * draft_probs_out);
 
     //
     // backend sampling API [EXPERIMENTAL]

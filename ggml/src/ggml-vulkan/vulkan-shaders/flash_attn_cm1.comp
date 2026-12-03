@@ -64,6 +64,43 @@ shared FLOAT_TYPEV4 kvsh[(kvsh_stride >= vsh_stride) ? (Bc * kvsh_stride) : (Bc 
 
 shared ACC_TYPE slope[Br];
 
+// lane-301 lever 1: sparse gather column of each tile slot, resolved once per tile (-1 = inactive slot)
+shared int sparseColSh[USE_SPARSE ? Bc : 1];
+
+// lane-301 lever 1: sparse K 16-dim slices double-buffered in kvsh; the next slice is loaded into registers during this slice's coopmat
+const uint32_t K_PRE_N = Bc * MatBr / 4 / WorkGroupSize;
+// no && here: glslang lowers a spec-constant && chain to an OpPhi outside any function (invalid SPIR-V)
+const uint32_t K_DBUF_U = (USE_SPARSE ? 1u : 0u) * (SHMEM_STAGING == 0 ? 1u : 0u) * ((Bc * MatBr / 4) % WorkGroupSize == 0 ? 1u : 0u) *
+                          (K_PRE_N > 0 ? 1u : 0u) * (vsh_stride >= 2 * kvsh_stride ? 1u : 0u);
+const bool K_DBUF = K_DBUF_U != 0;
+
+bool fa_tile_kv(const uint32_t j, const uint32_t c, out uint32_t kcol) {
+    if (USE_SPARSE) {
+        const int idx = sparseColSh[c];
+        kcol = idx >= 0 ? uint32_t(idx) : 0;
+        return idx >= 0;
+    }
+    return fa_kv_index(j * Bc + c, kcol);
+}
+
+FLOAT_TYPEV4 k_slice_load(const bool kv_active, const uint32_t kcol, const uint32_t d, const uint32_t col_vec, const uint32_t k_offset) {
+    FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
+    if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
+#if !defined(BFLOAT16)
+        if (USE_DECODE_K) {
+            uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
+            uint ib = coord / BLOCK_SIZE_K;
+            uint iqs = (coord % BLOCK_SIZE_K);
+            K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+        } else
+#endif
+        {
+            K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * 16 / 4 + col_vec]);
+        }
+    }
+    return K_Tf;
+}
+
 // row-tiled builds stage the PV result through sfsh
 const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
@@ -87,8 +124,12 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
     return O_TYPEV4(sfsh[i]);
 }
 #endif
+// lane-300 F-141: colLiveSh[c] == j + 1 when KV column c of tile j has a live mask value in some valid row
+shared uint colLiveSh[Bc];
+// lane-309 item 1 (row 74): deadTileSh == j + 1 when tile j has at least one dead column (else zeroing is a no-op)
+shared uint deadTileSh;
 
-void main() {
+void fa_main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
     if (fa_type_needs_shmem(FaTypeK) || fa_type_needs_shmem(FaTypeV)) {
         init_iq_shmem(gl_WorkGroupSize);
@@ -96,6 +137,10 @@ void main() {
 #endif
 
     init_indices();
+    // lane-304 D927: a grouped workgroup past the last partition skips this pass (uniform: every invocation has the same fa_gp)
+    if (p.k_num > 1 && split_k_index >= p.k_num) {
+        return;
+    }
 
     const uint32_t tid = gl_LocalInvocationIndex;
 
@@ -227,11 +272,34 @@ void main() {
     uint32_t mask_opt_bits = 0;
     f16vec4 mask_cache[Bc * Br / 4 / WorkGroupSize];
 
+    if (DEADV_ZERO) {
+        [[unroll]] for (uint32_t c = 0; c < Bc; c += gl_WorkGroupSize.x) {
+            if (c + tid < Bc) {
+                colLiveSh[c + tid] = 0;
+            }
+        }
+        if (tid == 0) {
+            deadTileSh = 0;
+        }
+        barrier();
+    }
+
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
 
         [[unroll]] for (uint32_t idx = 0; idx < mask_cache.length(); ++idx) {
             mask_cache[idx] = f16vec4(0);
+        }
+
+        if (USE_SPARSE) {
+            // previous tile's readers finished at its closing barrier (or at the mask-skip barrier)
+            [[unroll]] for (uint32_t c = 0; c < Bc; c += gl_WorkGroupSize.x) {
+                if (c + tid < Bc) {
+                    uint32_t kc;
+                    sparseColSh[c + tid] = fa_kv_index(j * Bc + c + tid, kc) ? int(kc) : -1;
+                }
+            }
+            barrier();
         }
 
         if (MASK_ENABLE) {
@@ -254,13 +322,13 @@ void main() {
                     uint32_t r = (idx + tid) % (Br / 4);
                     if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
                         uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                        bool kv_active = fa_tile_kv(j, c, kcol);
                         if (USE_BIAS && kv_active && p.gqa_ratio > 1 && GQA_TOK == 1 && mask_opt_bits != MASK_OPT_ALL_ZERO) {
                             // GQA, one token per tile: the rows share one mask value and one bias index
                             uint32_t bq, bh0;
                             fa_bias_row(0, bq, bh0);
                             const float mv = float(data_m[m_offset + kcol]);
-                            const uint32_t bin = uint32_t(data_bias_idx[bq * p.KV + kcol]);
+                            const uint32_t bin = fa_bias_bin(bq, kcol);
                             vec4 mb = vec4(mv);
                             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                 uint32_t q, h;
@@ -270,6 +338,9 @@ void main() {
                             }
                             max_mask = max(max_mask, mv);
                             mask_cache[idx / WorkGroupSize] = f16vec4(mb);
+                            if (DEADV_ZERO && mv > NEG_FLT_MAX_OVER_2) {
+                                colLiveSh[c] = j + 1;
+                            }
                         } else if (kv_active) {
                             f16vec4 m;
                             if (USE_BIAS && mask_opt_bits == MASK_OPT_ALL_ZERO) {
@@ -324,8 +395,18 @@ void main() {
                                     bh[k] = bv[k] ? bh[k] : bh0;
                                 }
                                 uint32_t bin[4];
-                                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                                    bin[k] = uint32_t(data_bias_idx[bq[k] * p.KV + kcol]);
+                                if (USE_BIAS_BANDED) {
+                                    const int32_t kp = data_bias_idx[kcol];
+                                    const uint32_t extent = BiasBins - 1u;
+                                    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                        const int32_t qp = data_bias_idx[p.KV + bq[k]];
+                                        const int32_t dist = (kp == -2147483648) ? -1 : (qp - kp);
+                                        bin[k] = (dist >= 0 && uint32_t(dist) < extent) ? uint32_t(dist) : extent;
+                                    }
+                                } else {
+                                    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                        bin[k] = uint32_t(data_bias_idx[bq[k] * p.KV + kcol]);
+                                    }
                                 }
                                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                     const float b = data_bias_table[(bq[k] * p.neq2 + bh[k]) * BiasBins + bin[k]];
@@ -334,6 +415,15 @@ void main() {
                                 m = f16vec4(mb);
                             }
                             mask_cache[idx / WorkGroupSize] = m;
+                            if (DEADV_ZERO) {
+                                bool live = false;
+                                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                                    live = live || ((p.gqa_ratio > 1 || i * Br + r * 4 + k < N) && float(m[k]) > NEG_FLT_MAX_OVER_2);
+                                }
+                                if (live) {
+                                    colLiveSh[c] = j + 1;
+                                }
+                            }
                         } else if (USE_SPARSE) {
                             mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
                         }
@@ -342,6 +432,13 @@ void main() {
                 // skip the block if the mask is entirely -inf
                 bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
                 barrier();
+                if (DEADV_ZERO && DEADV_TILE_GATE) {
+                    [[unroll]] for (uint32_t c = 0; c < Bc; c += gl_WorkGroupSize.x) {
+                        if (c + tid < Bc && colLiveSh[c + tid] != j + 1) {
+                            deadTileSh = j + 1;
+                        }
+                    }
+                }
                 if (gl_SubgroupInvocationID == 0) {
                     tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
                 }
@@ -362,7 +459,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSK_pad / 4 || c < Bc) {
                     FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
                     uint32_t kcol;
-                    bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                    bool kv_active = fa_tile_kv(j, c, kcol);
                     if (kv_active && (HSK == HSK_pad || d < HSK / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_K) {
@@ -392,6 +489,18 @@ void main() {
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
+        // K_DBUF: each thread owns the same K_PRE_N (row, col_vec) slots for every slice of this tile
+        FLOAT_TYPEV4 kpre[K_DBUF ? K_PRE_N : 1];
+        uint32_t kpre_col[K_DBUF ? K_PRE_N : 1];
+        bool kpre_act[K_DBUF ? K_PRE_N : 1];
+        if (K_DBUF) {
+            [[unroll]] for (uint32_t e = 0; e < K_PRE_N; ++e) {
+                const uint32_t idx = e * WorkGroupSize + tid;
+                kpre_act[e] = fa_tile_kv(j, idx / (MatBr / 4), kpre_col[e]);
+                kpre[e] = k_slice_load(kpre_act[e], kpre_col[e], 0, idx % (MatBr / 4), k_offset);
+            }
+        }
+
         [[unroll]] for (uint32_t d = 0; d < d_tiles; ++d) {
             // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
             // If not, K is loaded directly from global memory if aligned, otherwise
@@ -401,6 +510,23 @@ void main() {
             // For quants we always need to dequant into kvsh; for f16/bf16 we can load
             // directly from global memory when alignment / bounds allow it.
             const bool stage_k = USE_DECODE_K || KV_bounds_check || USE_SPARSE || d * 16 + 16 > HSK;
+            if (K_DBUF) {
+                // buffer d&1 was last read in slice d-2, before every thread passed slice d-1's barrier
+                const uint32_t kbuf = (d & 1) * Bc * kvsh_stride;
+                [[unroll]] for (uint32_t e = 0; e < K_PRE_N; ++e) {
+                    const uint32_t idx = e * WorkGroupSize + tid;
+                    kvsh[kbuf + (idx / (MatBr / 4)) * kvsh_stride + idx % (MatBr / 4)] = kpre[e];
+                }
+                barrier();
+                if (d + 1 < d_tiles) {
+                    [[unroll]] for (uint32_t e = 0; e < K_PRE_N; ++e) {
+                        const uint32_t idx = e * WorkGroupSize + tid;
+                        kpre[e] = k_slice_load(kpre_act[e], kpre_col[e], d + 1, idx % (MatBr / 4), k_offset);
+                    }
+                }
+                memoryBarrierShared();
+                coopMatLoad(KMat, kvsh, kbuf + (gl_SubgroupID * MatBc) * kvsh_stride, kvsh_stride, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
             if (stage_k) {
                 barrier();
                 [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
@@ -409,7 +535,7 @@ void main() {
                     if (idx + tid < Bc * MatBr / 4) {
                         FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
                         uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + row, kcol);
+                        bool kv_active = fa_tile_kv(j, row, kcol);
                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
                             if (USE_DECODE_K) {
@@ -436,6 +562,7 @@ void main() {
             } else {
                 const uint coord = k_offset / 4 + (j * Bc + gl_SubgroupID * MatBc) * k_stride / 4 + d * 16 / 4;
                 coopMatLoad(KMat, data_kv4, coord, k_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
+            }
             }
             } else {
                 uint coord = (gl_SubgroupID * MatBc) * kvsh_stride + d * 16 / 4;
@@ -550,8 +677,9 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSV_pad / 4 || c < Bc) {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
                     uint32_t v_row;
-                    bool kv_active = fa_kv_index(j * Bc + c, v_row);
-                    if (kv_active && (HSV == HSV_pad || d < HSV / 4)) {
+                    bool kv_active = fa_tile_kv(j, c, v_row);
+                    const bool v_dead = DEADV_ZERO && MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO && colLiveSh[c] != j + 1;
+                    if (kv_active && !v_dead && (HSV == HSV_pad || d < HSV / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
                             uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
@@ -573,6 +701,14 @@ void main() {
 
         const uint num_hsv_tiles = (HSV + MatBc * row_split - 1) / (MatBc * row_split); // round up
 
+        // lane-300 F-141: a tile with any masking stages V so dead columns can be zeroed (workgroup-uniform)
+        // lane-309 item 1 (row 74): DEADV_TILE_GATE keeps the direct V load on tiles where every column is live
+        const bool zero_dead_v = DEADV_ZERO && MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO &&
+                                 (!DEADV_TILE_GATE || deadTileSh == j + 1);
+        // For quants we always preload via kvsh. For f16/bf16 we only preload when
+        // alignment / bounds / dead-V zeroing force it (otherwise we coopMatLoad direct from data_vv4).
+        const bool stage_v = USE_DECODE_V || KV_bounds_check || USE_SPARSE || zero_dead_v;
+
         // Each subgroup handles HSV/4 columns
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
             const uint hsv_offset = (hsv_tile * row_split + gl_SubgroupID) * 16;
@@ -590,9 +726,6 @@ void main() {
             // staged through a Bc * MatBr size staging buffer.
             // If V is a quant type, then it is always staged for dequantization.
             if (SHMEM_STAGING == 0) {
-            // For quants we always preload via kvsh. For f16/bf16 we only preload when
-            // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
-            const bool stage_v = USE_DECODE_V || KV_bounds_check || USE_SPARSE;
             if (stage_v) {
                 [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
                     const uint idx = i * gl_WorkGroupSize.x + tid;
@@ -600,14 +733,15 @@ void main() {
                     const uint col = idx % v_cols;
 
                     uint32_t v_row;
-                    bool kv_active = fa_kv_index(j * Bc + row, v_row);
+                    bool kv_active = fa_tile_kv(j, row, v_row);
                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
 
                     const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
                     const uint ib = coord / BLOCK_SIZE_V;
                     const uint iqs = coord % BLOCK_SIZE_V;
 
-                    if (USE_SPARSE ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) {
+                    if ((USE_SPARSE ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) &&
+                        (!zero_dead_v || colLiveSh[row] == j + 1)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
                             kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
@@ -629,7 +763,7 @@ void main() {
             if (hsv_offset < HSV_pad) {
                 [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatBc; ++bc_chunk) {
                     if (SHMEM_STAGING == 0) {
-                    if (!USE_DECODE_V && !KV_bounds_check && !USE_SPARSE) {
+                    if (!stage_v) {
                         // F16/BF16 values can be loaded directly from global memory
                         const uint v_tile_row = j * Bc + bc_chunk * MatBc;
                         const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;
@@ -807,5 +941,15 @@ void main() {
                 }
             }
         }
+    }
+}
+
+// lane-304 D927: one workgroup walks fa_kgroup() consecutive split-k partitions; each pass is the whole old main()
+// (fresh state, own partial write), so every partial is bit-identical to the one-partition-per-workgroup dispatch.
+void main() {
+    const uint32_t G = fa_kgroup();
+    for (fa_gp = 0; fa_gp < G; ++fa_gp) {
+        fa_main();
+        barrier();
     }
 }

@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_loop_adapter;
 
 // available models
 enum llm_type {
@@ -940,9 +941,36 @@ struct llama_model {
     struct ggml_tensor * res_scale_in   = nullptr;
     struct ggml_tensor * res_scale_in_b = nullptr;
 
-    struct ggml_tensor * dflash_selector_prev   = nullptr;
-    struct ggml_tensor * dflash_selector_next   = nullptr;
-    struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_selector_prev        = nullptr;
+    struct ggml_tensor * dflash_selector_next        = nullptr;
+    struct ggml_tensor * dflash_selector_hidden      = nullptr;
+    struct ggml_tensor * dflash_selector_unary_scale = nullptr;
+    struct ggml_tensor * dflash_selector_corr_scale  = nullptr;
+
+    // dfly2 (GLM-5.3-Flash DFly2: MTP fusion + hidden_correction + attentive correction)
+    struct ggml_tensor * dfly_mtp_enorm             = nullptr;
+    struct ggml_tensor * dfly_mtp_hnorm             = nullptr;
+    struct ggml_tensor * dfly_mtp_eh_proj           = nullptr;
+    struct ggml_tensor * dfly_mtp_gate              = nullptr;
+    struct ggml_tensor * dfly_hc_hnorm              = nullptr;
+    struct ggml_tensor * dfly_hc_enorm              = nullptr;
+    struct ggml_tensor * dfly_hc_gate               = nullptr;
+    struct ggml_tensor * dfly_hc_up                 = nullptr;
+    struct ggml_tensor * dfly_hc_down               = nullptr;
+    struct ggml_tensor * dfly_hc_attn_q_in          = nullptr;
+    struct ggml_tensor * dfly_hc_attn_q_a_norm      = nullptr;
+    struct ggml_tensor * dfly_hc_attn_q_b           = nullptr;
+    struct ggml_tensor * dfly_hc_attn_kv_in         = nullptr;
+    struct ggml_tensor * dfly_hc_attn_kv_a_norm     = nullptr;
+    struct ggml_tensor * dfly_hc_attn_k_b           = nullptr;
+    struct ggml_tensor * dfly_hc_attn_v_b           = nullptr;
+    struct ggml_tensor * dfly_hc_attn_o             = nullptr;
+    struct ggml_tensor * dfly_hc_attn_block_gate    = nullptr;
+    struct ggml_tensor * dfly_hc_attn_block_gate_b  = nullptr;
+    struct ggml_tensor * dfly_hc_attn_block_rel_b   = nullptr;
+    struct ggml_tensor * dfly_hc_attn_block_sink    = nullptr;
+    struct ggml_tensor * dfly_conf_w                = nullptr;
+    struct ggml_tensor * dfly_conf_b                = nullptr;
 
     struct ggml_tensor * lilicorr_token_proj          = nullptr;
     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
@@ -990,6 +1018,12 @@ struct llama_model {
 
     // list of devices used in this model
     std::vector<llama_device> devices;
+
+    // optional looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next)
+    std::unique_ptr<llama_loop_adapter> loop_adapter;
+
+    uint32_t loop_extra_layers() const;
+    uint32_t loop_mem_to_phys(uint32_t il) const;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
@@ -1075,6 +1109,12 @@ struct llama_model {
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
+
+    // the arch's DECODER_MTP graph drafts chained rows through llm_graph_context::build_mtp_chain
+    virtual bool supports_mtp_chain() const { return false; }
+
+    // d2t as float target ids (exact below 2^24), read back from the device once
+    const std::vector<float> & d2t_host() const;
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}

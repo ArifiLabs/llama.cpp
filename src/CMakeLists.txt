@@ -10,7 +10,9 @@ file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 
 set(LLAMA_CORE_SOURCES
     llama.cpp
+    llama-arifi-power.cpp
     llama-adapter.cpp
+    llama-loop-adapter.cpp
     llama-arch.cpp
     llama-batch.cpp
     llama-chat.cpp
@@ -29,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-pool.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

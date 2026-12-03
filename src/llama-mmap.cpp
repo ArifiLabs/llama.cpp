@@ -1,4 +1,5 @@
 #include "llama-mmap.h"
+#include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include "llama-impl.h"
 
@@ -228,6 +229,7 @@ struct llama_file::impl {
                 if (!result) {
                     throw std::runtime_error(format("read error: %s", GetErrorMessageWin32(GetLastError()).c_str()));
                 }
+                physical_read += chunk_read;
                 if (chunk_read < to_read) {
                     throw std::runtime_error("unexpectedly reached end of file");
                 }
@@ -266,6 +268,7 @@ struct llama_file::impl {
                 break;
             }
 
+            physical_read += chunk_read;
             bytes_read += chunk_read;
             if (chunk_read < to_read) {
                 if (bytes_read == size - read_offset) {
@@ -310,7 +313,9 @@ struct llama_file::impl {
         struct aligned_buffer_deleter {
             void operator()(void * p) const { _aligned_free(p); }
         };
+        // shortcut: a fresh aligned buffer per call (base design), so the pool's bounced misses pay one alloc each; S2 may keep a scratch
         std::unique_ptr<void, aligned_buffer_deleter> buffer(_aligned_malloc(buffer_size, alignment));
+        scratch_peak = std::max(scratch_peak, buffer_size);
         if (!buffer) {
             LLAMA_LOG_WARN("%s: Falling back to buffered I/O due to %s\n",
                            __func__, GetErrorMessageWin32(ERROR_NOT_ENOUGH_MEMORY).c_str());
@@ -483,10 +488,34 @@ struct llama_file::impl {
         }
     }
 
+#ifdef __linux__
+    // lane-304 D233 (HQ122 22:0x, PL-LI-287 fix B): once a weight range sits in our buffer, its page-cache
+    // copy is dead weight. btrfs with compression serves even O_DIRECT reads through the page cache, so
+    // the SER7 held the model twice (17.1 GB page cache on node 1 at the big0/big1 kernel OOM). Drop the
+    // range after a bulk read; small metadata reads skip the syscall. The mmap path never reads here.
+    void drop_cached(size_t off, size_t len) const {
+        const int f = fd != -1 ? fd : (fp != nullptr ? fileno(fp) : -1);
+        if (f != -1) {
+            (void) posix_fadvise(f, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
+
     void read_raw_unsafe(void * ptr, size_t len) {
         if (len == 0) {
             return;
         }
+#ifdef __linux__
+        const bool bulk = len >= (1u << 20);
+        const size_t bulk_off = bulk ? tell() : 0;
+        read_raw_unsafe_io(ptr, len);
+        if (bulk) {
+            drop_cached(bulk_off, len);
+        }
+    }
+
+    void read_raw_unsafe_io(void * ptr, size_t len) {
+#endif
         errno = 0;
         if (fd == -1) {
             const size_t read_offset = tell();
@@ -499,6 +528,7 @@ struct llama_file::impl {
             if (to_read > 0 && ret != 1) {
                 throw std::runtime_error("unexpectedly reached end of file");
             }
+            physical_read += to_read;
         } else {
             size_t bytes_read = 0;
             while (bytes_read < len) {
@@ -532,6 +562,7 @@ struct llama_file::impl {
                     throw std::runtime_error("unexpectedly reached end of file");
                 }
 
+                physical_read += (size_t) ret;
                 bytes_read += (size_t) ret;
             }
         }
@@ -548,6 +579,7 @@ struct llama_file::impl {
 
         void * raw_buffer = nullptr;
         int ret = posix_memalign(&raw_buffer, alignment, buffer_size);
+        scratch_peak = std::max(scratch_peak, buffer_size);
         if (ret != 0) {
             LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
                            __func__, fname.c_str(), strerror(ret));
@@ -633,6 +665,8 @@ struct llama_file::impl {
     }
 
     size_t alignment = 1;
+    uint64_t physical_read = 0; // lane-308 S1: bytes the OS returned (NVMe expert reader receipts)
+    size_t scratch_peak = 0;    // lane-308 S1: largest aligned bounce buffer one read used
 
     FILE * fp{};
     size_t size{};
@@ -640,7 +674,11 @@ struct llama_file::impl {
 };
 
 llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
-    pimpl(std::make_unique<impl>(fname, mode, use_direct_io)) {}
+    path_name(fname), pimpl(std::make_unique<impl>(fname, mode, use_direct_io)) {}
+
+uint64_t llama_file::physical_read_bytes() const { return pimpl->physical_read; }
+size_t llama_file::direct_io_scratch_size() const { return 0; } // base keeps no persistent scratch (fresh buffer per read)
+size_t llama_file::direct_io_scratch_peak() const { return pimpl->scratch_peak; }
 
 llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
 
@@ -904,12 +942,34 @@ struct llama_mmap::impl {
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
+llama_mmap::~llama_mmap() {
+    ggml_moe_disk_unregister_range(pimpl->addr, pimpl->size); // lane-308 S1: streamed-expert ranges of this mapping die with it
+}
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+bool llama_mmap::release_mapped_pages(const void * p, size_t n) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mbi;
+    if (n == 0 || VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.Type != MEM_MAPPED) {
+        return false;
+    }
+    // outward to whole pages: a page shared with other rows only costs them a soft refault
+    const uintptr_t page  = 4096;
+    const uintptr_t first = (uintptr_t) p & ~(page - 1);
+    const uintptr_t last  = ((uintptr_t) p + n + page - 1) & ~(page - 1);
+    VirtualUnlock((void *) first, last - first); // FALSE + ERROR_NOT_LOCKED is the expected result
+    return true;
+#else
+    // ponytail: POSIX keeps clean file pages in the page cache, reclaimable; add madvise if RSS growth shows up
+    GGML_UNUSED(p);
+    GGML_UNUSED(n);
+    return false;
+#endif
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

@@ -26,8 +26,10 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1245,8 +1247,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_mtp  = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        });
 
     common_params params_dft = common_base_params_to_speculative(params);
 
@@ -1273,8 +1277,135 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// lane-308 L3 (HQ136 PL-LI-398): an MoE file bigger than the GPU can hold turns the per-expert pool on by itself, so no
+// hand-set GGML_ARIFI_MOE_NVME is needed. Runs before fit, because fit's probe load (no mmap) is refused once the pool is
+// on, and before mparams/cparams are copied. A hand-set GGML_ARIFI_MOE_NVME (=0 forces off), -ngl below the model's layer
+// count, -ot, a load mode other than auto/mmap, or no Vulkan GPU leaves everything as the user asked.
+// shortcut: Vulkan only (the pool is measured only there; CUDA/Metal hooks exist, untested), widen after a measured cell.
+static void arifi_auto_moe_pool(common_params & params) {
+    // arg parsing pads tensor_buft_overrides with {nullptr, nullptr} on every launch (arg.cpp, for fit): only a real -ot counts
+    const bool user_ot = std::any_of(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
+                                     [](const llama_model_tensor_buft_override & o) { return o.pattern != nullptr; });
+    const char * nvme_env = getenv("GGML_ARIFI_MOE_NVME");
+    if (nvme_env) {
+        // Safety guard (HQ145): even when a user sets GGML_ARIFI_MOE_NVME=1 manually, still force
+        // fit=off + mmap + no_host + no_op_offload so oversized (>VRAM) MoE models never read into RAM/pagefile.
+        if (strcmp(nvme_env, "1") == 0) {
+            params.fit_params = false;
+            if (params.load_mode == LLAMA_LOAD_MODE_AUTO) { params.load_mode = LLAMA_LOAD_MODE_MMAP; }
+            params.no_host = true;
+            params.no_op_offload = true;
+            params.moe_cache_size = 0;
+        }
+        return;
+    }
+    if (params.model.path.empty() || user_ot ||
+        (params.load_mode != LLAMA_LOAD_MODE_AUTO && params.load_mode != LLAMA_LOAD_MODE_MMAP)) {
+        return;
+    }
+    size_t expert = 0, total = 0;
+    std::vector<std::string> paths = { params.model.path };
+    for (size_t i = 0; i < paths.size(); i++) {
+        gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        gguf_context * g = gguf_init_from_file(paths[i].c_str(), gp);
+        if (!g) { return; }
+        if (i == 0 && params.n_gpu_layers >= 0) {
+            // an explicit -ngl that asks for every layer (-ngl 99/999) keeps L3; fewer layers is the user's own split
+            const int64_t ka = gguf_find_key(g, "general.architecture");
+            const int64_t kb = ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING ?
+                gguf_find_key(g, (std::string(gguf_get_val_str(g, ka)) + ".block_count").c_str()) : -1;
+            if (kb < 0 || gguf_get_kv_type(g, kb) != GGUF_TYPE_UINT32 || params.n_gpu_layers < (int) gguf_get_val_u32(g, kb)) {
+                gguf_free(g);
+                return;
+            }
+        }
+        const int64_t ks = i == 0 ? gguf_find_key(g, "split.count") : -1;
+        const int n_split = ks >= 0 && gguf_get_kv_type(g, ks) == GGUF_TYPE_UINT16 ? gguf_get_val_u16(g, ks) : 1;
+        if (n_split > 1) {
+            std::vector<char> buf(4096);
+            if (llama_split_prefix(buf.data(), buf.size(), paths[0].c_str(), 0, n_split) > 0) {
+                const std::string prefix(buf.data());
+                for (int s = 1; s < n_split; s++) {
+                    llama_split_path(buf.data(), buf.size(), prefix.c_str(), s, n_split);
+                    paths.emplace_back(buf.data());
+                }
+            }
+        }
+        for (int64_t t = 0; t < gguf_get_n_tensors(g); t++) {
+            const char * tname = gguf_get_tensor_name(g, t);
+            const size_t nb = gguf_get_tensor_size(g, t);
+            // per_layer_token_embd (qwen4exp, gemma4, deepseek41) is TENSOR_READ_LAZY / host-only, never GPU-resident
+            if (strcmp(tname, "per_layer_token_embd.weight") == 0) { continue; }
+            total += nb;
+            if (strstr(tname, "_exps")) { expert += nb; }
+        }
+        gguf_free(g);
+    }
+    if (expert == 0) { return; }
+    const size_t reserve = size_t(4096) << 20; // the pool's own GGML_ARIFI_MOE_POOL_RESERVE_MIB default
+    const size_t want = total + reserve;
+    std::vector<ggml_backend_dev_t> devs;
+    for (auto * d : params.devices) { if (d) { devs.push_back(d); } }
+    if (params.devices.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) { devs.push_back(ggml_backend_dev_get(i)); }
+    }
+    size_t fit = 0, reported = 0;
+    bool any_gpu = false, probed = false;
+    for (auto * d : devs) {
+        const auto ty = ggml_backend_dev_type(d);
+        if (ty != GGML_BACKEND_DEVICE_TYPE_GPU && ty != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+        if (!reg || strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) { return; } // a non-Vulkan GPU in the set: untested
+        any_gpu = true;
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(d, &free_b, &total_b);
+        reported += free_b;
+        if (free_b < want || want <= (free_b / 5) * 4) { fit += free_b; continue; }
+        probed = true;
+        // an integrated GPU reports host memory in its free count (lane-308 u1-P: 72.98 GiB reported, 59.77 fit): when the
+        // report says it fits, allocate-and-free in chunks to learn what the device really holds (llama-moe-pool probe_alloc)
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(d);
+        const size_t chunk = std::max<size_t>(size_t(1) << 28, std::min<size_t>(ggml_backend_buft_get_max_size(buft), size_t(4) << 30));
+        std::vector<ggml_backend_buffer_t> held;
+        size_t got = 0;
+        while (got < want) {
+            ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, std::min(chunk, want - got));
+            if (!b) { break; }
+            got += ggml_backend_buffer_get_size(b);
+            held.push_back(b);
+        }
+        for (auto * b : held) { ggml_backend_buffer_free(b); }
+        fit += got;
+    }
+    if (!any_gpu) { return; }
+    const char * fit_how = probed ? "probed" : "reported free";
+    if (want <= fit) {
+        LOG_INF("%s: MoE fits: model %.2f GiB + reserve %.2f GiB <= device %.2f GiB (%s); pool stays off\n", __func__,
+                total / 1073741824.0, reserve / 1073741824.0, fit / 1073741824.0, fit_how);
+        return;
+    }
+    common_set_env("GGML_ARIFI_MOE_NVME", "1");
+    params.fit_params = false;
+    if (params.load_mode == LLAMA_LOAD_MODE_AUTO) { params.load_mode = LLAMA_LOAD_MODE_MMAP; }
+    const bool ctx_pinned = params.n_ctx == 0;
+    if (ctx_pinned) { params.n_ctx = 8192; }
+    // the measured pool recipe also runs these (no code line refuses the pool without them; each drop = its own A/B)
+    params.no_host = true;
+    params.no_op_offload = true;
+    // lane-308 S1 (base-v6): upstream's MoE cache reads host experts, which are unread virtual pages under the pool: off
+    if (params.moe_cache_size > 0) {
+        LOG_WRN("%s: --moe-cache ignored: the expert pool owns every routed expert\n", __func__);
+        params.moe_cache_size = 0;
+    }
+    LOG_INF("%s: MoE pool ON by itself: model %.2f GiB (experts %.2f GiB) + reserve %.2f GiB > device %.2f GiB (%s); "
+            "fit off, mmap load%s. GGML_ARIFI_MOE_NVME=0 turns this off\n", __func__,
+            total / 1073741824.0, expert / 1073741824.0, reserve / 1073741824.0, fit / 1073741824.0, fit_how,
+            ctx_pinned ? ", context 8192 (set -c for another)" : "");
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    arifi_auto_moe_pool(params);
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -1543,6 +1674,21 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            // one full-width ubatch too: backends build wide-batch kernels on first use, so without this the
+            // user's first prompt pays for building them. LLAMA_ARIFI_WARMUP_WIDE=0 restores narrow-only warmup.
+            static const bool wide_on = [] {
+                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_WIDE");
+                return !(s && s[0] == '0');
+            }();
+            const size_t n_wide = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) llama_n_batch(lctx), (size_t) llama_n_ctx(lctx) });
+            if (wide_on && !llama_model_has_encoder(model) && n_wide > tmp.size()) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> wide(n_wide, tmp[0]);
+                common_batch wide_batch = common_batch_get_one(lctx, wide);
+                std::vector<float> wide_zeros;
+                common_batch_set_zero_state(wide_batch, model, wide_zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, wide_batch.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -1722,7 +1868,16 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp || std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        });
+
+    if (!params.loop_adapter_path.empty()) {
+        mparams.loop_adapter_path = params.loop_adapter_path.c_str();
+        mparams.loop_passes       = params.loop_passes > 0 ? params.loop_passes : 2;
+        mparams.loop_cd_omega     = params.loop_cd_omega;
+    }
 
     return mparams;
 }
@@ -1738,6 +1893,41 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
         c_paths.push_back(path.c_str());
     }
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+}
+
+// lane-298 MoE-union counter (LLAMA_MOE_UNION_LOG=1, untimed arms only: the callback splits the graph).
+// Per (n_tokens, layer): graphs seen and summed distinct experts over the rows of one ubatch.
+static bool moe_union_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
+    if (strncmp(t->name, "ffn_moe_topk-", 13) != 0 || t->type != GGML_TYPE_I32) {
+        return !ask;
+    }
+    if (ask) {
+        return true;
+    }
+    static std::map<std::pair<int, int>, std::pair<long long, long long>> acc; // (nt, il) -> (graphs, sum distinct)
+    static long long n_cb = 0;
+    const int k = (int) t->ne[0], nt = (int) t->ne[1], il = atoi(t->name + 13);
+    std::vector<uint8_t> buf(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+    std::set<int32_t> uni;
+    for (int r = 0; r < nt; ++r) {
+        for (int j = 0; j < k; ++j) {
+            uni.insert(*(const int32_t *) (buf.data() + r * t->nb[1] + j * t->nb[0]));
+        }
+    }
+    auto & a = acc[{nt, il}];
+    a.first++;
+    a.second += (long long) uni.size();
+    if (++n_cb % 2048 == 0) {
+        std::map<int, std::string> lines;
+        for (const auto & [key, v] : acc) {
+            lines[key.first] += string_format(" %d:%.2f", key.second, (double) v.second / v.first);
+        }
+        for (const auto & [ntk, s] : lines) {
+            LOG_INF("moe-union k=%d nt=%d layer:mean_distinct%s\n", k, ntk, s.c_str());
+        }
+    }
+    return true;
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
@@ -1767,6 +1957,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.flash_attn_type   = params.flash_attn_type;
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (cparams.cb_eval == nullptr && getenv("LLAMA_MOE_UNION_LOG")) {
+        cparams.cb_eval = moe_union_cb;
+    }
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
