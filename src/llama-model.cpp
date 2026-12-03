@@ -1864,6 +1864,22 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
+    // ArifiLabs v1.1.1: Flint (256-expert top-6 MoE) has activation outliers that degrade under
+    // Q8_1 int8 activation quantization (+3.6% PPL, 0.15-0.18 KLD, ~88% top-1 on both NVFP4 and
+    // Q4_K_M). Requiring src1 >= GGML_PREC_F16 keeps Vulkan on GPU with full F32 activations
+    // (and NVFP4 uint32 dequantize4) for 0.0000 KLD / 100% top-1. Opt-out: GGML_ARIFI_FLINT_Q8_ACT=1.
+    if (arch == LLM_ARCH_FLINT) {
+        const char * s = getenv("GGML_ARIFI_FLINT_Q8_ACT");
+        if (!(s != nullptr && s[0] != '\0' && s[0] != '0')) {
+            for (const auto & [name, w] : tensors_by_name) {
+                (void) name;
+                if (w && w->ne[1] > 1 && prec_policy.get_src1(w) == GGML_PREC_UNDEFINED) {
+                    prec_policy.set_src1(w, GGML_PREC_F16);
+                }
+            }
+        }
+    }
+
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 }

@@ -10785,7 +10785,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool gather_wide_iq =
         (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS) &&
         (uint32_t) src2->ne[1] <= moe_gather_maxn_env();
-    const bool gather_wide_q8 = moe_gather_q8_1_enabled() &&
+    const bool gather_wide_q8 = moe_gather_q8_1_enabled() && ggml_vk_src1_prec_allows_q8(dst) &&
         (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
          src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4 ||
          src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL) &&
