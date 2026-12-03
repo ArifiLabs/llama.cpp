@@ -141,14 +141,18 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
-#if defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
-// 1-byte loads for mxfp4 blocks (17 bytes). ROCmFP4-FAST (17 bytes, one ue4m3 scale) shares the
-// nibble layout and swaps the LUT (arifi lane-209 / row 19, taken-from rocmfpx/main).
+#if defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
+// 1-byte loads for mxfp4/rocmfp4 (17 bytes); 2-byte loads for iq4_nl (18 bytes).
 i32vec2 repack(uint ib, uint iqs) {
+#if defined(DATA_A_IQ4_NL)
+    const uint32_t qs = pack32(u16vec2(data_a_packed16[ib].qs[iqs * 2    ],
+                                       data_a_packed16[ib].qs[iqs * 2 + 1]));
+#else
     const uint32_t qs = pack32(u8vec4(data_a[ib].qs[iqs * 4    ],
                                       data_a[ib].qs[iqs * 4 + 1],
                                       data_a[ib].qs[iqs * 4 + 2],
                                       data_a[ib].qs[iqs * 4 + 3]));
+#endif
 
     const u8vec4 i_a0 = unpack8( qs       & 0x0F0F0F0F);
     const u8vec4 i_a1 = unpack8((qs >> 4) & 0x0F0F0F0F);
@@ -156,6 +160,9 @@ i32vec2 repack(uint ib, uint iqs) {
 #if defined(DATA_A_ROCMFP4_FAST)
     return i32vec2(pack32(i8vec4(kvalues_rocmfp4[i_a0.x], kvalues_rocmfp4[i_a0.y], kvalues_rocmfp4[i_a0.z], kvalues_rocmfp4[i_a0.w])),
                    pack32(i8vec4(kvalues_rocmfp4[i_a1.x], kvalues_rocmfp4[i_a1.y], kvalues_rocmfp4[i_a1.z], kvalues_rocmfp4[i_a1.w])));
+#elif defined(DATA_A_IQ4_NL)
+    return i32vec2(pack32(i8vec4(kvalues_iq4nl[i_a0.x], kvalues_iq4nl[i_a0.y], kvalues_iq4nl[i_a0.z], kvalues_iq4nl[i_a0.w])),
+                   pack32(i8vec4(kvalues_iq4nl[i_a1.x], kvalues_iq4nl[i_a1.y], kvalues_iq4nl[i_a1.z], kvalues_iq4nl[i_a1.w])));
 #else
     return i32vec2(pack32(i8vec4(kvalues_mxfp4[i_a0.x], kvalues_mxfp4[i_a0.y], kvalues_mxfp4[i_a0.z], kvalues_mxfp4[i_a0.w])),
                    pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])));
@@ -163,8 +170,7 @@ i32vec2 repack(uint ib, uint iqs) {
 }
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
-#if defined(DATA_A_ROCMFP4_FAST)
-    // arifi lane-209 (row 19): exact-int FP4 LUT, so da * dsb.x * q_sum matches the f32 dequant path (no 0.5 factor).
+#if defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
     return FLOAT_TYPE(da * dsb.x * float(q_sum));
 #else
     return FLOAT_TYPE(da * dsb.x * float(q_sum) * 0.5);
@@ -282,7 +288,7 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
+#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
 struct mmvq_a_t {
     i32vec2 qs_a;
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1)
