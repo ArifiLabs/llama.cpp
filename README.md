@@ -116,6 +116,24 @@ All 10 base models are **100% stock HuggingFace GGUFs** (zero custom base quants
 | **Qwen3.8-27B Dense (27B)** | `Qwen3.8-27B-UD-Q4_K_XL.gguf` · [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | **Chat/long/ceil:** [`incoai/Qwen3.8-27B-DFlash2-GGUF-r0829`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF-r0829) (`Q4_K_M`) · **Coding/pp2k:** [`1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF) (`q4k`) | No — stock HF |
 | **Nemotron-3.5-Bolt-E4B** | `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | `Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash) | No — stock HF |
 
+### Reproducing the 3 Locally Converted / Quantized Drafters
+Every converter and quantization tool is included directly in this repo and prebuilt releases (`llama-quantize`):
+
+```bash
+# 1. GLM-5.3-Flash 0-KV DFly2 (pure stdlib + numpy, zero PyTorch required — full walkthrough in docs/arifi/DFLY2-GUIDE.md)
+python scripts/convert_dfly2_glm53_to_gguf.py \
+  --model-dir /path/to/GLM-5.3-Flash-DFly2-B6 \
+  --vocab-gguf /path/to/GLM-5.3-Flash-target-00001.gguf \
+  --outfile GLM-5.3-Flash-DFly2-B6-F16.gguf
+llama-quantize GLM-5.3-Flash-DFly2-B6-F16.gguf GLM-5.3-Flash-DFly2-B6-IQ3_S.gguf IQ3_S
+
+# 2. Qwen3.8-Flash-Next DFlash2 Q4_0 (from incoai BF16 GGUF; or use incoai's stock Q4_K_M / Q8_0 directly)
+llama-quantize Qwen3.8-Flash-Next-DFlash2-BF16.gguf Qwen3.8-Flash-Next-DFlash2-Q4_0-from-BF16.gguf Q4_0
+
+# 3. Inkling-2-Mini DFlash2 Q8_0 (or download prebuilt GGUF from magnitudedev/Inkling-2-Mini-DFlash2-GGUF)
+python convert_hf_to_gguf.py /path/to/Inkling-2-Mini-DFlash2 --outtype q8_0 --outfile IncoAI-DFlash2-Q8_0.gguf
+```
+
 ---
 
 ## Full Verified Benchmark Table (All 10 Models · Zero Blanks)

@@ -21,9 +21,10 @@ ArifiLabs `llama.cpp` ships the **first native C++ / `ggml-vulkan` implementatio
 
 Download the Hugging Face checkpoint (`AngelSlim/GLM-5.3-Flash-DFly2-B6`) and convert to F16 GGUF:
 
-```powershell
-python scripts/convert_dfly2_glm53_to_gguf.py `
-  --model-dir /path/to/GLM-5.3-Flash-DFly2-B6 `
+```bash
+python scripts/convert_dfly2_glm53_to_gguf.py \
+  --model-dir /path/to/GLM-5.3-Flash-DFly2-B6 \
+  --vocab-gguf /path/to/GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00001-of-00003.gguf \
   --outfile GLM-5.3-Flash-DFly2-B6-F16.gguf
 ```
 
