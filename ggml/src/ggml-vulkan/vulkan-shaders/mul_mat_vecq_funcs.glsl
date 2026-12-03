@@ -234,6 +234,54 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum) * 0.5);
 }
+#elif defined(DATA_A_IQ3_S)
+// ArifiLabs v1.1.0: IQ3_S hardware DP4A (q8_1) MMVQ (16 weights = half of one ib32 sub-block per iter).
+// Exact signed int8 grid values (±1..±15) + 4x dotPacked4x8EXT per 16 weights + A-hoist for DFlash2 batches.
+struct mmvq_a_t {
+    i32vec4 qs_a;
+    FLOAT_TYPE d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    const uint ib_k  = ib_a >> 3u;
+    const uint ib32  = ib_a & 7u;
+    const uint qs0   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u]);
+    const uint qs1   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u + 1u]);
+    const uint qh    = uint(data_a[ib_k].qh[ib32]) >> (iqs * 4u);
+    const uint signs = uint(data_a_packed16[ib_k].signs[ib32 * 2u + iqs]);
+
+    const ivec4 v0 = ivec4(unpack8(iq3s_grid[( qs0       & 0xFFu) | ((qh & 1u) << 8u)]));
+    const ivec4 v1 = ivec4(unpack8(iq3s_grid[((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u)]));
+    const ivec4 v2 = ivec4(unpack8(iq3s_grid[( qs1       & 0xFFu) | ((qh & 4u) << 6u)]));
+    const ivec4 v3 = ivec4(unpack8(iq3s_grid[((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u)]));
+
+    const ivec4 m0 = -(ivec4(signs,       signs >>  1, signs >>  2, signs >>  3) & 1);
+    const ivec4 m1 = -(ivec4(signs >>  4, signs >>  5, signs >>  6, signs >>  7) & 1);
+    const ivec4 m2 = -(ivec4(signs >>  8, signs >>  9, signs >> 10, signs >> 11) & 1);
+    const ivec4 m3 = -(ivec4(signs >> 12, signs >> 13, signs >> 14, signs >> 15) & 1);
+
+    const uint scale = (uint(data_a[ib_k].scales[ib32 >> 1u]) >> ((ib32 & 1u) * 4u)) & 0xFu;
+
+    mmvq_a_t a;
+    a.qs_a = i32vec4(
+        pack32(i8vec4((v0 ^ m0) - m0)),
+        pack32(i8vec4((v1 ^ m1) - m1)),
+        pack32(i8vec4((v2 ^ m2) - m2)),
+        pack32(i8vec4((v3 ^ m3) - m3))
+    );
+    a.d = FLOAT_TYPE(float(data_a[ib_k].d) * float(1u + 2u * scale));
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
+}
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
 struct mmvq_a_t {
     i32vec2 qs_a;
