@@ -1,5 +1,6 @@
 #include "ggml-vulkan-common.h"
 #ifdef __linux__
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -238,18 +239,27 @@ struct vk_placement_inputs {
     int  uma_mode          = 1;       // GGML_VK_UMA_PLACEMENT: 1 legacy (default, HQ138 +3.3-4.3% faster on X1), 0 table/auto, 2 device-local
 };
 
-// HQ145 (2026-11-30): default on UMA with plain DL carve = plain DL first with capped DL|HV|HC overflow
+// HQ145 (2026-11-30): default on Windows UMA with plain DL carve = plain DL first with capped DL|HV|HC overflow
 // ({DL, DL|HV|HC, HV|HC}, mode 3): gives +2.1% on Q27 (4.689 vs 4.594), +2.7% on GLM (6.37 vs 6.28),
 // and +8.4% on Nemotron-4B while keeping -fa off overflow on fast capped DL|HV|HC (<=50% shared heap).
+// HQ146 SER7 Linux RADV P1 fix (2026-12-03): on Linux RADV, DL|HV|HC maps directly onto the full
+// DEVICE_LOCAL TTM heap (e.g. 31.28 GiB heap[1]) without Windows WDDM's shared-segment ceiling; using
+// legacy ({DL|HV|HC, DL, HV|HC}, mode 1) by default recovers +200 t/s pp2k (685 -> 888+) and Jarvis latency.
 static int ggml_vk_uma_placement_mode() {
     static const int mode = [] {
         const char * s = getenv("GGML_VK_UMA_PLACEMENT");
-        if (s == nullptr || strcmp(s, "dl-first") == 0) return 3;
-        if (strcmp(s, "legacy") == 0)                   return 1;
+#ifdef __linux__
+        const int def_mode = 1;
+#else
+        const int def_mode = 3;
+#endif
+        if (s == nullptr)                                return def_mode;
+        if (strcmp(s, "dl-first") == 0)                  return 3;
+        if (strcmp(s, "legacy") == 0)                    return 1;
         if (strcmp(s, "table") == 0 || strcmp(s, "auto") == 0) return 0;
-        if (strcmp(s, "device-local") == 0)             return 2;
-        fprintf(stderr, "ggml_vulkan: GGML_VK_UMA_PLACEMENT='%s' is not dl-first|legacy|table|auto|device-local; using dl-first\n", s);
-        return 3;
+        if (strcmp(s, "device-local") == 0)              return 2;
+        fprintf(stderr, "ggml_vulkan: GGML_VK_UMA_PLACEMENT='%s' is not dl-first|legacy|table|auto|device-local; using default\n", s);
+        return def_mode;
     }();
     return mode;
 }
@@ -452,7 +462,27 @@ void ggml_vk_numa_collapse_pending() {
 }
 
 static bool ggml_vk_numa_host_applies(const vk_device & device) {
-    return device->uma && device->external_memory_host && ggml_vk_numa_nodes().size() > 1;
+    if (!device->uma || !device->external_memory_host || ggml_vk_numa_nodes().size() <= 1) {
+        return false;
+    }
+    // HQ146 SER7 Linux RADV P0 fix (2026-12-03):
+    // Multi-GiB userptr imports collapse to 4 KB pages (5.6x decode cliff on asymmetric Flex-Mode DDR5)
+    // when RLIMIT_MEMLOCK cannot lock weights (e.g. CachyOS/Arch default 8 MiB ulimit -l) and buddyinfo
+    // fragments THP. Require >= 2 GiB memlock (or explicit GGML_L304_ALLOW_UNLOCKED_USERPTR=1) before
+    // enabling NUMA userptr bulk placement; otherwise fall cleanly to RADV's native {DL|HV|HC} TTM heap.
+    if (getenv("GGML_L304_ALLOW_UNLOCKED_USERPTR") == nullptr) {
+        struct rlimit rl = {};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0 ||
+            (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (2ull << 30))) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true) && getenv("GGML_VK_ALLOC_TRACE") != nullptr) {
+                fprintf(stderr, "ggml_vulkan: skipping NUMA userptr bulk placement (RLIMIT_MEMLOCK=%llu MiB < 2048 MiB; set GGML_L304_ALLOW_UNLOCKED_USERPTR=1 to force)\n",
+                        (unsigned long long) (rl.rlim_cur >> 20));
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 static vk_buffer ggml_vk_numa_host_buffer(vk_device & device, size_t size, int only_node = -1, bool quiet = false) {
@@ -711,6 +741,11 @@ static std::mutex s_uma_dl_hv_mutex;
 static std::unordered_map<const vk_device_struct *, size_t> s_uma_dl_hv_bytes;
 
 static size_t ggml_vk_uma_shared_cap(const vk::PhysicalDeviceMemoryProperties & mp) {
+#ifndef _WIN32
+    // Linux RADV/TTM maps DL|HV|HC directly onto the full DEVICE_LOCAL heap (no Windows WDDM shared-segment ceiling).
+    GGML_UNUSED(mp);
+    return 0;
+#else
     const auto DL = vk::MemoryPropertyFlagBits::eDeviceLocal;
     const auto HV = vk::MemoryPropertyFlagBits::eHostVisible;
     const auto HC = vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -729,6 +764,7 @@ static size_t ggml_vk_uma_shared_cap(const vk::PhysicalDeviceMemoryProperties & 
         }
     }
     return (plain_dl && host_heap_max > 0) ? (host_heap_max / 2) : 0;
+#endif
 }
 
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool bulk) {

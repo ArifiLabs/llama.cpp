@@ -5992,9 +5992,14 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->subgroup_size_log2 = uint32_t(log2f(float(device->subgroup_size)));
         device->uma = device->properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
         device->rebar = ggml_vk_has_rebar(device->physical_device);
+#ifdef __linux__
+        const char * default_uma_placement = "legacy";
+#else
+        const char * default_uma_placement = "dl-first";
+#endif
         fprintf(stderr, "ggml_vulkan: %s placement: %s (from the device memory table, GGML_VK_UMA_PLACEMENT=%s)\n",
                 device->uma ? "UMA" : "discrete", ggml_vk_placement_describe(device).c_str(),
-                getenv("GGML_VK_UMA_PLACEMENT") ? getenv("GGML_VK_UMA_PLACEMENT") : "dl-first");
+                getenv("GGML_VK_UMA_PLACEMENT") ? getenv("GGML_VK_UMA_PLACEMENT") : default_uma_placement);
         if (sm_builtins) {
             device->shader_core_count = sm_props.shaderSMCount;
         } else if (amd_shader_core_properties2) {
