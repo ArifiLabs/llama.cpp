@@ -598,15 +598,33 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
                 } else if (use_blk) {
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
+                    // PR #33495: broadcast [1, n_blk, nc*n_stream, 1] directly onto score in-place instead of
+                    // materializing 3 full [n_comp, nc*n_stream] F32 tensors (-57.9% 640K compute buffer, bit-identical).
                     ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
                     const int64_t k_b = bsel->ne[0];
                     ggml_tensor * bm    = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_blk, nc*n_stream, 1), -INFINITY);
                     ggml_tensor * zeros = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, k_b, nc*n_stream, 1), 0.0f);
                     bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
-                    bm = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, bm, bs, n_blk, nc*n_stream, 1), bs*n_blk, nc*n_stream);
-                    bm = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, bm, n_comp, nc*n_stream, bm->nb[1], 0)), n_comp, nc, 1, n_stream);
                     cb(bm, "cand_mask", il);
-                    score = ggml_add(ctx0, score, bm);
+                    const int64_t n_full = n_comp / bs;
+                    const int64_t tail   = n_comp % bs;
+                    if (tail == 0) {
+                        ggml_tensor * s_blk = ggml_reshape_4d(ctx0, score, bs, n_blk, nc*n_stream, 1);
+                        score = ggml_reshape_4d(ctx0, ggml_add_inplace(ctx0, s_blk, bm), n_comp, nc, 1, n_stream);
+                    } else {
+                        if (n_full > 0) {
+                            ggml_tensor * s_full = ggml_view_4d(ctx0, score, bs, n_full, nc*n_stream, 1,
+                                    bs*score->nb[0], score->nb[1], score->nb[1]*(nc*n_stream), 0);
+                            ggml_tensor * b_full = ggml_view_4d(ctx0, bm, 1, n_full, nc*n_stream, 1,
+                                    bm->nb[1], bm->nb[2], bm->nb[3], 0);
+                            ggml_build_forward_expand(gf, ggml_add_inplace(ctx0, s_full, b_full));
+                        }
+                        ggml_tensor * s_tail = ggml_view_4d(ctx0, score, tail, 1, nc*n_stream, 1,
+                                tail*score->nb[0], score->nb[1], score->nb[1]*(nc*n_stream), n_full*bs*score->nb[0]);
+                        ggml_tensor * b_tail = ggml_view_4d(ctx0, bm, 1, 1, nc*n_stream, 1,
+                                bm->nb[1], bm->nb[2], bm->nb[3], n_full*bm->nb[1]);
+                        ggml_build_forward_expand(gf, ggml_add_inplace(ctx0, s_tail, b_tail));
+                    }
                 }
 
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));

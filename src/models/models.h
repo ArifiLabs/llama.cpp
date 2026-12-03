@@ -2986,20 +2986,48 @@ struct llama_model_qwen35 : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     private:
+        ggml_tensor * add_loop_lora(
+                    ggml_tensor * y,
+                    ggml_tensor * x,
+                            int   pass,
+                            int   il,
+                            int   target);
+
+        ggml_tensor * build_loop_workspace_entry(
+                    ggml_tensor * anchor,
+                    ggml_tensor * m_prev,
+                            int   pass_idx);
+
+        ggml_tensor * build_loop_cross_pass_mixer(
+                    ggml_tensor * x,
+                    ggml_tensor * m_prev,
+                            int   pass_idx,
+                            int   core_step);
+
+        ggml_tensor * build_loop_cd_hidden(
+                    ggml_tensor * m_cur,
+                    ggml_tensor * m_ref,
+                          float   omega);
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                            int   pass = 0,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                            int   pass = 0,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                            int   pass = 0);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
@@ -3010,7 +3038,8 @@ struct llama_model_qwen35 : public llama_model_base {
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
-                            int   il);
+                            int   il,
+                            int   pass = 0);
     };
 
     struct graph_mtp : public llm_graph_context {

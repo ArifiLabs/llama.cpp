@@ -289,6 +289,9 @@ const char * target_suffix(llama_loop_target t) {
         case LLAMA_LOOP_TARGET_SH_GATE:  return "mlp.shared_expert.gate_proj";
         case LLAMA_LOOP_TARGET_SH_UP:    return "mlp.shared_expert.up_proj";
         case LLAMA_LOOP_TARGET_SH_DOWN:  return "mlp.shared_expert.down_proj";
+        case LLAMA_LOOP_TARGET_MLP_GATE: return "mlp.gate_proj";
+        case LLAMA_LOOP_TARGET_MLP_UP:   return "mlp.up_proj";
+        case LLAMA_LOOP_TARGET_MLP_DOWN: return "mlp.down_proj";
         default: return "";
     }
 }
@@ -457,8 +460,8 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     if (num_passes > 8) {
         throw std::runtime_error("loop_adapter: --loop-passes > 8 is not supported");
     }
-    if (model.arch != LLM_ARCH_QWEN4EXP) {
-        throw std::runtime_error("loop_adapter: currently supported for qwen4exp models only");
+    if (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) {
+        throw std::runtime_error("loop_adapter: currently supported for qwen4exp and qwen35 models only");
     }
 
     auto la = std::make_unique<llama_loop_adapter>();
@@ -466,7 +469,7 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     la->cd_omega   = cd_omega;
     la->n_layers   = model.hparams.n_layer();
     la->n_embd     = model.hparams.n_embd;
-    la->hc         = model.hparams.dsv4_hc_mult;
+    la->hc         = (model.arch == LLM_ARCH_QWEN4EXP) ? model.hparams.dsv4_hc_mult : 1;
     la->hc_dim     = la->n_embd * la->hc;
     la->ckpt_path  = safetensors_path;
 

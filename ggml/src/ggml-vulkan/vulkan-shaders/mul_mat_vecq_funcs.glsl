@@ -141,18 +141,13 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
-#if defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
-// 1-byte loads for mxfp4/rocmfp4 (17 bytes); 2-byte loads for iq4_nl (18 bytes).
+#if defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
+// 1-byte loads for mxfp4/rocmfp4 (17 bytes).
 i32vec2 repack(uint ib, uint iqs) {
-#if defined(DATA_A_IQ4_NL)
-    const uint32_t qs = pack32(u16vec2(data_a_packed16[ib].qs[iqs * 2    ],
-                                       data_a_packed16[ib].qs[iqs * 2 + 1]));
-#else
     const uint32_t qs = pack32(u8vec4(data_a[ib].qs[iqs * 4    ],
                                       data_a[ib].qs[iqs * 4 + 1],
                                       data_a[ib].qs[iqs * 4 + 2],
                                       data_a[ib].qs[iqs * 4 + 3]));
-#endif
 
     const u8vec4 i_a0 = unpack8( qs       & 0x0F0F0F0F);
     const u8vec4 i_a1 = unpack8((qs >> 4) & 0x0F0F0F0F);
@@ -160,9 +155,6 @@ i32vec2 repack(uint ib, uint iqs) {
 #if defined(DATA_A_ROCMFP4_FAST)
     return i32vec2(pack32(i8vec4(kvalues_rocmfp4[i_a0.x], kvalues_rocmfp4[i_a0.y], kvalues_rocmfp4[i_a0.z], kvalues_rocmfp4[i_a0.w])),
                    pack32(i8vec4(kvalues_rocmfp4[i_a1.x], kvalues_rocmfp4[i_a1.y], kvalues_rocmfp4[i_a1.z], kvalues_rocmfp4[i_a1.w])));
-#elif defined(DATA_A_IQ4_NL)
-    return i32vec2(pack32(i8vec4(kvalues_iq4nl[i_a0.x], kvalues_iq4nl[i_a0.y], kvalues_iq4nl[i_a0.z], kvalues_iq4nl[i_a0.w])),
-                   pack32(i8vec4(kvalues_iq4nl[i_a1.x], kvalues_iq4nl[i_a1.y], kvalues_iq4nl[i_a1.z], kvalues_iq4nl[i_a1.w])));
 #else
     return i32vec2(pack32(i8vec4(kvalues_mxfp4[i_a0.x], kvalues_mxfp4[i_a0.y], kvalues_mxfp4[i_a0.z], kvalues_mxfp4[i_a0.w])),
                    pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w])));
@@ -170,7 +162,7 @@ i32vec2 repack(uint ib, uint iqs) {
 }
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
-#if defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_ROCMFP4_FAST)
     return FLOAT_TYPE(da * dsb.x * float(q_sum));
 #else
     return FLOAT_TYPE(da * dsb.x * float(q_sum) * 0.5);
@@ -288,7 +280,7 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_IQ4_NL)
+#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
 struct mmvq_a_t {
     i32vec2 qs_a;
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1)
@@ -642,6 +634,35 @@ mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
     const uint sl = (data_a_packed32[ib].scales_l >> (4 * ib32)) & 0xF;
     const uint sh = (data_a_packed32[ib].scales_h >> (2 * ib32)) & 3;
     a.d = float(data_a[ib].d) * float(int(sl | (sh << 4)) - 32);
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        q_sum += dotPacked4x8EXT(a.qs_a[j].x, cache_b_qs[j]);
+        q_sum += dotPacked4x8EXT(a.qs_a[j].y, cache_b_qs[j + 4]);
+    }
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * a.d * float(q_sum));
+}
+#endif
+
+#if defined(DATA_A_IQ4_NL)
+// ArifiLabs v1.1.3: Full 32-weight block per iter (K_PER_ITER=32), 1x scale read + 8x DP4A per block.
+struct mmvq_a_t {
+    i32vec2 qs_a[4];
+    float d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    mmvq_a_t a;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint32_t vui = pack32(u16vec2(data_a_packed16[ib_a].qs[2 * j    ],
+                                            data_a_packed16[ib_a].qs[2 * j + 1]));
+        a.qs_a[j] = iq4nl_to_i8x8(vui);
+    }
+    a.d = float(data_a[ib_a].d);
     return a;
 }
 

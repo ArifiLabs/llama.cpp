@@ -11,20 +11,23 @@
 struct llama_model;
 
 enum llama_loop_target : int {
-    LLAMA_LOOP_TARGET_GDN_QKV = 0,
-    LLAMA_LOOP_TARGET_GDN_Z   = 1,
-    LLAMA_LOOP_TARGET_GDN_A   = 2,
-    LLAMA_LOOP_TARGET_GDN_B   = 3,
-    LLAMA_LOOP_TARGET_GDN_OUT = 4,
-    LLAMA_LOOP_TARGET_QSA_Q   = 5,
-    LLAMA_LOOP_TARGET_QSA_K   = 6,
-    LLAMA_LOOP_TARGET_QSA_V   = 7,
-    LLAMA_LOOP_TARGET_QSA_O   = 8,
+    LLAMA_LOOP_TARGET_GDN_QKV  = 0,
+    LLAMA_LOOP_TARGET_GDN_Z    = 1,
+    LLAMA_LOOP_TARGET_GDN_A    = 2,
+    LLAMA_LOOP_TARGET_GDN_B    = 3,
+    LLAMA_LOOP_TARGET_GDN_OUT  = 4,
+    LLAMA_LOOP_TARGET_QSA_Q    = 5,
+    LLAMA_LOOP_TARGET_QSA_K    = 6,
+    LLAMA_LOOP_TARGET_QSA_V    = 7,
+    LLAMA_LOOP_TARGET_QSA_O    = 8,
     LLAMA_LOOP_TARGET_MOE_GATE = 9,
     LLAMA_LOOP_TARGET_SH_GATE  = 10,
     LLAMA_LOOP_TARGET_SH_UP    = 11,
     LLAMA_LOOP_TARGET_SH_DOWN  = 12,
-    LLAMA_LOOP_TARGET_COUNT    = 13,
+    LLAMA_LOOP_TARGET_MLP_GATE = 13,
+    LLAMA_LOOP_TARGET_MLP_UP   = 14,
+    LLAMA_LOOP_TARGET_MLP_DOWN = 15,
+    LLAMA_LOOP_TARGET_COUNT    = 16,
 };
 
 struct llama_loop_lora_pair {
@@ -117,6 +120,12 @@ struct llama_loop_adapter {
         return lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_GATE) != nullptr ||
                lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_UP)   != nullptr ||
                lora(pass, il_phys, LLAMA_LOOP_TARGET_SH_DOWN) != nullptr;
+    }
+
+    bool has_mlp_lora(int pass, int il_phys) const {
+        return lora(pass, il_phys, LLAMA_LOOP_TARGET_MLP_GATE) != nullptr ||
+               lora(pass, il_phys, LLAMA_LOOP_TARGET_MLP_UP)   != nullptr ||
+               lora(pass, il_phys, LLAMA_LOOP_TARGET_MLP_DOWN) != nullptr;
     }
 };
 

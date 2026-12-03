@@ -4311,9 +4311,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark, draft-lilicorr and draft-dfly2 cannot be combined");
         }
 
+        // arifi v1.1.3: when --spec-draft-sampling probabilistic is active and --spec-draft-p-min was not
+        // explicitly set by the caller, ensure p_min=0 so greedy confidence cutoffs never truncate sampled drafts.
+        common_params_speculative eff_params = params;
+        if (eff_params.draft.probabilistic && !eff_params.draft.p_min_set && eff_params.draft.p_min > 0.0f) {
+            eff_params.draft.p_min = 0.0f;
+        }
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
             if (available && (enabled_configs & (1u << type))) {
-                configs.emplace_back(type, params);
+                configs.emplace_back(type, eff_params);
             }
         };
 
