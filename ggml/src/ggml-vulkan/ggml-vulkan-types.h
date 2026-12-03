@@ -926,6 +926,8 @@ struct vk_device_struct {
     // [0] = Q4_K, [1] = Q5_K; [0] = k <= 8192, [1] = k > 8192; null = fall through to per-thread pipeline.
     vk_pipeline pipeline_mul_mat_vec_cs_q8_1[2][2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // arifi v1.1.0: MUL_MAT_ID expert-gather twins of the q8_1 id pipelines above
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;

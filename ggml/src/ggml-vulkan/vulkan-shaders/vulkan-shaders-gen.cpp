@@ -238,9 +238,15 @@ bool is_quantized_type(const std::string& type_name) {
     return type_name != "f32" && type_name != "f16" && type_name != "bf16";
 }
 
-// arifi lane-302: types with a MUL_MAT_ID expert-gather mat-vec (ggml-vulkan.cpp creates the idg pipelines for these).
+// arifi lane-302 + v1.1.0: types with a MUL_MAT_ID expert-gather mat-vec (ggml-vulkan.cpp creates the idg pipelines for these).
 bool is_moe_gather_type(const std::string& type_name) {
-    return type_name == "iq4_nl" || type_name == "iq2_xxs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs";
+    return type_name == "iq4_nl" || type_name == "iq2_xxs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs" || type_name == "q6_k";
+}
+
+// arifi v1.1.0: types with a MUL_MAT_ID expert-gather q8_1 DP4A mat-vec (L2-coalesced 1-dispatch MoE verify).
+bool is_moe_gather_q8_1_type(const std::string& type_name) {
+    return type_name == "q4_0" || type_name == "q8_0" || type_name == "mxfp4" || type_name == "nvfp4" ||
+           type_name == "q4_k" || type_name == "q5_k" || type_name == "q6_k" || type_name == "iq4_xs";
 }
 
 bool is_legacy_quant(const std::string& type_name) {
@@ -921,6 +927,11 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
             string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            if (is_moe_gather_q8_1_type(tname)) {
+                string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GATHER", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+                string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GATHER", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GATHER", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
             // arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column-split MMVQ variants for Q4_K / Q5_K.
             if (tname == "q4_k" || tname == "q5_k") {
                 string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));
@@ -1505,18 +1516,28 @@ void write_output_files() {
     }
     }
 
-    // arifi lane-302: the MUL_MAT_ID expert-gather variants generated above
+    // arifi lane-302 + v1.1.0: the MUL_MAT_ID expert-gather variants generated above
     for (const auto& tname : type_names) {
-        if (!is_moe_gather_type(tname)) {
-            continue;
+        if (is_moe_gather_type(tname)) {
+            const std::string n = "idg_" + tname + "_f32_f32";
+            hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+            }
         }
-        const std::string n = "idg_" + tname + "_f32_f32";
-        hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (is_moe_gather_q8_1_type(tname)) {
+            const std::string n = "idg_" + tname + "_q8_1_f32";
+            hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+            }
         }
+#endif
     }
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
