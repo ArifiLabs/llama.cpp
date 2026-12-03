@@ -1,39 +1,39 @@
-# ArifiLabs `llama.cpp` — Portable Vulkan & iGPU Release (`v1.0.0-b12898`)
+<p align="center">
+  <img src="./docs/arifi/assets/arifi-llama-hero.png" alt="ArifiLabs llama.cpp — 763B on an Integrated GPU" width="100%" />
+</p>
 
-[![ArifiLabs CI](https://github.com/ArifiLabs/llama.cpp/actions/workflows/arifi-ci.yml/badge.svg)](https://github.com/ArifiLabs/llama.cpp/actions/workflows/arifi-ci.yml)
-
-**Run frontier 27B–763B LLMs on integrated GPUs with standard `ggml-vulkan` — zero discrete GPU, zero proprietary driver lock-in, Windows x64 & Linux x64.**
-
-Built on upstream **`ggml-org/llama.cpp` `b12898` (`441d045986`)** and verified on an **AMD Radeon 890M integrated GPU** (Minisforum AI X1 Pro · Ryzen AI 9 HX 370 · 96 GB DDR5-5600 UMA · Gen4 NVMe).
-
----
-
-## Highlights (`v1.0.0-b12898`)
-- **763B MoE (`DeepSeek-V4.1-Flash-1017`, `231.7 GiB`) on an iGPU — zero manual env vars:** Automatic NVMe MoE expert pool (`arifi_auto_moe_pool`) + lazy on-demand disk Engram (`TENSOR_READ_LAZY`) + `DSpark Q8_0` → **`14.12 t/s` warm chat (`88.9%` acc)** and **`16.13 t/s` peak ceiling (`100%` acc)**, bit-identical to Plain.
-- **First Windows AMD Vulkan run + world-first 0-KV `DFly2` for 220B `Tencent Hy4-Flash`:** `49.3 GiB` VRAM + `59.0 GiB` lazy NVMe Engram + native `hy_v4_next_dfly` reusing cached MLA KV layers `[25,29,33,37,41]` → **`12.31 t/s` warm C++20 coding (`+40%` vs Plain)** and **`22.24 t/s` peak ceiling (`2.55×`)**.
-- **World-first native C++/Vulkan 0-KV `DFly2` for 460B `GLM-5.3-Flash`:** Reuses target MLA KV directly (0 extra draft KV, `O(1)` 1M-context indexer) + GPU-side top-1 softmax `p_min` gating → **`10.05 t/s` warm chat / `12.00` ceiling** on Maya `IQ2_XXS`, and **`8.59 t/s` warm chat (`2.90×` Oct) / `45.9` pp2k (`10.4×`)** on 109.4 GB 3.0-bit streamed from NVMe.
-- **Tuned RDNA 3.5 / Portable `ggml-vulkan` Kernels:** Uniform `mul_mat_vecq` subgroup trip-count (`#33488`), AMD CoopMat1 `mul_mmq_cm1` (`#32528`), depth-2 ring-pipelined `IQ2_XXS`/`IQ2_S`, 4-row B-hoist `Q6_K`/`IQ3_XXS`, `BN=32` `MUL_MAT_ID` expert gather, `BF16` FP16-WMMA, 5-op `Inkling-2` Vulkan fusions, and Exact Expected-Length Bellman DP (`LLAMA_DFLASH2_DP=1`).
-- **Native `--loop-adapter` + `LoopCD-Hidden`:** Zero-shot safetensors recurrent-depth adapter (`F16` 134 MiB / `Q8_0` 75 MiB) on Vulkan.
-- **Windows + Linux First-Class:** Both platforms compiled & unit-tested automatically on every push via GitHub Actions (`.github/workflows/arifi-ci.yml`) and guarded by `scripts/os-check.py`.
+<p align="center">
+  <a href="https://github.com/ArifiLabs/llama.cpp/actions/workflows/arifi-ci.yml"><img src="https://github.com/ArifiLabs/llama.cpp/actions/workflows/arifi-ci.yml/badge.svg" alt="ArifiLabs CI (Windows + Linux Vulkan)" /></a>
+  <a href="https://github.com/ArifiLabs/llama.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama.cpp?color=ff6a00&label=Release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Backend-Portable%20Vulkan-0ea5e9" alt="Portable Vulkan" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x64-10b981" alt="Windows + Linux" />
+</p>
 
 ---
 
-## Verified Settled Benchmarks (AMD Radeon 890M iGPU · `ggml-vulkan` · `v1.0.0-b12898`)
+## The 10-Second Version
 
-> **Radical Transparency Rule:** Every number below was measured on a quiet, settled box with `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`). We **never** mix prompts: **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** are always reported separately. **Zero blanks across all 10 models (27B to 763B).**
+Everyone says you need an H100 or dual RTX 5090s to run massive frontier LLMs.
 
-| Model & Quant | Best Mode / Drafter | Real C++20 Coding | Short Chat | Long Prose | Max Ceiling | 2k Prefill (`pp2k`) | Headline vs Rival / Baseline |
-|---|---|---:|---:|---:|---:|---:|---|
-| **DeepSeek-V4.1-Flash-1017 763B** (`GSQ-RCO IQ2_XXS`, 231.7 GiB NVMe + Engram) | Auto NVMe Pool + `DSpark Q8_0` (`n4 p0.55`) | **7.59** plain / **7.57** drafted | **14.12** warm *(88.9% acc)* | **8.35** warm *(78.9% acc)* | **16.13** peak *(100% acc)* | **59.9** plain / **57.8** drafted | **763B on iGPU** · `+76%` over Plain · 0 env vars |
-| **GLM-5.3-Flash 460B** (`Maya-S-v2 IQ2_XXS`, 85.4 GB NVMe) | Auto NVMe Pool + `MTP` / 0-KV `DFly2` (`p0.60`) | **9.03** *(MTP)* · **6.20** *(DFly2)* | **10.75** *(MTP)* · **10.05** *(DFly2)* | **10.75** *(MTP)* · **5.72** *(DFly2)* | **12.00** *(DFly2)* | **68.7** plain | **`+28.8%`** vs Maya HIP `8.35` · **`11.95×`** official pp2k |
-| **GLM-5.3-Flash 460B** (`GSQ-RCO 3.0-bit`, 109.4 GB NVMe) | Auto NVMe Pool + `DFly2 IQ3_S` (`p0.55`, 0-KV) | **3.29** warm *(3.16 mean)* | **8.59** warm *(98.9% acc)* | **3.25** warm *(77.6% acc)* | **9.51** warm | **45.9** warm | **`2.90×`** vs prior `v0.1.3.2` (`2.96`) · **`10.4×`** pp2k (`4.4`) |
-| **Tencent Hy4-Flash 220B** (`Maya-S IQ2_S`, 49.3 GiB VRAM + 59 GiB Engram) | Native Vulkan `hy_v4_next_dfly` `Q8_0` (0-KV) | **12.31** warm *(74% acc, +40%)* | **11.29** warm | **11.60** warm | **22.24** peak *(2.55×)* | **114.5** plain / **112.6** drafted | **Windows AMD Vulkan + 0-KV DFly2** (`+40%` code / `2.55×` ceil) |
-| **Qwen3.8-Flash-Next 125B** (`GSQ-RCO IQ3_S`) | `DFlash2 Q8_0` (chat/code) / `Q4_0` (ceil/pp) | **23.81** | **27.68** | **23.43** | **35.37** peak | **253.5** plain *(257.9 peak)* | **`+38.4%`** vs `v0.1.3.2` (`20.0`) · **`+13.1%`** pp2k vs Strata HIP (`224.2`) |
-| **Qwen3.8-Flash-Next Looped T=2** (64 eff. layers) | `--loop-adapter` (`F16` / `Q8_0`) + `DFlash2` | **16.92** warm | **21.40** | **16.04** | **26.82** peak | **173.3** peak | Native Vulkan `--loop-adapter` + `LoopCD-Hidden` |
-| **Ornith-1.5-35B-A3B** (`Q4_K_M`) | `DFlash2 Q4_K_M n5` (`p0.55` + Bellman DP) | **41.87** *(42.34 peak)* | **44.05** *(44.4 peak)* | **37.62** | **61.38** *(61.65 peak)* | **739.4** plain *(749 peak)* | **`+25.9%`** vs `v0.1.3.2` (`35.0`) · **`+2.5%`** pp2k w/ `#32528` |
-| **Inkling-2-Mini** (`Ora-2.6bpw`, 7.87 GB) | 5 Vulkan Fusions + `DFlash2 Q8_0 n5` (`p0.50`) | **26.21** warm | **36.14** *(36.4 peak)* | **35.14** *(35.2 peak)* | **50.58** peak *(n7 p55)* | **337.0** peak | **`+34.4%`** chat · **`+104.8%`** long vs ungated |
-| **Qwen3.8-27B Dense** (`UD-Q4_K_XL`) | `DFlash2 Q4_K_M n15` (`p0.45 / 0.55`) | **9.48** *(1bit-MONSTER)* / **9.20** *(incoai)* | **14.01** *(73.0% acc)* | **10.44** | **20.30** peak *(4.40×)* | **131.6** peak | Plain `4.69` = **`98.5%` DDR5 BW** · **`+15.8%`** vs `v0.1.3.2` (`12.1`) |
-| **Nemotron-3.5-Bolt-E4B** (`Q4_K_M`) | `DFlash BF16 n3` / Plain | **37.46** *(63.3% acc)* | **43.09** *(73.8% acc)* | **26.10** | **52.49** peak | **1,033.1** plain / **918.8** drafted | **`+76%`** pp2k vs upstream `b12898` (`521.8`) |
+**We run 27B to 763B models on a mini-PC integrated GPU** (AMD Radeon 890M · 96 GB DDR5 · Gen4 NVMe) using **100% portable `ggml-vulkan`** — no discrete GPU, no proprietary ROCm/CUDA lock-in, works on **Windows and Linux**.
+
+- **763B `DeepSeek-V4.1-Flash`** (`231.7 GB`) → **`14.1 t/s`** warm chat · **`16.1 t/s`** peak — **zero manual flags** (auto NVMe MoE streaming + lazy disk Engram)
+- **220B `Tencent Hy4-Flash`** (`108.3 GB`) → **`12.3 t/s`** C++20 coding (`+40%`) · **`22.2 t/s`** peak (`2.55×`) — **world-first native Vulkan 0-KV `DFly2`**
+- **460B `GLM-5.3-Flash`** (`85–109 GB`) → **`10.8–12.0 t/s`** on Maya · **`8.6 t/s`** off NVMe (`2.9×` faster, `10.4×` prefill) — **zero extra draft KV**
+- **Daily Drivers on iGPU** → **Ornith 35B `42.3 t/s` coding / `61.4` peak** · **Inkling-2-Mini `36.1 t/s` (`50.6` peak)** · **Flash-Next 125B `27.7 t/s` (`258` pp2k)** · **Qwen3.8-27B Dense `14.0 t/s` (`98.5%` DDR5 bandwidth)**
+
+<p align="center">
+  <img src="./docs/arifi/assets/arifi-llama-x-card.png" alt="ArifiLabs llama.cpp Visual Scorecard — 27B to 763B on Radeon 890M iGPU" width="100%" />
+</p>
+
+---
+
+## What Makes This Fork Fast (4 Core Innovations)
+
+1. **Auto NVMe MoE Expert Pool (`arifi_auto_moe_pool`) + Lazy Disk Engram:** Exceeds VRAM? It turns itself on automatically — zero `-ngl` guesswork, SLRU hot-slot caching, async Vulkan transfer uploads, and on-demand disk lookups for giant 64B–196B Engram tables (`0` VRAM wasted).
+2. **World-First Native Vulkan 0-KV `DFly2` (`GLM-5.3` & `Hy4-Flash`):** Reuses the target model's cached MLA KV latents directly (**zero extra draft KV cache**, `O(1)` up to 1M context) + GPU top-1 softmax confidence gating (`--spec-draft-p-min`, 20 bytes/step readback).
+3. **Tuned RDNA 3.5 / Portable `ggml-vulkan` Kernels:** Uniform `mul_mat_vecq` subgroup trip-count (`#33488`), AMD CoopMat1 `mul_mmq_cm1` (`#32528`), depth-2 ring-pipelined `IQ2_XXS`/`IQ2_S`, 4-row B-hoist `Q6_K`/`IQ3_XXS`, `BN=32` `MUL_MAT_ID` expert gather, `BF16` FP16-WMMA, 5-op `Inkling-2` Vulkan fusions, and Exact Bellman DP (`LLAMA_DFLASH2_DP=1`).
+4. **Native `--loop-adapter` + `LoopCD-Hidden`:** Zero-shot safetensors recurrent-depth adapter (`F16` 134 MiB / `Q8_0` 75 MiB) on Vulkan.
 
 ---
 
@@ -64,7 +64,7 @@ llama-server -m GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on --fit off -c 4096
 ```
 
-### 4. Ornith-1.5-35B-A3B (`41.87` coding w/ Bellman DP · `44.05` chat · `61.38` ceiling)
+### 4. Ornith-1.5-35B-A3B (`41.87` / `42.34` peak coding w/ Bellman DP · `44.05` chat · `61.38` ceiling)
 ```bash
 LLAMA_DFLASH2_DP=1 llama-server -m Ornith-1.5-35B-Q4_K_M.gguf \
   -md Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf \
@@ -99,6 +99,25 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
 
 ---
 
+## Full Verified Benchmark Table (All 10 Models · Zero Blanks)
+
+> **Radical Transparency Rule:** Every number below was measured on a quiet, settled **Minisforum AI X1 Pro** (Ryzen AI 9 HX 370 · **AMD Radeon 890M iGPU** · 96 GB DDR5-5600 UMA · Gen4 NVMe · `ggml-vulkan` · `b12898`) with `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`). We **never** mix prompts: **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** are always reported separately.
+
+| Model & Quant | Best Mode / Drafter | Real C++20 Coding | Short Chat | Long Prose | Max Ceiling | 2k Prefill (`pp2k`) | Headline vs Rival / Baseline |
+|---|---|---:|---:|---:|---:|---:|---|
+| **DeepSeek-V4.1-Flash-1017 763B** (`GSQ-RCO IQ2_XXS`, 231.7 GiB NVMe + Engram) | Auto NVMe Pool + `DSpark Q8_0` (`n4 p0.55`) | **7.59** plain / **7.57** drafted | **14.12** warm *(88.9% acc)* | **8.35** warm *(78.9% acc)* | **16.13** peak *(100% acc)* | **59.9** plain / **57.8** drafted | **763B on iGPU** · `+76%` over Plain · 0 env vars |
+| **GLM-5.3-Flash 460B** (`Maya-S-v2 IQ2_XXS`, 85.4 GB NVMe) | Auto NVMe Pool + `MTP` / 0-KV `DFly2` (`p0.60`) | **9.03** *(MTP)* · **6.20** *(DFly2)* | **10.75** *(MTP)* · **10.05** *(DFly2)* | **10.75** *(MTP)* · **5.72** *(DFly2)* | **12.00** *(DFly2)* | **68.7** plain | **`+28.8%`** vs Maya HIP `8.35` · **`11.95×`** official pp2k |
+| **GLM-5.3-Flash 460B** (`GSQ-RCO 3.0-bit`, 109.4 GB NVMe) | Auto NVMe Pool + `DFly2 IQ3_S` (`p0.55`, 0-KV) | **3.29** warm *(3.16 mean)* | **8.59** warm *(98.9% acc)* | **3.25** warm *(77.6% acc)* | **9.51** warm | **45.9** warm | **`2.90×`** vs prior `v0.1.3.2` (`2.96`) · **`10.4×`** pp2k (`4.4`) |
+| **Tencent Hy4-Flash 220B** (`Maya-S IQ2_S`, 49.3 GiB VRAM + 59 GiB Engram) | Native Vulkan `hy_v4_next_dfly` `Q8_0` (0-KV) | **12.31** warm *(74% acc, +40%)* | **11.29** warm | **11.60** warm | **22.24** peak *(2.55×)* | **114.5** plain / **112.6** drafted | **Windows AMD Vulkan + 0-KV DFly2** (`+40%` code / `2.55×` ceil) |
+| **Qwen3.8-Flash-Next 125B** (`GSQ-RCO IQ3_S`) | `DFlash2 Q8_0` (chat/code) / `Q4_0` (ceil/pp) | **23.81** | **27.68** | **23.43** | **35.37** peak | **253.5** plain *(257.9 peak)* | **`+38.4%`** vs `v0.1.3.2` (`20.0`) · **`+13.1%`** pp2k vs Strata HIP (`224.2`) |
+| **Qwen3.8-Flash-Next Looped T=2** (64 eff. layers) | `--loop-adapter` (`F16` / `Q8_0`) + `DFlash2` | **16.92** warm | **21.40** | **16.04** | **26.82** peak | **173.3** peak | Native Vulkan `--loop-adapter` + `LoopCD-Hidden` |
+| **Ornith-1.5-35B-A3B** (`Q4_K_M`) | `DFlash2 Q4_K_M n5` (`p0.55` + Bellman DP) | **41.87** *(42.34 peak)* | **44.05** *(44.4 peak)* | **37.62** | **61.38** *(61.65 peak)* | **739.4** plain *(749 peak)* | **`+25.9%`** vs `v0.1.3.2` (`35.0`) · **`+2.5%`** pp2k w/ `#32528` |
+| **Inkling-2-Mini** (`Ora-2.6bpw`, 7.87 GB) | 5 Vulkan Fusions + `DFlash2 Q8_0 n5` (`p0.50`) | **26.21** warm | **36.14** *(36.4 peak)* | **35.14** *(35.2 peak)* | **50.58** peak *(n7 p55)* | **337.0** peak | **`+34.4%`** chat · **`+104.8%`** long vs ungated |
+| **Qwen3.8-27B Dense** (`UD-Q4_K_XL`) | `DFlash2 Q4_K_M n15` (`p0.45 / 0.55`) | **9.48** *(1bit-MONSTER)* / **9.20** *(incoai)* | **14.01** *(73.0% acc)* | **10.44** | **20.30** peak *(4.40×)* | **131.6** peak | Plain `4.69` = **`98.5%` DDR5 BW** · **`+15.8%`** vs `v0.1.3.2` (`12.1`) |
+| **Nemotron-3.5-Bolt-E4B** (`Q4_K_M`) | `DFlash BF16 n3` / Plain | **37.46** *(63.3% acc)* | **43.09** *(73.8% acc)* | **26.10** | **52.49** peak | **1,033.1** plain / **918.8** drafted | **`+76%`** pp2k vs upstream `b12898` (`521.8`) |
+
+---
+
 ## Building from Source (Windows & Linux)
 
 ### Windows x64 (Vulkan · Visual Studio / MSVC + Ninja)
@@ -107,7 +126,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_
 cmake --build build --target llama-server llama-cli llama-bench llama-quantize -j
 ```
 
-### Linux x64 (Vulkan · Clang/GCC + Ninja + `libvulkan-dev` + `glslc`)
+### Linux x64 (Vulkan · GCC/Clang + Ninja + Vulkan SDK)
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF
 cmake --build build --target llama-server llama-cli llama-bench llama-quantize -j$(nproc)
@@ -115,7 +134,7 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 
 ---
 
-## Documentation
+## Engineering Docs & Guides
 - **[Win Inventory](./docs/arifi/WIN-INVENTORY.md)** — Full map of every ArifiLabs engine innovation above upstream `b12898`
 - **[Platforms & Portability](./docs/arifi/PLATFORMS.md)** — Windows + Linux Vulkan parity & OS boundary map
 - **[Rebase Playbook](./docs/arifi/REBASE-PLAYBOOK.md)** — Clean upstream sync & regression gate procedure
