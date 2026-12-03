@@ -90,9 +90,9 @@ llama-server -m Inkling-2-Mini-Ora-2.6bpw.gguf \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -ctk q8_0 -ctv q8_0 -b 4096 -ub 4096 -c 4096
 ```
 
-### 7. Qwen3.8-27B Dense (`14.01` chat · `9.48` coding · `20.30` ceiling)
+### 7. Qwen3.8-27B Dense (`Huihui-abliterated`, `14.01` chat · `9.48` coding · `20.30` ceiling)
 ```bash
-llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
+llama-server -m Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf \
   -md Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
   --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-p-min 0.45 \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -c 4096
@@ -123,7 +123,7 @@ All 11 base models are **100% stock HuggingFace GGUFs** (zero custom base quants
 | **Ornith-1.5-35B-A3B (35B)** | `Ornith-1.5-35B-Q4_K_M.gguf` · [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | `Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf` · [`jzinno/Ornith-1.5-35B-A3B-DFlash2`](https://huggingface.co/jzinno/Ornith-1.5-35B-A3B-DFlash2) | No — stock HF |
 | **RecursiveSI Flint 1.1 (39.8B MoE)** | `Flint-v1.1-NVFP4.gguf` (21.07 GiB, native QAD+OPD from [`RecursiveSI/flint-v1.1-nvfp4`](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4)) & `Flint-v1.1-Q4_K_M.gguf` (21.78 GiB) · [`ggml-org/Flint-v1.1-GGUF`](https://huggingface.co/ggml-org/Flint-v1.1-GGUF) | None yet (plain decode; text-only source) | No — stock HF |
 | **Inkling-2-Mini (26B)** | `Inkling-2-Mini-Ora-2.6bpw.gguf` (8.4 GB) · [`oracomputing/Inkling-2-Mini-Ora-GGUF`](https://huggingface.co/oracomputing/Inkling-2-Mini-Ora-GGUF) | `DFlash2 Q8_0` · [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (prebuilt GGUF also at [`magnitudedev/Inkling-2-Mini-DFlash2-GGUF`](https://huggingface.co/magnitudedev/Inkling-2-Mini-DFlash2-GGUF)) | Converted to `Q8_0` GGUF from `incoai` safetensors (or grab prebuilt GGUF) |
-| **Qwen3.8-27B Dense (27B)** | `Qwen3.8-27B-UD-Q4_K_XL.gguf` · [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | **Chat/long/ceil:** [`incoai/Qwen3.8-27B-DFlash2-GGUF-r0829`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF-r0829) (`Q4_K_M`) · **Coding/pp2k:** [`1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF) (`q4k`) | No — stock HF |
+| **Qwen3.8-27B Dense (27B)** | `Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf` · [`huihui-ai/Huihui-Qwen3.8-27B-abliterated-UD-GGUF`](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-UD-GGUF) | **Chat/long/ceil:** [`incoai/Qwen3.8-27B-DFlash2-GGUF-r0829`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF-r0829) (`Q4_K_M`) · **Coding/pp2k:** [`1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF) (`q4k`) | No — stock HF |
 | **Nemotron-3.5-Bolt-E4B** | `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | `Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash) | No — stock HF |
 
 ### Reproducing the 3 Locally Converted / Quantized Drafters
@@ -161,7 +161,7 @@ python convert_hf_to_gguf.py /path/to/Inkling-2-Mini-DFlash2 --outtype q8_0 --ou
 | **Ornith-1.5-35B-A3B** (`Q4_K_M`) | `DFlash2 Q4_K_M n5` (`p0.55` + Bellman DP) | **41.87** *(42.34 peak)* | **44.05** *(44.4 peak)* | **37.62** | **61.38** *(61.65 peak)* | **739.4** plain *(749 peak)* | **`+25.9%`** vs `v0.1.3.2` (`35.0`) · **`+2.5%`** pp2k w/ `#32528` |
 | **RecursiveSI Flint 1.1 39.8B** (`NVFP4` vs `Q4_K_M`, 21.1 GiB) | Plain (RDNA3.5 `NVFP4` FP16-WMMA, 0 env vars) | **33.72** *(NVFP4)* / 28.16 *(Q4)* | **34.39** *(34.89 peak)* / 28.48 *(Q4)* | **33.21** *(NVFP4)* / 27.87 *(Q4)* | **34.69** *(NVFP4)* / 28.66 *(Q4)* | **538.0** *(NVFP4)* / **588.2** *(Q4)* | **`+20%` speed & `-21.8%` PPL** (`66.98` vs `85.65`) · **`~6.8×`** upstream CPU (`4.97`; upstream Vulkan crashes on load) |
 | **Inkling-2-Mini** (`Ora-2.6bpw`, 7.87 GB) | 5 Vulkan Fusions + `DFlash2 Q8_0 n5` (`p0.50`) | **26.21** warm | **36.14** *(36.4 peak)* | **35.14** *(35.2 peak)* | **50.58** peak *(n7 p55)* | **337.0** peak | **`+34.4%`** chat · **`+104.8%`** long vs ungated |
-| **Qwen3.8-27B Dense** (`UD-Q4_K_XL`) | `DFlash2 Q4_K_M n15` (`p0.45 / 0.55`) | **9.48** *(1bit-MONSTER)* / **9.20** *(incoai)* | **14.01** *(73.0% acc)* | **10.44** | **20.30** peak *(4.40×)* | **131.6** peak | Plain `4.69` = **`98.5%` DDR5 BW** · **`+15.8%`** vs `v0.1.3.2` (`12.1`) |
+| **Qwen3.8-27B Dense** (`Huihui-abliterated UD-Q4_K_XL`) | `DFlash2 Q4_K_M n15` (`p0.45 / 0.55`) | **9.48** *(1bit-MONSTER)* / **9.20** *(incoai)* | **14.01** *(73.0% acc)* | **10.44** | **20.30** peak *(4.40×)* | **131.6** peak | Plain `4.69` = **`98.5%` DDR5 BW** · **`+15.8%`** vs `v0.1.3.2` (`12.1`) |
 | **Nemotron-3.5-Bolt-E4B** (`Q4_K_M`) | `DFlash BF16 n3` / Plain | **37.46** *(63.3% acc)* | **43.09** *(73.8% acc)* | **26.10** | **52.49** peak | **1,033.1** plain / **918.8** drafted | **`+76%`** pp2k vs upstream `b12898` (`521.8`) |
 
 ---
