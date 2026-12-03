@@ -99,6 +99,25 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
 
 ---
 
+## Models, Quants, Drafters & Adapters (Exact Sources)
+
+All 10 base models are **100% stock HuggingFace GGUFs** (zero custom base quants). Only 3 drafters were locally converted/quantized from official safetensors/BF16 checkpoints — exact commands noted below.
+
+| Model | Base Quant & HuggingFace Source | Drafter / Adapter & Source | Locally Converted? |
+|---|---|---|---|
+| **DeepSeek-V4.1-Flash-1017 (763B)** | `GSQ-RCO IQ2_XXS` (6 shards, 231.7 GiB) · [`ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) | `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (7.43 GiB) · [`unsloth/DeepSeek-V4.1-Flash-1017-GGUF`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | No — stock HF |
+| **Tencent Hy4-Flash (220B)** | `Maya-S IQ2_S` (2 shards, 108.3 GiB) · [`peasantsmith/Hy4-Flash-Maya-GGUF`](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF) | `hy4-flash_dfly_Q8_0.gguf` (862 MB, 0-KV DFly2) · [`AngelSlim/Hy4-Flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-Flash-GGUF) | No — stock HF |
+| **GLM-5.3-Flash (460B) — Maya** | `Maya-S-v2 IQ2_XXS` (3 shards, 85.4 GB) · [`peasantsmith/GLM-5.3-Flash-Maya-GGUF`](https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF) | **MTP:** built-in NextN head · **0-KV DFly2:** [`AngelSlim/GLM-5.3-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6) | **Yes (DFly2)** — `scripts/convert_dfly2_glm53_to_gguf.py` + `llama-quantize … IQ3_S` (see [`DFLY2-GUIDE.md`](./docs/arifi/DFLY2-GUIDE.md)) |
+| **GLM-5.3-Flash (460B) — 3.0-bit NVMe** | `GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf` (109.4 GB) · [`pfeifferj/GLM-5.3-Flash-GSQ-RCO-GGUF`](https://huggingface.co/pfeifferj/GLM-5.3-Flash-GSQ-RCO-GGUF) | Same `GLM-5.3-Flash-DFly2-B6-IQ3_S.gguf` from [`AngelSlim/GLM-5.3-Flash-DFly2-B6`](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6) | **Yes (DFly2)** — same converter in repo |
+| **Qwen3.8-Flash-Next (125B)** | `GSQ-RCO IQ3_S` (2 shards) · [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | **Chat/code:** `Q8_0` (stock) · **Ceil/pp2k:** `Q4_0` quantized from BF16 · [`incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF) | **Yes (`Q4_0` only)** — `llama-quantize BF16 → Q4_0` (stock `Q4_K_M`/`Q8_0` also work directly) |
+| **Qwen3.8-Flash-Next Looped (T=2/T=3)** | Same `ISTA-DASLab` `IQ3_S` base | **Loop Adapter:** `ckpt_final.safetensors` + `ckpt_final.json` (268 MB) · [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) + stock `incoai` DFlash2 | No — raw safetensors loaded natively via `--loop-adapter` |
+| **Ornith-1.5-35B-A3B (35B)** | `Ornith-1.5-35B-Q4_K_M.gguf` · [`ornith-ai/Ornith-1.5-35B-A3B-GGUF`](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) | `Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf` · [`jzinno/Ornith-1.5-35B-A3B-DFlash2`](https://huggingface.co/jzinno/Ornith-1.5-35B-A3B-DFlash2) | No — stock HF |
+| **Inkling-2-Mini (26B)** | `Inkling-2-Mini-Ora-2.6bpw.gguf` (8.4 GB) · [`oracomputing/Inkling-2-Mini-Ora-GGUF`](https://huggingface.co/oracomputing/Inkling-2-Mini-Ora-GGUF) | `DFlash2 Q8_0` · [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (prebuilt GGUF also at [`magnitudedev/Inkling-2-Mini-DFlash2-GGUF`](https://huggingface.co/magnitudedev/Inkling-2-Mini-DFlash2-GGUF)) | Converted to `Q8_0` GGUF from `incoai` safetensors (or grab prebuilt GGUF) |
+| **Qwen3.8-27B Dense (27B)** | `Qwen3.8-27B-UD-Q4_K_XL.gguf` · [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | **Chat/long/ceil:** [`incoai/Qwen3.8-27B-DFlash2-GGUF-r0829`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF-r0829) (`Q4_K_M`) · **Coding/pp2k:** [`1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/1bit-MONSTER/Qwen3.8-27B-DFlash2-GGUF) (`q4k`) | No — stock HF |
+| **Nemotron-3.5-Bolt-E4B** | `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | `Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf` · [`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash) | No — stock HF |
+
+---
+
 ## Full Verified Benchmark Table (All 10 Models · Zero Blanks)
 
 > **Radical Transparency Rule:** Every number below was measured on a quiet, settled **Minisforum AI X1 Pro** (Ryzen AI 9 HX 370 · **AMD Radeon 890M iGPU** · 96 GB DDR5-5600 UMA · Gen4 NVMe · `ggml-vulkan` · `b12898`) with `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`). We **never** mix prompts: **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** are always reported separately.
