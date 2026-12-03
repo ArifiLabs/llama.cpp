@@ -1,4 +1,8 @@
 #version 450
+#ifdef USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -30,7 +34,11 @@ layout(push_constant) uniform parameter {
     float bias;
 } p;
 
+#ifdef USE_SUBGROUP_ADD
+shared float s_sum[16];
+#else
 shared float s_sum[256];
+#endif
 
 void main() {
     const uint row   = gl_WorkGroupID.x;
@@ -49,6 +57,18 @@ void main() {
                 const float xi = has_w ? (data_x[x_base + col] * data_w[w_base + col]) : data_x[x_base + col];
                 tmp += xi * xi;
             }
+#ifdef USE_SUBGROUP_ADD
+            tmp = subgroupAdd(tmp);
+            if (gl_SubgroupInvocationID == 0u) {
+                s_sum[gl_SubgroupID] = tmp;
+            }
+            barrier();
+            float tot = 0.0;
+            for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+                tot += s_sum[w];
+            }
+            const float l2 = 1.0 / max(sqrt(tot), p.eps);
+#else
             s_sum[tid] = tmp;
             barrier();
 
@@ -60,6 +80,7 @@ void main() {
             }
 
             const float l2 = 1.0 / max(sqrt(s_sum[0]), p.eps);
+#endif
             const float fc = has_f ? data_f[p.f_off + sample_idx * p.fs3 + ch * p.fs2] : 1.0;
 
             for (uint col = tid; col < p.ne0; col += 256u) {

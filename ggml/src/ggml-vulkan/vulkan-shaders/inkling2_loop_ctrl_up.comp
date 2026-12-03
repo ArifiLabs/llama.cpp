@@ -1,4 +1,8 @@
 #version 450
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
@@ -26,7 +30,9 @@ layout(push_constant) uniform parameter {
     uint dst_off;
 } p;
 
+#ifndef USE_SUBGROUP_SHUFFLE
 shared vec2 s_red[8][32];
+#endif
 
 void main() {
     const uint ly   = gl_LocalInvocationID.y;
@@ -46,6 +52,20 @@ void main() {
             f += data_wf[wf_base + k] * x;
         }
     }
+#ifdef USE_SUBGROUP_SHUFFLE
+    // Zero barriers, zero LDS: 32-lane XOR butterfly inside each subgroup (requires subgroup_size >= 32).
+    g += subgroupShuffleXor(g, 16u); f += subgroupShuffleXor(f, 16u);
+    g += subgroupShuffleXor(g,  8u); f += subgroupShuffleXor(f,  8u);
+    g += subgroupShuffleXor(g,  4u); f += subgroupShuffleXor(f,  4u);
+    g += subgroupShuffleXor(g,  2u); f += subgroupShuffleXor(f,  2u);
+    g += subgroupShuffleXor(g,  1u); f += subgroupShuffleXor(f,  1u);
+    if (lane == 0u && i < p.n) {
+        const float c = data_cur[p.cur_off + t * p.cur_s1 + i];
+        const float m = data_msg[p.msg_off + t * p.msg_s1 + i];
+        const float a = c - tanh(f) * c;
+        data_dst[p.dst_off + t * p.dst_s1 + i] = a + tanh(g) * m;
+    }
+#else
     s_red[ly][lane] = vec2(g, f);
     barrier();
 
@@ -63,4 +83,5 @@ void main() {
         const float a = c - tanh(gf.y) * c;
         data_dst[p.dst_off + t * p.dst_s1 + i] = a + tanh(gf.x) * m;
     }
+#endif
 }
