@@ -1,7 +1,16 @@
 #include "models.h"
+#include "llama-impl.h"
+
+#include <cstdlib>
 
 int llama_model_inkling2_loop::layer_phys(int il) const {
-    return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+    if (il < n_phys) {
+        return il;
+    }
+    if (loopcd_omega > 0.0f && il >= n_slot_base) {
+        return (int) core_end + (il - n_slot_base);
+    }
+    return (int) core_start + (il - n_phys) % (int) (core_end - core_start);
 }
 
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
@@ -21,9 +30,24 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error(format("inkling2_loop: invalid loop core [%u, %u) with block size %u, %u passes or gate rank %u for %d layers",
                 core_start, core_end, block, n_passes, gate_rank, n_phys));
     }
-    const size_t n_slot = n_phys + (size_t) (n_passes - 1)*(core_end - core_start);
+
+    // LoopCD-Logits (Maxrio9/TensorFold c0b2c27bc): opt-in pass-1 reference coda via LLAMA_INKLING2_LOOPCD_OMEGA (>0, e.g. 0.5)
+    if (const char * e = getenv("LLAMA_INKLING2_LOOPCD_OMEGA"); e && *e) {
+        const float w = std::strtof(e, nullptr);
+        if (w > 0.0f && n_passes >= 2u) {
+            loopcd_omega = w;
+        }
+    }
+
+    n_slot_base = n_phys + (int) ((n_passes - 1) * (core_end - core_start));
+    const size_t n_coda_ref = (loopcd_omega > 0.0f) ? (size_t) (n_phys - (int) core_end) : 0u;
+    const size_t n_slot = (size_t) n_slot_base + n_coda_ref;
     if (n_slot > LLAMA_MAX_LAYERS) {
         throw std::runtime_error(format("inkling2_loop: %zu cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
+    }
+    if (loopcd_omega > 0.0f) {
+        LLAMA_LOG_INFO("%s: Inkling-2 LoopCD-Logits enabled (omega_max=%.3f, +%zu reference coda cache slots)\n",
+                __func__, loopcd_omega, n_coda_ref);
     }
 
     // expand to the cache slots before load_tensors() allocates the layers and the memory
@@ -92,6 +116,8 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     // every pass starts from the prelude output
     auto * prelude = cur;
     const auto prelude_blocks = blocks;
+    ggml_tensor * cur_p0 = nullptr;
+    std::vector<ggml_tensor *> blocks_p0;
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
@@ -112,12 +138,39 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             const auto & loop = m.loop_layers[ip - start];
             cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
         }
+        if (pass == 0 && m.loopcd_omega > 0.0f) {
+            cur_p0    = cur;
+            blocks_p0 = blocks;
+        }
     }
 
     for (int il = end; il < m.n_phys; ++il) {
         res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
-    GGML_ASSERT(visit == n_layer);
+    GGML_ASSERT(visit == m.n_slot_base);
     build_output(cur, blocks);
+
+    // LoopCD-Logits pass-1 reference coda on appended cache slots [m.n_slot_base .. n_layer)
+    if (m.loopcd_omega > 0.0f && cur_p0 != nullptr) {
+        ggml_tensor * rcur = cur_p0;
+        for (int ip = end; ip < m.n_phys; ++ip) {
+            const int il_ref = m.n_slot_base + (ip - end);
+            rcur = build_layer(il_ref, ip, rcur, blocks_p0);
+        }
+        rcur = ggml_reshape_2d(ctx0, mix(blocks_p0, rcur, model.output_res_query), n_embd, n_tokens);
+        rcur = build_norm(rcur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        if (inp_out_ids) {
+            rcur = ggml_get_rows(ctx0, rcur, inp_out_ids);
+        }
+        rcur = build_lora_mm(model.output, rcur);
+        if (hparams.f_final_logit_softcapping != 0.0f) {
+            const float cap = hparams.f_final_logit_softcapping;
+            rcur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, rcur, 1.0f/cap)), cap);
+        }
+        rcur = ggml_cont(ctx0, ggml_view_2d(ctx0, rcur, hparams.n_vocab_unpadded, rcur->ne[1], rcur->nb[1], 0));
+        ggml_set_output(rcur);
+        ggml_build_forward_expand(gf, rcur);
+        res->t_logits_ref = rcur;
+    }
 }

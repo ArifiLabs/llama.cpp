@@ -2530,6 +2530,68 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ? ggml_nbytes(t_logits)
                     : (size_t) n_outputs*n_vocab*sizeof(float);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+
+                // LoopCD-Logits (Maxrio9/TensorFold c0b2c27bc): margin-adaptive contrastive logits with
+                // bitwise control-token shielding and exact ordinary-mass log-sum-exp preservation.
+                if (auto * t_logits_ref = res->get_logits_ref(); t_logits_ref != nullptr && !cparams.mtp_chain) {
+                    const float omega_max = []() {
+                        const char * e = getenv("LLAMA_INKLING2_LOOPCD_OMEGA");
+                        return (e && *e) ? std::strtof(e, nullptr) : 0.0f;
+                    }();
+                    if (omega_max > 0.0f) {
+                        ggml_backend_t backend_ref = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_ref);
+                        GGML_ASSERT(backend_ref != nullptr);
+                        std::vector<float> ref_buf((size_t) n_outputs * (size_t) n_vocab);
+                        ggml_backend_tensor_get_async(backend_ref, t_logits_ref, ref_buf.data(), 0, extract_bytes);
+                        ggml_backend_sched_synchronize(sched.get());
+
+                        // Locate first control token boundary C (199998 on Inkling-2; fallback n_vocab)
+                        int64_t first_ctrl = n_vocab;
+                        for (int64_t i = n_vocab - 1; i >= 0; --i) {
+                            if (!model.vocab.is_control((llama_token) i)) {
+                                first_ctrl = i + 1;
+                                break;
+                            }
+                        }
+
+                        for (int64_t row = 0; row < n_outputs; ++row) {
+                            float * f = logits_out + row * n_vocab;
+                            const float * r = ref_buf.data() + row * n_vocab;
+                            float l1 = -INFINITY, l2 = -INFINITY;
+                            for (int64_t i = 0; i < n_vocab; ++i) {
+                                const float v = f[i];
+                                if (v >= l1) { l2 = l1; l1 = v; }
+                                else if (v > l2) { l2 = v; }
+                            }
+                            double s_all = 0.0, s_ord = 0.0;
+                            for (int64_t i = 0; i < n_vocab; ++i) {
+                                const double e = std::exp((double) (f[i] - l1));
+                                s_all += e;
+                                if (i < first_ctrl) { s_ord += e; }
+                            }
+                            const double margin = (s_all > 0.0) ? ((1.0 - std::exp((double) (l2 - l1))) / s_all) : 1.0;
+                            const float omega = omega_max * (float) std::max(0.0, 1.0 - margin);
+                            if (omega > 0.0f && s_ord > 0.0) {
+                                float peak = -INFINITY;
+                                for (int64_t i = 0; i < first_ctrl; ++i) {
+                                    const float g = f[i] + omega * (f[i] - r[i]);
+                                    f[i] = g;
+                                    if (g > peak) { peak = g; }
+                                }
+                                double s_g = 0.0;
+                                for (int64_t i = 0; i < first_ctrl; ++i) {
+                                    s_g += std::exp((double) (f[i] - peak));
+                                }
+                                if (s_g > 0.0) {
+                                    const float delta = (float) (((double) l1 - (double) peak) + (std::log(s_ord) - std::log(s_g)));
+                                    for (int64_t i = 0; i < first_ctrl; ++i) {
+                                        f[i] += delta;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

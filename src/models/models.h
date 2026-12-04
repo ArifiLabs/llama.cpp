@@ -2755,12 +2755,14 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
 
-    int      n_phys     = 0;
-    uint32_t core_start = 0;
-    uint32_t core_end   = 0;
-    uint32_t n_passes   = 0;
-    uint32_t gate_rank  = 0;
-    bool     varying    = false; // trained for a varying number of passes
+    int      n_phys        = 0;
+    uint32_t core_start    = 0;
+    uint32_t core_end      = 0;
+    uint32_t n_passes      = 0;
+    uint32_t gate_rank     = 0;
+    bool     varying       = false; // trained for a varying number of passes
+    int      n_slot_base   = 0;     // base cache slots before optional LoopCD-Logits reference coda
+    float    loopcd_omega  = 0.0f;  // LLAMA_INKLING2_LOOPCD_OMEGA (>0 enables pass-1 reference coda)
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
