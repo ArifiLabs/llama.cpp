@@ -27,7 +27,12 @@ enum llama_loop_target : int {
     LLAMA_LOOP_TARGET_MLP_GATE = 13,
     LLAMA_LOOP_TARGET_MLP_UP   = 14,
     LLAMA_LOOP_TARGET_MLP_DOWN = 15,
-    LLAMA_LOOP_TARGET_COUNT    = 16,
+    LLAMA_LOOP_TARGET_DSV41_WQ_A = 16,
+    LLAMA_LOOP_TARGET_DSV41_WQ_B = 17,
+    LLAMA_LOOP_TARGET_DSV41_WKV  = 18,
+    LLAMA_LOOP_TARGET_DSV41_WO_A = 19,
+    LLAMA_LOOP_TARGET_DSV41_WO_B = 20,
+    LLAMA_LOOP_TARGET_COUNT    = 21,
 };
 
 struct llama_loop_lora_pair {
@@ -41,12 +46,16 @@ struct llama_loop_lora_pair {
 };
 
 struct llama_loop_workspace_entry {
-    ggml_tensor * norm_s_w = nullptr; // [n_embd, hc] F32
+    ggml_tensor * norm_s_w = nullptr; // [n_embd, hc] F32 (nullptr for unscaled RMSNorm, e.g. sushi-dsv41-loop-v1)
     ggml_tensor * norm_a_w = nullptr; // [n_embd, hc] F32
-    ggml_tensor * entry_a  = nullptr; // [2 * hc_dim, entry_rank] F32
-    ggml_tensor * entry_b  = nullptr; // [entry_rank, hc_dim] F32
+    ggml_tensor * entry_a  = nullptr; // [2 * hc_dim, entry_rank] F32 (shared-entry mode)
+    ggml_tensor * entry_b  = nullptr; // [entry_rank, hc_dim] F32 (shared-entry mode)
+    std::vector<ggml_tensor *> entry_a_pass; // [extra_passes] -> [2 * n_embd, entry_rank] F32 (per-stream mode)
+    std::vector<ggml_tensor *> entry_b_pass; // [extra_passes] -> [entry_rank, n_embd] F32 (per-stream mode)
+    std::vector<bool>          entry_is_zero; // [extra_passes] -> true iff gs==0 && gm==0
     std::vector<ggml_tensor *> gs_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded)
     std::vector<ggml_tensor *> gm_eff; // [extra_passes] -> [n_embd, hc] F32
+    bool per_stream = false;
 };
 
 struct llama_loop_cross_pass_mixer {

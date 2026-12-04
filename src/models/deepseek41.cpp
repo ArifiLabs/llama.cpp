@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-loop-adapter.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -408,13 +409,78 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
     return ggml_add(ctx0, x, ggml_mul(ctx0, ggml_repeat_4d(ctx0, value, n_embd, hc, nt, 1), gate));
 }
 
+ggml_tensor * llama_model_deepseek41::graph::build_loop_lora_add(
+        ggml_tensor * y,
+        ggml_tensor * x,
+        int pass,
+        int il,
+        int target) const {
+    const auto * la = model.loop_adapter.get();
+    if (!la || !la->active()) {
+        return y;
+    }
+    const auto * lp = la->lora(pass, il, (llama_loop_target) target);
+    if (!lp) {
+        return y;
+    }
+    ggml_tensor * tmp = ggml_mul_mat(ctx0, lp->a, x);
+    ggml_tensor * dy  = ggml_mul_mat(ctx0, lp->b_eff, tmp);
+    return ggml_add(ctx0, y, dy);
+}
+
+ggml_tensor * llama_model_deepseek41::graph::build_loop_entry_dsv41(
+        ggml_tensor * anchor,
+        ggml_tensor * s,
+        int pass_idx) const {
+    const auto & la = *model.loop_adapter;
+    const auto & we = la.we;
+    if (pass_idx >= 0 && (size_t) pass_idx < we.entry_is_zero.size() && we.entry_is_zero[(size_t) pass_idx]) {
+        return anchor;
+    }
+    constexpr float eps = 1e-6f;
+    ggml_tensor * ns     = ggml_rms_norm(ctx0, s, eps);
+    ggml_tensor * na     = ggml_rms_norm(ctx0, anchor, eps);
+    ggml_tensor * rms_a  = ggml_sqrt(ctx0, ggml_scale_bias(ctx0,
+            ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, anchor)), 1.0f / (float) n_embd), 1.0f, eps));
+    ggml_tensor * rms_ns = ggml_sqrt(ctx0, ggml_scale_bias(ctx0,
+            ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, ns)), 1.0f / (float) n_embd), 1.0f, eps));
+    ggml_tensor * s_hat  = ggml_mul(ctx0, ns, ggml_div(ctx0, rms_a, rms_ns));
+
+    ggml_tensor * pair  = ggml_concat(ctx0, ns, na, 0); // [2 * n_embd, hc, nt]
+    ggml_tensor * tmp   = ggml_mul_mat(ctx0, we.entry_a_pass[(size_t) pass_idx], pair);
+    ggml_tensor * delta = ggml_mul_mat(ctx0, we.entry_b_pass[(size_t) pass_idx], tmp);
+
+    ggml_tensor * out = ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), we.gs_eff[(size_t) pass_idx]));
+    out               = ggml_add(ctx0, out,    ggml_mul(ctx0, delta, we.gm_eff[(size_t) pass_idx]));
+    cb(out, "loop_workspace_entry", pass_idx);
+    return out;
+}
+
+ggml_tensor * llama_model_deepseek41::graph::build_loop_cd_hidden(
+        ggml_tensor * m_cur,
+        ggml_tensor * m_ref,
+        float omega) const {
+    constexpr float eps = 1e-6f;
+    ggml_tensor * blend = ggml_add(ctx0, m_cur, ggml_scale(ctx0, ggml_sub(ctx0, m_cur, m_ref), omega));
+    ggml_tensor * rms_c = ggml_sqrt(ctx0, ggml_scale_bias(ctx0,
+            ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, m_cur)), 1.0f / (float) n_embd), 1.0f, eps));
+    ggml_tensor * rms_b = ggml_sqrt(ctx0, ggml_scale_bias(ctx0,
+            ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, blend)), 1.0f / (float) n_embd), 1.0f, eps));
+    ggml_tensor * out   = ggml_mul(ctx0, blend, ggml_div(ctx0, rms_c, rms_b));
+    cb(out, "loop_cd_hidden", -1);
+    return out;
+}
+
 ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const llama_model_deepseek41 & model,
         llm_graph_input_dsv4 * inp_dsv4,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
         ggml_tensor * cand_pin,
-        int il) {
+        int il,
+        int pass,
+        int il_mem) {
+    const int il_kv = il_mem >= 0 ? il_mem : il;
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
 
@@ -444,14 +510,20 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         return ggml_rope_set_offset(t, n_nope);
     };
 
-    ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * qr = build_norm(
+            build_loop_lora_add(build_lora_mm(layer.wq_a, cur), cur, pass, il, LLAMA_LOOP_TARGET_DSV41_WQ_A),
+            layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr_norm", il);
 
-    ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
+    ggml_tensor * q = ggml_reshape_3d(ctx0,
+            build_loop_lora_add(build_lora_mm(layer.wq_b, qr), qr, pass, il, LLAMA_LOOP_TARGET_DSV41_WQ_B),
+            n_embd_head, n_head, nt);
     q = rope(q, inp_pos, n_embd_head_nope);
     cb(q, "q", il);
 
-    ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * kv = build_norm(
+            build_loop_lora_add(build_lora_mm(layer.wkv, cur), cur, pass, il, LLAMA_LOOP_TARGET_DSV41_WKV),
+            layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
     kv = rope(ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt), inp_pos, n_embd_head_nope);
     cb(kv, "kv", il);
 
@@ -522,7 +594,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     ggml_tensor * out = nullptr;
     if (ratio == 0 || !ci.kq_mask) {
         // no compressed row visible yet: window only
-        out = build_raw_attention(inp_attn, q, kv, layer.attn_sinks, kq_scale, il);
+        out = build_raw_attention(inp_attn, q, kv, layer.attn_sinks, kq_scale, il_kv);
     } else {
         const int64_t n_comp = ci.kq_mask->ne[0];
 
@@ -651,16 +723,16 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
 
         // a quantized K cache stores the window Hadamard-rotated (as build_raw_attention)
-        ggml_tensor * k_rot = inp_attn->self_k_rot[il];
+        ggml_tensor * k_rot = inp_attn->self_k_rot[il_kv];
         if (k_rot) {
             q  = llama_mul_mat_hadamard(ctx0, q, k_rot);
             kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
         }
         ggml_build_forward_expand(gf, q);
         ggml_build_forward_expand(gf, kv);
-        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il_kv));
 
-        ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il);
+        ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il_kv);
         ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
 
         const int32_t topk_src = hparams.dsv41_topk_src[il];
@@ -774,11 +846,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     cb(out, "attn_derope", il);
 
     out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    ggml_tensor * oa = build_lora_mm(layer.wo_a, out);
+    ggml_tensor * oa = build_loop_lora_add(build_lora_mm(layer.wo_a, out), out, pass, il, LLAMA_LOOP_TARGET_DSV41_WO_A);
     cb(oa, "attn_wo_a", il);
     oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
 
-    out = build_lora_mm(layer.wo_b, oa);
+    out = build_loop_lora_add(build_lora_mm(layer.wo_b, oa), oa, pass, il, LLAMA_LOOP_TARGET_DSV41_WO_B);
     cb(out, "attn_out", il);
 
     return out;
@@ -849,17 +921,22 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // single-pass mHC: the pre-mix used to collapse the stream lags one sublayer
     ggml_tensor * pre_prev = nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
-        const auto & layer = model.layers[il];
+    const auto * la = model.loop_adapter.get();
 
-        const int e = model.engram_index(il);
-        if (e >= 0 && !engram_rows.empty()) {
-            inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
-            cb(inpL, "engram_out", il);
+    auto run_layer = [&](int il, int pass, bool tap_layer_inp) {
+        const auto & layer = model.layers[il];
+        const int il_mem = (la && la->active()) ? la->mem_layer(pass, il, hparams.n_layer_all) : il;
+
+        if (pass == 0) {
+            const int e = model.engram_index(il);
+            if (e >= 0 && !engram_rows.empty()) {
+                inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
+                cb(inpL, "engram_out", il);
+            }
         }
 
         // DSpark target features: mean over the hc copies of the layer input
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        if (tap_layer_inp && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = build_hc_mean(inpL);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -875,7 +952,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
-        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
+        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il, pass, il_mem);
 
         inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
         cb(inpL, "hc_attn_post", il);
@@ -917,11 +994,22 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 il, logits);
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        ggml_tensor * ffn_shexp = nullptr;
+        if (la && la->has_sh_lora(pass, il)) {
+            ggml_tensor * sh_up   = build_loop_lora_add(build_lora_mm(layer.ffn_up_shexp,   cur), cur, pass, il, LLAMA_LOOP_TARGET_SH_UP);
+            ggml_tensor * sh_gate = build_loop_lora_add(build_lora_mm(layer.ffn_gate_shexp, cur), cur, pass, il, LLAMA_LOOP_TARGET_SH_GATE);
+            const float limit = hparams.swiglu_clamp_shexp[il];
+            ggml_tensor * sh_act  = (limit > 1e-6f)
+                ? ggml_swiglu_clamp(ctx0, sh_gate, sh_up, limit)
+                : ggml_swiglu_split(ctx0, sh_gate, sh_up);
+            ffn_shexp = build_loop_lora_add(build_lora_mm(layer.ffn_down_shexp, sh_act), sh_act, pass, il, LLAMA_LOOP_TARGET_SH_DOWN);
+        } else {
+            ffn_shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(ffn_shexp, "ffn_shexp", il);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
@@ -930,6 +1018,68 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
+    };
+
+    if (!la || !la->active()) {
+        for (int il = 0; il < n_layer; ++il) {
+            run_layer(il, 0, true);
+        }
+    } else {
+        // 1. Prelude: [0, core_start) on pass 0
+        for (int il = 0; il < la->core_start; ++il) {
+            run_layer(il, 0, true);
+        }
+        ggml_tensor * anchor_h   = inpL;
+        ggml_tensor * anchor_pre = pre_prev;
+
+        // 2. Recurrent core passes p = 0 .. T-1 over [core_start, core_end)
+        ggml_tensor * s_first    = nullptr;
+        ggml_tensor * s_prev     = nullptr;
+        ggml_tensor * s_curr     = nullptr;
+        ggml_tensor * s_pre_curr = nullptr;
+
+        for (int p = 0; p < la->num_passes; ++p) {
+            if (p == 0) {
+                inpL = anchor_h;
+            } else {
+                // Reset per-pass sparse gather caches for core index sources so pass p uses pass p's top-k
+                for (auto it = gather_sel_of.begin(); it != gather_sel_of.end(); ) {
+                    it = (it->first >= la->core_start && it->first < la->core_end) ? gather_sel_of.erase(it) : std::next(it);
+                }
+                for (auto it = gather_mask_of.begin(); it != gather_mask_of.end(); ) {
+                    it = (it->first >= la->core_start && it->first < la->core_end) ? gather_mask_of.erase(it) : std::next(it);
+                }
+                for (auto it = gather_k_of.begin(); it != gather_k_of.end(); ) {
+                    it = (it->first.second >= la->core_start && it->first.second < la->core_end) ? gather_k_of.erase(it) : std::next(it);
+                }
+                inpL = build_loop_entry_dsv41(anchor_h, s_curr, p - 1);
+            }
+            pre_prev = anchor_pre;
+
+            const bool is_last_pass = (p == la->num_passes - 1);
+            for (int il = la->core_start; il < la->core_end; ++il) {
+                run_layer(il, p, is_last_pass);
+            }
+            if (p == 0) {
+                s_first = inpL;
+            }
+            s_prev     = s_curr;
+            s_curr     = inpL;
+            s_pre_curr = pre_prev;
+        }
+
+        // 3. Optional LoopCD-Hidden contrast before coda
+        inpL     = s_curr;
+        pre_prev = s_pre_curr;
+        if (la->cd_omega != 0.0f) {
+            ggml_tensor * ref = la->cd_ref_first ? s_first : s_prev;
+            inpL = build_loop_cd_hidden(inpL, ref, la->cd_omega);
+        }
+
+        // 4. Coda: [core_end, n_layer) on pass 0 (coda LoRAs active via la->lora(0, il, ...))
+        for (int il = la->core_end; il < n_layer; ++il) {
+            run_layer(il, 0, true);
+        }
     }
 
     // no hc_head: collapse with the last FFN's pre-mix

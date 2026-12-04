@@ -1248,7 +1248,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     rs_max(n_seq_max, 0) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
-        if (filter && !filter(il)) {
+        if (filter && !filter(model.loop_mem_to_phys(il))) {
             return false;
         }
 
@@ -1330,11 +1330,14 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     // compressed-KV storage: kv sources and mirrors; compressor state: kv sources only
     const auto is_comp_owner = [&](int32_t il, uint32_t ratio) {
+        if (il < 0 || il >= (int32_t) n_layer) {
+            return false;
+        }
         return model.hparams.dsv4_compress_ratios[il] == ratio && comp_read[il] == (int32_t) il;
     };
 
     const auto is_state_owner = [&](int32_t il, uint32_t ratio) {
-        if (model.hparams.dsv4_compress_ratios[il] != ratio) {
+        if (il < 0 || il >= (int32_t) n_layer || model.hparams.dsv4_compress_ratios[il] != ratio) {
             return false;
         }
         return !is_v41 || model.hparams.dsv41_kv_src[il] == il;

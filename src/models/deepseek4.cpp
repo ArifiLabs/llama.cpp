@@ -811,7 +811,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
         ggml_tensor * sinks,
         float kq_scale,
         int il) const {
-    GGML_ASSERT(hparams.is_swa(il));
+    GGML_ASSERT(hparams.is_swa(model.loop_mem_to_phys(il)));
 
     ggml_tensor * k_rot = inp_attn->self_k_rot[il];
 

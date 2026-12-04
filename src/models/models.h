@@ -1560,13 +1560,32 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * keep,
                 int il) const;
 
+        ggml_tensor * build_loop_lora_add(
+                ggml_tensor * y,
+                ggml_tensor * x,
+                int pass,
+                int il,
+                int target) const;
+
+        ggml_tensor * build_loop_entry_dsv41(
+                ggml_tensor * anchor,
+                ggml_tensor * s,
+                int pass_idx) const;
+
+        ggml_tensor * build_loop_cd_hidden(
+                ggml_tensor * m_cur,
+                ggml_tensor * m_ref,
+                float omega) const;
+
         ggml_tensor * build_attention41(
                 const llama_model_deepseek41 & model,
                 llm_graph_input_dsv4 * inp_dsv4,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
                 ggml_tensor * cand_pin,
-                int il);
+                int il,
+                int pass = 0,
+                int il_mem = -1);
 
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)

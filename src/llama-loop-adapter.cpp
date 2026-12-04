@@ -355,6 +355,23 @@ struct BuftAllocator {
         return t;
     }
 
+    ggml_tensor * add_3d(int il, int64_t ne0, int64_t ne1, int64_t ne2, const std::string & name, std::vector<float> data, bool is_mat = false) {
+        GGML_ASSERT((int64_t) data.size() == ne0 * ne1 * ne2);
+        ggml_type dtype = GGML_TYPE_F32;
+        if (is_mat) {
+            if (mat_type == GGML_TYPE_Q8_0) {
+                dtype = (ne0 % 32 == 0) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            } else {
+                dtype = mat_type;
+            }
+        }
+        ggml_context * ctx = ctx_for_layer(il);
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, dtype, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        uploads.push_back({ t, std::move(data), dtype });
+        return t;
+    }
+
     void finalize(llama_loop_adapter & la) {
         size_t total_bytes = 0;
         for (auto & [buft, ctx] : ctx_map) {
@@ -376,7 +393,7 @@ struct BuftAllocator {
             if (u.dst_type == GGML_TYPE_Q8_0) {
                 const size_t nbytes = ggml_nbytes(u.tensor);
                 tmpq.resize(nbytes);
-                ggml_quantize_chunk(GGML_TYPE_Q8_0, u.data.data(), tmpq.data(), 0, u.tensor->ne[1], u.tensor->ne[0], nullptr);
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, u.data.data(), tmpq.data(), 0, ggml_nrows(u.tensor), u.tensor->ne[0], nullptr);
                 ggml_backend_tensor_set(u.tensor, tmpq.data(), 0, nbytes);
             } else if (u.dst_type == GGML_TYPE_F16) {
                 tmp16.resize(u.data.size());
@@ -444,6 +461,274 @@ const llama_loop_lora_pair * llama_loop_adapter::lora(int pass, int il_phys, lla
     return nullptr;
 }
 
+static std::vector<float> transpose_2d(const std::vector<float> & src, int64_t rows, int64_t cols, float scale = 1.0f) {
+    GGML_ASSERT((int64_t) src.size() == rows * cols);
+    std::vector<float> dst((size_t) (rows * cols));
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+            dst[(size_t) (c * rows + r)] = src[(size_t) (r * cols + c)] * scale;
+        }
+    }
+    return dst;
+}
+
+static std::unique_ptr<llama_loop_adapter> load_sushi_dsv41_loop(
+        const llama_model & model,
+        const std::string & input_path,
+        int                 num_passes,
+        float               cd_omega) {
+    std::string dir = input_path;
+    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) {
+        dir.pop_back();
+    }
+    const std::string lj_suffix = "loop.json";
+    if (dir.size() >= lj_suffix.size() && dir.compare(dir.size() - lj_suffix.size(), lj_suffix.size(), lj_suffix) == 0) {
+        const size_t sep = dir.find_last_of("/\\");
+        dir = (sep == std::string::npos) ? "." : dir.substr(0, sep);
+    }
+
+    const std::string meta_path = dir + "/loop.json";
+    std::ifstream jf(meta_path);
+    if (!jf) {
+        throw std::runtime_error("loop_adapter: cannot open " + meta_path + " (expected sushi-dsv41-loop-v1 export dir)");
+    }
+    std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+    JsonVal jroot;
+    if (!parse_json(jtxt, jroot) || jroot.type != JsonVal::kObj) {
+        throw std::runtime_error("loop_adapter: failed to parse " + meta_path);
+    }
+
+    auto la = std::make_unique<llama_loop_adapter>();
+    la->num_passes = num_passes;
+    la->cd_omega   = cd_omega;
+    la->n_layers   = model.hparams.n_layer();
+    la->n_embd     = model.hparams.n_embd;
+    la->hc         = model.hparams.dsv4_hc_mult;
+    la->hc_dim     = la->n_embd * la->hc;
+    la->ckpt_path  = dir;
+    la->mode       = "sushi-dsv41-loop-v1";
+    la->we.per_stream = true;
+
+    if (const char * ref_env = std::getenv("LLAMA_LOOP_CD_REF"); ref_env && std::strcmp(ref_env, "first") == 0) {
+        la->cd_ref_first = true;
+    }
+
+    int trained_passes = 3;
+    float lora_scale   = 2.0f;
+    if (auto it = jroot.obj.find("core"); it != jroot.obj.end() && it->second.type == JsonVal::kArr && it->second.arr.size() == 2) {
+        la->core_start = (int) it->second.arr[0].num;
+        la->core_end   = (int) it->second.arr[1].num;
+    } else {
+        la->core_start = 24;
+        la->core_end   = 36;
+    }
+    if (auto it = jroot.obj.find("coda"); it != jroot.obj.end() && it->second.type == JsonVal::kArr) {
+        la->coda_lora_layers = (int) it->second.arr.size();
+    } else {
+        la->coda_lora_layers = (int) (la->n_layers - la->core_end);
+    }
+    if (auto it = jroot.obj.find("passes"); it != jroot.obj.end() && it->second.type == JsonVal::kNum) {
+        trained_passes = (int) it->second.num;
+    }
+    if (auto it = jroot.obj.find("lora_scale"); it != jroot.obj.end() && it->second.type == JsonVal::kNum) {
+        lora_scale = (float) it->second.num;
+    }
+    la->t_max = trained_passes;
+
+    if (la->core_start < 0 || la->core_end <= la->core_start || la->core_end > la->n_layers) {
+        throw std::runtime_error("loop_adapter: invalid core range for deepseek41");
+    }
+    for (int il = la->core_start; il < la->core_end; ++il) {
+        if (model.hparams.dsv41_kv_src[il] == il) {
+            throw std::runtime_error("loop_adapter: deepseek41 core layer " + std::to_string(il) + " cannot be a kv_source layer");
+        }
+    }
+
+    const int extra_p  = la->num_passes - 1;
+    const int core_len = la->core_len();
+    const int n_coda   = std::max(0, std::min(la->coda_lora_layers, (int) (la->n_layers - la->core_end)));
+    la->coda_lora_layers = n_coda;
+
+    std::map<std::string, HostTensor> entry_tensors;
+    load_safetensors_cpu(dir + "/entry.safetensors", entry_tensors);
+
+    const char * q8_env  = std::getenv("GGML_ARIFI_LOOP_ADAPTER_Q8");
+    const char * f16_env = std::getenv("GGML_ARIFI_LOOP_ADAPTER_F16");
+    const ggml_type mat_type = (q8_env  && std::atoi(q8_env)  != 0) ? GGML_TYPE_Q8_0 :
+                               (f16_env && std::atoi(f16_env) != 0) ? GGML_TYPE_F16  : GGML_TYPE_F32;
+
+    const size_t max_tensors = (size_t) (extra_p * 6 + (core_len + n_coda) * 20 + 64);
+    BuftAllocator alloc(model, max_tensors, mat_type);
+
+    // 1. Per-pass WorkspaceEntry (entry.p{slot}.{gs,gm,a,b})
+    la->we.gs_eff.resize((size_t) extra_p, nullptr);
+    la->we.gm_eff.resize((size_t) extra_p, nullptr);
+    la->we.entry_a_pass.resize((size_t) extra_p, nullptr);
+    la->we.entry_b_pass.resize((size_t) extra_p, nullptr);
+    la->we.entry_is_zero.resize((size_t) extra_p, false);
+
+    auto req_from = [](const std::map<std::string, HostTensor> & m, const std::string & name) -> const HostTensor & {
+        auto it = m.find(name);
+        if (it == m.end()) {
+            throw std::runtime_error("loop_adapter: missing tensor '" + name + "'");
+        }
+        return it->second;
+    };
+
+    for (int p = 1; p < la->num_passes; ++p) {
+        const int p_idx = p - 1;
+        const int slot  = std::min(p, std::max(1, trained_passes - 1));
+        const std::string pfx = "entry.p" + std::to_string(slot) + ".";
+
+        const auto & gs_t = req_from(entry_tensors, pfx + "gs");
+        const auto & gm_t = req_from(entry_tensors, pfx + "gm");
+        const auto & a_t  = req_from(entry_tensors, pfx + "a");
+        const auto & b_t  = req_from(entry_tensors, pfx + "b");
+
+        if (gs_t.shape.size() != 2 || gs_t.shape[0] != la->hc || gs_t.shape[1] != la->n_embd ||
+            gm_t.shape.size() != 2 || gm_t.shape[0] != la->hc || gm_t.shape[1] != la->n_embd ||
+            a_t.shape.size()  != 2 || a_t.shape[0]  != 2 * la->n_embd ||
+            b_t.shape.size()  != 2 || b_t.shape[0]  != a_t.shape[1] || b_t.shape[1] != la->n_embd) {
+            throw std::runtime_error("loop_adapter: dsv41 entry tensor shape mismatch at " + pfx);
+        }
+        const int64_t er = a_t.shape[1];
+        la->entry_rank = (int) er;
+
+        bool all_zero = true;
+        std::vector<float> gs_tanh(gs_t.data.size());
+        for (size_t i = 0; i < gs_t.data.size(); ++i) {
+            if (gs_t.data[i] != 0.0f || gm_t.data[i] != 0.0f) {
+                all_zero = false;
+            }
+            gs_tanh[i] = std::tanh(gs_t.data[i]);
+        }
+        la->we.entry_is_zero[(size_t) p_idx] = all_zero;
+
+        const int il_we = la->core_start;
+        la->we.gs_eff[(size_t) p_idx]       = alloc.add_2d(il_we, la->n_embd, la->hc, "loop.we.gs_p" + std::to_string(p), std::move(gs_tanh));
+        la->we.gm_eff[(size_t) p_idx]       = alloc.add_2d(il_we, la->n_embd, la->hc, "loop.we.gm_p" + std::to_string(p), gm_t.data);
+        la->we.entry_a_pass[(size_t) p_idx] = alloc.add_2d(il_we, 2 * la->n_embd, er, "loop.we.a_p" + std::to_string(p), transpose_2d(a_t.data, 2 * la->n_embd, er), true);
+        la->we.entry_b_pass[(size_t) p_idx] = alloc.add_2d(il_we, er, la->n_embd, "loop.we.b_p" + std::to_string(p), transpose_2d(b_t.data, er, la->n_embd), true);
+    }
+
+    // 2. Helper to load one sushi adapter.safetensors layer (blocks.{il}.*)
+    const int64_t o_groups = model.hparams.dsv4_o_group_count;
+    struct Dsv41TargetMap {
+        llama_loop_target tgt;
+        const char *      suffix;
+    };
+    static const Dsv41TargetMap kTargets2D[] = {
+        { LLAMA_LOOP_TARGET_DSV41_WQ_A, "attn.linears.wq_a"        },
+        { LLAMA_LOOP_TARGET_DSV41_WQ_B, "attn.linears.wq_b"        },
+        { LLAMA_LOOP_TARGET_DSV41_WKV,  "attn.linears.wkv"         },
+        { LLAMA_LOOP_TARGET_DSV41_WO_B, "attn.linears.wo_b"        },
+        { LLAMA_LOOP_TARGET_SH_GATE,    "ffn.shared_experts.w1"    },
+        { LLAMA_LOOP_TARGET_SH_DOWN,    "ffn.shared_experts.w2"    },
+        { LLAMA_LOOP_TARGET_SH_UP,      "ffn.shared_experts.w3"    },
+    };
+
+    int total_hooks = 0;
+    auto load_layer_loras = [&](const std::map<std::string, HostTensor> & m, int il_phys, const std::string & tag_pfx,
+                                llama_loop_lora_pair * dst_row) {
+        const std::string bp = "blocks." + std::to_string(il_phys) + ".";
+        for (const auto & tm : kTargets2D) {
+            auto ita = m.find(bp + tm.suffix + ".lora_a");
+            auto itb = m.find(bp + tm.suffix + ".lora_b");
+            if (ita == m.end() || itb == m.end()) {
+                continue;
+            }
+            const auto & ta = ita->second;
+            const auto & tb = itb->second;
+            if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[1] != tb.shape[0]) {
+                throw std::runtime_error("loop_adapter: dsv41 LoRA shape mismatch for " + bp + tm.suffix);
+            }
+            const int64_t in_dim  = ta.shape[0];
+            const int64_t rank    = ta.shape[1];
+            const int64_t out_dim = tb.shape[1];
+            const std::string tag = tag_pfx + ".t" + std::to_string((int) tm.tgt);
+            auto & lp = dst_row[(int) tm.tgt];
+            lp.a       = alloc.add_2d(il_phys, in_dim, rank, tag + ".a", transpose_2d(ta.data, in_dim, rank), true);
+            lp.b_eff   = alloc.add_2d(il_phys, rank, out_dim, tag + ".b", transpose_2d(tb.data, rank, out_dim, lora_scale), true);
+            lp.in_dim  = (int) in_dim;
+            lp.out_dim = (int) out_dim;
+            lp.rank    = (int) rank;
+            ++total_hooks;
+        }
+
+        // Grouped wo_a (g0..g{o_groups-1}) -> stacked 3D [group_in, rank, o_groups] and [rank, group_out, o_groups]
+        auto it0a = m.find(bp + "attn.linears.wo_a.g0.lora_a");
+        auto it0b = m.find(bp + "attn.linears.wo_a.g0.lora_b");
+        if (it0a != m.end() && it0b != m.end()) {
+            const int64_t g_in  = it0a->second.shape[0];
+            const int64_t rank  = it0a->second.shape[1];
+            const int64_t g_out = it0b->second.shape[1];
+            std::vector<float> all_a;
+            std::vector<float> all_b;
+            all_a.reserve((size_t) (o_groups * g_in * rank));
+            all_b.reserve((size_t) (o_groups * rank * g_out));
+            for (int64_t g = 0; g < o_groups; ++g) {
+                const std::string gp = bp + "attn.linears.wo_a.g" + std::to_string(g);
+                const auto & ga = req_from(m, gp + ".lora_a");
+                const auto & gb = req_from(m, gp + ".lora_b");
+                if (ga.shape.size() != 2 || gb.shape.size() != 2 ||
+                    ga.shape[0] != g_in || ga.shape[1] != rank || gb.shape[0] != rank || gb.shape[1] != g_out) {
+                    throw std::runtime_error("loop_adapter: dsv41 wo_a group shape mismatch for " + gp);
+                }
+                auto ta_t = transpose_2d(ga.data, g_in, rank);
+                auto tb_t = transpose_2d(gb.data, rank, g_out, lora_scale);
+                all_a.insert(all_a.end(), ta_t.begin(), ta_t.end());
+                all_b.insert(all_b.end(), tb_t.begin(), tb_t.end());
+            }
+            auto & lp = dst_row[(int) LLAMA_LOOP_TARGET_DSV41_WO_A];
+            const std::string tag = tag_pfx + ".wo_a";
+            lp.a       = alloc.add_3d(il_phys, g_in, rank, o_groups, tag + ".a", std::move(all_a), true);
+            lp.b_eff   = alloc.add_3d(il_phys, rank, g_out, o_groups, tag + ".b", std::move(all_b), true);
+            lp.in_dim  = (int) g_in;
+            lp.out_dim = (int) g_out;
+            lp.rank    = (int) rank;
+            ++total_hooks;
+        }
+    };
+
+    const size_t n_tgt = (size_t) LLAMA_LOOP_TARGET_COUNT;
+    la->core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
+    {
+        std::map<std::string, HostTensor> core_tensors;
+        load_safetensors_cpu(dir + "/core/adapter.safetensors", core_tensors);
+        for (int i = 0; i < core_len; ++i) {
+            const int il_phys = la->core_start + i;
+            llama_loop_lora_pair * row0 = &la->core_loras[(size_t) i * n_tgt];
+            load_layer_loras(core_tensors, il_phys, "loop.dsv41.c" + std::to_string(il_phys), row0);
+            // Share identical core LoRA tensors across all extra passes p = 1 .. T-1
+            for (int p = 2; p < la->num_passes; ++p) {
+                llama_loop_lora_pair * rowp = &la->core_loras[((size_t) (p - 1) * (size_t) core_len + (size_t) i) * n_tgt];
+                std::copy(row0, row0 + n_tgt, rowp);
+            }
+        }
+    }
+
+    la->coda_loras.resize((size_t) n_coda * n_tgt);
+    if (n_coda > 0) {
+        std::map<std::string, HostTensor> coda_tensors;
+        load_safetensors_cpu(dir + "/coda/adapter.safetensors", coda_tensors);
+        for (int j = 0; j < n_coda; ++j) {
+            const int il_phys = la->core_end + j;
+            load_layer_loras(coda_tensors, il_phys, "loop.dsv41.coda" + std::to_string(il_phys),
+                    &la->coda_loras[(size_t) j * n_tgt]);
+        }
+    }
+
+    alloc.finalize(*la);
+    la->total_lora_hooks = total_hooks;
+
+    LLAMA_LOG_INFO("%s: loaded sushi-dsv41-loop-v1 '%s' (T=%d trained=%d core=[%d,%d) coda=%d scale=%.2f hooks=%d cd_omega=%.3f cd_ref=%s extra_mem_layers=%u)\n",
+            __func__, dir.c_str(), la->num_passes, trained_passes, la->core_start, la->core_end,
+            la->coda_lora_layers, lora_scale, la->total_lora_hooks,
+            la->cd_omega, la->cd_ref_first ? "first" : "prev", la->extra_layers());
+
+    return la;
+}
+
 std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
         const llama_model & model,
         const char        * safetensors_path,
@@ -460,8 +745,11 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     if (num_passes > 8) {
         throw std::runtime_error("loop_adapter: --loop-passes > 8 is not supported");
     }
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        return load_sushi_dsv41_loop(model, safetensors_path, num_passes, cd_omega);
+    }
     if (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) {
-        throw std::runtime_error("loop_adapter: currently supported for qwen4exp and qwen35 models only");
+        throw std::runtime_error("loop_adapter: currently supported for qwen4exp, qwen35, and deepseek41 models only");
     }
 
     auto la = std::make_unique<llama_loop_adapter>();
