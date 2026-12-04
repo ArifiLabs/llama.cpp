@@ -71,9 +71,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
                 hparams.dflash_target_kv_layers[i] = !kv_layers_i.empty() ? kv_layers_i[i] : (int32_t) kv_layers_u[i];
             }
             variant = VARIANT_DFLY2;
+            uint32_t dsv4_og = 0;
             if (arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
                 backbone = BACKBONE_HY4_DFLY2;
                 load_hparams_dfly2_hy4(ml);
+            } else if (ml.get_key(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT, dsv4_og, false) && dsv4_og > 0) {
+                backbone = BACKBONE_DSV41_DFLY2;
+                load_hparams_dfly2_dsv41(ml);
             } else {
                 backbone = BACKBONE_GLM53_DFLY2;
                 load_hparams_dfly2_glm53(ml);
@@ -146,7 +150,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     }
 
     // drafts with per-layer context K/V (ctx_mix) or DFly2 target KV reuse have no shared fc
-    const int fc_flags = (backbone == BACKBONE_GLM53_DFLY2 || backbone == BACKBONE_HY4_DFLY2 || ml->get_tensor_meta("blk.0.ctx_mix.weight")) ? TENSOR_NOT_REQUIRED : 0;
+    const int fc_flags = (backbone == BACKBONE_GLM53_DFLY2 || backbone == BACKBONE_HY4_DFLY2 || backbone == BACKBONE_DSV41_DFLY2 || ml->get_tensor_meta("blk.0.ctx_mix.weight")) ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
@@ -166,6 +170,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
         case BACKBONE_GLM53_DFLY2:    load_tensors_dfly2_glm53();           break;
         case BACKBONE_HY4_DFLY2:      load_tensors_dfly2_hy4();             break;
+        case BACKBONE_DSV41_DFLY2:    load_tensors_dfly2_dsv41();           break;
     }
 }
 
@@ -667,6 +672,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
                 case BACKBONE_GLM53_DFLY2:    return std::make_unique<graph_dfly2_glm53>(params);
                 case BACKBONE_HY4_DFLY2:      return std::make_unique<graph_dfly2_hy4>(params);
+                case BACKBONE_DSV41_DFLY2:    return std::make_unique<graph_dfly2_dsv41>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);

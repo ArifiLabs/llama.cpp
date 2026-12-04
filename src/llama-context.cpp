@@ -10,6 +10,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
@@ -5566,6 +5567,7 @@ int32_t llama_context::dfly_draft(
     const int64_t t_dfly_sync = ggml_time_us();
 
     const llama_kv_cache * kv_tgt = nullptr;
+    const llama_kv_cache_dsv4 * dsv4_mem = nullptr;
     if (const auto * mem = ctx_tgt->get_memory()) {
         if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
             kv_tgt = hyb->get_mem_attn();
@@ -5573,6 +5575,9 @@ int32_t llama_context::dfly_draft(
             kv_tgt = dsa_iswa->get_dsa()->get_mla();
         } else if (const auto * dsa = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
             kv_tgt = dsa->get_mla();
+        } else if (const auto * dsv4 = dynamic_cast<const llama_kv_cache_dsv4 *>(mem)) {
+            dsv4_mem = dsv4;
+            kv_tgt = dsv4->get_hca();
         } else if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
             kv_tgt = kv;
         }
@@ -5589,7 +5594,59 @@ int32_t llama_context::dfly_draft(
     st.k_tgt_storage.assign((size_t) n_layer, nullptr);
     st.ctx_cells.resize((size_t) n_layer);
 
-    if (kv_tgt != nullptr) {
+    if (dsv4_mem != nullptr && kv_tgt != nullptr) {
+        // DeepSeek-V4.1 HCA compressed KV (ratio=1) is storage-only: position p lives at flat row (stream * kv_size + p)
+        // in kv_hca at layer dsv4_mem->get_comp_read_layer(tgt_il) (layer 20 for target layers 28, 32, 36).
+        const uint32_t kv_size  = kv_tgt->get_size();
+        const uint32_t n_stream = kv_tgt->get_n_stream();
+        const uint32_t stream   = (n_stream > 1 && seq_id >= 0 && (uint32_t) seq_id < n_stream) ? (uint32_t) seq_id : 0u;
+        const int32_t  n_avail  = std::max<int32_t>(0, std::min<int32_t>((int32_t) anchor_pos, (int32_t) kv_size));
+        const size_t   topk_lim = hp.dflash_target_index_topk > 0 ? (size_t) hp.dflash_target_index_topk : 512u;
+
+        std::vector<int32_t> all_rows;
+        if ((size_t) n_avail <= topk_lim) {
+            all_rows.resize((size_t) n_avail);
+            for (int32_t p = 0; p < n_avail; ++p) {
+                all_rows[(size_t) p] = (int32_t) (stream * kv_size + (uint32_t) p);
+            }
+        }
+
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if ((uint32_t) il >= hp.n_dflash_target_kv_layers) {
+                continue;
+            }
+            const int32_t tgt_il = hp.dflash_target_kv_layers[(size_t) il];
+            const int32_t k_il   = dsv4_mem->get_comp_read_layer(tgt_il);
+            st.k_tgt_storage[(size_t) il] = k_il >= 0 ? kv_tgt->get_k_storage(k_il) : nullptr;
+
+            const auto it_sel = ctx_tgt->dfly_sel_rows.find(tgt_il);
+            if ((size_t) n_avail > topk_lim &&
+                it_sel != ctx_tgt->dfly_sel_rows.end() &&
+                sel_row_idx >= 0 && (size_t) sel_row_idx < it_sel->second.size() &&
+                !it_sel->second[(size_t) sel_row_idx].empty()) {
+                const auto & picks = it_sel->second[(size_t) sel_row_idx];
+                auto & dst = st.ctx_cells[(size_t) il];
+                dst.reserve(picks.size());
+                for (const int32_t c : picks) {
+                    if (c >= 0 && c < n_avail) {
+                        dst.push_back((int32_t) (stream * kv_size + (uint32_t) c));
+                    }
+                }
+                std::sort(dst.begin(), dst.end());
+                dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+            } else if (!all_rows.empty()) {
+                st.ctx_cells[(size_t) il] = all_rows;
+            } else if (n_avail > 0) {
+                // fallback if indexer picks weren't captured: take most recent topk_lim rows
+                const int32_t p0 = std::max<int32_t>(0, n_avail - (int32_t) topk_lim);
+                auto & dst = st.ctx_cells[(size_t) il];
+                dst.resize((size_t) (n_avail - p0));
+                for (int32_t p = p0; p < n_avail; ++p) {
+                    dst[(size_t) (p - p0)] = (int32_t) (stream * kv_size + (uint32_t) p);
+                }
+            }
+        }
+    } else if (kv_tgt != nullptr) {
         const uint32_t kv_size = kv_tgt->get_size();
         const uint32_t stream  = kv_tgt->get_stream(seq_id);
         const auto   & cells   = kv_tgt->get_cells(seq_id);

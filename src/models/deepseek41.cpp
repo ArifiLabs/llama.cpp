@@ -719,6 +719,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             top_k = ggml_cont(ctx0, join(parts_top_k));
             cb(top_k, "idx_top_k", il);
             topk_of[il] = top_k;
+            // DFly2: export sparse indexer top-k HCA row picks [k_sel <= 512, nt] I32 for target_index_layers
+            if ((size_t) il < cparams.dfly_capture_sel.size() && cparams.dfly_capture_sel[il]) {
+                ggml_tensor * dfly_idx = ggml_reshape_2d(ctx0, top_k, top_k->ne[0], nt);
+                ggml_set_output(dfly_idx);
+                res->t_dfly_sel[il] = dfly_idx;
+                ggml_build_forward_expand(gf, dfly_idx);
+            }
         }
         GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
 
@@ -1083,7 +1090,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     }
 
     // no hc_head: collapse with the last FFN's pre-mix
-    if (inp_out_ids) {
+    // Unmasked nextn embeddings (used by DFly2 MTPFusion slot0) need all rows before output cropping.
+    if (crop_before_nextn(inp_out_ids)) {
         inpL     = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens), inp_out_ids), n_embd, hc, inp_out_ids->ne[0]);
         pre_prev = ggml_get_rows(ctx0, pre_prev, inp_out_ids);
     }
@@ -1091,6 +1099,12 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     cb(cur, "hc_out", -1);
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    if (crop_after_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 

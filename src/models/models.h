@@ -1670,6 +1670,7 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_MISTRAL_LARGE4,
         BACKBONE_GLM53_DFLY2,
         BACKBONE_HY4_DFLY2,
+        BACKBONE_DSV41_DFLY2,
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1680,6 +1681,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_mistral_large4(llama_model_loader & ml);
     void load_hparams_dfly2_glm53(llama_model_loader & ml);
     void load_hparams_dfly2_hy4(llama_model_loader & ml);
+    void load_hparams_dfly2_dsv41(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1690,6 +1692,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_mistral_large4();
     void load_tensors_dfly2_glm53();
     void load_tensors_dfly2_hy4();
+    void load_tensors_dfly2_dsv41();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1769,6 +1772,11 @@ struct llama_model_dflash : public llama_model_base {
     // Tencent Hy4-Flash DFly (hy_v4_next_dfly): stateless 5-layer gated MLA+sinks + dense SwiGLU + MTP fusion + SwiGLU hidden correction + confidence head
     struct graph_dfly2_hy4 : public llm_graph_context {
         graph_dfly2_hy4(const llm_graph_params & params);
+    };
+
+    // DeepSeek-V4.1-Flash DFly2: stateless 3-layer single-pass mHC + RoPE latent MQA+sinks + grouped wo_a + 128-expert MoE + MTP fusion + attentive correction
+    struct graph_dfly2_dsv41 : public llm_graph_context {
+        graph_dfly2_dsv41(const llm_graph_params & params);
     };
 
     // graph helpers shared by the backbones

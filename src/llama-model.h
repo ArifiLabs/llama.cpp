@@ -975,6 +975,9 @@ struct llama_model {
     struct ggml_tensor * dfly_hc_attn_k_b           = nullptr;
     struct ggml_tensor * dfly_hc_attn_v_b           = nullptr;
     struct ggml_tensor * dfly_hc_attn_o             = nullptr;
+    struct ggml_tensor * dfly_hc_attn_sinks         = nullptr;
+    struct ggml_tensor * dfly_hc_attn_o_a           = nullptr;
+    struct ggml_tensor * dfly_hc_attn_o_b           = nullptr;
     struct ggml_tensor * dfly_hc_attn_block_gate    = nullptr;
     struct ggml_tensor * dfly_hc_attn_block_gate_b  = nullptr;
     struct ggml_tensor * dfly_hc_attn_block_rel_b   = nullptr;
