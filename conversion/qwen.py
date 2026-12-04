@@ -885,7 +885,7 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
-@ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
+@ModelBase.register("DFlashDraftModel", "DFlash2DraftModel", "DSpine2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
@@ -1015,11 +1015,22 @@ class DFlashModel(Qwen3Model):
         if self._is_dspine():
             self.gguf_writer.add_selector_top_k(self._dspine_head_topk())
 
-    # DSpine = DFlash + a code bridge after every layer + the serial last-write refinement
+    # DSpine = DFlash + a code bridge after every layer + the serial last-write refinement.
+    # Supports both Tencent selected_prefix_code_bridge (Qwen3.8-27B-DSpine-b16) and
+    # SpecForge/0xSero DSpine2DraftModel (dspine_config + AdjacentInjection).
     def _is_dspine(self) -> bool:
-        return "selected_prefix_code_bridge" in self.hparams.get("dflash_config", {})
+        return "selected_prefix_code_bridge" in self.hparams.get("dflash_config", {}) or "dspine_config" in self.hparams
+
+    def _is_dspine2(self) -> bool:
+        return "dspine_config" in self.hparams
 
     def _dspine_head_topk(self) -> int:
+        if self._is_dspine2():
+            dcfg = self.hparams["dspine_config"]
+            top_k = int(dcfg.get("top_k", self.hparams.get("dflash_config", {}).get("selector_top_k", 16)))
+            if top_k < 2 or top_k * (top_k + 1) > self.hparams["hidden_size"]:
+                raise ValueError("DSpine2: top_k does not fit the lattice rows")
+            return top_k
         cfg = self.hparams["dflash_config"]
         n_layer = self.hparams["num_hidden_layers"]
         if cfg.get("selected_prefix_terminal", True) or cfg.get("selected_prefix_terminal_residual_rank", 0):
@@ -1155,6 +1166,37 @@ class DFlashModel(Qwen3Model):
     def _modify_dspine_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         bridge = "model.selected_prefix_bridge."
         n_layer = self.hparams["num_hidden_layers"]
+
+        if self._is_dspine2():
+            # SpecForge/0xSero DSpine2DraftModel (AdjacentInjection + transfer_codes) -> canonical DSpine names
+            if name == "model.transfer_ready":
+                return
+            if name == "model.transfer_codes":
+                data_torch = data_torch[:self.hparams["vocab_size"]]
+                yield from super().modify_tensors(data_torch, bridge + "codebook.weight", None)
+                return
+            if name == "model.injection.receiver_gate.weight":
+                yield from super().modify_tensors(data_torch, bridge + "gate.weight", None)
+                return
+            if name == "model.injection.bias":
+                yield from super().modify_tensors(data_torch, bridge + "gate.bias", None)
+                return
+            if name == "model.injection.predecessor_gate.weight":
+                yield from super().modify_tensors(data_torch, bridge + "predecessor_gate.weight", None)
+                return
+            if name == "model.injection.message.weight":
+                yield from super().modify_tensors(data_torch, bridge + "prev.weight", None)
+                return
+            if name.startswith("model.injection.readouts.") and name.endswith(".weight"):
+                il = int(name.split(".")[3])
+                yield from super().modify_tensors(data_torch, f"model.layers.{il}.selected_prefix_bridge.read.weight", il)
+                return
+            if name.startswith("model.injection.writes.") and name.endswith(".weight"):
+                il = int(name.split(".")[3])
+                yield from super().modify_tensors(data_torch, f"model.layers.{il}.selected_prefix_bridge.write.weight", il)
+                return
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
 
         # format version markers: validate and drop
         if name in ("model.draft_block_causal_version", "model.last_write_refine_version",

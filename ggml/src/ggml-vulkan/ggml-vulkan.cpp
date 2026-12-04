@@ -3581,10 +3581,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   matmul_q5_1_q8_1_cm1_len,   matmul_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   matmul_q8_0_q8_1_cm1_len,   matmul_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", matmul_iq4_nl_q8_1_cm1_len, matmul_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3); }
-            if (!(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_cm1_len, matmul_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3); }
+            // arifi v1.1.6: always create IQ4_XS INT8-CM1 on RDNA3 so hybrid verify routing (n=9..47, ne10 < 2*ne01)
+            // eliminates the 854 -> 1915 GFLOPS narrow-N FP16-WMMA cliff on GSQ-RCO/IQ4_XS speculative verification;
+            // prefill (n >= cm1_int_min_n) still respects arifi_rdna3_cm1_int_env(device) on AMDVLK vs RADV.
+            cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_cm1_len, matmul_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  matmul_mxfp4_q8_1_cm1_len,  matmul_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   matmul_q3_k_q8_1_cm1_len,   matmul_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4 && !(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   matmul_q4_k_q8_1_cm1_len,   matmul_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   matmul_q4_k_q8_1_cm1_len,   matmul_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4 && !(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             if (!(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
@@ -8702,10 +8705,28 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     // arifi lane-296 N12 (row 38): int8 coopmat1 MMQ wins prefill (n >= 48) but loses small-tile widths
     // (n=9..32, served -ub 32). Below cm1_int_min_n, take the f32-B coopmat1 quant kernel instead.
+    // arifi v1.1.6: on RDNA3, IQ4_XS narrow-N (n=9..47) FP16-WMMA stalls at ~854 GFLOPS on wide-M/short-K
+    // matrices (ffn_gate/up, attn_qkv: ne10 < 2*ne01), whereas INT8-CM1 hits 1915 GFLOPS (+2.24x) while
+    // ffn_down (ne10 >= 2*ne01) stays on 3689 GFLOPS FP16-WMMA. Opt-out: GGML_ARIFI_IQ4XS_CM1_HYBRID=0.
+    static const int iq4xs_cm1_hybrid = [] {
+        const char * e = getenv("GGML_ARIFI_IQ4XS_CM1_HYBRID");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1;
+    }();
+    const bool rdna3_cm1_int_allowed = !(ctx->device->architecture == AMD_RDNA3 && !arifi_rdna3_cm1_int_env(ctx->device));
+    const bool iq4xs_verify_cm1 = src0->type == GGML_TYPE_IQ4_XS && ctx->device->architecture == AMD_RDNA3 &&
+                                  iq4xs_cm1_hybrid > 0 && ne10 < 2 * ne01 &&
+                                  (iq4xs_cm1_hybrid >= 2 ? (ne11 >= 9) : (ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n));
+    const bool q4k_verify_cm1   = src0->type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
+                                  iq4xs_cm1_hybrid > 0 && ne10 >= 2 * ne01 &&
+                                  ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
+    const bool iq4xs_prefill_skip = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
+                                    !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1;
     const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
                               (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
-    const bool cm1_int_width_ok = !ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
-                                  ne11 >= ctx->device->cm1_int_min_n || cm1_int_down;
+    const bool cm1_int_width_ok = !iq4xs_prefill_skip &&
+                                  (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
+                                   ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1);
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 cm1_int_width_ok &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);

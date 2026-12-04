@@ -1182,10 +1182,17 @@ protected:
         }
 
         const char * e_win = getenv("LLAMA_DFLASH_DRAFT_WIN");
-        draft_win = is_lilicorr ? 0 : (e_win ? std::max(0, atoi(e_win)) : 0);
+        const bool is_dspark = this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        const int32_t auto_swa_win = (!is_lilicorr && !is_dspark) ? llama_model_dflash_swa_window(model_dft) : 0;
+        // arifi v1.1.6: for all-SWA DFlash/DFlash2/DSpine drafters, any prompt token older than n_swa is evicted
+        // from the drafter's SWA KV cache before generation starts anyway. Auto-setting draft_win = n_swa skips
+        // 75-99% of wasted drafter injection compute on 32K-250K+ prompts while producing an identical final draft KV.
+        // Opt-out: LLAMA_DFLASH_DRAFT_WIN=0 injects every prompt row.
+        draft_win = is_lilicorr ? 0 : (e_win ? std::max(0, atoi(e_win)) : auto_swa_win);
         win_floor.assign(n_seq, 0);
         if (draft_win > 0) {
-            LOG_INF("%s: DFlash draft window: only the last %d prompt rows of a request are injected into the draft\n", __func__, draft_win);
+            LOG_INF("%s: DFlash draft window: only the last %d prompt rows of a request are injected into the draft (%s)\n",
+                    __func__, draft_win, e_win ? "LLAMA_DFLASH_DRAFT_WIN" : "auto all-SWA");
         }
     }
 
@@ -1691,6 +1698,7 @@ public:
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
     double  draft_conf     = 0.0; // PL-LI-333 chain-confidence stop (row 106); 0 = off
+    bool    draft_conf_explicit = false;
     bool    use_dp         = false; // UBTree exact Expected-Accepted-Length Bellman DP
 
     // Bellman DP scratch buffers (reused across rounds)
@@ -1721,14 +1729,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // LLAMA_SPEC_DRAFT_CONF=P sets the chain-confidence stop (0 = off). Unset: 0.35 for a DFlash2 drafter on a Flash-Next
-        // (qwen4exp) target, its own timed win (lane-310 D998: +6.11/+6.33/+6.26%, ids == d5; HQ135 ruling); off elsewhere.
+        // (qwen4exp) target, its own timed win (lane-310 D998: +6.11/+6.33/+6.26%, ids == d5; HQ135 ruling);
+        // arifi v1.1.6: also 0.35 (greedy-only) for DSpine drafters (adaptive draft length wins both short/math +11-25%
+        // and high-acceptance ceil 30.5 t/s at N=15); off elsewhere.
         if (const char * s = std::getenv("LLAMA_SPEC_DRAFT_CONF")) {
             draft_conf = std::atof(s);
+            draft_conf_explicit = true;
         } else {
             const llama_model * model_tgt = llama_get_model(this->params.ctx_tgt);
             char arch[64] = {};
             if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
                 std::strcmp(arch, "qwen4exp") == 0) {
+                draft_conf = 0.35;
+            } else if (llama_model_dflash_is_dspine(model_dft)) {
                 draft_conf = 0.35;
             }
         }
@@ -1916,7 +1929,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
-                        if (draft_conf > 0.0) {
+                        const double eff_draft_conf = (sample && !draft_conf_explicit) ? 0.0 : draft_conf;
+                        if (eff_draft_conf > 0.0) {
                             float p_sum = sum;
                             if (temp != 1.0f) {
                                 p_sum = 0.0f;
@@ -1924,7 +1938,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                                     p_sum += std::exp(scores[k] - scores[predecessor]);
                                 }
                             }
-                            if ((chain *= 1.0 / p_sum) < draft_conf) {
+                            if ((chain *= 1.0 / p_sum) < eff_draft_conf) {
                                 break;
                             }
                         }

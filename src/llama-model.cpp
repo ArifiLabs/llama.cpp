@@ -3834,6 +3834,22 @@ bool llama_model_dflash_selector_has_depth_scales(const llama_model * model) {
     return model->dflash_selector_unary_scale != nullptr || model->dflash_selector_corr_scale != nullptr;
 }
 
+bool llama_model_dflash_is_dspine(const llama_model * model) {
+    return model->dspine_codebook != nullptr;
+}
+
+int32_t llama_model_dflash_swa_window(const llama_model * model) {
+    if (!model || model->hparams.swa_type == LLAMA_SWA_TYPE_NONE || model->hparams.n_swa == 0 || model->hparams.n_layer() == 0) {
+        return 0;
+    }
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        if (!model->hparams.is_swa(il)) {
+            return 0;
+        }
+    }
+    return (int32_t) model->hparams.n_swa;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }

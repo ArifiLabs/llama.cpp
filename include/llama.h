@@ -739,6 +739,12 @@ extern "C" {
     // DFlash2/UBTree selector: true if per-depth unary/correction scale tensors are loaded
     LLAMA_API bool llama_model_dflash_selector_has_depth_scales(const struct llama_model * model);
 
+    // DSpine code-bridge drafter: true if dspine_codebook tensor is loaded
+    LLAMA_API bool llama_model_dflash_is_dspine(const struct llama_model * model);
+
+    // DFlash/DSpine all-SWA window: returns n_swa (> 0) if every layer of the draft uses standard SWA, else 0
+    LLAMA_API int32_t llama_model_dflash_swa_window(const struct llama_model * model);
+
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
     // returns the number of extracted layers from target model
