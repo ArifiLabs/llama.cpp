@@ -149,16 +149,28 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         cur = build_layer(il, il, cur, blocks);
     }
     GGML_ASSERT(visit == m.n_slot_base);
-    build_output(cur, blocks);
-    // DFlash2/DSpark draft models index final-norm target features at m.n_slot_base (the non-LoopCD n_layer).
-    // When LoopCD appends reference-coda cache slots, build_output() populates res->t_layer_inp[n_layer] (> m.n_slot_base),
-    // so alias m.n_slot_base to the same final-norm tensor to support LoopCD + DFlash2/DSpark together.
-    if (m.n_slot_base != n_layer) {
-        res->t_layer_inp[m.n_slot_base] = res->t_layer_inp[n_layer];
-    }
+
+    static const bool loopcd_batch_lmhead = [] {
+        const char * e = getenv("LLAMA_INKLING2_LOOPCD_BATCH_LMHEAD");
+        return e == nullptr || atoi(e) != 0;
+    }();
 
     // LoopCD-Logits pass-1 reference coda on appended cache slots [m.n_slot_base .. n_layer)
-    if (m.loopcd_omega > 0.0f && cur_p0 != nullptr) {
+    if (m.loopcd_omega > 0.0f && cur_p0 != nullptr && loopcd_batch_lmhead) {
+        // Final-pass output norm & DFlash2/DSpark target feature export
+        cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        res->t_layer_inp[n_layer] = cur;
+        if (m.n_slot_base != n_layer) {
+            res->t_layer_inp[m.n_slot_base] = cur;
+        }
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
+
+        // Pass-1 reference coda (updates reference cache slots for all tokens)
         ggml_tensor * rcur = cur_p0;
         for (int ip = end; ip < m.n_phys; ++ip) {
             const int il_ref = m.n_slot_base + (ip - end);
@@ -169,14 +181,51 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         if (inp_out_ids) {
             rcur = ggml_get_rows(ctx0, rcur, inp_out_ids);
         }
-        rcur = build_lora_mm(model.output, rcur);
+
+        // Batched [final; ref] LM-head matmul: reads model.output ONCE instead of TWICE per step
+        const int64_t n_out_rows = cur->ne[1];
+        ggml_tensor * both = ggml_concat(ctx0, cur, rcur, 1); // [n_embd, 2 * n_out_rows]
+        both = build_lora_mm(model.output, both);
         if (hparams.f_final_logit_softcapping != 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
-            rcur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, rcur, 1.0f/cap)), cap);
+            both = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, both, 1.0f/cap)), cap);
         }
-        rcur = ggml_cont(ctx0, ggml_view_2d(ctx0, rcur, hparams.n_vocab_unpadded, rcur->ne[1], rcur->nb[1], 0));
-        ggml_set_output(rcur);
-        ggml_build_forward_expand(gf, rcur);
-        res->t_logits_ref = rcur;
+        ggml_tensor * logits_main = ggml_cont(ctx0, ggml_view_2d(ctx0, both, hparams.n_vocab_unpadded, n_out_rows, both->nb[1], 0));
+        ggml_tensor * logits_ref  = ggml_cont(ctx0, ggml_view_2d(ctx0, both, hparams.n_vocab_unpadded, n_out_rows, both->nb[1], n_out_rows * both->nb[1]));
+        cb(logits_main, "result_output", -1);
+        res->t_logits = logits_main;
+        ggml_set_output(logits_ref);
+        ggml_build_forward_expand(gf, logits_ref);
+        res->t_logits_ref = logits_ref;
+    } else {
+        build_output(cur, blocks);
+        // DFlash2/DSpark draft models index final-norm target features at m.n_slot_base (the non-LoopCD n_layer).
+        // When LoopCD appends reference-coda cache slots, build_output() populates res->t_layer_inp[n_layer] (> m.n_slot_base),
+        // so alias m.n_slot_base to the same final-norm tensor to support LoopCD + DFlash2/DSpark together.
+        if (m.n_slot_base != n_layer) {
+            res->t_layer_inp[m.n_slot_base] = res->t_layer_inp[n_layer];
+        }
+
+        if (m.loopcd_omega > 0.0f && cur_p0 != nullptr) {
+            ggml_tensor * rcur = cur_p0;
+            for (int ip = end; ip < m.n_phys; ++ip) {
+                const int il_ref = m.n_slot_base + (ip - end);
+                rcur = build_layer(il_ref, ip, rcur, blocks_p0);
+            }
+            rcur = ggml_reshape_2d(ctx0, mix(blocks_p0, rcur, model.output_res_query), n_embd, n_tokens);
+            rcur = build_norm(rcur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+            if (inp_out_ids) {
+                rcur = ggml_get_rows(ctx0, rcur, inp_out_ids);
+            }
+            rcur = build_lora_mm(model.output, rcur);
+            if (hparams.f_final_logit_softcapping != 0.0f) {
+                const float cap = hparams.f_final_logit_softcapping;
+                rcur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, rcur, 1.0f/cap)), cap);
+            }
+            rcur = ggml_cont(ctx0, ggml_view_2d(ctx0, rcur, hparams.n_vocab_unpadded, rcur->ne[1], rcur->nb[1], 0));
+            ggml_set_output(rcur);
+            ggml_build_forward_expand(gf, rcur);
+            res->t_logits_ref = rcur;
+        }
     }
 }
