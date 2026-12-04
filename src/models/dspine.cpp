@@ -32,6 +32,10 @@ void llama_model_dflash::load_tensors_dspine() {
         layers[i].dspine_write = create_tensor(tn(LLM_TENSOR_DSPINE_WRITE, "weight", i), { rank, n_embd }, 0);
     }
 
+    // DSpine2 models (e.g. 0xSero/GLM-5.3-Flash-DSpine) sit on a DFlash2 backbone with 2-tap dynamic convs.
+    // load_tensors_dflash2_conv() is a clean no-op when dflash_conv_kernel_size == 0 (v1 DSpine).
+    load_tensors_dflash2_conv();
+
     LLAMA_LOG_INFO("%s: DSpine code bridge (code = %lld, rank = %lld, top-k = %lld)\n", __func__,
             (long long) code, (long long) rank, (long long) top_k);
 }

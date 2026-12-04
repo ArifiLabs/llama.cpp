@@ -68,6 +68,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Xing4_0ForCausalLM": "xing",
     "DFlashDraftModel": "qwen",
     "DFlash2DraftModel": "qwen",
+    "DSpine2DraftModel": "qwen",
     "LiLiCorrDraftModel": "nemotron",
     "Qwen3DSparkModel": "qwen",
     "DSparkDraftModel": "qwen",
