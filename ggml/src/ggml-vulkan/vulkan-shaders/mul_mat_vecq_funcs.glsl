@@ -280,6 +280,155 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
+#elif defined(DATA_A_IQ2_S)
+// ArifiLabs v1.1.4: IQ2_S hardware DP4A (q8_1) MMVQ (16 weights = half of one ib32 sub-block per iter).
+// L1-cached SSBO iq_grid (IQ_NO_SHMEM, zero 8KB LDS copy/barrier) + 3-op SWAR signed int8 + 4x dotPacked4x8EXT.
+struct mmvq_a_t {
+    i32vec4 qs_a;
+    FLOAT_TYPE d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    const uint ib_k   = ib_a >> 3u;
+    const uint ib32   = ib_a & 7u;
+    const uint ib16   = ib32 * 2u + iqs;
+    const uint qs16   = uint(data_a_packed16[ib_k].qs[ib16]);
+    const uint sign16 = uint(data_a_packed16[ib_k].qs[16u + ib16]);
+    const uint qh     = uint(data_a[ib_k].qh[ib32]) >> (iqs * 4u);
+    const uint scale  = (uint(data_a[ib_k].scales[ib32]) >> (iqs * 4u)) & 0xFu;
+
+#ifdef IQ_NO_SHMEM
+    const uvec2 g0 = iq_grid[IQ2S_GRID_OFFSET / 8u + (( qs16        & 0xFFu) | ((qh & 3u) << 8u))];
+    const uvec2 g1 = iq_grid[IQ2S_GRID_OFFSET / 8u + (((qs16 >> 8u) & 0xFFu) | ((qh & 0xCu) << 6u))];
+#else
+    const uvec2 g0 = iq2s_grid[( qs16        & 0xFFu) | ((qh & 3u) << 8u)];
+    const uvec2 g1 = iq2s_grid[((qs16 >> 8u) & 0xFFu) | ((qh & 0xCu) << 6u)];
+#endif
+
+    const uint m0 = (( sign16         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((sign16 >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (((sign16 >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((sign16 >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
+
+    mmvq_a_t a;
+    a.qs_a = i32vec4(
+        int32_t((g0.x ^ (m0 * 0xFFu)) + m0),
+        int32_t((g0.y ^ (m1 * 0xFFu)) + m1),
+        int32_t((g1.x ^ (m2 * 0xFFu)) + m2),
+        int32_t((g1.y ^ (m3 * 0xFFu)) + m3)
+    );
+    a.d = FLOAT_TYPE(float(data_a[ib_k].d) * (0.125f + 0.25f * float(scale)));
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
+}
+#elif defined(DATA_A_IQ2_XXS)
+// ArifiLabs v1.1.4: IQ2_XXS hardware DP4A (q8_1) MMVQ (16 weights per iter, L1 SSBO grid + SWAR signs + DP4A).
+struct mmvq_a_t {
+    i32vec4 qs_a;
+    FLOAT_TYPE d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    const uint ib_k  = ib_a >> 3u;
+    const uint ib32  = ib_a & 7u;
+    const uint qs16  = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs]);
+    const uint signs = pack32(u16vec2(
+        data_a_packed16[ib_k].qs[ib32 * 4u + 2u],
+        data_a_packed16[ib_k].qs[ib32 * 4u + 3u]
+    ));
+    const uint s0_7 = bitfieldExtract(signs, int(iqs * 14u),      7);
+    const uint s1_7 = bitfieldExtract(signs, int(iqs * 14u + 7u), 7);
+    const uint s0   = s0_7 | ((bitCount(s0_7) & 1u) << 7u);
+    const uint s1   = s1_7 | ((bitCount(s1_7) & 1u) << 7u);
+
+    const uvec2 g0 = iq_grid[IQ2XXS_GRID_OFFSET / 8u + ( qs16        & 0xFFu)];
+    const uvec2 g1 = iq_grid[IQ2XXS_GRID_OFFSET / 8u + ((qs16 >> 8u) & 0xFFu)];
+
+    const uint m0 = (( s0        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((s0 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (( s1        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((s1 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+
+    mmvq_a_t a;
+    a.qs_a = i32vec4(
+        int32_t((g0.x ^ (m0 * 0xFFu)) + m0),
+        int32_t((g0.y ^ (m1 * 0xFFu)) + m1),
+        int32_t((g1.x ^ (m2 * 0xFFu)) + m2),
+        int32_t((g1.y ^ (m3 * 0xFFu)) + m3)
+    );
+    a.d = FLOAT_TYPE(float(data_a[ib_k].d) * (0.125f + 0.25f * float(signs >> 28u)));
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
+}
+#elif defined(DATA_A_IQ3_XXS)
+// ArifiLabs v1.1.4: IQ3_XXS hardware DP4A (q8_1) MMVQ (16 weights per iter, L1 SSBO grid + SWAR signs + DP4A).
+struct mmvq_a_t {
+    i32vec4 qs_a;
+    FLOAT_TYPE d;
+};
+
+mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
+    const uint ib_k  = ib_a >> 3u;
+    const uint ib32  = ib_a & 7u;
+    const uint qs0   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u]);
+    const uint qs1   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u + 1u]);
+    const uint signs = pack32(u16vec2(
+        data_a_packed16[ib_k].qs[32u + ib32 * 2u],
+        data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u]
+    ));
+    const uint s0_7 = bitfieldExtract(signs, int(iqs * 14u),      7);
+    const uint s1_7 = bitfieldExtract(signs, int(iqs * 14u + 7u), 7);
+    const uint s0   = s0_7 | ((bitCount(s0_7) & 1u) << 7u);
+    const uint s1   = s1_7 | ((bitCount(s1_7) & 1u) << 7u);
+
+    const uint g0 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs0        & 0xFFu)];
+    const uint g1 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs0 >> 8u) & 0xFFu)];
+    const uint g2 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs1        & 0xFFu)];
+    const uint g3 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs1 >> 8u) & 0xFFu)];
+
+    const uint m0 = (( s0        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((s0 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (( s1        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((s1 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+
+    mmvq_a_t a;
+    a.qs_a = i32vec4(
+        int32_t((g0 ^ (m0 * 0xFFu)) + m0),
+        int32_t((g1 ^ (m1 * 0xFFu)) + m1),
+        int32_t((g2 ^ (m2 * 0xFFu)) + m2),
+        int32_t((g3 ^ (m3 * 0xFFu)) + m3)
+    );
+    a.d = FLOAT_TYPE(float(data_a[ib_k].d) * (0.25f + 0.5f * float(signs >> 28u)));
+    return a;
+}
+
+FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+
+    return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
+}
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_ROCMFP4_FAST)
 struct mmvq_a_t {
     i32vec2 qs_a;

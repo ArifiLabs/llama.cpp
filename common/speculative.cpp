@@ -426,10 +426,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                const bool sampled_q = dparams.at(seq_id).result_q != nullptr;
+                const llama_token id = sampled_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // only collect very high-confidence draft tokens (arifi v1.1.4: skip default p_min only for sampled requests)
+                const float eff_p_min = (sampled_q && !params.p_min_set) ? 0.0f : params.p_min;
+                if (cur_p->data[0].p < eff_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -1909,7 +1911,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                             sum += probs[k];
                         }
-                        if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
+                        // arifi v1.1.4: auto p_min=0 only when actually sampling probabilistically (keeps greedy temp=0 cutoff!)
+                        const float eff_p_min = (sample && !params.p_min_set) ? 0.0f : params.p_min;
+                        if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
                         if (draft_conf > 0.0) {
@@ -3258,8 +3262,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     p_top = (float) (std::exp((double) (l[c_best] - l_max)) / z);
                 }
 
-                // only collect very high-confidence draft tokens
-                if (p_top < params.p_min) {
+                // only collect very high-confidence draft tokens (arifi v1.1.4: skip default p_min only for sampled requests)
+                const float eff_p_min = (dp.result_q && !params.p_min_set) ? 0.0f : params.p_min;
+                if (p_top < eff_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -4311,15 +4316,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark, draft-lilicorr and draft-dfly2 cannot be combined");
         }
 
-        // arifi v1.1.3: when --spec-draft-sampling probabilistic is active and --spec-draft-p-min was not
-        // explicitly set by the caller, ensure p_min=0 so greedy confidence cutoffs never truncate sampled drafts.
-        common_params_speculative eff_params = params;
-        if (eff_params.draft.probabilistic && !eff_params.draft.p_min_set && eff_params.draft.p_min > 0.0f) {
-            eff_params.draft.p_min = 0.0f;
-        }
+        // arifi v1.1.4: keep params.draft.p_min intact so greedy (temp=0) requests on a probabilistic server
+        // preserve their p_min cutoff; individual drafters automatically apply eff_p_min=0 only on sampled requests
+        // when --spec-draft-p-min was not explicitly passed.
         auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
             if (available && (enabled_configs & (1u << type))) {
-                configs.emplace_back(type, eff_params);
+                configs.emplace_back(type, params);
             }
         };
 
@@ -4475,7 +4477,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     });
 
-    if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
+    if (params.draft.probabilistic && params.draft.p_min_set && params.draft.p_min > 0.0f && uses_p_min) {
         LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
                 __func__, (double) params.draft.p_min);
     }
