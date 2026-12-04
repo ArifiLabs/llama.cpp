@@ -641,16 +641,14 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         // one sign bit per value, 8 values
         const uint signs = uint(data_a_packed16[ib_k].signs[ib32 * 2 + iqs / 2]) >> ((iqs & 1) * 8);
 
-        // grid holds 4 values of 1..15, one per byte
-        const ivec4 vals0 = ivec4(unpack8(iq3s_grid[( qs       & 0xFF) | ((qh & 1) << 8)]));
-        const ivec4 vals1 = ivec4(unpack8(iq3s_grid[((qs >> 8) & 0xFF) | ((qh & 2) << 7)]));
+        // grid holds 4 values of 1..15, one per byte; 3-op SWAR signed int8 negation (no unpack8/pack32)
+        const uint g0 = iq3s_grid[( qs       & 0xFFu) | ((qh & 1u) << 8u)];
+        const uint g1 = iq3s_grid[((qs >> 8) & 0xFFu) | ((qh & 2u) << 7u)];
+        const uint m0 = (( signs        & 0xFu) * 0x00204081u) & 0x01010101u;
+        const uint m1 = (((signs >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
 
-        // negate with (v ^ -s) - -s to avoid branches
-        const ivec4 m0 = -(ivec4(signs,      signs >> 1, signs >> 2, signs >> 3) & 1);
-        const ivec4 m1 = -(ivec4(signs >> 4, signs >> 5, signs >> 6, signs >> 7) & 1);
-
-        buf_a[buf_ib].qs[2 * iqs    ] = mmq_a_store(pack32(i8vec4((vals0 ^ m0) - m0)));
-        buf_a[buf_ib].qs[2 * iqs + 1] = mmq_a_store(pack32(i8vec4((vals1 ^ m1) - m1)));
+        buf_a[buf_ib].qs[2 * iqs    ] = mmq_a_store(int32_t((g0 ^ (m0 * 0xFFu)) + m0));
+        buf_a[buf_ib].qs[2 * iqs + 1] = mmq_a_store(int32_t((g1 ^ (m1 * 0xFFu)) + m1));
 
         if (iqs == 0) {
             const uint scale = (uint(data_a_packed16[ib_k].scales[ib32 / 4]) >> ((ib32 & 3) * 4)) & 0xF;

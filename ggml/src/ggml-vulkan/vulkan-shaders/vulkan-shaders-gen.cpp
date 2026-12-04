@@ -666,7 +666,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         }
 #endif
 
-        if (!f16acc && coopmat && (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" || tname == "iq4_nl" || tname == "iq4_xs" || tname == "mxfp4"
+        if (!f16acc && coopmat && (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" || tname == "iq3_s" || tname == "iq4_nl" || tname == "iq4_xs" || tname == "mxfp4"
                      || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
         }
@@ -923,7 +923,7 @@ void process_shaders() {
         // arifi lane-209 (row 19) + v1.1.4: q8_1 DP4A MMVQ (+ IQ2_XXS / IQ2_S / IQ3_XXS with IQ_NO_SHMEM L1 SSBO grids)
         if (is_legacy_quant(tname) || tname == "mxfp4" || tname == "nvfp4" || tname == "rocmfp4_fast" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq2_xxs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_xs" || tname == "iq4_nl") {
             std::map<std::string, std::string> mmvq_base = merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}});
-            if (tname == "iq2_xxs" || tname == "iq3_xxs") {
+            if (tname == "iq2_xxs" || tname == "iq3_xxs" || tname == "iq3_s") {
                 mmvq_base["IQ_NO_SHMEM"] = "1";
             }
             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_base);
@@ -1132,8 +1132,9 @@ void process_shaders() {
                                      "elu", "xielu", "sgn", "softplus", "step", "round", "ceil", "floor", "trunc"}) {
             string_to_spv(op + "_" + t, "unary.comp", merge_maps(dict, {{"OP", "op_" + op}}));
         }
+        auto glu_dict = (t == "f32") ? merge_maps(dict, {{"GLU_VEC4", "1"}}) : dict;
         for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick"}) {
-            string_to_spv(op + "_" + t, op + ".comp", dict);
+            string_to_spv(op + "_" + t, op + ".comp", glu_dict);
         }
         string_to_spv("log_" + t, "log.comp", dict);
         string_to_spv("scale_" + t, "scale.comp", merge_maps(dict, {{"FLOAT_TYPE", "float"}}));

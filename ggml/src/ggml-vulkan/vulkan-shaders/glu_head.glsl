@@ -9,6 +9,11 @@ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 layout (binding = 1) readonly buffer B {A_TYPE data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#ifdef GLU_VEC4
+layout (binding = 0) readonly buffer A_V4 {vec4 data_a_v4[];};
+layout (binding = 1) readonly buffer B_V4 {vec4 data_b_v4[];};
+layout (binding = 2) writeonly buffer D_V4 {vec4 data_d_v4[];};
+#endif
 
 layout (push_constant) uniform parameter
 {

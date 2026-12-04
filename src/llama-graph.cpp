@@ -2069,6 +2069,9 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mw) {
+        if (mw->type != cur->type) {
+            mw = ggml_cast(ctx0, mw, cur->type);
+        }
         cur = ggml_mul(ctx0, cur, mw);
         if (mb) {
             cb(cur, "norm_w", il);

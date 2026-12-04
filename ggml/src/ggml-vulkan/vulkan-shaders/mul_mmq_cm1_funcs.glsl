@@ -209,6 +209,42 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_IQ3_S)
+
+struct block_a_prefetch {
+    uint32_t packed;
+    float d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    const uint qs = uint(data_a_packed16[ib_k].qs[ib32 * 4u + loadr]);
+    const uint qh = (uint(data_a_packed16[ib_k].qh[ib32 >> 1u]) >> ((ib32 & 1u) * 8u + 2u * loadr)) & 3u;
+    const uint signs = (uint(data_a_packed16[ib_k].signs[ib32 * 2u + (loadr >> 1u)]) >> ((loadr & 1u) * 8u)) & 0xFFu;
+    blk.packed = qs | (signs << 16u) | (qh << 24u);
+    blk.d = 0.0;
+    if (loadr == 0u) {
+        const uint scale = (uint(data_a_packed16[ib_k].scales[ib32 >> 2u]) >> ((ib32 & 3u) * 4u)) & 0xFu;
+        blk.d = float(data_a_packed16[ib_k].d) * float(1u + 2u * scale);
+    }
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint g0 = iq3s_grid[( blk.packed        & 0xFFu) | ((blk.packed >> 16u) & 0x100u)];
+    const uint g1 = iq3s_grid[((blk.packed >> 8u) & 0xFFu) | ((blk.packed >> 17u) & 0x100u)];
+    const uint m0 = (((blk.packed >> 16u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((blk.packed >> 20u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g0 ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+
+    if (loadr == 0u) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? blk.d : 0.0f;
+    }
+}
+
 #elif defined(DATA_A_MXFP4)
 
 struct block_a_prefetch {

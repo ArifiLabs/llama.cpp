@@ -2285,7 +2285,13 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
     // determine vocab type
     {
-        ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
+        if (!ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, false)) {
+            if (kv.arch == LLM_ARCH_DFLASH || kv.arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+                tokenizer_model = "no_vocab";
+            } else {
+                ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model);
+            }
+        }
         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);
 
         ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
@@ -2301,6 +2307,14 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             special_pad_id  = LLAMA_TOKEN_NULL;
             special_mask_id = LLAMA_TOKEN_NULL;
             linefeed_id     = LLAMA_TOKEN_NULL;
+
+            // DFlash/DFlash2 vocab-less draft GGUFs still carry tokenizer.ggml.mask_token_id
+            {
+                uint32_t mask_id = 0;
+                if (ml.get_key(LLM_KV_TOKENIZER_MASK_ID, mask_id, false)) {
+                    special_mask_id = (llama_token) mask_id;
+                }
+            }
 
             // read vocab size from metadata
             uint32_t n_tokens = 0;

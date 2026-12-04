@@ -97,6 +97,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     ggml_tensor * base_side = ggml_reshape_4d(ctx0,
             ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
             group_size, n_groups, kernel_size, 1);
+    if (base_side->type != coeff_all->type) {
+        base_side = ggml_cast(ctx0, base_side, coeff_all->type);
+    }
 
     ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
 

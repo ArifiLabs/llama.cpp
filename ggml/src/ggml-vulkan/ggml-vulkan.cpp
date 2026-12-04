@@ -2360,7 +2360,7 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     bool has_dm   = false;    // d+m as vec2 + b-side sum
     bool has_kvalues = false;
     switch (src0_type) {
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0: case GGML_TYPE_IQ3_S:
             break;
         case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
@@ -2394,6 +2394,9 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     }
     if (has_kvalues) {
         total += 16u * (uint32_t)sizeof(int8_t);         // cm1_kvalues[16]
+    }
+    if (src0_type == GGML_TYPE_IQ3_S) {
+        total += 512u * (uint32_t)sizeof(uint32_t);      // iq3s_grid[512]
     }
     if (src0_type == GGML_TYPE_NVFP4 && !device->ocp_fp4) {
         total += 256u * (uint32_t)sizeof(float);         // ue4m3_fp32_lut[256]
@@ -3580,6 +3583,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   matmul_q5_1_q8_1_cm1_len,   matmul_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   matmul_q8_0_q8_1_cm1_len,   matmul_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            // arifi v1.1.6-rc2: IQ3_S INT8-CM1 (IQ_NO_SHMEM L1 SSBO grid + 3-op SWAR signs, Q8_1 B)
+            cm1_create_mmq({GGML_TYPE_IQ3_S,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq3_s_q8_1",  matmul_iq3_s_q8_1_cm1_len,  matmul_iq3_s_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
             if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", matmul_iq4_nl_q8_1_cm1_len, matmul_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3); }
             // arifi v1.1.6: always create IQ4_XS INT8-CM1 on RDNA3 so hybrid verify routing (n=9..47, ne10 < 2*ne01)
             // eliminates the 854 -> 1915 GFLOPS narrow-N FP16-WMMA cliff on GSQ-RCO/IQ4_XS speculative verification;
@@ -3676,6 +3681,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q8_0_q8_1",   matmul_id_subgroup_q8_0_q8_1_cm1_len,   matmul_id_subgroup_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ3_S,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq3_s_q8_1",  matmul_id_subgroup_iq3_s_q8_1_cm1_len,  matmul_id_subgroup_iq3_s_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
@@ -7631,6 +7637,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ4_NL:
@@ -7773,6 +7782,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ4_NL:
@@ -8720,13 +8732,21 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool q4k_verify_cm1   = src0->type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
                                   iq4xs_cm1_hybrid > 0 && ne10 >= 2 * ne01 &&
                                   ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
-    const bool iq4xs_prefill_skip = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
-                                    !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1;
+    static const int iq3s_cm1_mode = [] {
+        const char * e = getenv("GGML_ARIFI_IQ3S_CM1");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1; // default ON (1 = n >= cm1_int_min_n; 2 = all n >= 9; 0 = off)
+    }();
+    const bool iq3s_cm1_skip = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
+    const bool iq3s_verify_cm1 = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
+    const bool q5k_smallm_skip = src0->type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 && ne01 < 1024;
+    const bool iq4xs_prefill_skip = ((src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
+                                     !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_smallm_skip;
     const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
                               (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
     const bool cm1_int_width_ok = !iq4xs_prefill_skip &&
                                   (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
-                                   ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1);
+                                   ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || iq3s_verify_cm1);
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 cm1_int_width_ok &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
@@ -10254,7 +10274,32 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
+    // arifi v1.1.6-rc2: gate MUL_MAT_ID INT8-CM1 on expected rows/expert avg_n so sparse decode/verify
+    // widths (e.g. Qwen4-35B-A3B 256 experts, pp16 -> avg_n=1) avoid Q8_1 staging & idle BN=32 columns,
+    // while prefill (avg_n >= min_avgn) gets full INT8-CM1 throughput (+5.3% pp2048).
+    const uint32_t avg_n = (n_as > 0) ? (uint32_t)CEIL_DIV((uint64_t)nei0 * (uint64_t)nei1, (uint64_t)n_as) : (uint32_t)nei1;
+    static const int iq3s_cm1_id_mode = [] {
+        const char * e = getenv("GGML_ARIFI_IQ3S_CM1");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1;
+    }();
+    static const uint32_t mmid_cm1_min_avgn = [] {
+        const char * e = getenv("GGML_ARIFI_MMID_CM1_MIN_AVGN");
+        if (e != nullptr && *e) { return (uint32_t)std::max(0, atoi(e)); }
+        return 24u;
+    }();
+    static const int mmid_cm1_scope = [] {
+        const char * e = getenv("GGML_ARIFI_MMID_CM1_SCOPE");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1; // 1 = apply min_avgn to all RDNA3 coopmat1 MUL_MAT_ID quants; 0 = IQ3_S only
+    }();
+    const bool mmid_cm1_skip = ctx->device->coopmat_int_support && !ctx->device->coopmat2 &&
+                               ctx->device->architecture == AMD_RDNA3 &&
+                               (mmid_cm1_scope > 0 || src0->type == GGML_TYPE_IQ3_S) &&
+                               avg_n < mmid_cm1_min_avgn;
     const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
+                                !(src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_id_mode == 0) &&
+                                !mmid_cm1_skip &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // arifi lane-301 (row 41): coopmat1 f16-B staging for MUL_MAT_ID (was Intel-only). When no int8 Q8_1 id
     // pipeline exists (iq2_s / iq3_xxs / iq3_s / iq2_xxs), stage B f32->f16 at prompt widths (ne12 >= 24) so
@@ -10293,7 +10338,6 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     // hq145 Wave 5 + MoE-Prefill: select quantized MUL_MAT_ID tile by expected rows/expert avg_n = ceil(nei0 * nei1 / n_as)
     // when avg_n <= 32 for BOTH FP16 coopmat1 and int8 Q8_1 mul_mmq_cm1 (eliminates 75% idle waves on IQ4_NL BM=128/BN=128!).
-    const uint32_t avg_n = (n_as > 0) ? (uint32_t)CEIL_DIV((uint64_t)nei0 * (uint64_t)nei1, (uint64_t)n_as) : (uint32_t)nei1;
     const uint32_t sel_n = (arifi_mmid_bn32_env() && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                             !qx_needs_dequant && ggml_is_quantized(src0->type) && avg_n <= 32u)
                            ? avg_n : (uint32_t)nei1;
@@ -13202,6 +13246,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 break;
             }
             uint32_t ne = ggml_nelements(dst);
+            if constexpr (std::is_same_v<PC, vk_op_glu_push_constants>) {
+                if (op == GGML_OP_GLU && (pc.mode & 4u) != 0u) {
+                    ne = pc.N;
+                }
+            }
             if (op == GGML_OP_CPY && ggml_is_quantized(src0->type) && ggml_is_quantized(dst->type)) {
                 // Convert from number of logical elements to 2- or 4-byte units.
                 ne /= ggml_blck_size(src0->type);
@@ -14809,16 +14858,28 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
         GGML_ASSERT(src0->type == src1->type);
     }
 
-    const uint32_t mode = split ? 2 : (swapped ? 1 : 0);
+    static const bool glu_vec4_en = [] {
+        const char * e = getenv("GGML_ARIFI_GLU_VEC4");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool glu_vec4 = glu_vec4_en &&
+                          src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                          ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+                          (!split || ggml_is_contiguous(src1)) &&
+                          (dst->ne[0] % 4 == 0) &&
+                          (get_misalign_bytes(ctx, src0) % 16 == 0) &&
+                          (!split || get_misalign_bytes(ctx, src1) % 16 == 0) &&
+                          (get_misalign_bytes(ctx, dst) % 16 == 0);
+    const uint32_t mode = (split ? 2u : (swapped ? 1u : 0u)) | (glu_vec4 ? 4u : 0u);
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = split ? ggml_type_size(src1->type) : src0_type_size;
     const uint32_t dst_type_size  = ggml_type_size(dst->type);
 
     ggml_vk_op_f32<vk_op_glu_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_GLU,
         {
-            (uint32_t)ggml_nelements(dst),
+            (uint32_t)(glu_vec4 ? ggml_nelements(dst) / 4 : ggml_nelements(dst)),
             (uint32_t)src0->ne[0],
-            (uint32_t)dst->ne[0],
+            (uint32_t)(glu_vec4 ? dst->ne[0] / 4 : dst->ne[0]),
             mode,
             alpha,
             limit,

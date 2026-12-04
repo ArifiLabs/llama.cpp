@@ -236,22 +236,19 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const float d = float(data_a[ib].d);
     const uint qs = data_a[ib].qs[iqs];
     const uint qh = data_a[ib].qh[iqh];
-    const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
+    const uint sign = uint(data_a[ib].signs[iqs / 2]) >> (4u * (idx & 1u));
     const uint scale = data_a[ib].scales[iqs / 16];
-    const i8vec2 sign01 = i8vec2(1 - (2 & i8vec2(sign << 1, sign)));
     const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
 #ifdef IQ_NO_SHMEM
     const uint32_t grid = iq_grid[IQ3S_GRID_OFFSET / 4 + (qs | ((qh << (8 - (iqs % 8))) & 256))];
 #else
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
 #endif
-    const vec4 v = db * vec4(unpack8(grid));
+    const uint mlo = ((sign & 0xFu) * 0x00204081u) & 0x01010101u;
+    const vec4 v = db * vec4(unpack8(int32_t((grid ^ (mlo * 0xFFu)) + mlo)));
 
-    store_a(col, k_pair, FLOAT_TYPEV2((sign &   1) != 0 ? -v.x : v.x,
-                                        (sign &   2) != 0 ? -v.y : v.y));
-
-    store_a(col, k_pair + 1, FLOAT_TYPEV2((sign &   4) != 0 ? -v.z : v.z,
-                                        (sign &   8) != 0 ? -v.w : v.w));
+    store_a(col, k_pair,     FLOAT_TYPEV2(v.x, v.y));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(v.z, v.w));
 
 #elif defined(DATA_A_IQ4_XS)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;

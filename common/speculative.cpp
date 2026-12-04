@@ -1030,11 +1030,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // lane-310 D1985 form (a), opt-in LLAMA_DFLASH_DRAFT_WIN=K (unset = 0 = off, unchanged): the draft gets only the last K prompt
     // rows of each request on every target; the verified text never changes, only what the draft proposes
     int32_t draft_win = 0;
+    bool    draft_win_auto = false;
     std::vector<llama_pos> win_floor;
 
     void set_draft_window(llama_seq_id seq_id, int32_t n_prompt) override {
         if (draft_win > 0 && seq_id >= 0 && seq_id < (llama_seq_id) win_floor.size()) {
-            win_floor[seq_id] = std::max(0, n_prompt - draft_win);
+            int32_t floor = std::max(0, n_prompt - draft_win);
+            // arifi v1.1.6-rc2: align auto all-SWA win_floor down to a multiple of n_ubatch (and only engage
+            // when n_prompt >= draft_win + 2*n_ubatch) so medium prompts (e.g. 2.7K @ ubatch=512) never split
+            // a ubatch into an unaligned odd-width draft injection, while 4K-250K-1M prompts keep full SWA skips.
+            if (draft_win_auto && floor > 0 && this->params.ctx_tgt != nullptr) {
+                const int32_t ubatch = (int32_t) llama_n_ubatch(this->params.ctx_tgt);
+                if (ubatch > 0) {
+                    floor = (n_prompt < draft_win + 2 * ubatch) ? 0 : (floor / ubatch) * ubatch;
+                }
+            }
+            win_floor[seq_id] = floor;
         }
     }
 
@@ -1188,6 +1199,7 @@ protected:
         // from the drafter's SWA KV cache before generation starts anyway. Auto-setting draft_win = n_swa skips
         // 75-99% of wasted drafter injection compute on 32K-250K+ prompts while producing an identical final draft KV.
         // Opt-out: LLAMA_DFLASH_DRAFT_WIN=0 injects every prompt row.
+        draft_win_auto = !is_lilicorr && e_win == nullptr && auto_swa_win > 0;
         draft_win = is_lilicorr ? 0 : (e_win ? std::max(0, atoi(e_win)) : auto_swa_win);
         win_floor.assign(n_seq, 0);
         if (draft_win > 0) {

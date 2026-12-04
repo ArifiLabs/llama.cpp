@@ -248,24 +248,31 @@ mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
     const uint qh    = uint(data_a[ib_k].qh[ib32]) >> (iqs * 4u);
     const uint signs = uint(data_a_packed16[ib_k].signs[ib32 * 2u + iqs]);
 
-    const ivec4 v0 = ivec4(unpack8(iq3s_grid[( qs0       & 0xFFu) | ((qh & 1u) << 8u)]));
-    const ivec4 v1 = ivec4(unpack8(iq3s_grid[((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u)]));
-    const ivec4 v2 = ivec4(unpack8(iq3s_grid[( qs1       & 0xFFu) | ((qh & 4u) << 6u)]));
-    const ivec4 v3 = ivec4(unpack8(iq3s_grid[((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u)]));
+#ifdef IQ_NO_SHMEM
+    const uint g0 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs0       & 0xFFu) | ((qh & 1u) << 8u))];
+    const uint g1 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u))];
+    const uint g2 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs1       & 0xFFu) | ((qh & 4u) << 6u))];
+    const uint g3 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u))];
+#else
+    const uint g0 = iq3s_grid[( qs0       & 0xFFu) | ((qh & 1u) << 8u)];
+    const uint g1 = iq3s_grid[((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u)];
+    const uint g2 = iq3s_grid[( qs1       & 0xFFu) | ((qh & 4u) << 6u)];
+    const uint g3 = iq3s_grid[((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u)];
+#endif
 
-    const ivec4 m0 = -(ivec4(signs,       signs >>  1, signs >>  2, signs >>  3) & 1);
-    const ivec4 m1 = -(ivec4(signs >>  4, signs >>  5, signs >>  6, signs >>  7) & 1);
-    const ivec4 m2 = -(ivec4(signs >>  8, signs >>  9, signs >> 10, signs >> 11) & 1);
-    const ivec4 m3 = -(ivec4(signs >> 12, signs >> 13, signs >> 14, signs >> 15) & 1);
+    const uint m0 = (( signs         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((signs >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (((signs >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((signs >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
 
     const uint scale = (uint(data_a[ib_k].scales[ib32 >> 1u]) >> ((ib32 & 1u) * 4u)) & 0xFu;
 
     mmvq_a_t a;
     a.qs_a = i32vec4(
-        pack32(i8vec4((v0 ^ m0) - m0)),
-        pack32(i8vec4((v1 ^ m1) - m1)),
-        pack32(i8vec4((v2 ^ m2) - m2)),
-        pack32(i8vec4((v3 ^ m3) - m3))
+        int32_t((g0 ^ (m0 * 0xFFu)) + m0),
+        int32_t((g1 ^ (m1 * 0xFFu)) + m1),
+        int32_t((g2 ^ (m2 * 0xFFu)) + m2),
+        int32_t((g3 ^ (m3 * 0xFFu)) + m3)
     );
     a.d = FLOAT_TYPE(float(data_a[ib_k].d) * float(1u + 2u * scale));
     return a;
