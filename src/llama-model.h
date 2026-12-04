@@ -424,6 +424,9 @@ struct llama_layer {
     struct ggml_tensor * dflash_wv_ctx          = nullptr;
     struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
 
+    struct ggml_tensor * dspine_read  = nullptr;
+    struct ggml_tensor * dspine_write = nullptr;
+
     struct ggml_tensor * lilicorr_attn_norm       = nullptr;
     struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
     struct ggml_tensor * lilicorr_attn_in_proj    = nullptr;
@@ -946,6 +949,13 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_hidden      = nullptr;
     struct ggml_tensor * dflash_selector_unary_scale = nullptr;
     struct ggml_tensor * dflash_selector_corr_scale  = nullptr;
+
+    // DSpine code bridge (tencent/Qwen3.8-27B-DSpine-b16, Ajay9o9 port)
+    struct ggml_tensor * dspine_codebook  = nullptr;
+    struct ggml_tensor * dspine_gate      = nullptr;
+    struct ggml_tensor * dspine_gate_b    = nullptr;
+    struct ggml_tensor * dspine_pred_gate = nullptr;
+    struct ggml_tensor * dspine_prev      = nullptr;
 
     // dfly2 (GLM-5.3-Flash DFly2: MTP fusion + hidden_correction + attentive correction)
     struct ggml_tensor * dfly_mtp_enorm             = nullptr;

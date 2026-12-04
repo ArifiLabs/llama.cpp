@@ -429,8 +429,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 const bool sampled_q = dparams.at(seq_id).result_q != nullptr;
                 const llama_token id = sampled_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens (arifi v1.1.4: skip default p_min only for sampled requests)
-                const float eff_p_min = (sampled_q && !params.p_min_set) ? 0.0f : params.p_min;
+                // only collect very high-confidence draft tokens (arifi v1.1.5: p_min applies to greedy only; sampled always uses 0)
+                const float eff_p_min = sampled_q ? 0.0f : params.p_min;
                 if (cur_p->data[0].p < eff_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1911,8 +1911,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                             sum += probs[k];
                         }
-                        // arifi v1.1.4: auto p_min=0 only when actually sampling probabilistically (keeps greedy temp=0 cutoff!)
-                        const float eff_p_min = (sample && !params.p_min_set) ? 0.0f : params.p_min;
+                        // arifi v1.1.5: p_min applies to greedy requests only; probabilistic sampling always uses 0
+                        const float eff_p_min = sample ? 0.0f : params.p_min;
                         if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
@@ -3262,8 +3262,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     p_top = (float) (std::exp((double) (l[c_best] - l_max)) / z);
                 }
 
-                // only collect very high-confidence draft tokens (arifi v1.1.4: skip default p_min only for sampled requests)
-                const float eff_p_min = (dp.result_q && !params.p_min_set) ? 0.0f : params.p_min;
+                // only collect very high-confidence draft tokens (arifi v1.1.5: p_min applies to greedy only; sampled always uses 0)
+                const float eff_p_min = dp.result_q ? 0.0f : params.p_min;
                 if (p_top < eff_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -4477,10 +4477,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     });
 
-    if (params.draft.probabilistic && params.draft.p_min_set && params.draft.p_min > 0.0f && uses_p_min) {
-        LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
-                __func__, (double) params.draft.p_min);
-    }
+    // arifi v1.1.5: --spec-draft-p-min applies to greedy requests only; sampled requests automatically use 0 (no warning needed)
+    (void) uses_p_min;
 
     common_speculative_ptr result(new common_speculative {
         /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
