@@ -11220,16 +11220,28 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     return supported;
 }
 
-// lane-301: may a multi-row (prefill) FA take the gqa layout so the sparse gather engages? Same conditions the
-// sparse gate checks, minus the gqa test itself. GGML_ARIFI_FA_SPARSE_PREFILL=0 restores dense prefill;
-// GGML_ARIFI_FA_SPARSE_PREFILL_MIN_RATIO raises the KV / n_kv_max floor (never below the gate's own).
+// arifi v1.1.6-rc3/rc4: shared quantized sparse FA min_ratio helper (default 4; was 16).
+static int64_t ggml_vk_arifi_sparse_min_ratio_q() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_ARIFI_FA_SPARSE_MIN_RATIO");
+        return (e != nullptr && *e) ? (int64_t)std::max(2, atoi(e)) : 4;
+    }();
+    return v;
+}
+
+// lane-301 / arifi v1.1.6-rc4: may a multi-row (prefill) FA take the gqa layout so the sparse gather engages?
+// Supports both F16 and quantized KV (q8_0/q4_0), so 256K-1M sparse prefill never needs to dequantize the entire KV cache.
 static bool ggml_vk_fa_sparse_prefill_gqa(const ggml_tensor * dst, const ggml_tensor * mask, const ggml_tensor * k,
                                           const ggml_tensor * v, ggml_type k_type_eff, ggml_type v_type_eff,
                                           uint32_t KV, uint32_t nem0, bool coopmat2) {
     static const bool on = [] { const char * s = getenv("GGML_ARIFI_FA_SPARSE_PREFILL"); return !(s && s[0] == '0'); }();
     static const int64_t env_ratio = [] { const char * s = getenv("GGML_ARIFI_FA_SPARSE_PREFILL_MIN_RATIO"); return s ? std::max<int64_t>(1, atoll(s)) : 2; }();
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
-    if (!on || disable_sparse || !mask || k_type_eff != GGML_TYPE_F16 || v_type_eff != GGML_TYPE_F16 || nem0 != KV) {
+    const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+    const bool kv_supported = kv_f16 ||
+                              ((k_type_eff == GGML_TYPE_Q8_0 || k_type_eff == GGML_TYPE_Q4_0) &&
+                               (v_type_eff == GGML_TYPE_Q8_0 || v_type_eff == GGML_TYPE_Q4_0));
+    if (!on || disable_sparse || !mask || !kv_supported || nem0 != KV) {
         return false;
     }
     auto sparse_gather_aligned = [](const ggml_tensor * t) {
@@ -11243,7 +11255,8 @@ static bool ggml_vk_fa_sparse_prefill_gqa(const ggml_tensor * dst, const ggml_te
     float max_bias = 0.0f, logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    const int64_t ratio = std::max<int64_t>(env_ratio, coopmat2 ? 4 : 2);
+    const int64_t gate_ratio = coopmat2 ? 4 : (kv_f16 ? 2 : ggml_vk_arifi_sparse_min_ratio_q());
+    const int64_t ratio = std::max<int64_t>(env_ratio, gate_ratio);
     return n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
            (int64_t)KV >= std::max<int64_t>(4096, ratio * (int64_t)n_kv_max);
 }
@@ -11379,7 +11392,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    // arifi v1.1.6-rc4: for high-context quantized sparse prefill (e.g. Qwen4 QSA 32K-1M, n_kv_max=2051), skip
+    // full-KV dequantization into prealloc_x (saves 1-2 GiB VRAM and 5-21.5 GiB/ubatch wasted BW at 256K-1M).
+    const int32_t fa_n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    static const int64_t sparse_skip_dequant_ratio = [] {
+        const char * s = getenv("GGML_ARIFI_FA_SPARSE_SKIP_DEQUANT_RATIO");
+        return (s != nullptr && *s) ? (int64_t)atoll(s) : 16;
+    }();
+    const bool sparse_skip_dequant_kv = !kv_rows && k_quant && v_quant &&
+                                        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                                        (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) &&
+                                        fa_n_kv_max_hint > 0 && sparse_skip_dequant_ratio > 0 &&
+                                        (int64_t)KV >= std::max<int64_t>(4096, sparse_skip_dequant_ratio * (int64_t)fa_n_kv_max_hint) &&
+                                        ggml_vk_fa_sparse_prefill_gqa(dst, mask, k, v, k->type, v->type, KV, nem0, ctx->device->coopmat2);
+    const bool use_dequant_kv = !sparse_skip_dequant_kv &&
+                                ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -11459,11 +11486,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // cm2 dense is fast, so it needs a larger reduction to win.
     // arifi v1.1.6-rc3: on RDNA3/3.5 q8_0 KV with n_kv_max=2048 (Qwen4 / DeepSeek-V4.1), sparse FA already beats
     // dense by 3.4x at KV=16K (87 us vs 300 us); default quantized min_ratio=4 (was 16) unlocks 8K-31K sparse wins.
-    static const int64_t arifi_sparse_min_ratio_q = [] {
-        const char * e = getenv("GGML_ARIFI_FA_SPARSE_MIN_RATIO");
-        return (e != nullptr && *e) ? (int64_t)std::max(2, atoi(e)) : 4;
-    }();
-    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : arifi_sparse_min_ratio_q);
+    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : ggml_vk_arifi_sparse_min_ratio_q());
     // coopmat2 vector decode requires 8B strides.
     auto sparse_gather_aligned = [](const ggml_tensor * t) {
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
