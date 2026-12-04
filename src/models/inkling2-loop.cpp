@@ -150,6 +150,12 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     }
     GGML_ASSERT(visit == m.n_slot_base);
     build_output(cur, blocks);
+    // DFlash2/DSpark draft models index final-norm target features at m.n_slot_base (the non-LoopCD n_layer).
+    // When LoopCD appends reference-coda cache slots, build_output() populates res->t_layer_inp[n_layer] (> m.n_slot_base),
+    // so alias m.n_slot_base to the same final-norm tensor to support LoopCD + DFlash2/DSpark together.
+    if (m.n_slot_base != n_layer) {
+        res->t_layer_inp[m.n_slot_base] = res->t_layer_inp[n_layer];
+    }
 
     // LoopCD-Logits pass-1 reference coda on appended cache slots [m.n_slot_base .. n_layer)
     if (m.loopcd_omega > 0.0f && cur_p0 != nullptr) {

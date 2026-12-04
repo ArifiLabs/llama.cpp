@@ -473,11 +473,17 @@ void main() {
     const uint dr = ir * BM + a_row0;
     const uint dc = ic * BN + b_col0;
 
-    // arifi v1.1.6-rc4: stage each 16x16 accumulator tile through dead buf_a_qs (zero extra LDS, bank-conflict-free
+    // arifi v1.1.6-rc4 / rc5: stage each 16x16 accumulator tile through dead buf_a_qs (zero extra LDS, bank-conflict-free
     // stride TM+1=17) so global writes are 16-lane coalesced along contiguous row_g instead of 68 KB strided scatters.
+    // rc5: keep enabled on MUL_MAT_ID for all warps (wins on both AMDVLK wave32 and RADV wave64: +4.9% Inkling pp2k),
+    // and restrict dense MUL_MAT staging to wave32 (RADV wave64 regresses -3.9..-22% on dense MUL_MAT due to per-tile barriers).
     const uint stage_stride   = TM + 1u;
     const uint stage_per_warp = TN * stage_stride;
+#ifdef MUL_MAT_ID
     const bool use_lds_stage  = ((BLOCK_SIZE / WARP) * stage_per_warp <= BM * QPITCH) && ((WARP % TM) == 0u);
+#else
+    const bool use_lds_stage  = ((BLOCK_SIZE / WARP) * stage_per_warp <= BM * QPITCH) && (WARP == 32u) && ((WARP % TM) == 0u);
+#endif
 
     if (use_lds_stage) {
         const uint wbase    = warp_i * stage_per_warp;
