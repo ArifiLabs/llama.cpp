@@ -86,6 +86,9 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
+// optionally call when a sequence finishes or aborts (evicts per-sequence adaptive controller state)
+void common_speculative_end(common_speculative * spec, llama_seq_id seq_id);
+
 // lane-310 D1893: with LLAMA_DFLASH_WIN_REREAD=1, the DFlash row window runs only on a request that re-reads a cached prefix
 void common_speculative_dflash_reread(llama_context * ctx_tgt, bool reread);
 

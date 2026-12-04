@@ -1571,6 +1571,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                common_speculative_end(spec.get(), id_slot);
                 queue_tasks.pop_deferred_task(id_slot);
             };
 

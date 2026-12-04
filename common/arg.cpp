@@ -4297,6 +4297,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
     add_opt(common_arg(
+        {"--spec-curvek"},
+        "enable CurveK dynamic draft-length controller (Alibaba-VELLDEPTH/CurveK EWMA throughput curve, default: false)",
+        [](common_params & params) {
+            params.speculative.curvek_enable = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK"));
+    add_opt(common_arg(
+        {"--spec-curvek-cr"}, "N",
+        string_format("CurveK draft-to-target marginal cost ratio c_r (default: %.3f)", params.speculative.curvek_cr),
+        [](common_params & params, const std::string & value) {
+            params.speculative.curvek_cr = std::stof(value);
+            params.speculative.curvek_enable = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK_CR"));
+    add_opt(common_arg(
+        {"--spec-curvek-alpha"}, "N",
+        string_format("CurveK EWMA smoothing alpha (default: %.2f)", params.speculative.curvek_alpha),
+        [](common_params & params, const std::string & value) {
+            params.speculative.curvek_alpha = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK_ALPHA"));
+    add_opt(common_arg(
+        {"--spec-curvek-probe"}, "N",
+        string_format("CurveK probe interval when k*=0 (default: %d)", params.speculative.curvek_probe),
+        [](common_params & params, int value) {
+            if (value >= 1) {
+                params.speculative.curvek_probe = value;
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK_PROBE"));
+    add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",
         [](common_params & params, const std::string & value) {

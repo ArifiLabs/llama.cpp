@@ -404,6 +404,12 @@ struct common_params_speculative {
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
+    // CurveK (Alibaba-VELLDEPTH/CurveK): training-free EWMA throughput-curve dynamic draft-length controller
+    bool    curvek_enable = false;
+    float   curvek_cr     = 0.08f; // marginal draft/verify cost ratio c_r
+    float   curvek_alpha  = 0.50f; // EWMA smoothing factor
+    int32_t curvek_probe  = 10;    // probe interval (steps) when k* == 0
+
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
 

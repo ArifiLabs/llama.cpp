@@ -895,7 +895,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                const int32_t eff_n_max = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+                if (eff_n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -1382,7 +1383,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1591,7 +1592,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1799,7 +1800,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -3868,6 +3869,103 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// CurveK (Alibaba-VELLDEPTH/CurveK): training-free EWMA throughput-curve dynamic draft-length controller.
+// Maximizes R(k) = (1 + mean_{i in W} min(k, Z_i)) / (1 + k * c_r) across active requests W,
+// with +1 right-censoring correction when d_i >= k_step < k_max and periodic probing when k* == 0.
+struct common_curvek_controller {
+    bool    enabled = false;
+    float   c_r     = 0.08f;
+    float   alpha   = 0.50f;
+    int32_t probe   = 10;
+    int32_t k_max   = 1;
+
+    std::vector<float>   z_ewma;
+    std::vector<bool>    warm;
+    std::vector<int32_t> k_used;
+    int32_t              disabled_streak = 0;
+
+    void init(const common_params_speculative & params, uint32_t n_seq, int32_t n_max_eff) {
+        enabled = params.curvek_enable;
+        c_r     = std::max(0.0f, params.curvek_cr);
+        alpha   = std::clamp(params.curvek_alpha, 0.01f, 1.0f);
+        probe   = std::max<int32_t>(1, params.curvek_probe);
+        k_max   = std::max<int32_t>(1, n_max_eff);
+        z_ewma.assign(n_seq, 0.0f);
+        warm.assign(n_seq, false);
+        k_used.assign(n_seq, 0);
+        disabled_streak = 0;
+    }
+
+    void reset_seq(llama_seq_id seq_id) {
+        if (seq_id >= 0 && (size_t) seq_id < warm.size()) {
+            warm[seq_id]   = false;
+            z_ewma[seq_id] = 0.0f;
+            k_used[seq_id] = 0;
+        }
+    }
+
+    int32_t next_k(const std::vector<llama_seq_id> & active_seqs, int32_t limit_k) {
+        const int32_t K = std::max<int32_t>(1, std::min(k_max, limit_k > 0 ? limit_k : k_max));
+        int32_t n_warm = 0;
+        for (llama_seq_id s : active_seqs) {
+            if (s >= 0 && (size_t) s < warm.size() && warm[s]) {
+                n_warm++;
+            }
+        }
+        if (n_warm == 0) {
+            disabled_streak = 0;
+            return K;
+        }
+        int32_t best_k = 0;
+        float   best_r = 1.0f; // R(0) = 1.0
+        for (int32_t k = 1; k <= K; ++k) {
+            float sum_acc = 0.0f;
+            for (llama_seq_id s : active_seqs) {
+                if (s >= 0 && (size_t) s < warm.size() && warm[s]) {
+                    sum_acc += std::min((float) k, z_ewma[s]);
+                }
+            }
+            const float mean_acc = sum_acc / (float) n_warm;
+            const float r = (1.0f + mean_acc) / (1.0f + (float) k * c_r);
+            if (r > best_r) {
+                best_r = r;
+                best_k = k;
+            }
+        }
+        if (best_k == 0) {
+            disabled_streak++;
+            if (disabled_streak >= probe) {
+                disabled_streak = 0;
+                return 1;
+            }
+            return 0;
+        }
+        disabled_streak = 0;
+        return best_k;
+    }
+
+    void update(llama_seq_id seq_id, uint16_t n_accepted) {
+        if (!enabled || seq_id < 0 || (size_t) seq_id >= warm.size()) {
+            return;
+        }
+        const int32_t k_step = k_used[seq_id];
+        if (k_step <= 0) {
+            return;
+        }
+        // +1 right-censoring correction when all drafted tokens were accepted and k_step < k_max
+        const float v = (k_step < k_max && (int32_t) n_accepted >= k_step)
+            ? (float) (k_step + 1)
+            : (float) n_accepted;
+        if (!warm[seq_id]) {
+            z_ewma[seq_id] = v;
+            warm[seq_id]   = true;
+        } else {
+            z_ewma[seq_id] = alpha * v + (1.0f - alpha) * z_ewma[seq_id];
+        }
+        k_used[seq_id] = 0;
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -3878,6 +3976,8 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    common_curvek_controller curvek;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -4511,10 +4611,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .curvek      = */ {},
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+    result->curvek.init(params, n_seq, n_max_effective);
+    if (result->curvek.enabled) {
+        LOG_INF("%s: CurveK dynamic draft-length controller enabled (c_r=%.3f, alpha=%.2f, probe=%d, k_max=%d)\n",
+                __func__, result->curvek.c_r, result->curvek.alpha, result->curvek.probe, result->curvek.k_max);
+    }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     std::vector<std::string> rates_str;
@@ -4572,11 +4678,20 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
 
+    spec->curvek.reset_seq(seq_id);
+
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+}
+
+void common_speculative_end(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+    spec->curvek.reset_seq(seq_id);
 }
 
 void common_speculative_set_draft_window(common_speculative * spec, llama_seq_id seq_id, int32_t n_prompt) {
@@ -4622,6 +4737,33 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             return;
+        }
+
+        if (spec->curvek.enabled) {
+            std::vector<llama_seq_id> active_seqs;
+            active_seqs.reserve(n_drafting);
+            int32_t min_limit = spec->curvek.k_max;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    active_seqs.push_back(seq_id);
+                    if (dparams[seq_id].n_max > 0) {
+                        min_limit = std::min(min_limit, dparams[seq_id].n_max);
+                    }
+                }
+            }
+            const int32_t k_batch = spec->curvek.next_k(active_seqs, min_limit);
+            if (k_batch == 0) {
+                for (llama_seq_id seq_id : active_seqs) {
+                    dparams[seq_id].drafting = false;
+                    spec->curvek.k_used[seq_id] = 0;
+                }
+                return;
+            }
+            for (llama_seq_id seq_id : active_seqs) {
+                auto & dp = dparams[seq_id];
+                dp.n_max = (dp.n_max > 0) ? std::min(dp.n_max, k_batch) : k_batch;
+                spec->curvek.k_used[seq_id] = k_batch;
+            }
         }
     }
 
@@ -4718,6 +4860,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+        spec->curvek.update(seq_id, n_accepted);
     }
 
     // accept with the rest of the implementations, using is_other == true
