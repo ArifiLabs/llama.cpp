@@ -940,6 +940,14 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
+            // arifi v1.1.6-rc3: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID & gather (100% wave64 util on k=512).
+            if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xxs" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
+                std::map<std::string, std::string> mmvq_id_sub = merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}});
+                string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", mmvq_id_sub);
+                if (is_moe_gather_q8_1_type(tname)) {
+                    string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_id_sub, {{"MUL_MAT_ID_GATHER", "1"}}));
+                }
+            }
             // arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column-split MMVQ variants for Q4_K / Q5_K.
             if (tname == "q4_k" || tname == "q5_k") {
                 string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));

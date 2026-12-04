@@ -928,6 +928,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // arifi v1.1.0: MUL_MAT_ID expert-gather twins of the q8_1 id pipelines above
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // arifi v1.1.6-rc3: short-K sub-warp rows (ARIFI_SUBROW) q8_1 DP4A MMVQ for MUL_MAT_ID & gather (100% wave64 util on k=512)
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32_sub[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32_sub[GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
