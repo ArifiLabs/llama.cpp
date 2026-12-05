@@ -16045,6 +16045,24 @@ static bool ggml_vk_moe_wsum_enabled() {
     return enabled;
 }
 
+// arifi v1.2.1: minimum token count T for MOE_WEIGHTED_SUM fusion (default 16).
+// Keeps plain decode (T=1) and speculative verify (T=2..15, e.g. DFlash2/DSpark/DFly2/MTP)
+// on the MUL_MAT_ID_MUL + MULTI_ADD path where small-T wave64/RDNA3 occupancy and
+// graph_optimize interleaving win, while preserving 100% of the prefill win (T >= 16).
+static int64_t ggml_vk_moe_wsum_min_t() {
+    static const int64_t min_t = [] {
+        const char * e = getenv("GGML_ARIFI_MOE_WSUM_MIN_T");
+        if (e != nullptr && *e != '\0') {
+            const int v = atoi(e);
+            if (v >= 1) {
+                return (int64_t) v;
+            }
+        }
+        return (int64_t) 16;
+    }();
+    return min_t;
+}
+
 static int ggml_vk_match_moe_weighted_sum_shape(const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_vk_moe_wsum_enabled()) {
         return 0;
@@ -16067,7 +16085,7 @@ static int ggml_vk_match_moe_weighted_sum_shape(const struct ggml_cgraph * cgrap
     const int64_t ne0 = mul->ne[0];
     const int64_t K   = mul->ne[1];
     const int64_t T   = mul->ne[2];
-    if (ne0 <= 0 || K < 2 || K > 16 || T <= 0) {
+    if (ne0 <= 0 || K < 2 || K > 16 || T < ggml_vk_moe_wsum_min_t()) {
         return 0;
     }
     if (x->nb[0] != sizeof(float) || x->ne[1] != K || x->ne[2] != T || x->ne[3] != 1) {
