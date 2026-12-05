@@ -552,6 +552,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_workspace_entry(
             ggml_reshape_2d(ctx0, na, hc_dim, nt), 0);
     ggml_tensor * tmp   = ggml_mul_mat(ctx0, we.entry_a, cat);
     ggml_tensor * delta = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, we.entry_b, tmp), n_embd, hc, nt);
+    if (la.delta_rms_match) {
+        delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), rms_a);
+    }
 
     ggml_tensor * out = ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), we.gs_eff[(size_t) pass_idx]));
     out               = ggml_add(ctx0, out,    ggml_mul(ctx0, delta, we.gm_eff[(size_t) pass_idx]));
@@ -565,7 +568,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cross_pass_mixer(
         int           pass_idx,
         int           core_step) {
     const auto & la      = *model.loop_adapter;
+    if ((size_t) core_step >= la.mixers.size()) {
+        return x;
+    }
     const auto & mx      = la.mixers[(size_t) core_step];
+    if (!mx.mix_a || !mx.mix_b) {
+        return x;
+    }
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
@@ -574,6 +583,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cross_pass_mixer(
     ggml_tensor * mp_n  = ggml_mul(ctx0, ggml_rms_norm(ctx0, m_prev, eps), mx.norm_w);
     ggml_tensor * tmp   = ggml_mul_mat(ctx0, mx.mix_a, ggml_reshape_2d(ctx0, mp_n, hc_dim, nt));
     ggml_tensor * delta = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, mx.mix_b, tmp), n_embd, hc, nt);
+    if (la.delta_rms_match) {
+        ggml_tensor * x_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, x)), 1.0f / (float) n_embd);
+        ggml_tensor * rms_x = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, x_ms, 1.0f, eps));
+        delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), rms_x);
+    }
 
     ggml_tensor * out = ggml_add(ctx0,
             ggml_mul(ctx0, x,     mx.one_plus_dk_eff[(size_t) pass_idx]),

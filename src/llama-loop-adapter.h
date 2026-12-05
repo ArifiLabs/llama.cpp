@@ -77,6 +77,7 @@ struct llama_loop_adapter {
     float lora_alpha       = 32.0f;
     float cd_omega         = 0.0f;  // optional LoopCD-Hidden weight
     bool  cd_ref_first     = false; // false = "prev" (m_{T-2}), true = "first" (m_0)
+    bool  delta_rms_match  = false; // Open-Channel v4: per-stream RMS-match delta to target stream before tanh gates
     int64_t n_layers       = 48;
     int64_t n_embd         = 2560;
     int64_t hc             = 4;

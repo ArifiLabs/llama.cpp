@@ -729,6 +729,257 @@ static std::unique_ptr<llama_loop_adapter> load_sushi_dsv41_loop(
     return la;
 }
 
+static std::unique_ptr<llama_loop_adapter> load_mlx_qwen4_loop(
+        const llama_model & model,
+        const std::string & st_path,
+        const JsonVal     & jroot,
+        int                 num_passes,
+        float               cd_omega) {
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error("loop_adapter: mlx_serve_looped_qwen4_exp_v1 requires a qwen4exp model");
+    }
+
+    auto la = std::make_unique<llama_loop_adapter>();
+    la->num_passes       = num_passes;
+    la->cd_omega         = cd_omega;
+    la->n_layers         = model.hparams.n_layer();
+    la->n_embd           = model.hparams.n_embd;
+    la->hc               = model.hparams.dsv4_hc_mult;
+    la->hc_dim           = la->n_embd * la->hc;
+    la->ckpt_path        = st_path;
+    la->core_start       = 12;
+    la->core_end         = 28;
+    la->coda_lora_layers = 0;
+    la->t_max            = 3;
+    la->cd_ref_first     = true;
+    la->mode             = "gated_workspace_v4";
+
+    bool sushi_compat = false;
+    int  hc_json      = (int) la->hc;
+    int  hidden_json  = (int) la->n_embd;
+
+    auto get_int = [&](const char * k, int & dst) {
+        auto it = jroot.obj.find(k);
+        if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) {
+            dst = (int) it->second.num;
+        }
+    };
+    auto get_bool = [&](const char * k, bool & dst) {
+        auto it = jroot.obj.find(k);
+        if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) {
+            dst = it->second.b;
+        }
+    };
+    auto get_str = [&](const char * k, std::string & dst) {
+        auto it = jroot.obj.find(k);
+        if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) {
+            dst = it->second.str;
+        }
+    };
+
+    get_int("core_start", la->core_start);
+    get_int("core_end", la->core_end);
+    get_int("coda_lora_layers", la->coda_lora_layers);
+    get_int("max_trained_passes", la->t_max);
+    get_int("hc_count", hc_json);
+    get_int("hidden_size", hidden_json);
+    get_bool("delta_rms_match", la->delta_rms_match);
+    get_bool("sushi_compat", sushi_compat);
+
+    std::string cd_ref = "first";
+    get_str("loop_cd_ref", cd_ref);
+    la->cd_ref_first = (cd_ref == "first");
+
+    if (hc_json != (int) la->hc || hidden_json != (int) la->n_embd) {
+        throw std::runtime_error("loop_adapter: mlx_serve_looped_qwen4_exp_v1 shape mismatch (model hc=" +
+                std::to_string(la->hc) + " n_embd=" + std::to_string(la->n_embd) +
+                ", adapter hc=" + std::to_string(hc_json) + " hidden=" + std::to_string(hidden_json) + ")");
+    }
+    if (la->core_start < 0 || la->core_end <= la->core_start || la->core_end > la->n_layers) {
+        throw std::runtime_error("loop_adapter: invalid core range [" + std::to_string(la->core_start) + ", " +
+                std::to_string(la->core_end) + ") for n_layers=" + std::to_string(la->n_layers));
+    }
+
+    std::vector<int> mixer_layers;
+    auto it_ml = jroot.obj.find("mixer_layers");
+    if (it_ml != jroot.obj.end() && it_ml->second.type == JsonVal::kArr) {
+        for (const auto & v : it_ml->second.arr) {
+            if (v.type == JsonVal::kNum) {
+                mixer_layers.push_back((int) v.num);
+            }
+        }
+    }
+
+    std::map<std::string, HostTensor> tensors;
+    load_safetensors_cpu(st_path, tensors);
+
+    auto req = [&](const std::string & name) -> const HostTensor & {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            throw std::runtime_error("loop_adapter: missing tensor '" + name + "' in " + st_path);
+        }
+        return it->second;
+    };
+
+    const int extra_p        = la->num_passes - 1;
+    const int core_len       = la->core_len();
+    const int trained_passes = std::max(2, la->t_max);
+
+    const size_t max_tensors =
+        (size_t) (16 + extra_p * 2) +
+        mixer_layers.size() * (size_t) (4 + 2 * extra_p) + 32u;
+
+    const char * q8_env  = std::getenv("GGML_ARIFI_LOOP_ADAPTER_Q8");
+    const char * f16_env = std::getenv("GGML_ARIFI_LOOP_ADAPTER_F16");
+    const ggml_type mat_type = (q8_env  && std::atoi(q8_env)  != 0) ? GGML_TYPE_Q8_0 :
+                               (f16_env && std::atoi(f16_env) != 0) ? GGML_TYPE_F16  : GGML_TYPE_F32;
+
+    BuftAllocator alloc(model, max_tensors, mat_type);
+
+    // 1. HCWorkspaceEntry (placed on core_start device)
+    {
+        const auto & ns_w = req("workspace_entry.norm_s.weight");
+        const auto & na_w = req("workspace_entry.norm_a.weight");
+        const auto & ea   = req("workspace_entry.entry_a_t");
+        const auto & eb   = req("workspace_entry.entry_b_t");
+
+        if ((int64_t) ns_w.data.size() != la->hc_dim || (int64_t) na_w.data.size() != la->hc_dim ||
+            ea.shape.size() != 2 || ea.shape[0] != 2 * la->hc_dim ||
+            eb.shape.size() != 2 || eb.shape[0] != ea.shape[1] || eb.shape[1] != la->hc_dim) {
+            throw std::runtime_error("loop_adapter: mlx qwen4 workspace_entry tensor shape mismatch");
+        }
+        const int64_t er = ea.shape[1];
+        la->entry_rank = (int) er;
+        if (la->entry_rank <= 0 || la->entry_rank > kMaxLoraRank) {
+            throw std::runtime_error("loop_adapter: unsupported workspace_entry rank");
+        }
+
+        const int il_we = la->core_start;
+        la->we.norm_s_w = alloc.add_2d(il_we, la->n_embd, la->hc, "loop.we.norm_s", ns_w.data);
+        la->we.norm_a_w = alloc.add_2d(il_we, la->n_embd, la->hc, "loop.we.norm_a", na_w.data);
+        la->we.entry_a  = alloc.add_2d(il_we, 2 * la->hc_dim, er, "loop.we.entry_a",
+                transpose_2d(ea.data, 2 * la->hc_dim, er), true);
+        la->we.entry_b  = alloc.add_2d(il_we, er, la->hc_dim, "loop.we.entry_b",
+                transpose_2d(eb.data, er, la->hc_dim), true);
+
+        la->we.gs_eff.resize((size_t) extra_p, nullptr);
+        la->we.gm_eff.resize((size_t) extra_p, nullptr);
+
+        for (int p = 1; p < la->num_passes; ++p) {
+            const int p_idx = p - 1;
+            const int slot  = std::min(p, trained_passes - 1);
+            const std::string pfx = "pass." + std::to_string(slot) + ".workspace_entry.";
+
+            std::vector<float> gs;
+            auto it_gst = tensors.find(pfx + "gs_tanh");
+            if (it_gst != tensors.end()) {
+                gs = it_gst->second.data;
+            } else {
+                gs = req(pfx + "gs").data;
+                for (float & v : gs) { v = std::tanh(v); }
+            }
+
+            std::vector<float> gm;
+            auto it_gmt = tensors.find(pfx + "gm_tanh");
+            if (la->delta_rms_match && it_gmt != tensors.end()) {
+                gm = it_gmt->second.data;
+            } else {
+                gm = req(pfx + "gm").data;
+                if (la->delta_rms_match && !sushi_compat) {
+                    for (float & v : gm) { v = std::tanh(v); }
+                }
+            }
+
+            if ((int64_t) gs.size() != la->hc_dim || (int64_t) gm.size() != la->hc_dim) {
+                throw std::runtime_error("loop_adapter: mlx qwen4 workspace_entry gate shape mismatch at " + pfx);
+            }
+
+            la->we.gs_eff[(size_t) p_idx] = alloc.add_2d(il_we, la->n_embd, la->hc,
+                    "loop.we.gs_p" + std::to_string(p), std::move(gs));
+            la->we.gm_eff[(size_t) p_idx] = alloc.add_2d(il_we, la->n_embd, la->hc,
+                    "loop.we.gm_p" + std::to_string(p), std::move(gm));
+        }
+    }
+
+    // 2. Sparse HCCrossPassMixers on mixer_layers (e.g. [15, 19, 23, 27])
+    la->mixers.resize((size_t) core_len);
+    for (int il_phys : mixer_layers) {
+        if (il_phys < la->core_start || il_phys >= la->core_end) {
+            throw std::runtime_error("loop_adapter: mixer_layer " + std::to_string(il_phys) + " outside core range");
+        }
+        const int step = il_phys - la->core_start;
+        const std::string mpfx = "mixer." + std::to_string(il_phys) + ".";
+        const auto & nw = req(mpfx + "norm.weight");
+        const auto & ma = req(mpfx + "mix_a_t");
+        const auto & mb = req(mpfx + "mix_b_t");
+
+        if ((int64_t) nw.data.size() != la->hc_dim ||
+            ma.shape.size() != 2 || ma.shape[0] != la->hc_dim ||
+            mb.shape.size() != 2 || mb.shape[0] != ma.shape[1] || mb.shape[1] != la->hc_dim) {
+            throw std::runtime_error("loop_adapter: mlx qwen4 mixer shape mismatch at layer " + std::to_string(il_phys));
+        }
+        const int64_t mr = ma.shape[1];
+        la->mixer_rank = (int) mr;
+
+        auto & mx = la->mixers[(size_t) step];
+        mx.norm_w = alloc.add_2d(il_phys, la->n_embd, la->hc, "loop.mx" + std::to_string(il_phys) + ".norm", nw.data);
+        mx.mix_a  = alloc.add_2d(il_phys, la->hc_dim, mr, "loop.mx" + std::to_string(il_phys) + ".a",
+                transpose_2d(ma.data, la->hc_dim, mr), true);
+        mx.mix_b  = alloc.add_2d(il_phys, mr, la->hc_dim, "loop.mx" + std::to_string(il_phys) + ".b",
+                transpose_2d(mb.data, mr, la->hc_dim), true);
+
+        mx.g_eff.resize((size_t) extra_p, nullptr);
+        mx.one_plus_dk_eff.resize((size_t) extra_p, nullptr);
+
+        for (int p = 1; p < la->num_passes; ++p) {
+            const int p_idx = p - 1;
+            const int slot  = std::min(p, trained_passes - 1);
+            const std::string ppfx = "pass." + std::to_string(slot) + ".mixer." + std::to_string(il_phys) + ".";
+
+            std::vector<float> gv;
+            auto it_gt = tensors.find(ppfx + "gamma_tanh");
+            if (la->delta_rms_match && it_gt != tensors.end()) {
+                gv = it_gt->second.data;
+            } else {
+                gv = req(ppfx + "gamma").data;
+                if (la->delta_rms_match && !sushi_compat) {
+                    for (float & v : gv) { v = std::tanh(v); }
+                }
+            }
+
+            std::vector<float> dv;
+            auto it_dt = tensors.find(ppfx + "one_plus_dkappa_tanh");
+            if (la->delta_rms_match && it_dt != tensors.end()) {
+                dv = it_dt->second.data;
+            } else {
+                dv = req(ppfx + "one_plus_dkappa").data;
+                if (la->delta_rms_match && !sushi_compat) {
+                    for (float & v : dv) { v = 1.0f + std::tanh(v - 1.0f); }
+                }
+            }
+
+            if ((int64_t) gv.size() != la->hc_dim || (int64_t) dv.size() != la->hc_dim) {
+                throw std::runtime_error("loop_adapter: mlx qwen4 mixer gate shape mismatch at " + ppfx);
+            }
+
+            mx.g_eff[(size_t) p_idx] = alloc.add_2d(il_phys, la->n_embd, la->hc,
+                    "loop.mx" + std::to_string(il_phys) + ".g_p" + std::to_string(p), std::move(gv));
+            mx.one_plus_dk_eff[(size_t) p_idx] = alloc.add_2d(il_phys, la->n_embd, la->hc,
+                    "loop.mx" + std::to_string(il_phys) + ".dk_p" + std::to_string(p), std::move(dv));
+        }
+    }
+
+    alloc.finalize(*la);
+    la->total_lora_hooks = 0;
+
+    LLAMA_LOG_INFO("%s: loaded mlx_serve_looped_qwen4_exp_v1 '%s' (T=%d trained=%d core=[%d,%d) mixers=%zu delta_rms_match=%d sushi_compat=%d entry_r=%d mixer_r=%d hooks=0 cd_omega=%.3f cd_ref=%s extra_mem_layers=%u)\n",
+            __func__, st_path.c_str(), la->num_passes, trained_passes, la->core_start, la->core_end,
+            mixer_layers.size(), (int) la->delta_rms_match, (int) sushi_compat, la->entry_rank, la->mixer_rank,
+            la->cd_omega, la->cd_ref_first ? "first" : "prev", la->extra_layers());
+
+    return la;
+}
+
 std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
         const llama_model & model,
         const char        * safetensors_path,
@@ -750,6 +1001,36 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     }
     if (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35) {
         throw std::runtime_error("loop_adapter: currently supported for qwen4exp, qwen35, and deepseek41 models only");
+    }
+
+    // Check for directory-style or file-style mlx_serve_looped_qwen4_exp_v1 sidecar (e.g. Looped-Qwen4-35B-A3B)
+    {
+        std::string p = safetensors_path;
+        while (!p.empty() && (p.back() == '/' || p.back() == '\\')) {
+            p.pop_back();
+        }
+        std::string cand_json;
+        std::string cand_st;
+        const size_t dot = p.rfind(".safetensors");
+        if (dot != std::string::npos && dot + 12 == p.size()) {
+            cand_st   = p;
+            cand_json = p.substr(0, dot) + ".json";
+        } else {
+            cand_json = p + "/loop_adapter_mlx.json";
+            cand_st   = p + "/loop_adapter_mlx.safetensors";
+        }
+        std::ifstream jf(cand_json);
+        if (jf) {
+            std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+            JsonVal jroot;
+            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
+                auto it_fmt = jroot.obj.find("format");
+                if (it_fmt != jroot.obj.end() && it_fmt->second.type == JsonVal::kStr &&
+                    it_fmt->second.str == "mlx_serve_looped_qwen4_exp_v1") {
+                    return load_mlx_qwen4_loop(model, cand_st, jroot, num_passes, cd_omega);
+                }
+            }
+        }
     }
 
     auto la = std::make_unique<llama_loop_adapter>();
