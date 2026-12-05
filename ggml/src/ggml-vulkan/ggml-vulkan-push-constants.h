@@ -754,6 +754,19 @@ struct vk_op_moe_weighted_sum_push_constants {
     uint32_t d_off;
 };
 
+struct vk_op_amax_scale_f16_push_constants {
+    uint32_t ne0;
+    uint32_t n_rows;
+    uint32_t x_offset;
+    uint32_t e_offset;
+    uint32_t d_offset;
+    float    s0;
+    float    s1;
+    float    s2;
+    float    cmin;
+    float    cmax;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

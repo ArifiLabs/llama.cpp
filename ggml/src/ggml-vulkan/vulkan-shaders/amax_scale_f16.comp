@@ -1,0 +1,113 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// arifi v1.2.1: Fused build_amax_src1_f16 (ABS -> POOL_1D MAX -> SCALE -> LOG -> SCALE -> CEIL -> CLAMP -> SCALE -> EXP -> DIV)
+// Computes per-row power-of-2 scale e = exp(clamp(ceil(log(amax * s0) * s1), cmin, cmax) * s2)
+// and writes both e (scale_s) and cur / e (res) in a single dispatch.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint  ne0;
+    uint  n_rows;
+    uint  x_offset;
+    uint  e_offset;
+    uint  d_offset;
+    float s0;
+    float s1;
+    float s2;
+    float cmin;
+    float cmax;
+} p;
+
+layout(binding = 0, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 1, std430) writeonly buffer E { float data_e[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+shared float smax[64];
+
+void main() {
+    const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= p.n_rows) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint x_base = p.x_offset + row * p.ne0;
+    const uint d_base = p.d_offset + row * p.ne0;
+
+    float local_max = 0.0f;
+
+    if (p.ne0 <= 512u) {
+        float vals[8];
+        uint n_vals = 0u;
+        [[unroll]]
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint j = k * 64u + tid;
+            if (j < p.ne0) {
+                const float v = data_x[x_base + j];
+                vals[k] = v;
+                local_max = max(local_max, abs(v));
+                n_vals = k + 1u;
+            }
+        }
+
+        smax[tid] = local_max;
+        barrier();
+        [[unroll]]
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                smax[tid] = max(smax[tid], smax[tid + s]);
+            }
+            barrier();
+        }
+
+        const float amax = smax[0];
+        float e = 1.0f;
+        if (amax > 0.0f) {
+            const float t = clamp(ceil(log(amax * p.s0) * p.s1), p.cmin, p.cmax);
+            e = exp(t * p.s2);
+        }
+
+        if (tid == 0u) {
+            data_e[p.e_offset + row] = e;
+        }
+
+        [[unroll]]
+        for (uint k = 0u; k < 8u; ++k) {
+            if (k < n_vals) {
+                data_d[d_base + k * 64u + tid] = vals[k] / e;
+            }
+        }
+    } else {
+        for (uint j = tid; j < p.ne0; j += 64u) {
+            local_max = max(local_max, abs(data_x[x_base + j]));
+        }
+
+        smax[tid] = local_max;
+        barrier();
+        [[unroll]]
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                smax[tid] = max(smax[tid], smax[tid + s]);
+            }
+            barrier();
+        }
+
+        const float amax = smax[0];
+        float e = 1.0f;
+        if (amax > 0.0f) {
+            const float t = clamp(ceil(log(amax * p.s0) * p.s1), p.cmin, p.cmax);
+            e = exp(t * p.s2);
+        }
+
+        if (tid == 0u) {
+            data_e[p.e_offset + row] = e;
+        }
+
+        for (uint j = tid; j < p.ne0; j += 64u) {
+            data_d[d_base + j] = data_x[x_base + j] / e;
+        }
+    }
+}

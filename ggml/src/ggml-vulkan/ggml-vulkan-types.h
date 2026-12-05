@@ -619,6 +619,32 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// arifi v1.2.1: fused build_amax_src1_f16 (Flint/Mellum/Laguna MoE down_exps activation rescaling)
+static constexpr std::initializer_list<ggml_op> amax_scale_f16_pattern {
+    GGML_OP_UNARY,   // 0: abs(x)
+    GGML_OP_POOL_1D, // 1: max pool along row
+    GGML_OP_SCALE,   // 2: * (1/1024)
+    GGML_OP_LOG,     // 3: log
+    GGML_OP_SCALE,   // 4: * log2(e)
+    GGML_OP_UNARY,   // 5: ceil
+    GGML_OP_CLAMP,   // 6: clamp(0, 127)
+    GGML_OP_SCALE,   // 7: * ln(2)
+    GGML_OP_UNARY,   // 8: exp -> scale_s (output #1)
+    GGML_OP_DIV,     // 9: x / scale_s -> res (output #2)
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> amax_scale_f16_edges {
+    { 1, 0, 0 },
+    { 2, 0, 1 },
+    { 3, 0, 2 },
+    { 4, 0, 3 },
+    { 5, 0, 4 },
+    { 6, 0, 5 },
+    { 7, 0, 6 },
+    { 8, 0, 7 },
+    { 9, 1, 8 },
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -1081,6 +1107,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_moe_weighted_sum_f32;
     vk_pipeline pipeline_moe_weighted_sum_f32_vec4;
+    vk_pipeline pipeline_amax_scale_f16_f32;
     vk_pipeline pipeline_inkling2_situ_f32;
     vk_pipeline pipeline_inkling2_l2_clip_f32;
     vk_pipeline pipeline_inkling2_short_conv_f32;
@@ -1480,6 +1507,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_moe_weighted_sum {};
+    bool fused_amax_scale_f16 {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,

@@ -1262,6 +1262,8 @@ void process_shaders() {
     // arifi v1.2.1: fused MoE weighted expert reduction (MUL + VIEW*K + ADD*(K-1))
     string_to_spv("moe_weighted_sum_f32",      "moe_weighted_sum.comp", {});
     string_to_spv("moe_weighted_sum_f32_vec4", "moe_weighted_sum.comp", {{"VEC4", "1"}});
+    // arifi v1.2.1: fused build_amax_src1_f16 (ABS + POOL_1D + SCALE/LOG/SCALE/CEIL/CLAMP/SCALE/EXP + DIV)
+    string_to_spv("amax_scale_f16_f32",        "amax_scale_f16.comp",   {});
 
     // hq145 Lane 3A + v1.1.0: Inkling-2 fused op chains (subgroup variants eliminate 9-10 barriers -> 0-1 barrier)
     string_to_spv("inkling2_situ_f32",                    "inkling2_situ.comp",           {});

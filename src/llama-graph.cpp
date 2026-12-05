@@ -2792,6 +2792,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (use_amax) {
             amax_src1 = build_amax_src1_f16(cur);
             cur = amax_src1.res;
+            // Expand amax_src1.res before any consumer of amax_src1.scale_s so all 10 ops
+            // (ABS..EXP..DIV) stay contiguous for backend AMAX_SCALE_F16 fusion.
+            ggml_build_forward_expand(gf, cur);
+        }
+
+        // arifi v1.2.1: when no down_exps_b / post_exp_norm intervenes and weights apply after down_exps,
+        // fold the exact power-of-2 amax scale_s [1, n_exp, nt] directly into weights [1, n_exp, nt]
+        // BEFORE down_exps. Eliminates the full [n_embd, n_exp, nt] rescale pass (1.16 GB on Flint-v1.1 pp512)
+        // AND keeps MUL_MAT_ID immediately adjacent to MUL(weights) so decode fuses MUL_MAT_ID_MUL!
+        const bool fold_amax_into_weights =
+            amax_src1.scale_s != nullptr && cache.slots == nullptr &&
+            !down_exps_b && !post_exp_norm && !weight_before_ffn &&
+            ggml_are_same_shape(weights, amax_src1.scale_s);
+        if (fold_amax_into_weights) {
+            weights = ggml_mul(ctx0, weights, amax_src1.scale_s);
+            ggml_build_forward_expand(gf, weights);
         }
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
@@ -2800,7 +2816,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         cb(experts, "ffn_moe_down", il);
 
-        if (amax_src1.scale_s) {
+        if (amax_src1.scale_s && !fold_amax_into_weights) {
             experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
         }
 
