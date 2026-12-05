@@ -740,6 +740,20 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_moe_weighted_sum_push_constants {
+    uint32_t ne0;
+    uint32_t n_exp;
+    uint32_t n_tok;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t w_s1;
+    uint32_t w_s2;
+    uint32_t d_s1;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t d_off;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

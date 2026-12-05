@@ -1259,6 +1259,10 @@ void process_shaders() {
     string_to_spv("snake_f16",  "snake.comp", {{"DATA_A_F16", "1"},  {"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("snake_bf16", "snake.comp", {{"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}, {"A_TYPE", "uint16_t"},  {"D_TYPE", "uint16_t"}});
 
+    // arifi v1.2.1: fused MoE weighted expert reduction (MUL + VIEW*K + ADD*(K-1))
+    string_to_spv("moe_weighted_sum_f32",      "moe_weighted_sum.comp", {});
+    string_to_spv("moe_weighted_sum_f32_vec4", "moe_weighted_sum.comp", {{"VEC4", "1"}});
+
     // hq145 Lane 3A + v1.1.0: Inkling-2 fused op chains (subgroup variants eliminate 9-10 barriers -> 0-1 barrier)
     string_to_spv("inkling2_situ_f32",                    "inkling2_situ.comp",           {});
     string_to_spv("inkling2_l2_clip_f32",                 "inkling2_l2_clip.comp",        {});

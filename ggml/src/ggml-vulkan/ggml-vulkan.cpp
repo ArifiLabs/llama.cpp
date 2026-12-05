@@ -5413,6 +5413,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_f32,      "moe_weighted_sum_f32",      moe_weighted_sum_f32_len,      moe_weighted_sum_f32_data,      "main", 3, sizeof(vk_op_moe_weighted_sum_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_f32_vec4, "moe_weighted_sum_f32_vec4", moe_weighted_sum_f32_vec4_len, moe_weighted_sum_f32_vec4_data, "main", 3, sizeof(vk_op_moe_weighted_sum_push_constants), {256, 1, 1}, {}, 1);
+
     const bool ink2_sg_env = [] {
         const char * e = getenv("GGML_ARIFI_INKLING2_SUBGROUP");
         return !(e && e[0] == '0');
@@ -16032,6 +16035,191 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, elements);
 }
 
+// arifi v1.2.1: fused MoE weighted expert reduction: MUL(experts, weights) + K*VIEW + (K-1)*ADD
+static bool ggml_vk_moe_wsum_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_MOE_WSUM");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
+
+static int ggml_vk_match_moe_weighted_sum_shape(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_vk_moe_wsum_enabled()) {
+        return 0;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || mul->ne[3] != 1 || mul->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    const ggml_tensor * s0 = mul->src[0];
+    const ggml_tensor * s1 = mul->src[1];
+    if (!s0 || !s1 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * x = (s0->ne[0] == mul->ne[0] && s1->ne[0] == 1) ? s0 :
+                            (s1->ne[0] == mul->ne[0] && s0->ne[0] == 1) ? s1 : nullptr;
+    if (!x) {
+        return 0;
+    }
+    const ggml_tensor * w = (x == s0) ? s1 : s0;
+    const int64_t ne0 = mul->ne[0];
+    const int64_t K   = mul->ne[1];
+    const int64_t T   = mul->ne[2];
+    if (ne0 <= 0 || K < 2 || K > 16 || T <= 0) {
+        return 0;
+    }
+    if (x->nb[0] != sizeof(float) || x->ne[1] != K || x->ne[2] != T || x->ne[3] != 1) {
+        return 0;
+    }
+    if (w->ne[0] != 1 || w->ne[1] != K || (w->ne[2] != T && w->ne[2] != 1) || w->ne[3] != 1) {
+        return 0;
+    }
+    if (mul->nb[1] == 0) {
+        return 0;
+    }
+    const int span = (int)(2 * K);
+    if (node_idx + span > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * views[16] {};
+    uint32_t seen_views = 0;
+    for (int k = 0; k < K; ++k) {
+        const ggml_tensor * v = cgraph->nodes[node_idx + 1 + k];
+        if (v->op != GGML_OP_VIEW || v->view_src != mul || v->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        if (v->ne[0] != ne0 || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1) {
+            return 0;
+        }
+        if (v->nb[0] != sizeof(float) || v->nb[1] != mul->nb[2]) {
+            return 0;
+        }
+        if (v->view_offs % mul->nb[1] != 0) {
+            return 0;
+        }
+        const size_t sl = v->view_offs / mul->nb[1];
+        if (sl >= (size_t)K || (seen_views & (1u << sl))) {
+            return 0;
+        }
+        seen_views |= (1u << sl);
+        views[sl] = v;
+    }
+    if (seen_views != ((1u << K) - 1u)) {
+        return 0;
+    }
+    auto find_slice = [&](const ggml_tensor * t) -> int {
+        for (int k = 0; k < K; ++k) {
+            if (views[k] == t) { return k; }
+        }
+        return -1;
+    };
+    uint32_t added_mask = 0;
+    const ggml_tensor * prev_add = nullptr;
+    for (int m = 0; m < K - 1; ++m) {
+        const ggml_tensor * a = cgraph->nodes[node_idx + 1 + K + m];
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 ||
+            a->ne[0] != ne0 || a->ne[1] != T || a->ne[2] != 1 || a->ne[3] != 1 ||
+            a->nb[0] != sizeof(float)) {
+            return 0;
+        }
+        if (m == 0) {
+            const int s_a = find_slice(a->src[0]);
+            const int s_b = find_slice(a->src[1]);
+            if (s_a < 0 || s_b < 0 || s_a == s_b) {
+                return 0;
+            }
+            added_mask |= (1u << s_a) | (1u << s_b);
+        } else {
+            int s_new = -1;
+            if (a->src[0] == prev_add) {
+                s_new = find_slice(a->src[1]);
+            } else if (a->src[1] == prev_add) {
+                s_new = find_slice(a->src[0]);
+            } else {
+                return 0;
+            }
+            if (s_new < 0 || (added_mask & (1u << s_new))) {
+                return 0;
+            }
+            added_mask |= (1u << s_new);
+        }
+        prev_add = a;
+    }
+    if (added_mask != ((1u << K) - 1u)) {
+        return 0;
+    }
+    return span;
+}
+
+static int ggml_vk_can_fuse_moe_weighted_sum(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    GGML_UNUSED(ctx);
+    const int span = ggml_vk_match_moe_weighted_sum_shape(cgraph, node_idx);
+    if (span <= 0) {
+        return 0;
+    }
+    const int K = span / 2;
+    int node_idxs[32];
+    ggml_op ops[32];
+    for (int j = 0; j < span; ++j) {
+        node_idxs[j] = node_idx + j;
+    }
+    ops[0] = GGML_OP_MUL;
+    for (int k = 0; k < K; ++k) {
+        ops[1 + k] = GGML_OP_VIEW;
+    }
+    for (int m = 0; m < K - 1; ++m) {
+        ops[1 + K + m] = GGML_OP_ADD;
+    }
+    const int out_idx = node_idx + span - 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, node_idxs, span, ops, &out_idx, 1)) {
+        return 0;
+    }
+    return span - 1;
+}
+
+static void ggml_vk_moe_weighted_sum_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor * x   = (mul->src[0]->ne[0] == mul->ne[0]) ? mul->src[0] : mul->src[1];
+    const ggml_tensor * w   = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
+
+    vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x);
+    vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w);
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    vk_op_moe_weighted_sum_push_constants pc{};
+    pc.ne0   = static_cast<uint32_t>(mul->ne[0]);
+    pc.n_exp = static_cast<uint32_t>(mul->ne[1]);
+    pc.n_tok = static_cast<uint32_t>(mul->ne[2]);
+    pc.x_s1  = static_cast<uint32_t>(x->nb[1] / sizeof(float));
+    pc.x_s2  = static_cast<uint32_t>(x->nb[2] / sizeof(float));
+    pc.w_s1  = static_cast<uint32_t>(w->nb[1] / sizeof(float));
+    pc.w_s2  = (w->ne[2] == 1) ? 0u : static_cast<uint32_t>(w->nb[2] / sizeof(float));
+    pc.d_s1  = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
+    pc.x_off = static_cast<uint32_t>(get_misalign_bytes(ctx, x) / sizeof(float));
+    pc.w_off = static_cast<uint32_t>(get_misalign_bytes(ctx, w) / sizeof(float));
+    pc.d_off = static_cast<uint32_t>(get_misalign_bytes(ctx, dst) / sizeof(float));
+
+    const bool can_vec4 = (pc.ne0 % 4u) == 0u &&
+                          (pc.x_s1 % 4u) == 0u && (pc.x_s2 % 4u) == 0u && (pc.d_s1 % 4u) == 0u &&
+                          (pc.x_off % 4u) == 0u && (pc.d_off % 4u) == 0u;
+    vk_pipeline pipeline = can_vec4 ? ctx->device->pipeline_moe_weighted_sum_f32_vec4
+                                    : ctx->device->pipeline_moe_weighted_sum_f32;
+    if (can_vec4) {
+        pc.ne0   /= 4u;
+        pc.x_s1  /= 4u;
+        pc.x_s2  /= 4u;
+        pc.d_s1  /= 4u;
+        pc.x_off /= 4u;
+        pc.d_off /= 4u;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    const uint32_t wg_y = std::min(pc.n_tok, 65535u);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { pc.ne0, wg_y, 1u });
+}
+
 // hq145 Lane 3A: Dispatch fused Inkling-2 op chains (port of CUDA #33060)
 static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context & subctx) {
     const auto & st = ctx->fused_inkling2;
@@ -16807,7 +16995,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->fused_moe_weighted_sum) {
+            ggml_vk_moe_weighted_sum_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -19966,6 +20156,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_moe_weighted_sum = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_NONE;
         const char *fusion_string {};
@@ -20086,6 +20277,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (int moe_extra = ggml_vk_can_fuse_moe_weighted_sum(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = moe_extra;
+                ctx->fused_moe_weighted_sum = true;
+                fusion_string = "MOE_WEIGHTED_SUM";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 4;
                 fusion_string = "SNAKE";
@@ -20212,6 +20408,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_moe_weighted_sum = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -20524,6 +20721,32 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             } else {
                 idx++;
             }
+        }
+    }
+    // arifi v1.2.1: preserve MUL + K*VIEW + (K-1)*ADD MoE weighted-sum spans + add_alloc_dep
+    if (ggml_vk_moe_wsum_enabled()) {
+        for (int idx = 0; idx < graph->n_nodes; ) {
+            if (ink_member[idx]) {
+                idx++;
+                continue;
+            }
+            const int sp = ggml_vk_match_moe_weighted_sum_shape(graph, idx);
+            // Leave n_tokens == 1 MUL immediately after MUL_MAT_ID untouched so MUL_MAT_ID_MUL can fuse on decode
+            if (sp > 1 && !(graph->nodes[idx]->ne[2] == 1 && idx > 0 && graph->nodes[idx - 1]->op == GGML_OP_MUL_MAT_ID)) {
+                bool clash = false;
+                for (int k = 0; k < sp; ++k) {
+                    if (ink_member[idx + k]) { clash = true; break; }
+                }
+                if (!clash) {
+                    ink_span[idx] = sp;
+                    for (int k = 0; k < sp; ++k) {
+                        ink_member[idx + k] = true;
+                    }
+                    idx += sp;
+                    continue;
+                }
+            }
+            idx++;
         }
     }
 

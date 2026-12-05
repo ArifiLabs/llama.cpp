@@ -1079,6 +1079,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
+    vk_pipeline pipeline_moe_weighted_sum_f32;
+    vk_pipeline pipeline_moe_weighted_sum_f32_vec4;
     vk_pipeline pipeline_inkling2_situ_f32;
     vk_pipeline pipeline_inkling2_l2_clip_f32;
     vk_pipeline pipeline_inkling2_short_conv_f32;
@@ -1477,6 +1479,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_moe_weighted_sum {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,
