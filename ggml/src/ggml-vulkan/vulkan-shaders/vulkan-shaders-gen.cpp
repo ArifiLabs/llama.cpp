@@ -903,9 +903,9 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_f32_f32" + sfx, shader, didg);
             }
         }
-        // arifi lane-306 D21/D23/D51 (rows 65/66/70) + hq145 (iq2_xxs): Strata's sub-warp rows (ARIFI_SUBROW) on the f32-activation
-        // id / gather path (exact arithmetic, float reduction order only). q2_0 uses id only (not a gather type).
-        if (tname == "iq2_xxs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "q2_0") {
+        // arifi lane-306 D21/D23/D51 (rows 65/66/70) + hq145 (iq2_xxs) + v1.2.1 (q6_k, q4_k): Strata's sub-warp rows
+        // (ARIFI_SUBROW) on the f32-activation id / gather path (100% wave64 util on k=512 down_proj).
+        if (tname == "iq2_xxs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "q2_0" || tname == "q6_k" || tname == "q4_k") {
             for (const std::string v : {"id", "idg"}) {
                 if (v == "idg" && !is_moe_gather_type(tname)) continue;
                 std::map<std::string, std::string> d = merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"ARIFI_SUBROW", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});

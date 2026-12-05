@@ -967,6 +967,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // arifi lane-302: MUL_MAT_ID expert-gather twins of the id pipelines above (one dispatch for every token)
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // arifi v1.2.1: short-K sub-warp rows (ARIFI_SUBROW) for F32-activation MUL_MAT_ID & gather (Q6_K sub16/sub32, Q4_K sub32)
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_q6_k_sub16_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_q6_k_sub16_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_q6_k_sub32_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_q6_k_sub32_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_q4_k_sub32_f32;
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     // arifi lane-304 / lane-310 (rows 80, 81, 86): Q4_K / Q5_K q8_1 MMVQ cross-subgroup column split

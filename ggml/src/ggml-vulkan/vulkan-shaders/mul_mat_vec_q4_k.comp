@@ -175,8 +175,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
     // 16 threads are used to process each block
-    const uint it_size = gl_WorkGroupSize.x/16;
-    const uint tid = gl_LocalInvocationID.x;
+    const uint it_size = ROW_WG/16;
+    const uint tid = ROW_TID;
     const uint itid = tid%16;  // 0...15
     const uint ix = tid/16;
 
@@ -218,7 +218,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * WG_ROWBLOCK0;
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK;
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
