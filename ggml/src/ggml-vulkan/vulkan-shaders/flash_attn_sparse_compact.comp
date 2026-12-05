@@ -2,6 +2,7 @@
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #ifdef USE_SUBGROUPS
 #extension GL_KHR_shader_subgroup_basic : require
@@ -12,7 +13,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint BLOCK_SIZE = 128;
 layout(constant_id = 1) const uint NUM_SUBGROUPS = 1;
 
-layout (binding = 0) readonly buffer M {float16_t data_m[];};
+layout (binding = 0) readonly buffer M {uint16_t data_m[];};
 layout (binding = 1) writeonly buffer I {int32_t data_i[];};
 
 layout (push_constant) uniform parameter {
@@ -31,9 +32,9 @@ shared uint counts_sh[NUM_SUBGROUPS];
 shared uint scan[BLOCK_SIZE];
 #endif
 
+// IEEE-754 binary16: finite iff exponent bits [14:10] are not all 1 (Inf/NaN).
 bool is_selected(const uint m_idx) {
-    const float v = float(data_m[m_idx]);
-    return !isinf(v) && !isnan(v);
+    return (data_m[m_idx] & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
 }
 
 // One workgroup per mask row: compact the finite-mask KV positions into a
@@ -59,10 +60,20 @@ void main() {
     const uint seg_end   = min(seg_begin + seg, p.KV);
 
     // Lanes read consecutive positions, so each step is one coalesced load.
+    // Track [first_k0, last_k0] so Pass 2 skips empty segments & leading/trailing -inf spans completely.
     uint count = 0;
+    uint first_k0 = seg_end;
+    uint last_k0  = seg_begin;
     for (uint k0 = seg_begin; k0 < seg_end; k0 += gl_SubgroupSize) {
         const uint k = k0 + lane;
-        count += subgroupBallotBitCount(subgroupBallot(k < seg_end && is_selected(m_base + k)));
+        const uint c = subgroupBallotBitCount(subgroupBallot(k < seg_end && is_selected(m_base + k)));
+        if (c > 0u) {
+            if (count == 0u) {
+                first_k0 = k0;
+            }
+            last_k0 = k0;
+            count += c;
+        }
     }
     if (subgroupElect()) {
         counts_sh[sg] = count;
@@ -76,15 +87,17 @@ void main() {
         total += counts_sh[s];
     }
 
-    for (uint k0 = seg_begin; k0 < seg_end && slot < p.n_kv_max; k0 += gl_SubgroupSize) {
-        const uint k = k0 + lane;
-        const bool selected = k < seg_end && is_selected(m_base + k);
-        const uvec4 ballot = subgroupBallot(selected);
-        const uint pos = slot + subgroupBallotExclusiveBitCount(ballot);
-        if (selected && pos < p.n_kv_max) {
-            data_i[out_base + pos] = int32_t(k);
+    if (count > 0u && slot < p.n_kv_max) {
+        for (uint k0 = first_k0; k0 <= last_k0 && slot < p.n_kv_max; k0 += gl_SubgroupSize) {
+            const uint k = k0 + lane;
+            const bool selected = k < seg_end && is_selected(m_base + k);
+            const uvec4 ballot = subgroupBallot(selected);
+            const uint pos = slot + subgroupBallotExclusiveBitCount(ballot);
+            if (selected && pos < p.n_kv_max) {
+                data_i[out_base + pos] = int32_t(k);
+            }
+            slot += subgroupBallotBitCount(ballot);
         }
-        slot += subgroupBallotBitCount(ballot);
     }
 #else
     const uint run   = (p.KV + BLOCK_SIZE - 1) / BLOCK_SIZE;

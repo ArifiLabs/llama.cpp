@@ -2282,9 +2282,8 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     switch (src0_type) {
     case GGML_TYPE_IQ1_S:
     case GGML_TYPE_IQ1_M:
-        // Regular matmul uses the compact uint16_t IQ1 grid; the expanded
-        // uint32_t grid is only enabled for the q8_1/int-dot vector path.
-        lut_size = 2*2048;
+        // mul_mm.comp reads iq_grid directly via L1-cached SSBO (IQ_NO_SHMEM) so 128x128 coopmat1 fits in 32 KiB LDS.
+        lut_size = device->coopmat2 ? 2*2048 : 0;
         break;
     case GGML_TYPE_IQ2_XXS:
         // mul_mm.comp reads iq2xxs_grid_const directly (IQ_NO_SHMEM); mul_mm_cm2.comp still uses LDS.
@@ -11220,11 +11219,11 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     return supported;
 }
 
-// arifi v1.1.6-rc3/rc4: shared quantized sparse FA min_ratio helper (default 4; was 16).
+// arifi v1.2.1: shared quantized sparse FA min_ratio helper (default 2; was 4 -> +18.8% on Qwen4 6K-10K prefill).
 static int64_t ggml_vk_arifi_sparse_min_ratio_q() {
     static const int64_t v = [] {
         const char * e = getenv("GGML_ARIFI_FA_SPARSE_MIN_RATIO");
-        return (e != nullptr && *e) ? (int64_t)std::max(2, atoi(e)) : 4;
+        return (e != nullptr && *e) ? (int64_t)std::max(2, atoi(e)) : 2;
     }();
     return v;
 }

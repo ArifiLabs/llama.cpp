@@ -36,8 +36,9 @@
 layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
-#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
-// hq145 Wave 5 + MoE-Prefill: read small 1-2 KiB *_grid_const directly and omit unused shared grid arrays.
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+// hq145 Wave 5 + v1.2.1: read small 1-4 KiB grids directly from L1-cached SSBO and omit shared grid arrays
+// so IQ1_S/IQ1_M fit the 128x128 coopmat1 tile within 32 KiB LDS on RDNA3 (was 33,280 B -> 29,184 B).
 // Note: IQ2_S has an 8 KiB (1024 x uvec2) grid that stalls under divergent constant-array indexing, so keep IQ2_S in LDS.
 #define IQ_NO_SHMEM
 #endif
