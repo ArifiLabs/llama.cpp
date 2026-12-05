@@ -634,7 +634,9 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uvec2 iq_grid[]; };
 shared uvec2 iq2s_grid[1024];
 #endif
 #elif defined(DATA_A_IQ2_XS)
+#ifndef IQ_NO_SHMEM
 shared uvec2 iq2xs_grid[512];
+#endif
 #else
 #ifndef IQ_NO_SHMEM
 shared uvec2 iq2xxs_grid[256];
@@ -696,6 +698,7 @@ struct block_iq2_xs_packed16
 };
 
 #if defined(DATA_A_IQ2_XS)
+#if !defined(IQ_NO_SHMEM)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
@@ -707,6 +710,7 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+#endif
 
 #define QUANT_K QUANT_K_IQ2_XS
 #define QUANT_R QUANT_R_IQ2_XS
