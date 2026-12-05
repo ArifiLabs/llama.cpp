@@ -619,6 +619,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// scale_out*sigmoid(x) as the hc_post weights (qwen4exp merged w_down_inject hc_combine)
+static constexpr std::initializer_list<ggml_op> hc_post_gate3_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
 // arifi v1.2.1: fused build_amax_src1_f16 (Flint/Mellum/Laguna MoE down_exps activation rescaling)
 static constexpr std::initializer_list<ggml_op> amax_scale_f16_pattern {
     GGML_OP_UNARY,   // 0: abs(x)
