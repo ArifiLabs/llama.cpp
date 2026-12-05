@@ -8107,12 +8107,15 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     }
 
     // arifi v1.2.1: short-K sub-warp rows (ARIFI_SUBROW) for F32-activation Q6_K & Q4_K MUL_MAT_ID (k<=512: 100% wave64 util).
-    // Opt-out: GGML_ARIFI_F32_ID_SUBROW=0 (1 = default k<=512; 2 = also Q6_K sub32 for k<=2048).
-    static const int f32_id_subrow_mode = [] {
+    // Auto (-1, default): ON for Windows AMDVLK & other drivers, OFF for Mesa RADV wave64 (SER7 ablation).
+    // Explicit GGML_ARIFI_F32_ID_SUBROW=0|1|2 overrides unconditionally (1 = k<=512; 2 = also Q6_K sub32 for k<=2048).
+    static const int f32_id_subrow_env = [] {
         const char * e = getenv("GGML_ARIFI_F32_ID_SUBROW");
         if (e != nullptr && *e) { return atoi(e); }
-        return 1;
+        return -1;
     }();
+    const int f32_id_subrow_mode = (f32_id_subrow_env >= 0) ? f32_id_subrow_env
+        : ((ctx->device->driver_id == vk::DriverId::eMesaRadv && ctx->device->subgroup_size >= 64) ? 0 : 1);
     if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP && f32_id_subrow_mode > 0) {
         if (a_type == GGML_TYPE_Q6_K) {
             if (k <= 512u && ctx->device->pipeline_dequant_mul_mat_vec_id_q6_k_sub16_f32) {
@@ -11725,14 +11728,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // lane-304 D1048 form B (HQ140 05:36): GGML_ARIFI_FA_VERIFY_SCALAR=1 = a batch of 1-8 query tokens (a verify window) runs the
     // scalar path, whose rows c204 / c207 read bit-equal at every width (coopmat1 rows move by an f16 step with masked-cell content, c207).
     static const bool fa_verify_scalar = [] { const char * s = getenv("GGML_ARIFI_FA_VERIFY_SCALAR"); return s != nullptr && atoi(s) > 0; }();
-    // arifi v1.2.1: on AMD RDNA3/4 (FA_COOPMAT1, non-CM2), long-context quantized KV decode (q8_0/q4_0/q5_0)
+    // arifi v1.2.1: on AMD RDNA3/4 (FA_COOPMAT1, non-CM2), single-token long-context quantized KV decode (q8_0/q4_0/q5_0)
     // with HSK/HSV <= 128 runs ~1.45x faster on FA_SCALAR MMQ (DP4A integer dot + exact Br=gqa_ratio) than
-    // FA_COOPMAT1 (which dequantizes K/V to fp16 and pads Br=16). Opt-out: GGML_ARIFI_FA_MMQ_DECODE=0.
-    static const bool fa_mmq_decode_env = [] { const char * s = getenv("GGML_ARIFI_FA_MMQ_DECODE"); return !(s != nullptr && s[0] == '0'); }();
-    const bool fa_mmq_decode_eligible = fa_mmq_decode_env && !ctx->device->coopmat2 && ctx->device->coopmat1_fa_support &&
+    // FA_COOPMAT1 (which dequantizes K/V to fp16 and pads Br=16). Multi-token verify (neq1=2..8) stays on FA_COOPMAT1
+    // where N >= 16 fills WMMA tiles; bias_indexed models skip FA_MMQ on Mesa RADV wave64 (SER7 ablation).
+    // Env: GGML_ARIFI_FA_MMQ_DECODE=0 (off) | 1 (default: neq1==1, no bias_indexed on RADV wave64) | 2 (force neq1<=8).
+    static const int fa_mmq_decode_mode = [] {
+        const char * s = getenv("GGML_ARIFI_FA_MMQ_DECODE");
+        if (s != nullptr && *s) { return atoi(s); }
+        return 1;
+    }();
+    const bool is_radv_wave64 = ctx->device->driver_id == vk::DriverId::eMesaRadv && ctx->device->subgroup_size >= 64;
+    const bool fa_mmq_decode_eligible = fa_mmq_decode_mode > 0 && !ctx->device->coopmat2 && ctx->device->coopmat1_fa_support &&
                                         ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
                                         (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
-                                        neq1 <= 8 && HSK <= 128 && HSV <= 128 &&
+                                        (fa_mmq_decode_mode >= 2 ? (neq1 <= 8) : (neq1 == 1 && !(bias_indexed && is_radv_wave64))) &&
+                                        HSK <= 128 && HSV <= 128 &&
                                         fa_n_kv_max_hint == 0 && !use_kv_rows &&
                                         ggml_vk_fa_scalar_uses_mmq(ctx->device, k_type_eff, v_type_eff);
     const bool fa_mmq_decode = fa_mmq_decode_eligible && KV >= 4096;
@@ -12009,7 +12020,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         // arifi v1.2.1: pre-compile the long-context FA_SCALAR MMQ pipeline during short-context warmup
         // so the first KV >= 4096 token never pays a ~1s Vulkan shader JIT stall inside decode.
-        if (fa_mmq_decode_eligible && !fa_mmq_decode && !use_sparse && neq1 == 1) {
+        // Skip pre-compile for bias_indexed models (e.g. Inkling heterogeneous bias_banded layers) to avoid
+        // compiling unused multi-layer bias_banded MMQ variants during short-context prompts.
+        if (fa_mmq_decode_eligible && !fa_mmq_decode && !use_sparse && !bias_indexed && neq1 == 1) {
             const vk_fa_tuning_params mmq_tp = get_fa_tuning_params_scalar(ctx->device, HSK, HSV, N, 4096u, k_type_eff, v_type_eff, f32acc, false);
             const bool mmq_aligned = (q_stride_eff & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
             vk_fa_pipeline_state mmq_state = get_fa_pipeline_state(ctx->device, mmq_tp, HSK, HSV, mmq_aligned, f32acc,
