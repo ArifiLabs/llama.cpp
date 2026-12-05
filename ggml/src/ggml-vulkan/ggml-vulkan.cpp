@@ -1730,7 +1730,32 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
 
-    result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
+    // arifi v1.2.1: HSK/HSV >= 512 FA_SCALAR spills registers catastrophically at d_split=8 (64 floats Of + 64 floats Qf/KV per lane).
+    // Auto (0, default): d_split=32 for unquantized F16/BF16 KV (16 floats/lane, zero spill, +6.3% at d=0 / +2.7% at d=8K on Nemotron)
+    // and d_split=16 for quantized KV (32 elems/lane = 1 full Q8_0/Q4_0 block, preserves block8_fast, +6.7% at d=8K q8_0).
+    // Override / kill-switch: GGML_ARIFI_FA_HSK512_DSPLIT=8|16|32 (8 restores upstream).
+    static const uint32_t hsk512_dsplit_env = [] {
+        const char * e = getenv("GGML_ARIFI_FA_HSK512_DSPLIT");
+        if (e != nullptr && *e) {
+            const int v = atoi(e);
+            if (v == 8 || v == 16 || v == 32) { return (uint32_t) v; }
+        }
+        return 0u;
+    }();
+    uint32_t max_d_split = 8u;
+    if (hsk >= 512u && hsv >= 512u && result.subgroup_size >= 16u) {
+        const uint32_t target_ds = (hsk512_dsplit_env != 0u) ? hsk512_dsplit_env
+                                                             : (ggml_is_quantized(k_type) ? 16u : 32u);
+        if (target_ds > 8u) {
+            const uint32_t threads_per_rg = result.workgroup_size / result.row_split;
+            uint32_t cand = std::min({ result.subgroup_size, target_ds, D_lsb / 4u, threads_per_rg });
+            while (cand > 8u && (threads_per_rg / cand == 0u || (result.block_cols % (threads_per_rg / cand)) != 0u)) {
+                cand /= 2u;
+            }
+            max_d_split = std::max(8u, cand);
+        }
+    }
+    result.d_split = std::min(std::min(result.subgroup_size, max_d_split), D_lsb / 4);
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
