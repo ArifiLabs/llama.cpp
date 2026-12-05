@@ -9347,10 +9347,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         static const int iq2xs_mmvq = [] {
             const char * s = getenv("GGML_ARIFI_IQ2XS_MMVQ");
             if (s != nullptr && *s) { return atoi(s); }
-            return 1; // default: MoE MUL_MAT_ID only (preserves dense Qwen3.8-27B n=1 vs n=16 DSpine parity)
+            return -1; // auto: MoE MUL_MAT_ID only, off on Mesa RADV wave64 (SER7 ablation)
         }();
         if (iq2xs_mmvq == 0) { return false; }
         if (iq2xs_mmvq == 2) { return k >= 512; }
+        if (iq2xs_mmvq == 1) { return is_id && k >= 512; }
+        if (device->driver_id == vk::DriverId::eMesaRadv && device->subgroup_size >= 64) {
+            return false;
+        }
         return is_id && k >= 512;
     }
     if (src0_type == GGML_TYPE_IQ3_XXS) {
