@@ -391,16 +391,30 @@ static std::map<int, std::vector<uint64_t>> read_profile(const char * path, int6
 
 // lane-310 v9b (lane-308 mpab WIN, catalog l308-maya36-profile-mpab): GLM-5.3 Flash files ship no expert profile, so the
 // pool ranks slots by Maya 1.1.36's for that shape (glm5-next, 288 experts, 3 dense lead layers); demand = n - rank.
+// Dec 4 2026: DeepSeek-V4.1-Flash (deepseek41, 384 experts, 0 dense lead layers) uses Hyperflare Apache-2.0 uniform-slot
+// round-robin priority ordering so 2-bank compact ping-pong scratch is preserved while hottest experts per layer pre-warm.
 #include "llama-moe-profile-glm53f.inc"
-static bool builtin_profile(const llama_model & model, int64_t n_expert, std::map<int, std::vector<uint64_t>> & out) {
-    if (model.arch != LLM_ARCH_GLM5_NEXT || n_expert != 288 || model.hparams.n_layer_dense_lead != 3) { return false; }
-    const size_t n = sizeof(k_moe_prof_glm53f) / sizeof(k_moe_prof_glm53f[0]);
-    for (size_t r = 0; r < n; ++r) {
-        auto & v = out[k_moe_prof_glm53f[r][0]];
-        if (v.empty()) { v.assign(n_expert, 0); }
-        v[k_moe_prof_glm53f[r][1]] = n - r;
+#include "llama-moe-profile-dsv41f.inc"
+static const char * builtin_profile(const llama_model & model, int64_t n_expert, std::map<int, std::vector<uint64_t>> & out) {
+    if (model.arch == LLM_ARCH_GLM5_NEXT && n_expert == 288 && model.hparams.n_layer_dense_lead == 3) {
+        const size_t n = sizeof(k_moe_prof_glm53f) / sizeof(k_moe_prof_glm53f[0]);
+        for (size_t r = 0; r < n; ++r) {
+            auto & v = out[k_moe_prof_glm53f[r][0]];
+            if (v.empty()) { v.assign(n_expert, 0); }
+            v[k_moe_prof_glm53f[r][1]] = n - r;
+        }
+        return "built-in glm53f (Maya 1.1.36)";
     }
-    return true;
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && n_expert == 384 && model.hparams.n_layer_dense_lead == 0) {
+        const size_t n = sizeof(k_moe_prof_dsv41f) / sizeof(k_moe_prof_dsv41f[0]);
+        for (size_t r = 0; r < n; ++r) {
+            auto & v = out[k_moe_prof_dsv41f[r][0]];
+            if (v.empty()) { v.assign(n_expert, 0); }
+            v[k_moe_prof_dsv41f[r][1]] = n - r;
+        }
+        return "built-in dsv41f (Hyperflare Apache-2.0)";
+    }
+    return nullptr;
 }
 
 // One persistent helper thread for the pipelined copy: runs the next NVMe read while the caller uploads.
@@ -1838,8 +1852,12 @@ static void pool_form() {
     s.stats_every = (64);
     s.d2d = (1) != 0;
     s.promote = (1) != 0;  // lane-308 pp2 (8872f2afa3) A/B switches stripped at merge, PL-LI-103
+    s.n_used = (int) std::max<int64_t>(1, model.hparams.n_expert_used_max());
+    const int64_t n_expert = model.hparams.n_expert;
     s.promote_opt = env_int("GGML_ARIFI_MOE_POOL_PROMOTE_OPT", 1) != 0;
-    s.cpu_ahead = env_int("GGML_ARIFI_MOE_POOL_CPU_AHEAD", 0) != 0;
+    // Wide-MoE models (n_expert >= 320, e.g. DeepSeek-V4.1-Flash 384e) keep only ~55% of experts resident in VRAM;
+    // CPU next-layer router lookahead at K = n_used cuts decode miss wait -81% (+3.9% plain, +14.3% 0-KV DFly2-B6).
+    s.cpu_ahead = env_int("GGML_ARIFI_MOE_POOL_CPU_AHEAD", n_expert >= 320 ? 1 : 0) != 0;
     s.direct_promote = env_int("GGML_ARIFI_MOE_POOL_DIRECT_PROMOTE", 1) != 0;
     s.async_scratch = env_int("GGML_ARIFI_MOE_POOL_ASYNC_SCRATCH", 1) != 0;
     s.batch = (1) != 0;
@@ -1847,11 +1865,9 @@ static void pool_form() {
     s.slru = (1) != 0; // D461: fewer misses at 16 and 72 GB, ids exact; switch stripped (PL-LI-309)
     LLAMA_LOG_INFO("[moe-pool] victim policy SLRU, promote_opt=%d, cpu_ahead=%d, direct_promote=%d, async_scratch=%d\n",
             int(s.promote_opt), int(s.cpu_ahead), int(s.direct_promote), int(s.async_scratch));
-    s.n_used = (int) std::max<int64_t>(1, model.hparams.n_expert_used_max());
-    const int64_t n_expert = model.hparams.n_expert;
-    // D320 + hq145 Wave 5: decode lookahead OFF by default (min_missing=999, cpu_ahead=0); env overrides kept.
+    // D320 + hq145 Wave 5 + Dec 4 2026: decode lookahead ON for n_expert >= 320 at K = n_used (avoids K=12 DDR5 flood).
     s.ahead_auto = true;
-    const int default_ahead = s.cpu_ahead ? std::max(s.n_used, 12) : s.n_used;
+    const int default_ahead = s.n_used;
     s.ahead = std::max(0, std::min<int>(std::min<int>(64, (int) n_expert), env_int("GGML_ARIFI_MOE_POOL_AHEAD_K", default_ahead)));
     const int default_min_missing = s.cpu_ahead ? 1 : 999;
     s.ahead_min_missing = std::max(0, env_int("GGML_ARIFI_MOE_POOL_AHEAD_MIN_MISSING", default_min_missing));
@@ -1978,7 +1994,8 @@ static void pool_form() {
     const char * prof_env = getenv("GGML_ARIFI_MOE_POOL_PROFILE");
     const bool prof_none = prof_env && strcmp(prof_env, "none") == 0;
     auto prof = prof_none ? std::map<int, std::vector<uint64_t>>() : read_profile(prof_env, n_expert);
-    const bool prof_builtin = !prof_none && (!prof_env || !*prof_env) && builtin_profile(model, n_expert, prof);
+    const char * prof_builtin_label = (!prof_none && (!prof_env || !*prof_env)) ? builtin_profile(model, n_expert, prof) : nullptr;
+    const bool prof_builtin = prof_builtin_label != nullptr;
     bool sized_ranked = false; // the last size_slots() ranked by profile (the 64-slot floor fit)
     std::vector<int32_t> nslots(cands.size(), 0);
     size_t spent = 0;
@@ -2191,7 +2208,7 @@ static void pool_form() {
             "%zu layers, slots/layer %d..%d of %lld, profile=%s, prompt scratch %.2f GiB (%lld slots%s, batches > %d tokens)\n",
             ggml_backend_dev_name(dev), free / 1073741824.0,
             total / 1073741824.0, cap_gb, reserve / 1073741824.0, spent / 1073741824.0, cands.size(), min_slots, max_slots,
-            (long long) n_expert, prof.empty() ? "none" : prof_builtin ? "built-in glm53f (Maya 1.1.36)" : "yes",
+            (long long) n_expert, prof.empty() ? "none" : prof_builtin_label ? prof_builtin_label : "yes",
             scratch_bytes / 1073741824.0, (long long) s.scratch_slots,
             s.scratch_half > 0 ? ", 2-bank ping-pong" : "", s.small_max);
     const int64_t n_used = std::max<int64_t>(1, model.hparams.n_expert_used_max());
