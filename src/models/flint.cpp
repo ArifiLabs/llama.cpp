@@ -125,13 +125,20 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
+            const bool crop_last_attn = (il == n_layer - 1 && inp_out_ids != nullptr);
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b,
+                    crop_last_attn ? nullptr : model.layers[il].wo,
+                    crop_last_attn ? nullptr : model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, model.layers[il].attn_sinks, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
-        }
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            if (crop_last_attn) {
+                cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                cur   = build_lora_mm(model.layers[il].wo, cur);
+                if (model.layers[il].wo_b) {
+                    cur = ggml_add(ctx0, cur, model.layers[il].wo_b);
+                }
+                cb(cur, "attn_out", il);
+            }
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
