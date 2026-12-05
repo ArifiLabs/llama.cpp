@@ -15335,7 +15335,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     pc.n_expert_used = n_expert_used;
     pc.clamp_min = -std::numeric_limits<float>::infinity();
     pc.clamp_max = std::numeric_limits<float>::infinity();
-    const int denom_offset = mode == TOPK_MOE_EARLY_SOFTMAX_NORM      ? 7 :
+    const int denom_offset = (mode == TOPK_MOE_EARLY_SOFTMAX_NORM || mode == TOPK_MOE_SIGMOID_NORM) ? 7 :
                              mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? 8 :
                              mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? 9 : 0;
     pc.with_norm = denom_offset != 0;
@@ -15355,7 +15355,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
 #define GATING_FUNC_SOFTMAX_WEIGHT 2
 #define GATING_FUNC_SQRT_SOFTPLUS 3
 
-    pc.gating_func = mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? GATING_FUNC_SIGMOID :
+    pc.gating_func = (mode == TOPK_MOE_SIGMOID_NORM || mode == TOPK_MOE_SIGMOID_NORM_BIAS) ? GATING_FUNC_SIGMOID :
                      mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? GATING_FUNC_SQRT_SOFTPLUS :
                      mode == TOPK_MOE_LATE_SOFTMAX             ? GATING_FUNC_SOFTMAX_WEIGHT :
                                                                  GATING_FUNC_SOFTMAX;
@@ -18983,6 +18983,9 @@ static const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
     case TOPK_MOE_EARLY_SOFTMAX_NORM:
         return has_norm_bias(topk_moe_early_softmax_norm<GGML_OP_CLAMP>.size())
             ? topk_moe_early_softmax_norm<GGML_OP_SCALE> : topk_moe_early_softmax_norm<GGML_OP_CLAMP>;
+    case TOPK_MOE_SIGMOID_NORM:
+        return has_norm_bias(topk_moe_sigmoid_norm<GGML_OP_CLAMP>.size())
+            ? topk_moe_sigmoid_norm<GGML_OP_SCALE> : topk_moe_sigmoid_norm<GGML_OP_CLAMP>;
     case TOPK_MOE_SIGMOID_NORM_BIAS:
         return has_norm_bias(topk_moe_sigmoid_norm_bias<GGML_OP_CLAMP>.size())
             ? topk_moe_sigmoid_norm_bias<GGML_OP_SCALE> : topk_moe_sigmoid_norm_bias<GGML_OP_CLAMP>;
@@ -19009,6 +19012,27 @@ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_
         get_rows = cgraph->nodes[node_idx + 4];
         argsort = cgraph->nodes[node_idx + 2];
         break;
+    case TOPK_MOE_SIGMOID_NORM: {
+        static const bool enable_sigmoid_norm = [] {
+            const char * e = getenv("GGML_ARIFI_TOPK_SIGMOID_NORM");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (!enable_sigmoid_norm) {
+            return false;
+        }
+        softmax = cgraph->nodes[node_idx + 0]; // really sigmoid
+        weights = cgraph->nodes[node_idx + 9];
+        get_rows = cgraph->nodes[node_idx + 4];
+        argsort = cgraph->nodes[node_idx + 2];
+        if (ggml_get_unary_op(softmax) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+        // sigmoid fusion seems to generate infinities on moltenvk
+        if (ctx->device->driver_id == vk::DriverId::eMoltenvk) {
+            return false;
+        }
+        break;
+    }
     case TOPK_MOE_SIGMOID_NORM_BIAS:
         softmax = cgraph->nodes[node_idx + 0]; // really sigmoid
         weights = cgraph->nodes[node_idx + 10];
@@ -20501,6 +20525,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX_NORM;
                 fusion_string = "TOPK_MOE_EARLY_SOFTMAX_NORM";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM), { i + 3, i + 9 }) &&
+                       ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
+                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM)) {
+                ctx->num_additional_fused_ops = topk_moe_sigmoid_norm<GGML_OP_CLAMP>.size() - 1;
+                // view of argsort writes to memory
+                ctx->fused_ops_write_mask |= 1 << 3;
+                ctx->fused_topk_moe_mode = TOPK_MOE_SIGMOID_NORM;
+                fusion_string = "TOPK_MOE_SIGMOID_NORM";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS), { i + 4, i + 10 }) &&
                        ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
                        ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS)) {
@@ -21025,6 +21058,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM))) {
             continue;
         }
+        if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SIGMOID_NORM))) {
+            continue;
+        }
         if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_SIGMOID_NORM_BIAS))) {
             continue;
         }
@@ -21135,6 +21171,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 return false;
             };
             if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
+                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
                 match_pattern(topk_moe_early_softmax, j) ||

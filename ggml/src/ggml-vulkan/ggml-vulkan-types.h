@@ -565,6 +565,12 @@ static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm{ GGM
                                                                              GGML_OP_RESHAPE };
 
 template <ggml_op NormOp>
+static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
+                                                                       GGML_OP_VIEW,     GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
+                                                                       GGML_OP_SUM_ROWS, NormOp,           GGML_OP_DIV,
+                                                                       GGML_OP_RESHAPE };
+
+template <ggml_op NormOp>
 static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                             GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
                                                                             GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, NormOp,
@@ -721,6 +727,7 @@ enum topk_moe_mode {
     TOPK_MOE_EARLY_SOFTMAX,
     TOPK_MOE_EARLY_SOFTMAX_NORM,
     TOPK_MOE_LATE_SOFTMAX,
+    TOPK_MOE_SIGMOID_NORM,
     TOPK_MOE_SIGMOID_NORM_BIAS,
     TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS,
     TOPK_MOE_COUNT,
