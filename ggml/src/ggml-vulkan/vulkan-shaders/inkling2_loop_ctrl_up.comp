@@ -4,6 +4,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 
+#ifdef ARIFI_VEC4
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Cur  { float data_cur[]; };
+layout(binding = 1) readonly buffer Msg  { float data_msg[]; };
+layout(binding = 2) readonly buffer Gt   { vec4 data_gate[]; };
+layout(binding = 3) readonly buffer Wg   { vec4 data_wg[]; };
+layout(binding = 4) readonly buffer Wf   { vec4 data_wf[]; };
+layout(binding = 5) writeonly buffer Dst { float data_dst[]; };
+#else
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer Cur  { float data_cur[]; };
@@ -12,6 +22,7 @@ layout(binding = 2) readonly buffer Gt   { float data_gate[]; };
 layout(binding = 3) readonly buffer Wg   { float data_wg[]; };
 layout(binding = 4) readonly buffer Wf   { float data_wf[]; };
 layout(binding = 5) writeonly buffer Dst { float data_dst[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint n;
@@ -37,7 +48,11 @@ shared vec2 s_red[8][32];
 void main() {
     const uint ly   = gl_LocalInvocationID.y;
     const uint lane = gl_LocalInvocationID.x;
+#ifdef ARIFI_VEC4
+    const uint i    = gl_WorkGroupID.x * 16u + ly;
+#else
     const uint i    = gl_WorkGroupID.x * 8u + ly;
+#endif
     const uint t    = gl_WorkGroupID.y;
 
     float g = 0.0;
@@ -46,15 +61,25 @@ void main() {
         const uint gt_base = p.gate_off + t * p.gate_s1;
         const uint wg_base = p.wg_off   + i * p.wg_s1;
         const uint wf_base = p.wf_off   + i * p.wf_s1;
+#ifdef ARIFI_VEC4
+        for (uint k = lane; k < p.rank; k += 16u) {
+            const vec4 x = data_gate[gt_base + k];
+            g += dot(data_wg[wg_base + k], x);
+            f += dot(data_wf[wf_base + k], x);
+        }
+#else
         for (uint k = lane; k < p.rank; k += 32u) {
             const float x = data_gate[gt_base + k];
             g += data_wg[wg_base + k] * x;
             f += data_wf[wf_base + k] * x;
         }
+#endif
     }
 #ifdef USE_SUBGROUP_SHUFFLE
-    // Zero barriers, zero LDS: 32-lane XOR butterfly inside each subgroup (requires subgroup_size >= 32).
+    // Zero barriers, zero LDS: XOR butterfly inside each subgroup.
+#ifndef ARIFI_VEC4
     g += subgroupShuffleXor(g, 16u); f += subgroupShuffleXor(f, 16u);
+#endif
     g += subgroupShuffleXor(g,  8u); f += subgroupShuffleXor(f,  8u);
     g += subgroupShuffleXor(g,  4u); f += subgroupShuffleXor(f,  4u);
     g += subgroupShuffleXor(g,  2u); f += subgroupShuffleXor(f,  2u);

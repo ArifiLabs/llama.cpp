@@ -5556,6 +5556,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32,      ink2_sg_add ? "inkling2_depth_mix_f32_subgroup"      : "inkling2_depth_mix_f32",      ink2_sg_add ? inkling2_depth_mix_f32_subgroup_len      : inkling2_depth_mix_f32_len,      ink2_sg_add ? inkling2_depth_mix_f32_subgroup_data      : inkling2_depth_mix_f32_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,   1, 1}, {}, 1, false, ink2_sg_add);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32, ink2_sg_add ? "inkling2_loop_ctrl_down_f32_subgroup" : "inkling2_loop_ctrl_down_f32", ink2_sg_add ? inkling2_loop_ctrl_down_f32_subgroup_len : inkling2_loop_ctrl_down_f32_len, ink2_sg_add ? inkling2_loop_ctrl_down_f32_subgroup_data : inkling2_loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,   1, 1}, {}, 1, false, ink2_sg_add);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32,   ink2_sg_shf ? "inkling2_loop_ctrl_up_f32_subgroup"   : "inkling2_loop_ctrl_up_f32",   ink2_sg_shf ? inkling2_loop_ctrl_up_f32_subgroup_len   : inkling2_loop_ctrl_up_f32_len,   ink2_sg_shf ? inkling2_loop_ctrl_up_f32_subgroup_data   : inkling2_loop_ctrl_up_f32_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {8,   1, 1}, {}, 1, false, ink2_sg_shf);
+    if (ink2_sg_add) {
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32_vec4,      "inkling2_depth_mix_f32_vec4_subgroup",      inkling2_depth_mix_f32_vec4_subgroup_len,      inkling2_depth_mix_f32_vec4_subgroup_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,  1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32_vec4, "inkling2_loop_ctrl_down_f32_vec4_subgroup", inkling2_loop_ctrl_down_f32_vec4_subgroup_len, inkling2_loop_ctrl_down_f32_vec4_subgroup_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,  1, 1}, {}, 1, false, true);
+    }
+    if (ink2_sg_shf) {
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32_vec4,   "inkling2_loop_ctrl_up_f32_vec4_subgroup",   inkling2_loop_ctrl_up_f32_vec4_subgroup_len,   inkling2_loop_ctrl_up_f32_vec4_subgroup_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {16, 1, 1}, {}, 1, false, true);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_pool1d_f32, "pool1d_f32", pool1d_f32_len, pool1d_f32_data, "main", 2, sizeof(vk_op_pool1d_push_constants), {1, 1, 1}, {512}, 1);
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
@@ -16989,8 +16996,10 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         break;
     }
     case ggml_backend_vk_context::INKLING2_FUSE_DEPTH_MIX: {
-        vk_pipeline pipeline = ctx->device->pipeline_inkling2_depth_mix_f32;
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        static const bool ink2_vec4_on = [] {
+            const char * e = getenv("GGML_ARIFI_INKLING2_VEC4");
+            return !(e != nullptr && e[0] == '0');
+        }();
         const ggml_tensor * stack = st.a;
         const ggml_tensor * cur   = st.b;
         const ggml_tensor * query = st.c;
@@ -17013,6 +17022,22 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         pc.eps       = st.f0;
         pc.scale     = st.f1;
 
+        const bool use_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_depth_mix_f32_vec4 != nullptr &&
+            ((pc.n | pc.stack_s1 | pc.stack_s2 | pc.cur_s1 | pc.query_s1 | pc.stack_off | pc.cur_off | pc.query_off) & 3u) == 0u;
+        vk_pipeline pipeline = use_vec4 ? ctx->device->pipeline_inkling2_depth_mix_f32_vec4
+                                        : ctx->device->pipeline_inkling2_depth_mix_f32;
+        if (use_vec4) {
+            pc.n         /= 4u;
+            pc.stack_s1  /= 4u;
+            pc.stack_s2  /= 4u;
+            pc.cur_s1    /= 4u;
+            pc.query_s1  /= 4u;
+            pc.stack_off /= 4u;
+            pc.cur_off   /= 4u;
+            pc.query_off /= 4u;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
             ggml_vk_tensor_subbuffer(ctx, stack, true),
             ggml_vk_tensor_subbuffer(ctx, cur,   true),
@@ -17022,11 +17047,10 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         break;
     }
     case ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL: {
-        vk_pipeline p_down = ctx->device->pipeline_inkling2_loop_ctrl_down_f32;
-        vk_pipeline p_up   = ctx->device->pipeline_inkling2_loop_ctrl_up_f32;
-        ggml_pipeline_request_descriptor_sets(ctx, p_down, 1);
-        ggml_pipeline_request_descriptor_sets(ctx, p_up,   1);
-
+        static const bool ink2_vec4_on = [] {
+            const char * e = getenv("GGML_ARIFI_INKLING2_VEC4");
+            return !(e != nullptr && e[0] == '0');
+        }();
         const ggml_tensor * cur  = st.a;
         const ggml_tensor * msg  = st.b;
         const ggml_tensor * wd   = st.c;
@@ -17059,6 +17083,21 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         pc_d.gate_off = mis_f32(gate);
         pc_d.eps      = st.f0;
 
+        const bool down_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_loop_ctrl_down_f32_vec4 != nullptr &&
+            ((pc_d.n | pc_d.cur_s1 | pc_d.msg_s1 | pc_d.w_s1 | pc_d.cur_off | pc_d.msg_off | pc_d.w_off) & 3u) == 0u;
+        vk_pipeline p_down = down_vec4 ? ctx->device->pipeline_inkling2_loop_ctrl_down_f32_vec4
+                                       : ctx->device->pipeline_inkling2_loop_ctrl_down_f32;
+        if (down_vec4) {
+            pc_d.n       /= 4u;
+            pc_d.cur_s1  /= 4u;
+            pc_d.msg_s1  /= 4u;
+            pc_d.w_s1    /= 4u;
+            pc_d.cur_off /= 4u;
+            pc_d.msg_off /= 4u;
+            pc_d.w_off   /= 4u;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, p_down, 1);
+
         ggml_vk_dispatch_pipeline(ctx, subctx, p_down, { cur_buf, msg_buf, wd_buf, gate_buf }, pc_d, { rank, T, 1u });
         ggml_vk_sync_buffers(ctx, subctx);
 
@@ -17077,6 +17116,21 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         pc_u.wg_off   = mis_f32(wg);
         pc_u.wf_off   = mis_f32(wf);
         pc_u.dst_off  = mis_f32(dst);
+
+        const bool up_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_loop_ctrl_up_f32_vec4 != nullptr &&
+            ((pc_u.rank | pc_u.gate_s1 | pc_u.wg_s1 | pc_u.wf_s1 | pc_u.gate_off | pc_u.wg_off | pc_u.wf_off) & 3u) == 0u;
+        vk_pipeline p_up = up_vec4 ? ctx->device->pipeline_inkling2_loop_ctrl_up_f32_vec4
+                                   : ctx->device->pipeline_inkling2_loop_ctrl_up_f32;
+        if (up_vec4) {
+            pc_u.rank     /= 4u;
+            pc_u.gate_s1  /= 4u;
+            pc_u.wg_s1    /= 4u;
+            pc_u.wf_s1    /= 4u;
+            pc_u.gate_off /= 4u;
+            pc_u.wg_off   /= 4u;
+            pc_u.wf_off   /= 4u;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, p_up, 1);
 
         ggml_vk_dispatch_pipeline(ctx, subctx, p_up, { cur_buf, msg_buf, gate_buf, wg_buf, wf_buf, dst_buf }, pc_u, { n, T, 1u });
         break;

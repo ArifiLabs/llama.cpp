@@ -4,12 +4,21 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
+#ifdef ARIFI_VEC4
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Cur  { vec4 data_cur[]; };
+layout(binding = 1) readonly buffer Msg  { vec4 data_msg[]; };
+layout(binding = 2) readonly buffer Wd   { vec4 data_w[]; };
+layout(binding = 3) writeonly buffer Gt  { float data_gate[]; };
+#else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer Cur  { float data_cur[]; };
 layout(binding = 1) readonly buffer Msg  { float data_msg[]; };
 layout(binding = 2) readonly buffer Wd   { float data_w[]; };
 layout(binding = 3) writeonly buffer Gt  { float data_gate[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint n;
@@ -40,6 +49,17 @@ void main() {
     const uint wr_base = p.w_off   + r * p.w_s1;
 
     vec4 v = vec4(0.0);
+#ifdef ARIFI_VEC4
+    for (uint i = tid; i < p.n; i += 64u) {
+        const vec4 c = data_cur[xc_base + i];
+        const vec4 m = data_msg[xm_base + i];
+        v.x += dot(c, c);
+        v.y += dot(m, m);
+        v.z += dot(data_w[wr_base + i], c);
+        v.w += dot(data_w[wr_base + p.n + i], m);
+    }
+    const float n_f = float(p.n * 4u);
+#else
     for (uint i = tid; i < p.n; i += 256u) {
         const float c = data_cur[xc_base + i];
         const float m = data_msg[xm_base + i];
@@ -48,8 +68,20 @@ void main() {
         v.z += data_w[wr_base + i] * c;
         v.w += data_w[wr_base + p.n + i] * m;
     }
+    const float n_f = float(p.n);
+#endif
 #ifdef USE_SUBGROUP_ADD
     v = subgroupAdd(v);
+#ifdef ARIFI_VEC4
+    if (gl_NumSubgroups == 1u) {
+        if (tid == 0u) {
+            data_gate[p.gate_off + t * p.gate_s1 + r] =
+                (1.0 / sqrt(v.x / n_f + p.eps)) * v.z +
+                (1.0 / sqrt(v.y / n_f + p.eps)) * v.w;
+        }
+        return;
+    }
+#endif
     if (gl_SubgroupInvocationID == 0u) {
         s_red[gl_SubgroupID] = v;
     }
@@ -61,8 +93,8 @@ void main() {
             tot += s_red[w];
         }
         data_gate[p.gate_off + t * p.gate_s1 + r] =
-            (1.0 / sqrt(tot.x / float(p.n) + p.eps)) * tot.z +
-            (1.0 / sqrt(tot.y / float(p.n) + p.eps)) * tot.w;
+            (1.0 / sqrt(tot.x / n_f + p.eps)) * tot.z +
+            (1.0 / sqrt(tot.y / n_f + p.eps)) * tot.w;
     }
 #else
     s_red[tid] = v;
@@ -78,8 +110,8 @@ void main() {
     if (tid == 0u) {
         const vec4 tot = s_red[0];
         data_gate[p.gate_off + t * p.gate_s1 + r] =
-            (1.0 / sqrt(tot.x / float(p.n) + p.eps)) * tot.z +
-            (1.0 / sqrt(tot.y / float(p.n) + p.eps)) * tot.w;
+            (1.0 / sqrt(tot.x / n_f + p.eps)) * tot.z +
+            (1.0 / sqrt(tot.y / n_f + p.eps)) * tot.w;
     }
 #endif
 }

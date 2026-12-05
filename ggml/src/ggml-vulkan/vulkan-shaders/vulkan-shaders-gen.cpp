@@ -1297,12 +1297,15 @@ void process_shaders() {
     string_to_spv("inkling2_l2_clip_f32",                 "inkling2_l2_clip.comp",        {});
     string_to_spv("inkling2_l2_clip_f32_subgroup",        "inkling2_l2_clip.comp",        {{"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("inkling2_short_conv_f32",              "inkling2_short_conv.comp",     {});
-    string_to_spv("inkling2_depth_mix_f32",               "inkling2_depth_mix.comp",      {});
-    string_to_spv("inkling2_depth_mix_f32_subgroup",      "inkling2_depth_mix.comp",      {{"USE_SUBGROUP_ADD", "1"}});
-    string_to_spv("inkling2_loop_ctrl_down_f32",          "inkling2_loop_ctrl_down.comp", {});
-    string_to_spv("inkling2_loop_ctrl_down_f32_subgroup", "inkling2_loop_ctrl_down.comp", {{"USE_SUBGROUP_ADD", "1"}});
-    string_to_spv("inkling2_loop_ctrl_up_f32",            "inkling2_loop_ctrl_up.comp",   {});
-    string_to_spv("inkling2_loop_ctrl_up_f32_subgroup",   "inkling2_loop_ctrl_up.comp",   {{"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("inkling2_depth_mix_f32",                    "inkling2_depth_mix.comp",      {});
+    string_to_spv("inkling2_depth_mix_f32_subgroup",           "inkling2_depth_mix.comp",      {{"USE_SUBGROUP_ADD", "1"}});
+    string_to_spv("inkling2_depth_mix_f32_vec4_subgroup",      "inkling2_depth_mix.comp",      {{"USE_SUBGROUP_ADD", "1"}, {"ARIFI_VEC4", "1"}});
+    string_to_spv("inkling2_loop_ctrl_down_f32",               "inkling2_loop_ctrl_down.comp", {});
+    string_to_spv("inkling2_loop_ctrl_down_f32_subgroup",      "inkling2_loop_ctrl_down.comp", {{"USE_SUBGROUP_ADD", "1"}});
+    string_to_spv("inkling2_loop_ctrl_down_f32_vec4_subgroup", "inkling2_loop_ctrl_down.comp", {{"USE_SUBGROUP_ADD", "1"}, {"ARIFI_VEC4", "1"}});
+    string_to_spv("inkling2_loop_ctrl_up_f32",                 "inkling2_loop_ctrl_up.comp",   {});
+    string_to_spv("inkling2_loop_ctrl_up_f32_subgroup",        "inkling2_loop_ctrl_up.comp",   {{"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("inkling2_loop_ctrl_up_f32_vec4_subgroup",   "inkling2_loop_ctrl_up.comp",   {{"USE_SUBGROUP_SHUFFLE", "1"}, {"ARIFI_VEC4", "1"}});
 
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool1d_subgroup_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP", "1"}}));
