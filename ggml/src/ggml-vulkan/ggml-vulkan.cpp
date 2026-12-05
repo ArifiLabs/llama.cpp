@@ -9253,7 +9253,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 }
 
-static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
+static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type, bool is_id = false) {
     if (device->mmvq_mode == 1) {
         return true;
     } else if (device->mmvq_mode == -1) {
@@ -9306,11 +9306,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         static const int iq2xs_mmvq = [] {
             const char * s = getenv("GGML_ARIFI_IQ2XS_MMVQ");
             if (s != nullptr && *s) { return atoi(s); }
-            return 1;
+            return 1; // default: MoE MUL_MAT_ID only (preserves dense Qwen3.8-27B n=1 vs n=16 DSpine parity)
         }();
         if (iq2xs_mmvq == 0) { return false; }
-        if (iq2xs_mmvq == 2) { return n > 1 && !(ggml_vk_mmv_exact() && n <= 8); }
-        return k >= 512;
+        if (iq2xs_mmvq == 2) { return k >= 512; }
+        return is_id && k >= 512;
     }
     if (src0_type == GGML_TYPE_IQ3_XXS) {
         static const int iq3xxs_mmvq = [] {
@@ -10949,7 +10949,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type, true);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -16575,7 +16575,7 @@ static bool ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx,
         if (nei1 > gu_id_max_t || nei1 > moe_gather_q8_1_maxn_env() || nei0 * nei1 > 0xffff) {
             return false;
         }
-        const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, src1->ne[2], ne10, gate_w->type);
+        const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, src1->ne[2], ne10, gate_w->type, true);
         if (use_q8) {
             if (nei1 > 8 && !(moe_gather_enabled() && moe_gather_q8_1_enabled())) {
                 return false;
@@ -21429,8 +21429,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_topk_moe_pattern(topk_moe_late_softmax)) {
             continue;
         }
-        // arifi v1.2.1: preserve {MUL_MAT[_ID], MUL_MAT[_ID], GLU(SWIGLU)} adjacency & alloc deps for FUSED_GATE_UP_SWIGLU
-        {
+        // arifi v1.2.1: preserve {MUL_MAT[_ID], MUL_MAT[_ID], GLU(SWIGLU)} adjacency & alloc deps ONLY for enabled FUSED_GATE_UP_SWIGLU modes
+        if (const int gu_mode = ggml_vk_gate_up_swiglu_mode(); gu_mode != 0) {
             static constexpr std::initializer_list<ggml_op> gate_up_id_pat = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
             static constexpr std::initializer_list<ggml_op> gate_up_mm_pat = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
             auto keep_gu = [&](const std::initializer_list<ggml_op> & pat) -> bool {
@@ -21443,7 +21443,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 add_pattern_alloc_deps(pat, first_unused + 2);
                 return keep_pattern(pat);
             };
-            if (keep_gu(gate_up_id_pat) || keep_gu(gate_up_mm_pat)) {
+            if (((gu_mode & 1) && keep_gu(gate_up_id_pat)) || ((gu_mode & 2) && keep_gu(gate_up_mm_pat))) {
                 continue;
             }
         }
