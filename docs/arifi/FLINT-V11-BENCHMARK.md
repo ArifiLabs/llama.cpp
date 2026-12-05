@@ -1,12 +1,14 @@
-# Flint 1.1 on an Integrated GPU: Native NVFP4 vs Q4_K_M vs Upstream `b12898`
+# Flint 1.1 on an Integrated GPU: Native NVFP4 vs Q4_K_M vs Upstream (`v1.2.0-b12943`)
 
 <p align="center">
-  <img src="./assets/flint-v11-x-article-cover.png" alt="Flint 1.1 NVFP4 on an iGPU — +20% Speed & -21.8% PPL" width="100%" />
+  <img src="./assets/flint-v11-x-article-cover.png" alt="Flint 1.1 NVFP4 on an iGPU — +31% Speed & -21.8% PPL" width="100%" />
 </p>
 
-Head-to-head benchmark of [`ggml-org/Flint-v1.1-GGUF`](https://huggingface.co/ggml-org/Flint-v1.1-GGUF) ([`RecursiveSI/flint-v1.1`](https://huggingface.co/RecursiveSI/flint-v1.1) — 39.8B MoE, ~2.5B active parameters, 256 routed experts `6+1`, 262K context, Apache-2.0) on a quiet, settled **AMD Radeon 890M integrated GPU** (Ryzen AI 9 HX 370 mini-PC · 96 GB DDR5-5600 UMA · 72 GiB BIOS VRAM carve · Windows `ggml-vulkan`).
+> **`v1.2.0-b12943` (`33f0412ec5`) Update:** With our `[TAG_MOE_AMAX_SCALE]` power-of-2 weight fold (`-1.16 GB`/batch, `MUL 31.10 -> 0.14 ms`), 10-op fused `amax_scale_f16.comp` Vulkan shader, and `MOE_WEIGHTED_SUM` (`T >= 16`) fusion, **Flint-v1.1 NVFP4** now reaches **`41.34 t/s`** (`llama-bench tg64`) / **`39.71 t/s`** (`llama-server` short) / **`38.53 t/s`** (coding) / **`630.26 t/s`** (`pp2k`, **`+31%` to `+39%` faster than `Q4_K_M`**, **`8.3×` upstream CPU**) and **`359.20 t/s` prefill at `36K` (`3/3` needles PASS)** on Windows 890M — and **`28.41 t/s` tg64 / `540.04 t/s` `pp2k` peak (`+70%` vs `v1.0.1`, `5/5 TOKENS_EXACT`)** on Linux SER7 780M Mesa RADV `wave64` (`Q4_K_M` on 890M: `30.20` short / `713.58` pp2k).
 
-**Bottom line:** Skip `Q4_K_M` and run **`Flint-v1.1-NVFP4.gguf`**. Even on an AMD integrated GPU with zero NVIDIA hardware, native QAD+OPD `NVFP4` is **smaller** (`-0.71 GiB`), **loads faster** (`-2.1 s`), **decodes `+19.7%` to `+24.7%` faster** (`33.7–34.9 t/s` plain, zero drafter yet), and delivers **`-21.8%` lower WikiText-2 perplexity (`>4σ`)** with cleaner C++20 concurrency reasoning.
+Head-to-head benchmark of [`ggml-org/Flint-v1.1-GGUF`](https://huggingface.co/ggml-org/Flint-v1.1-GGUF) ([`RecursiveSI/flint-v1.1`](https://huggingface.co/RecursiveSI/flint-v1.1) — 39.8B MoE, ~2.5B active parameters, 256 routed experts `6+1`, 262K context, Apache-2.0) on a quiet, settled **AMD Radeon 890M integrated GPU** (Ryzen AI 9 HX 370 mini-PC · 96 GB DDR5-5600 UMA · 72 GiB BIOS VRAM carve · Windows `ggml-vulkan`) and **AMD Radeon 780M** (Linux Mesa RADV `wave64`).
+
+**Bottom line:** Skip `Q4_K_M` and run **`Flint-v1.1-NVFP4.gguf`**. Even on an AMD integrated GPU with zero NVIDIA hardware, native QAD+OPD `NVFP4` is **smaller** (`-0.71 GiB`), **loads faster** (`-2.1 s`), **decodes `+31%` to `+39%` faster** (`38.5–41.3 t/s` plain, zero drafter yet), and delivers **`-21.8%` lower WikiText-2 perplexity (`>4σ`)** with cleaner C++20 concurrency reasoning.
 
 ---
 

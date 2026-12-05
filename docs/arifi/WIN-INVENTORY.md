@@ -1,9 +1,18 @@
-# ArifiLabs `llama.cpp` — Win Inventory (`v1.0.0-b12898`)
+# ArifiLabs `llama.cpp` — Win Inventory (`v1.2.0-b12943`)
 
-> **Purpose:** Single source of truth for every engineering change in ArifiLabs `llama.cpp` above upstream **`ggml-org/llama.cpp` `b12898` (`441d045986`)**. Before every future upstream rebase, check each module against upstream commits so merged PRs drop cleanly and **zero wins are ever lost**.
+> **Purpose:** Single source of truth for every engineering change in ArifiLabs `llama.cpp` above upstream **`ggml-org/llama.cpp`**. Before every future upstream rebase, check each module against upstream commits so merged PRs drop cleanly and **zero wins are ever lost**.
 
 **Baseline:** `ggml-org/llama.cpp` `b12898` (`441d045986`)
-**ArifiLabs Release:** `v1.0.0-b12898` (engine verified at `arifi/main` `22f6f2d99a`, `134` engine/tool files changed after removing legacy internal bookkeeping)
+**ArifiLabs Release:** **`v1.2.0-b12943`** (verified dual-rig at `arifi/main` `33f0412ec5` on Windows 890M AMDVLK + Linux 780M Mesa RADV `wave64`)
+
+## `v1.2.0` (`b12943`, `33f0412ec5`) New Modules & Kernel Wins
+- **Cross-Model `MOE_WEIGHTED_SUM` Vulkan Fusion (`moe_weighted_sum.comp`, `T >= 16`):** Fuses `MUL + K*VIEW + (K-1)*ADD` with `precise` IEEE-754 accumulation (`GGML_ARIFI_MOE_WSUM_MIN_T=16`), yielding `+11.4%–20.9%` MoE prefill on Linux RADV `wave64` while keeping `T=1` decode & `T=2..15` speculative verify (`DFlash2`/`DSpark`/`DFly2`/`MTP`) on peak `MUL_MAT_ID_MUL + MULTI_ADD` paths (`+2.6%–13.3%` SER7 decode recovery, `+1.15%` X1 Flint decode).
+- **Non-CoopMat2 `F32` Small-Tile Occupancy (`GGML_ARIFI_F32_TILE_OCC`):** Steps down under-filled `F32` `MUL_MAT` (`<= 2/3` CUs, e.g. 256-expert MoE router `m=256 n=512 k=2048`) to `64×64` (`+14.9%` on `Qwen4-35B-A3B`, `+7.6%` on `Ornith-1.5`, zero quantized matmul regressions).
+- **`Flint-v1.1` `[TAG_MOE_AMAX_SCALE]` Power-of-2 Weight Fold + 10-Op Fused Vulkan Shader (`amax_scale_f16.comp`):** Saves `1.16 GB`/batch (`MUL 31.10 -> 0.14 ms`) → X1 `630.3 pp2k / 41.34 tg64 / 36K 359.2 pp 3/3 needles`, SER7 `540.0 pp2k peak / 28.41 tg64`, `5/5 TOKENS_EXACT`.
+- **3-Op `HC_POST_GATE` Fusion (`{SIGMOID, SCALE, DSV4_HC_POST}`):** Reuses `dsv4_hc_post.comp` (`-160` dispatches/tok on `Qwen4-35B-A3B`, `-192` on `Flash-Next`, `-288` on `Looped-Qwen4 T=3`).
+- **Native Vulkan `Looped-Qwen4-35B-A3B` Open-Channel `v4` (`delta_rms_match` + Sparse QSA Mixers):** `mlx_serve_looped_qwen4_exp_v1` loader (`22.8 MB` adapter, `T=3` / `72` virtual layers) composable with `DFlash2 Q8_0` (`40.88` ceil / `20.41` code, `18K` `3/3` needles) — completing **4/4 native Vulkan Looped models**.
+- **`DeepSeek-V4.1-Flash` Built-In Hyperflare Warm Profile (`llama-moe-profile-dsv41f.inc`) + Wide-MoE `CPU_AHEAD` (`K=6`):** Zero-env Apache-2.0 uniform-slot warm profile (`+9.0%` pp, `+7.3%` tg, `-39.4%` pool stall).
+- **Wave 1 Kernels:** `IQ1_S`/`IQ1_M` `IQ_NO_SHMEM` (`2.76×` `MUL_MAT_ID`), quantized sparse FA `min_ratio=2` (`Qwen4 50K` **`421.34 t/s`**), branchless sparse compact bitmask (`6,008/6,008` `FLASH_ATTN_EXT` PASS).
 
 ---
 
