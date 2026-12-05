@@ -582,6 +582,7 @@ struct common_params {
     std::string loop_adapter_path; // optional looped recurrent-core adapter (.safetensors)
     int32_t     loop_passes   = 0; // 0 = auto (2 when loop_adapter_path set, else 1); 1 = off; 2..8 = looped
     float       loop_cd_omega = 0.0f; // optional LoopCD-Hidden weight (0.0 disables)
+    bool        loop_think_only = false; // run T passes only during prefill and <think>...</think>, 1-pass for final answer
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

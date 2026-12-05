@@ -142,6 +142,7 @@ struct llama_context {
     void set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
             const llama_token * hist, int32_t n_hist, bool check);
     void set_causal_attn(bool value);
+    void set_loop_passes(int32_t n_passes);
 
     // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
     void set_dfly_capture(const int32_t * layers, int32_t n_layers);
@@ -525,6 +526,16 @@ private:
     // DFly2 transient graph step state (draft context) and captured sparse indexer picks (target context)
     const llm_dfly_step_state * dfly_step_cur = nullptr;
     std::map<int32_t, std::vector<std::vector<int32_t>>> dfly_sel_rows;
+
+    // --loop-think-only: dynamic T-pass (prefill & <think>...</think>) -> 1-pass (answer) switching
+    llama_token loop_think_start_id = LLAMA_TOKEN_NULL;
+    llama_token loop_think_end_id   = LLAMA_TOKEN_NULL;
+    struct loop_think_seq_state {
+        llama_pos start_pos   = -1;
+        llama_pos end_pos     = -1;
+        llama_pos skipped_pos = -1; // first pos where 1-pass ran (guards pass 1..T-1 cache integrity)
+    };
+    std::unordered_map<llama_seq_id, loop_think_seq_state> loop_think_states;
 
     bool has_evaluated_once = false;
 

@@ -516,7 +516,7 @@ ggml_tensor * llama_model_qwen4exp::graph::add_loop_lora(
         int           il,
         int           target) {
     const auto * la = model.loop_adapter.get();
-    if (!la || !la->active()) {
+    if (!la || !la->active() || cparams.loop_passes_override == 1) {
         return y;
     }
     const auto * lp = la->lora(pass, il, (llama_loop_target) target);
@@ -660,7 +660,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * res_hc_init = res_hc;
 
     const auto * la = model.loop_adapter.get();
-    if (!la || !la->active()) {
+    if (!la || !la->active() || cparams.loop_passes_override == 1) {
         for (int il = 0; il < n_layer; ++il) {
             if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
                 res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -1110,7 +1110,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
         const int64_t n_qkv = qkvz->ne[0] - n_z;
 
         ggml_tensor * qkv_mixed = nullptr;
-        if (model.loop_adapter && model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_GDN_QKV) != nullptr) {
+        if (cparams.loop_passes_override != 1 && model.loop_adapter && model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_GDN_QKV) != nullptr) {
             ggml_tensor * qkv_2d = ggml_view_2d(ctx0, qkvz, n_qkv, n_seq_tokens * n_seqs, qkvz->nb[1], 0);
             qkv_2d    = add_loop_lora(qkv_2d, input, pass, il, LLAMA_LOOP_TARGET_GDN_QKV);
             qkv_mixed = ggml_reshape_3d(ctx0, qkv_2d, n_qkv, n_seq_tokens, n_seqs);
@@ -1563,7 +1563,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
     ggml_tensor * alpha_biased = nullptr;
-    const bool has_ab_lora = model.loop_adapter &&
+    const bool has_ab_lora = cparams.loop_passes_override != 1 && model.loop_adapter &&
         (model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_GDN_A) != nullptr ||
          model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_GDN_B) != nullptr);
     if (model.layers[il].ssm_beta_alpha_cat) {
@@ -1712,7 +1712,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     ggml_tensor * router_logits = nullptr;
-    if (model.loop_adapter && model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_MOE_GATE) != nullptr) {
+    if (cparams.loop_passes_override != 1 && model.loop_adapter && model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_MOE_GATE) != nullptr) {
         router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
         router_logits = add_loop_lora(router_logits, cur, pass, il, LLAMA_LOOP_TARGET_MOE_GATE);
         cb(router_logits, "ffn_moe_logits", il);
@@ -1735,7 +1735,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp = nullptr;
-        if (model.loop_adapter && model.loop_adapter->has_sh_lora(pass, il)) {
+        if (cparams.loop_passes_override != 1 && model.loop_adapter && model.loop_adapter->has_sh_lora(pass, il)) {
             ggml_tensor * sh_up   = build_lora_mm(model.layers[il].ffn_up_shexp, cur);
             sh_up   = add_loop_lora(sh_up,   cur, pass, il, LLAMA_LOOP_TARGET_SH_UP);
             ggml_tensor * sh_gate = build_lora_mm(model.layers[il].ffn_gate_shexp, cur);

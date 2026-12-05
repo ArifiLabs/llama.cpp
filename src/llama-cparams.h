@@ -60,6 +60,8 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    bool loop_think_only = false; // dynamic T-pass inside <think>...</think>, 1-pass outside
+    int32_t loop_passes_override = 0; // 0 = adapter default T, 1 = 1-pass base model
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

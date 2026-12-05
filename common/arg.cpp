@@ -3066,6 +3066,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop-think-only"},
+        "when --loop-adapter is active, run T recurrent passes only during prefill and <think>...</think>, then drop to 1-pass base speed for the final answer",
+        [](common_params & params) {
+            params.loop_think_only = true;
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

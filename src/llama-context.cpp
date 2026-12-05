@@ -11,6 +11,7 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-loop-adapter.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
@@ -366,9 +367,33 @@ llama_context::llama_context(
         }
     }
 
-    cparams.op_offload     = params.op_offload;
-    cparams.kv_unified     = params.kv_unified;
-    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    cparams.op_offload      = params.op_offload;
+    cparams.kv_unified      = params.kv_unified;
+    cparams.kv_quantized    = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    cparams.loop_think_only = params.loop_think_only;
+    cparams.loop_passes_override = 0;
+
+    if (cparams.loop_think_only && model.loop_adapter && model.loop_adapter->active()) {
+        auto resolve_tag = [&](const std::initializer_list<const char *> & tags) -> llama_token {
+            for (const char * t : tags) {
+                auto toks = model.vocab.tokenize(t, false, true);
+                if (toks.size() == 1) {
+                    return toks[0];
+                }
+            }
+            return LLAMA_TOKEN_NULL;
+        };
+        loop_think_start_id = resolve_tag({ "<think>", "<|thought|>", "<thought>" });
+        loop_think_end_id   = resolve_tag({ "</think>", "<|/thought|>", "</thought>" });
+        if (loop_think_start_id != LLAMA_TOKEN_NULL && loop_think_end_id != LLAMA_TOKEN_NULL) {
+            LLAMA_LOG_INFO("%s: loop_think_only       = true (think_start=%d, think_end=%d)\n",
+                    __func__, loop_think_start_id, loop_think_end_id);
+        } else {
+            LLAMA_LOG_WARN("%s: loop_think_only requested but <think>/</think> tokens were not found in vocab; staying in full T-pass mode\n",
+                    __func__);
+            cparams.loop_think_only = false;
+        }
+    }
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -1783,6 +1808,13 @@ void llama_context::set_causal_attn(bool value) {
     cparams.causal_attn = value;
 }
 
+void llama_context::set_loop_passes(int32_t n_passes) {
+    LLAMA_LOG_DEBUG("%s: n_passes = %d\n", __func__, n_passes);
+
+    // 1 = 1-pass base speed, anything else (0 or >= 2) = adapter default T passes
+    cparams.loop_passes_override = (n_passes == 1) ? 1 : 0;
+}
+
 bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
@@ -2339,6 +2371,77 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_batch_idxs.clear();
 
     sched_reserve();
+
+    // --loop-think-only: run full T passes during prompt prefill & <think>...</think>; drop to 1 pass for the final answer.
+    // Position-stamped tracking makes transitions rollback-proof (e.g. rejected DFlash2 drafts or KV rollback)
+    // and skipped_pos guarantees we never read unwritten pass 1..T-1 KV/GDN slots in multi-turn continuations.
+    if (cparams.loop_think_only && model.loop_adapter && model.loop_adapter->active() &&
+            loop_think_start_id != LLAMA_TOKEN_NULL && loop_think_end_id != LLAMA_TOKEN_NULL) {
+        std::unordered_map<llama_seq_id, llama_pos> batch_min_pos;
+        for (const auto & tok : batch_inp.tokens) {
+            const llama_pos p = tok.pos[0];
+            for (const llama_seq_id sid : tok.seq_ids) {
+                auto it = batch_min_pos.find(sid);
+                if (it == batch_min_pos.end() || p < it->second) {
+                    batch_min_pos[sid] = p;
+                }
+            }
+        }
+        bool any_full_pass = false;
+        const bool is_multi_token_verify = (batch_inp.tokens.size() > 1 && batch_inp.tokens.size() <= 16);
+        for (const auto & [sid, min_pos] : batch_min_pos) {
+            auto & st = loop_think_states[sid];
+            if (min_pos == 0) {
+                st = {};
+            } else {
+                if (st.end_pos     >= min_pos) { st.end_pos     = -1; }
+                if (st.start_pos   >= min_pos) { st.start_pos   = -1; }
+                if (st.skipped_pos >= min_pos) { st.skipped_pos = -1; }
+            }
+        }
+        for (const auto & tok : batch_inp.tokens) {
+            const llama_pos p = tok.pos[0];
+            if (tok.id == loop_think_start_id) {
+                for (const llama_seq_id sid : tok.seq_ids) {
+                    loop_think_states[sid].start_pos = p;
+                }
+            } else if (tok.id == loop_think_end_id) {
+                for (const llama_seq_id sid : tok.seq_ids) {
+                    loop_think_states[sid].end_pos = p;
+                }
+            }
+        }
+        for (const auto & [sid, min_pos] : batch_min_pos) {
+            const auto & st = loop_think_states[sid];
+            // If 1-pass already ran earlier in this live prefix, stay 1-pass so pass 1..T-1 unwritten KV/GDN cells are never read.
+            if (st.skipped_pos >= 0 && min_pos > st.skipped_pos) {
+                continue;
+            }
+            const bool is_prompt_prefill = (min_pos == 0) || (batch_inp.tokens.size() > 16);
+            const bool in_think          = (st.start_pos >= 0) && (st.end_pos < st.start_pos);
+            // For a speculative verify batch containing </think>, verify that transition block at full T passes;
+            // the very next step (min_pos > end_pos) drops cleanly to 1-pass if </think> was accepted.
+            const bool verify_closes_think = is_multi_token_verify && (st.start_pos >= 0) &&
+                    (st.end_pos >= min_pos) && (st.end_pos >= st.start_pos);
+            if (is_prompt_prefill || in_think || verify_closes_think) {
+                any_full_pass = true;
+            }
+        }
+        const int32_t prev_override = cparams.loop_passes_override;
+        cparams.loop_passes_override = any_full_pass ? 0 : 1;
+        if (cparams.loop_passes_override == 1) {
+            for (const auto & [sid, min_pos] : batch_min_pos) {
+                auto & st = loop_think_states[sid];
+                if (st.skipped_pos < 0 || min_pos < st.skipped_pos) {
+                    st.skipped_pos = min_pos;
+                }
+            }
+        }
+        if (prev_override != cparams.loop_passes_override) {
+            LLAMA_LOG_INFO("%s: loop_think_only transition -> %s\n",
+                    __func__, cparams.loop_passes_override == 1 ? "1-pass (answer)" : "T-pass (think)");
+        }
+    }
 
     bool did_optimize = false;
 
@@ -4762,6 +4865,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.loop_think_only             =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4996,6 +5100,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
+}
+
+void llama_set_loop_passes(llama_context * ctx, int32_t n_passes) {
+    ctx->set_loop_passes(n_passes);
 }
 
 void llama_synchronize(llama_context * ctx) {

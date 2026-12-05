@@ -416,7 +416,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_loop_lora_add(
         int il,
         int target) const {
     const auto * la = model.loop_adapter.get();
-    if (!la || !la->active()) {
+    if (!la || !la->active() || cparams.loop_passes_override == 1) {
         return y;
     }
     const auto * lp = la->lora(pass, il, (llama_loop_target) target);
@@ -932,7 +932,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
     auto run_layer = [&](int il, int pass, bool tap_layer_inp) {
         const auto & layer = model.layers[il];
-        const int il_mem = (la && la->active()) ? la->mem_layer(pass, il, hparams.n_layer_all) : il;
+        const int il_mem = (la && la->active() && cparams.loop_passes_override != 1) ? la->mem_layer(pass, il, hparams.n_layer_all) : il;
 
         if (pass == 0) {
             const int e = model.engram_index(il);
@@ -1027,7 +1027,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(inpL, "l_out", il);
     };
 
-    if (!la || !la->active()) {
+    if (!la || !la->active() || cparams.loop_passes_override == 1) {
         for (int il = 0; il < n_layer; ++il) {
             run_layer(il, 0, true);
         }

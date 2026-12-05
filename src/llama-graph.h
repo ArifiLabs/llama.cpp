@@ -1035,6 +1035,7 @@ struct llm_graph_params {
             cparams.mtp_chain_pen_strength  == other.cparams.mtp_chain_pen_strength  &&
             cparams.mtp_chain_check         == other.cparams.mtp_chain_check         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.loop_passes_override    == other.cparams.loop_passes_override    &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&

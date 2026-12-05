@@ -2917,7 +2917,8 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
-    return pimpl->dev_layer.at(il).dev;
+    const int il_p = il >= 0 ? (int) loop_mem_to_phys((uint32_t) il) : il;
+    return pimpl->dev_layer.at(il_p).dev;
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -2965,8 +2966,9 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
 }
 
 ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+    const int il_p = il >= 0 ? (int) loop_mem_to_phys((uint32_t) il) : il;
     return ::select_buft(
-            *pimpl->dev_layer.at(il).buft_list,
+            *pimpl->dev_layer.at(il_p).buft_list,
             [&](ggml_context * ctx) {
                 ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
                 ggml_tensor * layer_dir = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);

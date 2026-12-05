@@ -458,6 +458,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool loop_think_only; // when --loop-adapter is active, run T passes only during prefill and <think>...</think>; drop to 1 pass for the final answer
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -1174,6 +1175,9 @@ extern "C" {
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+
+    // Override recurrent loop passes for subsequent decode calls (0 = adapter default T, 1 = 1-pass base speed)
+    LLAMA_API void llama_set_loop_passes(struct llama_context * ctx, int32_t n_passes);
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
