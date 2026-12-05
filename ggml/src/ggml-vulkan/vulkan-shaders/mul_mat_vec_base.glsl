@@ -160,15 +160,27 @@ uint cs_c0 = 0;
 
 #ifdef MUL_MAT_ID
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
+#define UP_WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
+#define UP_WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
 #endif
 #define APPLY_WEIGHT_SCALE(acc, row) \
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) { \
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
+#ifdef ARIFI_GATE_UP_SWIGLU
+#define APPLY_WEIGHT_SCALE_GU(acc_g, acc_u, row) \
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) { \
+        (acc_g) *= FLOAT_TYPE(data_scale_g[WEIGHT_SCALE_INDEX(row)]); \
+    } \
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE) != 0) { \
+        (acc_u) *= FLOAT_TYPE(data_scale_u[UP_WEIGHT_SCALE_INDEX(row)]); \
+    }
+#endif
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#ifndef ARIFI_GATE_UP_SWIGLU
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
@@ -217,8 +229,45 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     }
 }
 #else
+void reduce_result_gate_up(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+#ifdef ARIFI_SUBROW
+            for (uint o = 1; o < SUB_LANES; o <<= 1) {
+                temp_g[j][n] += subgroupShuffleXor(temp_g[j][n], o);
+                temp_u[j][n] += subgroupShuffleXor(temp_u[j][n], o);
+            }
+#else
+            temp_g[j][n] = subgroupAdd(temp_g[j][n]);
+            temp_u[j][n] = subgroupAdd(temp_u[j][n]);
+#endif
+        }
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                APPLY_WEIGHT_SCALE_GU(temp_g[j][n], temp_u[j][n], first_row + n);
+                const float g = float(temp_g[j][n]);
+                const float u = float(temp_u[j][n]);
+                float res = (g / (1.0f + exp(-g))) * u;
+#ifdef MUL_MAT_ID
+                if (expert_skip) {
+                    res = 0.0f;
+                }
+#endif
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(res);
+            }
+            }
+        }
+    }
+}
+#endif
+#else
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
 
+#ifndef ARIFI_GATE_UP_SWIGLU
 void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     // subgroupAdd is probably faster on devices that support it,
     // particularly when the workgroup has more than one subgroup
@@ -325,4 +374,124 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     }
 #endif
 }
+#else
+void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp_g[j][n] = subgroupAdd(temp_g[j][n]);
+            temp_u[j][n] = subgroupAdd(temp_u[j][n]);
+        }
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][gl_SubgroupID] = temp_g[j][n];
+            }
+        }
+    }
+    barrier();
+    FLOAT_TYPE sum_g[NUM_COLS][NUM_ROWS];
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                sum_g[j][n] = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    sum_g[j][n] += tmpsh[j][n][s];
+                }
+            }
+        }
+    }
+    barrier();
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][gl_SubgroupID] = temp_u[j][n];
+            }
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                FLOAT_TYPE sum_u = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    sum_u += tmpsh[j][n][s];
+                }
+                APPLY_WEIGHT_SCALE_GU(sum_g[j][n], sum_u, first_row + n);
+                const float g = float(sum_g[j][n]);
+                const float u = float(sum_u);
+                float res = (g / (1.0f + exp(-g))) * u;
+#ifdef MUL_MAT_ID
+                if (expert_skip) {
+                    res = 0.0f;
+                }
+#endif
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(res);
+            }
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid] = temp_g[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    FLOAT_TYPE sum_g[NUM_COLS][NUM_ROWS];
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                sum_g[j][n] = tmpsh[j][n][0];
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid] = temp_u[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                FLOAT_TYPE sg = sum_g[j][n];
+                FLOAT_TYPE su = tmpsh[j][n][0];
+                APPLY_WEIGHT_SCALE_GU(sg, su, first_row + n);
+                const float g = float(sg);
+                const float u = float(su);
+                float res = (g / (1.0f + exp(-g))) * u;
+#ifdef MUL_MAT_ID
+                if (expert_skip) {
+                    res = 0.0f;
+                }
+#endif
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(res);
+            }
+        }
+    }
+#endif
+}
+#endif
 #endif

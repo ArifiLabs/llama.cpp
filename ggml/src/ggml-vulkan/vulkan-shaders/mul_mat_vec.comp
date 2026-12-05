@@ -5,6 +5,28 @@
 #include "mul_mat_vec_base.glsl"
 #include "dequant_funcs.glsl"
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+#if defined(DATA_A_NVFP4)
+vec4 dequantize4_up(uint ib, uint iqs, uint a_offset) {
+    const uint sub = iqs >> 4;
+    const float d = ue4m3_to_fp32(data_a_up[a_offset + ib].d[sub]);
+    const uint j = iqs & 7;
+    const uint shift = (iqs & 8) >> 1; // 0 or 4
+    const uint vui = data_a_up_packed32[a_offset + ib].qs[(sub * 8u + j) / 4u];
+#ifdef USE_OCP_FP4
+    return vec4(bitcastExtractfe2m1EXT(unpack8(vui), shift)) * d;
+#else
+    const u8vec4 q = unpack8((vui >> shift) & 0x0F0F0F0Fu);
+    return vec4(float(kvalues_mxfp4[q.x]), float(kvalues_mxfp4[q.y]),
+                float(kvalues_mxfp4[q.z]), float(kvalues_mxfp4[q.w])) * (d * 0.5);
+#endif
+}
+vec2 get_dm_up(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
+}
+#endif
+#endif
+
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #if !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16) && !defined(DATA_A_F8_E4M3)
@@ -170,6 +192,95 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 }
 #endif
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+void iter_gu(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
+{
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint col = i*ROW_BS + K_PER_ITER*tid;
+        const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+        const uint iybs = col - col%QUANT_K; // y block start index
+
+#if QUANT_R == 2
+        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
+        const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
+        const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
+#else
+        const vec4 bv0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        const vec4 bv1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
+#endif
+        uint ibi = first_row*p.ncols;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ib = (ibi + col)/QUANT_K;
+            ibi += p.ncols;
+
+            vec4 vg = dequantize4(ib, iqs, a_offset);
+            vec4 vg2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+            const vec2 dmg = get_dm(ib, a_offset);
+            if (dmg.y != 0) {
+                vg = vg * dmg.x + dmg.y;
+                vg2 = vg2 * dmg.x + dmg.y;
+            }
+            FLOAT_TYPE rowtmp_g = dot(bv0, vg) + dot(bv1, vg2);
+            if (dmg.y == 0) rowtmp_g *= dmg.x;
+            temp_g[j][n] += rowtmp_g;
+
+            vec4 vu = dequantize4_up(ib, iqs, a_offset);
+            vec4 vu2 = dequantize4_up(ib, iqs+(4/QUANT_R), a_offset);
+            const vec2 dmu = get_dm_up(ib, a_offset);
+            if (dmu.y != 0) {
+                vu = vu * dmu.x + dmu.y;
+                vu2 = vu2 * dmu.x + dmu.y;
+            }
+            FLOAT_TYPE rowtmp_u = dot(bv0, vu) + dot(bv1, vu2);
+            if (dmu.y == 0) rowtmp_u *= dmu.x;
+            temp_u[j][n] += rowtmp_u;
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = ROW_TID;
+    get_offsets(a_offset, b_offset, d_offset);
+    y_offset = QUANT_R == 1 ? 1 : QUANT_K/2;
+
+    FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS];
+    FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp_g[j][n] = FLOAT_TYPE(0);
+            temp_u[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    uint num_iters = p.ncols / (K_PER_ITER * ROW_BS);
+    if (num_iters * K_PER_ITER * ROW_BS + K_PER_ITER*tid < p.ncols) {
+        num_iters++;
+    }
+    int unroll_count = 4;
+    uint unrolled_iters = num_iters & ~(unroll_count - 1);
+    uint i = 0;
+    while (i < unrolled_iters) {
+        [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+            iter_gu(temp_g, temp_u, first_row, num_rows, tid, i*K_PER_ITER);
+            i++;
+        }
+    }
+    unroll_count = 2;
+    unrolled_iters = num_iters & ~(unroll_count - 1);
+    while (i < unrolled_iters) {
+        [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+            iter_gu(temp_g, temp_u, first_row, num_rows, tid, i*K_PER_ITER);
+            i++;
+        }
+    }
+    while (i < num_iters) {
+        iter_gu(temp_g, temp_u, first_row, num_rows, tid, i*K_PER_ITER);
+        i++;
+    }
+    reduce_result_gate_up(temp_g, temp_u, d_offset, first_row, num_rows, tid);
+}
+#else
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     // ROW_TID / ROW_BS = gl_LocalInvocationID.x / BLOCK_SIZE unless ARIFI_SUBROW (lane-306 D23/D51: Strata's sub-warp rows)
     const uint tid = ROW_TID;
@@ -277,6 +388,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
+#endif
 
 void main() {
     const uint first_row = NUM_ROWS * WG_ROWBLOCK;

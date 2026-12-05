@@ -35,6 +35,44 @@ layout (constant_id = 3) const uint ARIFI_MMVQ_A_HOIST = 0;
 
 #include "mul_mat_vecq_funcs.glsl"
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+#define data_a           data_a_up
+#define data_a_packed16  data_a_up_packed16
+#define data_a_packed32  data_a_up_packed32
+#define data_a_packed64  data_a_up_packed64
+#define get_dm           get_dm_up
+#define get_scale        get_scale_up
+#define get_d_scale      get_d_scale_up
+#define get_dm_scale     get_dm_scale_up
+#define unpack_q2_0      unpack_q2_0_up
+#define repack           repack_up
+#define repack4          repack4_up
+#define repack8          repack8_up
+#define mul_q8_1         mul_q8_1_up
+#define mmvq_a_t         mmvq_a_up_t
+#define mmvq_load_a      mmvq_load_a_up
+#define mmvq_dot_a       mmvq_dot_a_up
+#define mmvq_dot_product mmvq_dot_product_up
+#include "mul_mat_vecq_funcs.glsl"
+#undef data_a
+#undef data_a_packed16
+#undef data_a_packed32
+#undef data_a_packed64
+#undef get_dm
+#undef get_scale
+#undef get_d_scale
+#undef get_dm_scale
+#undef unpack_q2_0
+#undef repack
+#undef repack4
+#undef repack8
+#undef mul_q8_1
+#undef mmvq_a_t
+#undef mmvq_load_a
+#undef mmvq_dot_a
+#undef mmvq_dot_product
+#endif
+
 void cache_b_block(const uint j, const uint col, const uint b_qs_idx) {
     // Preload data_b block
     const uint b_block_idx = (B_COL(j) + col) / QUANT_K_Q8_1 + b_offset;
@@ -70,6 +108,117 @@ void cache_b_block(const uint j, const uint col, const uint b_qs_idx) {
 #endif
 }
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+void iter_gu(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
+    if (ARIFI_MMVQ_A_HOIST != 0 && NUM_COLS > 1) {
+        mmvq_a_t a_dec[NUM_ROWS];
+
+        uint ibi = first_row*p.ncols;
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+            ibi += p.ncols;
+            if (n < num_rows) {
+                a_dec[n] = mmvq_load_a(a_block_idx, b_qs_idx);
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GCOL_IF(j) {
+                cache_b_block(j, col, b_qs_idx);
+                [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                    if (n < num_rows) {
+                        temp_g[j][n] += mmvq_dot_a(a_dec[n]);
+                    }
+                }
+            }
+        }
+
+        mmvq_a_up_t a_dec_u[NUM_ROWS];
+        ibi = first_row*p.ncols;
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+            ibi += p.ncols;
+            if (n < num_rows) {
+                a_dec_u[n] = mmvq_load_a_up(a_block_idx, b_qs_idx);
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GCOL_IF(j) {
+                cache_b_block(j, col, b_qs_idx);
+                [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                    if (n < num_rows) {
+                        temp_u[j][n] += mmvq_dot_a_up(a_dec_u[n]);
+                    }
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GCOL_IF(j) {
+                cache_b_block(j, col, b_qs_idx);
+
+                uint ibi = first_row*p.ncols;
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+                    ibi += p.ncols;
+
+                    temp_g[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
+                    temp_u[j][n] += mmvq_dot_product_up(a_block_idx, b_qs_idx);
+                }
+            }
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = ROW_TID;
+
+    get_offsets(a_offset, b_offset, d_offset);
+    a_offset *= QUANT_K / QUANT_K_Q8_1;
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS];
+    FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS];
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp_g[j][n] = FLOAT_TYPE(0.0f);
+            temp_u[j][n] = FLOAT_TYPE(0.0f);
+        }
+    }
+
+    const uint col_stride = K_PER_ITER * ROW_BS;
+    uint num_iters = p.ncols / col_stride;
+
+    const uint b_qs_idx = tid % (32 / K_PER_ITER);
+    uint col = tid * K_PER_ITER;
+    while (num_iters >= 4) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            iter_gu(temp_g, temp_u, first_row, num_rows, col, b_qs_idx);
+            col += col_stride;
+        }
+        num_iters -= 4;
+    }
+
+    if (num_iters >= 2) {
+        iter_gu(temp_g, temp_u, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        iter_gu(temp_g, temp_u, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        num_iters -= 2;
+    }
+
+    if (num_iters > 0) {
+        iter_gu(temp_g, temp_u, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+    }
+
+    if (col < p.ncols) {
+        iter_gu(temp_g, temp_u, first_row, num_rows, col, b_qs_idx);
+    }
+
+    reduce_result_gate_up(temp_g, temp_u, d_offset, first_row, num_rows, tid);
+}
+#else
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
     if (ARIFI_MMVQ_A_HOIST != 0 && NUM_COLS > 1) {
         mmvq_a_t a_dec[NUM_ROWS];
@@ -164,6 +313,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
+#endif
 
 void main() {
     const uint first_row = NUM_ROWS * WG_ROWBLOCK;

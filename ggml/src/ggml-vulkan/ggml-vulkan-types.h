@@ -978,6 +978,12 @@ struct vk_device_struct {
     // arifi v1.1.6-rc3: short-K sub-warp rows (ARIFI_SUBROW) q8_1 DP4A MMVQ for MUL_MAT_ID & gather (100% wave64 util on k=512)
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32_sub[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32_sub[GGML_TYPE_COUNT];
+    // arifi v1.2.1: fused FFN gate + up + SwiGLU (q8_1 DP4A MMVQ & F32-activation MMV, 3 dispatches + 2 barriers -> 1 dispatch)
+    vk_pipeline pipeline_dequant_mul_mat_vec_gu_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_gu_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_gu_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_gu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_idg_gu_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1314,6 +1320,9 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE 0x100
+#define MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE_VEC 0x200
+#define MAT_VEC_FUSION_FLAGS_UP_WEIGHT_SCALE_2D 0x400
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1526,6 +1535,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_moe_weighted_sum {};
     bool fused_amax_scale_f16 {};
+    bool fused_gate_up_swiglu {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,

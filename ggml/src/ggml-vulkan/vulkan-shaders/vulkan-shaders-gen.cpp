@@ -892,6 +892,17 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_" + tname + "_f32_f32" + sfx, shader, d);
             }
         }
+        // arifi v1.2.1: fused FFN gate + up + SwiGLU MoE id/gather on F32-activation path (Flint NVFP4 + Q4_K_M full precision)
+        if (tname == "nvfp4" || tname == "q4_k") {
+            for (const std::string sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
+                std::map<std::string, std::string> did = merge_maps(base_dict, {{"ARIFI_GATE_UP_SWIGLU", "1"}, {"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+                if (sfx == "_subgroup") did["USE_SUBGROUP_ADD"] = "1";
+                if (sfx == "_subgroup_no_shmem") did["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
+                string_to_spv("mul_mat_vec_id_gu_" + tname + "_f32_f32" + sfx, shader, did);
+                std::map<std::string, std::string> didg = merge_maps(did, {{"MUL_MAT_ID_GATHER", "1"}});
+                string_to_spv("mul_mat_vec_idg_gu_" + tname + "_f32_f32" + sfx, shader, didg);
+            }
+        }
         // arifi lane-306 D21/D23/D51 (rows 65/66/70) + hq145 (iq2_xxs): Strata's sub-warp rows (ARIFI_SUBROW) on the f32-activation
         // id / gather path (exact arithmetic, float reduction order only). q2_0 uses id only (not a gather type).
         if (tname == "iq2_xxs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "q2_0") {
@@ -944,6 +955,22 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idg);
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+                // arifi v1.2.1: fused FFN gate + up + SwiGLU (dense/shared-expert + MoE id + MoE gather)
+                std::map<std::string, std::string> mmvq_gu = merge_maps(mmvq_base, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_gu);
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+                std::map<std::string, std::string> mmvq_id_gu = merge_maps(mmvq_id, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_id_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_id_gu);
+                string_to_spv("mul_mat_vec_id_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_id_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_id_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_id_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+                std::map<std::string, std::string> mmvq_idg_gu = merge_maps(mmvq_idg, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idg_gu);
+                string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
             // arifi v1.1.6-rc3: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID & gather (100% wave64 util on k=512).
             if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
@@ -1567,14 +1594,27 @@ void write_output_files() {
                 src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
             }
         }
+        if (tname == "nvfp4" || tname == "q4_k") {
+            for (const std::string pfx : {"id_gu_", "idg_gu_"}) {
+                const std::string n = pfx + tname + "_f32_f32";
+                hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+                hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+                if (basename(input_filepath) == "mul_mat_vec.comp") {
+                    src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                    src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+                }
+            }
+        }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (is_moe_gather_q8_1_type(tname)) {
-            const std::string n = "idg_" + tname + "_q8_1_f32";
-            hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
-            hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
-            if (basename(input_filepath) == "mul_mat_vec.comp") {
-                src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
-                src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+            for (const std::string pfx : {"idg_", "gu_", "id_gu_", "idg_gu_"}) {
+                const std::string n = pfx + tname + "_q8_1_f32";
+                hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+                hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+                if (basename(input_filepath) == "mul_mat_vec.comp") {
+                    src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                    src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+                }
             }
         }
 #endif

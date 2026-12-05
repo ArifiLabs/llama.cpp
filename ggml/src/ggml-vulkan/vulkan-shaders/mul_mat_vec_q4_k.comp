@@ -6,6 +6,89 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS];
+FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS];
+
+void calc_superblock_gu(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y1_idx = i * QUANT_K + y_offset;
+    const uint y2_idx = y1_idx + 128;
+
+    vec4 by10_c[NUM_COLS], by132_c[NUM_COLS], by20_c[NUM_COLS], by232_c[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        by10_c[j]  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
+        by132_c[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
+        by20_c[j]  = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
+        by232_c[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4 + 8]);
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+
+        // Gate weights (binding 0)
+        {
+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a[ib].dm);
+            const uint32_t scale0_u32 = data_a_packed16[ib].scales[v_im    ];
+            const uint32_t scale4_u32 = data_a_packed16[ib].scales[v_im + 2];
+            const uint32_t scale8_u32 = data_a_packed16[ib].scales[v_im + 4];
+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+            const uint32_t qs0_u32 = data_a_packed32[ib].qs[q_offset / 4];
+            const uint32_t qs64_u32 = data_a_packed32[ib].qs[q_offset / 4 + 16];
+            const vec4 qs0_lo4 = vec4(unpack8(qs0_u32 & 0x0F0F0F0F));
+            const vec4 qs64_lo4 = vec4(unpack8(qs64_u32 & 0x0F0F0F0F));
+            const vec4 qs0_hi4 = vec4(unpack8((qs0_u32 >> 4) & 0x0F0F0F0F));
+            const vec4 qs64_hi4 = vec4(unpack8((qs64_u32 >> 4) & 0x0F0F0F0F));
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const vec4 by10 = by10_c[j], by132 = by132_c[j], by20 = by20_c[j], by232 = by232_c[j];
+                const FLOAT_TYPE sx = dot(by10,  qs0_lo4);
+                const FLOAT_TYPE sy = dot(by132, qs0_hi4);
+                const FLOAT_TYPE sz = dot(by20,  qs64_lo4);
+                const FLOAT_TYPE sw = dot(by232, qs64_hi4);
+                const FLOAT_TYPE smin =
+                    fma(by10.x + by10.y + by10.z + by10.w,   scale_0_4_l_f.z,
+                    fma(by132.x + by132.y + by132.z + by132.w, scale_0_4_l_f.w,
+                    fma(by20.x + by20.y + by20.z + by20.w,   scale8_f.z,
+                       (by232.x + by232.y + by232.z + by232.w) * scale8_f.w)));
+                temp_g[j][n] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, temp_g[j][n]));
+            }
+        }
+
+        // Up weights (binding 3)
+        {
+            const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_up[ib].dm);
+            const uint32_t scale0_u32 = data_a_up_packed16[ib].scales[v_im    ];
+            const uint32_t scale4_u32 = data_a_up_packed16[ib].scales[v_im + 2];
+            const uint32_t scale8_u32 = data_a_up_packed16[ib].scales[v_im + 4];
+            const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+            const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+            const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+            const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+            const uint32_t qs0_u32 = data_a_up_packed32[ib].qs[q_offset / 4];
+            const uint32_t qs64_u32 = data_a_up_packed32[ib].qs[q_offset / 4 + 16];
+            const vec4 qs0_lo4 = vec4(unpack8(qs0_u32 & 0x0F0F0F0F));
+            const vec4 qs64_lo4 = vec4(unpack8(qs64_u32 & 0x0F0F0F0F));
+            const vec4 qs0_hi4 = vec4(unpack8((qs0_u32 >> 4) & 0x0F0F0F0F));
+            const vec4 qs64_hi4 = vec4(unpack8((qs64_u32 >> 4) & 0x0F0F0F0F));
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const vec4 by10 = by10_c[j], by132 = by132_c[j], by20 = by20_c[j], by232 = by232_c[j];
+                const FLOAT_TYPE sx = dot(by10,  qs0_lo4);
+                const FLOAT_TYPE sy = dot(by132, qs0_hi4);
+                const FLOAT_TYPE sz = dot(by20,  qs64_lo4);
+                const FLOAT_TYPE sw = dot(by232, qs64_hi4);
+                const FLOAT_TYPE smin =
+                    fma(by10.x + by10.y + by10.z + by10.w,   scale_0_4_l_f.z,
+                    fma(by132.x + by132.y + by132.z + by132.w, scale_0_4_l_f.w,
+                    fma(by20.x + by20.y + by20.z + by20.w,   scale8_f.z,
+                       (by232.x + by232.y + by232.z + by232.w) * scale8_f.w)));
+                temp_u[j][n] = fma(dm.x, fma(sx, scale_0_4_l_f.x, fma(sy, scale_0_4_l_f.y, fma(sz, scale8_f.x, sw * scale8_f.y))), fma(-dm.y, smin, temp_u[j][n]));
+            }
+        }
+    }
+}
+#else
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
@@ -83,6 +166,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         }
     }
 }
+#endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     uint a_offset, b_offset, d_offset;
@@ -107,6 +191,19 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint q_offset = 32*v_im + l0;
     const uint y_offset = 64*v_im + l0;
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp_g[j][i] = FLOAT_TYPE(0);
+            temp_u[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+        calc_superblock_gu(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+
+    reduce_result_gate_up(temp_g, temp_u, d_offset, first_row, num_rows, tid);
+#else
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
             temp[j][i] = FLOAT_TYPE(0);
@@ -117,10 +214,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * WG_ROWBLOCK0;
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
