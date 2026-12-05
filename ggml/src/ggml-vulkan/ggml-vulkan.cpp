@@ -8500,21 +8500,46 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
     return &it->second;
 }
 
-static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
+// arifi v1.2.0: for non-quantized F32 MUL_MAT on non-coopmat2 GPUs (e.g. 256-expert MoE router
+// m=256 n=512 k=2048), step down from under-filled large tiles (<= 2/3 CUs) to medium 64x64 tiles
+// so workgroups saturate CUs directly without split_k + split_k_reduce overhead.
+static uint32_t ggml_vk_select_matmul_tile_idx(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
+        uint32_t m, uint32_t n, bool mul_mat_id, bool f32_occ) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+    if (f32_occ && !mul_mat_id && !ctx->device->coopmat2 && ctx->device->shader_core_count > 0 && idx >= 2u) {
+        static const bool enabled = [] {
+            const char * e = getenv("GGML_ARIFI_F32_TILE_OCC");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (enabled) {
+            const auto & pl = configs[idx].unaligned ? configs[idx].unaligned : configs[idx].aligned;
+            const auto & pm = configs[1].unaligned ? configs[1].unaligned : configs[1].aligned;
+            if (pl && pm && pl->wg_denoms[0] > 0 && pl->wg_denoms[1] > 0 && pm->wg_denoms[0] > 0 && pm->wg_denoms[1] > 0) {
+                const uint32_t tiles_l = CEIL_DIV(m, pl->wg_denoms[0]) * CEIL_DIV(n, pl->wg_denoms[1]);
+                const uint32_t tiles_m = CEIL_DIV(m, pm->wg_denoms[0]) * CEIL_DIV(n, pm->wg_denoms[1]);
+                if (tiles_l * 3u <= 2u * ctx->device->shader_core_count && tiles_m >= ctx->device->shader_core_count) {
+                    idx = 1u;
+                }
+            }
+        }
+    }
+    return idx;
+}
+
+static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
+        const std::vector<vk_matmul_pipeline_pair>& configs,
+        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, bool f32_occ = false) {
+    const uint32_t idx = ggml_vk_select_matmul_tile_idx(ctx, configs, m, n, mul_mat_id, f32_occ);
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
-        uint32_t m, uint32_t n, bool mul_mat_id) {
-    auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
-    if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+        uint32_t m, uint32_t n, bool mul_mat_id, bool f32_occ = false) {
+    const uint32_t idx = ggml_vk_select_matmul_tile_idx(ctx, configs, m, n, mul_mat_id, f32_occ);
     return configs[idx].align;
 }
 
@@ -8952,7 +8977,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
     }
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
+    const bool f32_occ = (mmp_type_a == GGML_TYPE_F32);
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false, f32_occ));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     if (use_stream_k && !aligned) {
@@ -8960,13 +8986,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         use_stream_k = false;
     }
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, f32_occ);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
-        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
+        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false, f32_occ);
     }
 
     if (needs_64b_indexing) {
