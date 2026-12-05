@@ -715,7 +715,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
-            // "l_last" is the layer output name that build_cvec and imatrix look for
+            res_hc = build_cvec(res_hc, il);
             cb(res_hc, "l_last", il);
         }
     } else {
@@ -775,6 +775,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cb(cur, "ffn_out", il);
 
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            res_hc = build_cvec(res_hc, il);
             cb(res_hc, "l_last", il);
         };
 
