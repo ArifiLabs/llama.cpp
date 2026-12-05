@@ -11674,7 +11674,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // lane-304 D1048 form B (HQ140 05:36): GGML_ARIFI_FA_VERIFY_SCALAR=1 = a batch of 1-8 query tokens (a verify window) runs the
     // scalar path, whose rows c204 / c207 read bit-equal at every width (coopmat1 rows move by an f16 step with masked-cell content, c207).
     static const bool fa_verify_scalar = [] { const char * s = getenv("GGML_ARIFI_FA_VERIFY_SCALAR"); return s != nullptr && atoi(s) > 0; }();
-    const bool fa_force_scalar = fa_verify_scalar && neq1 <= 8;
+    // arifi v1.2.1: on AMD RDNA3/4 (FA_COOPMAT1, non-CM2), long-context quantized KV decode (q8_0/q4_0/q5_0)
+    // with HSK/HSV <= 128 runs ~1.45x faster on FA_SCALAR MMQ (DP4A integer dot + exact Br=gqa_ratio) than
+    // FA_COOPMAT1 (which dequantizes K/V to fp16 and pads Br=16). Opt-out: GGML_ARIFI_FA_MMQ_DECODE=0.
+    static const bool fa_mmq_decode_env = [] { const char * s = getenv("GGML_ARIFI_FA_MMQ_DECODE"); return !(s != nullptr && s[0] == '0'); }();
+    const bool fa_mmq_decode_eligible = fa_mmq_decode_env && !ctx->device->coopmat2 && ctx->device->coopmat1_fa_support &&
+                                        ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+                                        (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
+                                        neq1 <= 8 && HSK <= 128 && HSV <= 128 &&
+                                        fa_n_kv_max_hint == 0 && !use_kv_rows &&
+                                        ggml_vk_fa_scalar_uses_mmq(ctx->device, k_type_eff, v_type_eff);
+    const bool fa_mmq_decode = fa_mmq_decode_eligible && KV >= 4096;
+    const bool fa_force_scalar = (fa_verify_scalar && neq1 <= 8) || fa_mmq_decode;
     auto fa_tune = [&](uint32_t n_rows) {
         return fa_force_scalar ? get_fa_tuning_params_scalar(ctx->device, HSK, HSV, n_rows, KV, k_type_eff, v_type_eff, f32acc, use_kv_rows)
                                : get_fa_tuning_params(ctx->device, HSK, HSV, n_rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
@@ -11944,6 +11955,36 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         assert(pipeline);
         // Compile early to initialize wg_denoms.
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+        // arifi v1.2.1: pre-compile the long-context FA_SCALAR MMQ pipeline during short-context warmup
+        // so the first KV >= 4096 token never pays a ~1s Vulkan shader JIT stall inside decode.
+        if (fa_mmq_decode_eligible && !fa_mmq_decode && !use_sparse && neq1 == 1) {
+            const vk_fa_tuning_params mmq_tp = get_fa_tuning_params_scalar(ctx->device, HSK, HSV, N, 4096u, k_type_eff, v_type_eff, f32acc, false);
+            const bool mmq_aligned = (q_stride_eff & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
+            vk_fa_pipeline_state mmq_state = get_fa_pipeline_state(ctx->device, mmq_tp, HSK, HSV, mmq_aligned, f32acc,
+                                                                   mask != nullptr, false, logit_softcap != 0, false, false, k_type_eff, v_type_eff,
+                                                                   bias_bins, gqa_tok);
+            if (bias_banded) {
+                mmq_state.flags |= FA_FLAG_BIAS_BANDED;
+            }
+            if (per_query_sink) {
+                mmq_state.flags |= FA_FLAG_PER_QUERY_SINK;
+            }
+            vk_pipeline mmq_pipe = nullptr;
+            {
+                std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
+                auto & pipelines = ctx->device->pipeline_flash_attn_f32_f16;
+                auto it = pipelines.find(mmq_state);
+                if (it != pipelines.end()) {
+                    mmq_pipe = it->second;
+                } else {
+                    pipelines[mmq_state] = mmq_pipe = std::make_shared<vk_pipeline_struct>();
+                }
+            }
+            if (mmq_pipe && !mmq_pipe->compiled) {
+                ggml_pipeline_request_descriptor_sets(ctx, mmq_pipe, 0);
+            }
+        }
     }
 
     uint32_t split_kv = KV;
