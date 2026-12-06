@@ -8858,10 +8858,14 @@ static uint32_t ggml_vk_select_matmul_tile_idx(ggml_backend_vk_context * ctx,
     if (f32_occ && !mul_mat_id && !ctx->device->coopmat2 && ctx->device->coopmat_support &&
         (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
         ctx->device->shader_core_count > 0 && m > 32 && m <= 64 && k >= 2048 && configs.size() >= 3) {
-        static const bool large_m64 = [] {
+        // Default ON on AMDVLK; OFF on Mesa RADV wave64 (SER7 780M ABBA: M64=0 wins +9.19% on Inkling DFlash2 pp2k)
+        static const int large_m64_env = [] {
             const char * e = getenv("GGML_ARIFI_F32_LARGE_M64");
-            return !(e != nullptr && e[0] == '0');
+            return (e != nullptr && *e) ? atoi(e) : -1;
         }();
+        const bool large_m64 = large_m64_env >= 0
+            ? (large_m64_env != 0)
+            : (ctx->device->driver_id != vk::DriverId::eMesaRadv);
         if (large_m64) {
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
@@ -9293,16 +9297,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }();
     const bool iq3s_cm1_skip = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
     const bool iq3s_verify_cm1 = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
-    static const int q5k_cm1_mode = [] {
+    static const int q5k_cm1_env = [] {
         const char * e = getenv("GGML_ARIFI_Q5K_CM1");
-        if (e != nullptr && *e) { return atoi(e); }
-        return 1; // arifi v1.2.2: Q5_K INT8-CM1 beats FP16-WMMA on RDNA3 AMDVLK & RADV (0 = off)
+        return (e != nullptr && *e) ? atoi(e) : -1;
     }();
-    static const int q6k_cm1_mode = [] {
+    static const int q6k_cm1_env = [] {
         const char * e = getenv("GGML_ARIFI_Q6K_CM1");
-        if (e != nullptr && *e) { return atoi(e); }
-        return 1; // arifi v1.2.2: Q6_K INT8-CM1 beats FP16-WMMA on RDNA3 AMDVLK & RADV (+5.2% Qwen4, +4.2% Nemotron, +1.3% Flint Q4_K_M; 0 = off)
+        return (e != nullptr && *e) ? atoi(e) : -1;
     }();
+    const bool is_radv = ctx->device->driver_id == vk::DriverId::eMesaRadv;
+    // arifi v1.2.2: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4);
+    // default OFF on Mesa RADV wave64 (SER7 780M 4-corner ablation: +0.75% recovered on Nemotron pp2048).
+    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 1);
+    const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : (is_radv ? 0 : 1);
     const bool q5k_cm1_skip = src0->type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
                               (q5k_cm1_mode == 0 || ne01 < 1024);
     const bool q6k_cm1_skip = src0->type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
