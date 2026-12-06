@@ -1159,6 +1159,23 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // Qwen4-35B-A3B causal DFlash2 drafters (RadixArk/foobarbif) are trained on next_layer_mix
+        // (post-HC-mix attn_mix.cur), whereas Flash-Next non-causal DFlash2 uses hc_stream_mean.
+        // Honor explicit dflash.target_hidden_reduction metadata if present, otherwise default to causal_attn.
+        {
+            bool use_next_mix = causal_attn;
+            char red_buf[64] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_hidden_reduction", red_buf, sizeof(red_buf)) >= 0) {
+                if (std::strcmp(red_buf, "next_layer_mix") == 0) {
+                    use_next_mix = true;
+                } else if (std::strcmp(red_buf, "stream_mean") == 0 || std::strcmp(red_buf, "none") == 0) {
+                    use_next_mix = false;
+                }
+            }
+            llama_set_embeddings_layer_inp_next_mix(ctx_tgt, use_next_mix);
+            LOG_INF("%s: DFlash target hidden reduction = %s\n", __func__, use_next_mix ? "next_layer_mix" : "stream_mean");
+        }
+
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");

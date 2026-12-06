@@ -124,6 +124,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_next_mix(bool value);
     void set_embeddings_layer_inp_rows(uint32_t n_rows, uint32_t min_rows);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer

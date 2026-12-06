@@ -786,10 +786,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
     ggml_tensor * res_hc_init = res_hc;
 
+    const bool use_next_layer_mix = [&]() {
+        if (const char * e = std::getenv("GGML_ARIFI_QWEN4_DFLASH_MIX")) {
+            return std::atoi(e) != 0;
+        }
+        return cparams.embeddings_layer_inp_next_mix;
+    }();
+
     const auto * la = model.loop_adapter.get();
     if (!la || !la->active() || cparams.loop_passes_override == 1) {
         for (int il = 0; il < n_layer; ++il) {
-            if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            if (!use_next_layer_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
                 res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
                 cb(res->t_layer_inp[il], "layer_inp", il);
                 ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -809,6 +816,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             ggml_tensor * cur = attn_mix.cur;
 
             ggml_build_forward_expand(gf, cur);
+
+            if (use_next_layer_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+                res->t_layer_inp[il] = cur;
+                cb(res->t_layer_inp[il], "layer_inp", il);
+            }
 
             const bool crop_last_attn = (il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
             if (hparams.is_recr(il)) {
@@ -850,7 +862,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     } else {
         auto maybe_tap_layer_inp = [&](int next_il) {
-            if (next_il >= 0 && (size_t) next_il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[next_il]) {
+            if (!use_next_layer_mix && next_il >= 0 && (size_t) next_il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[next_il]) {
                 res->t_layer_inp[next_il] = hc_stream_mean(ctx0, res_hc);
                 cb(res->t_layer_inp[next_il], "layer_inp", next_il);
                 ggml_build_forward_expand(gf, res->t_layer_inp[next_il]);
@@ -874,6 +886,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             ggml_tensor * cur = attn_mix.cur;
 
             ggml_build_forward_expand(gf, cur);
+
+            const bool is_final_visit = (il < la->core_start || il >= la->core_end)
+                ? (pass == 0)
+                : (pass == la->num_passes - 1);
+            if (use_next_layer_mix && is_final_visit && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+                res->t_layer_inp[il] = cur;
+                cb(res->t_layer_inp[il], "layer_inp", il);
+            }
 
             const bool crop_last_attn = (pass == 0 && il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
             if (hparams.is_recr(il)) {

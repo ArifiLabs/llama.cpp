@@ -72,6 +72,7 @@ struct llama_cparams {
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_layer_inp_next_mix; // qwen4exp: capture post-HC-mix attn_mix.cur instead of hc_stream_mean
     uint32_t embeddings_layer_inp_rows; // > 0: extracted layer inputs past the first KV-shared layer are valid only for the last N rows of each ubatch
     uint32_t embeddings_layer_inp_min_rows; // the row window applies only to a ubatch with at least this many rows (0 = any)
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()

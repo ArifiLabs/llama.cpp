@@ -1254,6 +1254,10 @@ extern "C" {
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
 
+    // For hyper-connected architectures (qwen4exp), capture the post-HC-mix attention input (next_layer_mix)
+    // instead of the raw HC stream mean when extracting layer inputs (required by Qwen4-35B-A3B DFlash2).
+    LLAMA_API void llama_set_embeddings_layer_inp_next_mix(struct llama_context * ctx, bool value);
+
     // Row window for extracted layer inputs (0 = off). With n_rows > 0 an architecture with KV-shared layers may compute
     // the layers between the first KV-shared layer and the highest extracted layer only for the last n_rows rows of each
     // ubatch plus its output rows; extracted inputs past the first KV-shared layer are then valid only for those rows.
