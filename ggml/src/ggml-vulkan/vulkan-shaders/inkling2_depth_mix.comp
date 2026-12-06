@@ -58,26 +58,28 @@ void main() {
 
     float acc[MAX_ROWS + 2u];
 #ifdef ARIFI_VEC4
-    for (uint r = 0u; r < p.B; ++r) {
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
         acc[r] = 0.0;
     }
-    acc[MAX_ROWS]      = 0.0;
-    acc[MAX_ROWS + 1u] = 0.0;
 
     for (uint i = tid; i < p.n; i += 128u) {
         const vec4 qi = data_query[q_base + i];
-        for (uint r = 0u; r < p.B; ++r) {
-            acc[r] += dot(data_stack[st_base + r * p.stack_s1 + i], qi);
+        [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                acc[r] += dot(data_stack[st_base + r * p.stack_s1 + i], qi);
+            }
         }
         const vec4 xi = data_cur[xc_base + i];
         acc[MAX_ROWS]      += dot(xi, qi);
         acc[MAX_ROWS + 1u] += dot(xi, xi);
     }
 
-    for (uint r = 0u; r < p.B; ++r) {
-        const float sg = subgroupAdd(acc[r]);
-        if (gl_SubgroupInvocationID == 0u) {
-            s_red[r][gl_SubgroupID] = sg;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            const float sg = subgroupAdd(acc[r]);
+            if (gl_SubgroupInvocationID == 0u) {
+                s_red[r][gl_SubgroupID] = sg;
+            }
         }
     }
     {
@@ -89,12 +91,14 @@ void main() {
         }
     }
     barrier();
-    for (uint r = 0u; r < p.B; ++r) {
-        float tot = 0.0;
-        for (uint w = 0u; w < gl_NumSubgroups; ++w) {
-            tot += s_red[r][w];
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            float tot = 0.0;
+            for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+                tot += s_red[r][w];
+            }
+            acc[r] = tot;
         }
-        acc[r] = tot;
     }
     {
         float tot0 = 0.0;
@@ -110,21 +114,27 @@ void main() {
     const float sc = ((p.norm_cur & 1u) != 0u) ? (1.0 / sqrt(acc[MAX_ROWS + 1u] / float(p.n * 4u) + p.eps)) : 1.0;
     const float cur_logit = p.scale * (sc * acc[MAX_ROWS]);
     float mx = cur_logit;
-    for (uint r = 0u; r < p.B; ++r) {
-        acc[r] = p.scale * acc[r];
-        mx = max(mx, acc[r]);
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            acc[r] = p.scale * acc[r];
+            mx = max(mx, acc[r]);
+        }
     }
 
     float p_cur = exp(cur_logit - mx);
     float sum = p_cur;
-    for (uint r = 0u; r < p.B; ++r) {
-        acc[r] = exp(acc[r] - mx);
-        sum += acc[r];
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            acc[r] = exp(acc[r] - mx);
+            sum += acc[r];
+        }
     }
 
     const float inv = 1.0 / sum;
-    for (uint r = 0u; r < p.B; ++r) {
-        acc[r] *= inv;
+    [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            acc[r] *= inv;
+        }
     }
     p_cur *= inv * sc;
 
@@ -134,16 +144,20 @@ void main() {
         const uint dst_v4_base = (p.dst_off >> 2u) + (q * p.T + t) * p.n;
         for (uint i = tid; i < p.n; i += 128u) {
             vec4 o = p_cur * data_cur[xc_base + i];
-            for (uint r = 0u; r < p.B; ++r) {
-                o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+            [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+                if (r < p.B) {
+                    o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+                }
             }
             data_dst_v4[dst_v4_base + i] = o;
         }
     } else {
         for (uint i = tid; i < p.n; i += 128u) {
             vec4 o = p_cur * data_cur[xc_base + i];
-            for (uint r = 0u; r < p.B; ++r) {
-                o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+            [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
+                if (r < p.B) {
+                    o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+                }
             }
             const uint base_i = i * 4u;
             const uint dst_i = p.dst_off + (t * n_scalar + base_i) * p.Q + q;
