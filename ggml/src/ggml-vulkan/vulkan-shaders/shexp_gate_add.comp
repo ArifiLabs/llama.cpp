@@ -1,0 +1,59 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// arifi v1.2.1 (Wave 4E): Fused shared-expert sigmoid gate + mul + MoE add [+ residual add].
+// Computes (bit-exact with unfused SIGMOID -> MUL -> ADD [-> ADD]):
+//   g      = 1.0 / (1.0 + exp(-gate[it]))
+//   dst    = moe_out[col, it] + (shexp[col, it] * g) [+ residual[col, it]]
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint HAS_RES = 0;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_vec;      // n_embd (scalar) or n_embd / 4 (VEC4)
+    uint n_tokens;
+
+    uint nbg1;       // gate row stride in floats
+    uint nbs1;       // shexp row stride in VEC_T
+    uint nbm1;       // moe_out row stride in VEC_T
+    uint nbr1;       // residual row stride in VEC_T
+    uint nbd1;       // dst row stride in VEC_T
+
+    uint g_offset;   // gate offset in floats
+    uint s_offset;   // shexp offset in VEC_T
+    uint m_offset;   // moe_out offset in VEC_T
+    uint r_offset;   // residual offset in VEC_T
+    uint d_offset;   // dst offset in VEC_T
+};
+
+#if VEC4
+#define VEC_T vec4
+#else
+#define VEC_T float
+#endif
+
+layout(binding = 0, std430) readonly  buffer G { float data_g[]; };
+layout(binding = 1, std430) readonly  buffer S { VEC_T data_s[]; };
+layout(binding = 2, std430) readonly  buffer M { VEC_T data_m[]; };
+layout(binding = 3, std430) readonly  buffer R { VEC_T data_r[]; };
+layout(binding = 4, std430) writeonly buffer D { VEC_T data_d[]; };
+
+void main() {
+    const uint col = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y;
+    if (col >= n_vec || it >= n_tokens) {
+        return;
+    }
+
+    const float g = 1.0f / (1.0f + exp(-data_g[g_offset + it * nbg1]));
+    precise VEC_T s_gated = data_s[s_offset + it * nbs1 + col] * g;
+    VEC_T val = data_m[m_offset + it * nbm1 + col] + s_gated;
+    if (HAS_RES == 1u) {
+        val = val + data_r[r_offset + it * nbr1 + col];
+    }
+    data_d[d_offset + it * nbd1 + col] = val;
+}

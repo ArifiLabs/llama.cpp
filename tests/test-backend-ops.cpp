@@ -5575,6 +5575,78 @@ struct test_dsv4_hc_post_rms_norm : public test_case {
     }
 };
 
+struct test_rms_norm_scale : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const float scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, eps, scale);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 1e-6;
+    }
+
+    test_rms_norm_scale(std::array<int64_t, 4> ne = {128, 16, 64, 1}, float eps = 1e-6f / 128.0f, float scale = 1.0f / 11.3137085f)
+        : ne(ne), eps(eps), scale(scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * out = ggml_scale(ctx, ggml_rms_norm(ctx, a, eps), scale);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+struct test_shexp_gate_add : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    has_res;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, has_res);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 1e-6;
+    }
+
+    test_shexp_gate_add(int64_t n_embd = 2048, int64_t n_tokens = 64, bool has_res = true)
+        : n_embd(n_embd), n_tokens(n_tokens), has_res(has_res) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_tokens);
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * moe   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * sig   = ggml_sigmoid(ctx, gate);
+        ggml_tensor * mul   = ggml_mul(ctx, shexp, sig);
+        ggml_tensor * out   = ggml_add(ctx, moe, mul);
+        if (has_res) {
+            ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            out = ggml_add(ctx, out, res);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
@@ -12609,6 +12681,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2560, 64, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(4096, 64, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(31,   17, true, true));
+
+    // Wave 4E: fused RMS_NORM_SCALE (build_gdn_l2_norm) and SHEXP_GATE_ADD(2)
+    test_cases.emplace_back(new test_rms_norm_scale({128, 16, 1, 1}));
+    test_cases.emplace_back(new test_rms_norm_scale({128, 16, 64, 1}));
+    test_cases.emplace_back(new test_rms_norm_scale({256, 8, 32, 1}, 1e-6f / 256.0f, 1.0f / 16.0f));
+    for (bool has_res : {false, true}) {
+        test_cases.emplace_back(new test_shexp_gate_add(2048, 1,   has_res));
+        test_cases.emplace_back(new test_shexp_gate_add(2048, 64,  has_res));
+        test_cases.emplace_back(new test_shexp_gate_add(31,   17,  has_res));
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

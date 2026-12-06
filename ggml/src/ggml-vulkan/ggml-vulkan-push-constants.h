@@ -291,6 +291,23 @@ struct vk_op_dsv4_hc_post_rms_norm_push_constants {
     float    eps;
 };
 
+struct vk_op_shexp_gate_add_push_constants {
+    uint32_t n_vec;
+    uint32_t n_tokens;
+
+    uint32_t nbg1;
+    uint32_t nbs1;
+    uint32_t nbm1;
+    uint32_t nbr1;
+    uint32_t nbd1;
+
+    uint32_t g_offset;
+    uint32_t s_offset;
+    uint32_t m_offset;
+    uint32_t r_offset;
+    uint32_t d_offset;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;

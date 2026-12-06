@@ -661,6 +661,26 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_rms_nor
     { 4, 0, 3 }, // mul->src[0]       == rms_norm
 };
 
+// arifi v1.2.1 (Wave 4E): shared-expert sigmoid gate + mul + moe add [+ residual add]
+static constexpr std::initializer_list<ggml_op> shexp_gate_add2_pattern {
+    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> shexp_gate_add2_edges {
+    { 1, 1, 0 }, // mul->src[1]  == sigmoid(gate)
+    { 2, 1, 1 }, // add0->src[1] == mul(shexp, sig)
+    { 3, 0, 2 }, // add1->src[0] == add0(moe_out, shexp_g)
+};
+
+static constexpr std::initializer_list<ggml_op> shexp_gate_add_pattern {
+    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> shexp_gate_add_edges {
+    { 1, 1, 0 }, // mul->src[1]  == sigmoid(gate)
+    { 2, 1, 1 }, // add0->src[1] == mul(shexp, sig)
+};
+
 // arifi v1.2.1: fused build_amax_src1_f16 (Flint/Mellum/Laguna MoE down_exps activation rescaling)
 static constexpr std::initializer_list<ggml_op> amax_scale_f16_pattern {
     GGML_OP_UNARY,   // 0: abs(x)
@@ -760,6 +780,7 @@ enum topk_moe_mode {
 
 enum rms_norm_mode {
     RMS_NORM_MUL,
+    RMS_NORM_SCALE,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
     RMS_NORM_MUL_ROPE,
@@ -1152,6 +1173,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_f32;
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_f32;
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_f32;
+    vk_pipeline pipeline_shexp_gate_add_f32;
+    vk_pipeline pipeline_shexp_gate_add2_f32;
+    vk_pipeline pipeline_shexp_gate_add_vec4_f32;
+    vk_pipeline pipeline_shexp_gate_add2_vec4_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1579,6 +1604,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
+    bool fused_shexp_gate_add {};
     bool fused_moe_weighted_sum {};
     bool fused_amax_scale_f16 {};
     bool fused_gate_up_swiglu {};
