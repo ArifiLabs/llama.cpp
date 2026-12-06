@@ -827,6 +827,16 @@ static bool arifi_mmid_bn32_env() {
     return on;
 }
 
+// Wave 5C: FP16-WMMA MUL_MAT_ID medium tile upgrade BM=64->128, BN=64, BK=32, BS=256 (2x B reuse, 2x fewer WGs/LUT inits).
+// Default ON = 1; opt-out: GGML_ARIFI_MMID_BM128=0.
+static bool arifi_mmid_bm128_env() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_ARIFI_MMID_BM128");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // hq145 MoE-Prefill: MUL_MAT_ID narrow-N BN=16 tile (BM=64, BN=16, BK=32, WM=32, WN=16, BS=64) when avg_n <= 16.
 // Default OFF = 0 (measured on RDNA 3.5: doubles expert tiles / halves WG waves, hurting iq3_s/iq3_xxs pp2k); opt-in: GGML_ARIFI_MMID_BN16=1.
 static bool arifi_mmid_bn16_env() {
@@ -3192,13 +3202,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 
-    const bool mmid_bn32 = arifi_mmid_bn32_env();
+    const bool mmid_bn32  = arifi_mmid_bn32_env();
+    const bool mmid_bm128 = arifi_mmid_bm128_env();
     {
         static bool mmid_bn32_once = false;
         if (!mmid_bn32_once) {
             mmid_bn32_once = true;
-            fprintf(stderr, "ggml_vulkan: mul_mat_id BN=32 tile (avg_n<=32): %s [GGML_ARIFI_MMID_BN32]\n",
-                    mmid_bn32 ? "ON" : "OFF");
+            fprintf(stderr, "ggml_vulkan: mul_mat_id BN=32 tile (avg_n<=32): %s [GGML_ARIFI_MMID_BN32], BM=128x64 tile: %s [GGML_ARIFI_MMID_BM128]\n",
+                    mmid_bn32 ? "ON" : "OFF", mmid_bm128 ? "ON" : "OFF");
         }
     }
 
@@ -3588,10 +3599,34 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::vector<uint32_t> n16_warptile_mmid = {
             mmid_n16_bs, mmid_n16_bm, mmid_n16_bn, mmid_n16_bk, mmid_n16_wm, mmid_n16_wn, 2u, mmid_s_tm, mmid_s_tn, mmid_s_tk, mmid_n16_warp
         };
+        const uint32_t mmid_m_bs   = 256u;
+        const uint32_t mmid_m_bm   = 128u;
+        const uint32_t mmid_m_bn   = 64u;
+        const uint32_t mmid_m_bk   = 32u;
+        const uint32_t mmid_m_wn   = 32u;
+        const uint32_t mmid_m_nwarps = (mmid_m_bs >= mmid_s_warp && (mmid_m_bs % mmid_s_warp) == 0u) ? (mmid_m_bs / mmid_s_warp) : 0u;
+        const uint32_t mmid_m_wm   = (mmid_m_nwarps >= 2u && (mmid_m_nwarps % 2u) == 0u) ? (mmid_m_bm / (mmid_m_nwarps / 2u)) : 0u;
+        const bool mmid_m_valid =
+            mmid_bm128 &&
+            mmid_s_tm > 0u && mmid_s_tn > 0u && mmid_s_tk > 0u &&
+            mmid_m_wm > 0u && (mmid_m_bm % mmid_m_wm) == 0u &&
+            (mmid_m_wm % mmid_s_tm) == 0u && (mmid_m_wn % mmid_s_tn) == 0u && (mmid_m_bk % mmid_s_tk) == 0u &&
+            (mmid_s_warp % mmid_s_tm) == 0u && mmid_s_warp <= mmid_s_tm * mmid_s_tn &&
+            (mmid_s_tn % (mmid_s_warp / mmid_s_tm)) == 0u &&
+            mmid_m_bs <= device->properties.limits.maxComputeWorkGroupInvocations &&
+            mmid_m_bs <= device->properties.limits.maxComputeWorkGroupSize[0];
+        const std::vector<uint32_t> m_warptile_mmid = {
+            mmid_m_bs, mmid_m_bm, mmid_m_bn, mmid_m_bk, mmid_m_wm, mmid_m_wn, 2u, mmid_s_tm, mmid_s_tn, mmid_s_tk, mmid_s_warp
+        };
         auto apply_mmid_bn32 = [&](std::vector<vk_tile_config>& tc, ggml_type type, bool is_id) {
             if (mmid_s_valid && is_id && ggml_is_quantized(type) && !tc.empty() &&
                 device->mul_mat_id_s[type] && ggml_vk_matmul_shmem_support(device, s_warptile_mmid, true, type)) {
                 tc[0] = { s_warptile_mmid, { mmid_s_bm, mmid_s_bn, 1u }, s_align };
+            }
+            if (mmid_m_valid && is_id && ggml_is_quantized(type) && tc.size() >= 2 &&
+                device->mul_mat_id_m[type] && tc[1].warptile[1] == 64u && tc[1].warptile[2] == 64u && tc[1].warptile[3] == 32u &&
+                ggml_vk_matmul_shmem_support(device, m_warptile_mmid, true, type)) {
+                tc[1] = { m_warptile_mmid, { mmid_m_bm, mmid_m_bn, 1u }, tc[1].align };
             }
             if (mmid_n16_valid && is_id && ggml_is_quantized(type) && !tc.empty() &&
                 device->mul_mat_id_s[type] && ggml_vk_matmul_shmem_support(device, n16_warptile_mmid, true, type)) {
