@@ -5084,6 +5084,7 @@ struct test_short_conv : public test_case {
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
+    const bool    layout_dtq;
 
     std::vector<ggml_tensor *> verify;
 
@@ -5096,11 +5097,11 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, B, Q, T, shared_norm);
+        return VARS_TO_STR6(n, B, Q, T, shared_norm, layout_dtq);
     }
 
-    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm) {}
+    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, bool layout_dtq = false)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), layout_dtq(layout_dtq) {}
 
     double max_nmse_err() override {
         return 5e-4;
@@ -5127,6 +5128,9 @@ struct test_depth_mix : public test_case {
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
         ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        if (layout_dtq) {
+            out = ggml_cont(ctx, ggml_permute(ctx, out, 2, 0, 1, 3));
+        }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -5174,8 +5178,14 @@ struct test_loop_ctrl : public test_case {
         gate = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, gate, 1e-6f), 2*n, T);
         gate = ggml_mul_mat(ctx, wd, gate);
 
-        ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
-        ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
+        ggml_tensor * gain_raw   = ggml_mul_mat(ctx, wg, gate);
+        ggml_tensor * forget_raw = ggml_mul_mat(ctx, wf, gate);
+        if (T > 8 && gf) {
+            ggml_build_forward_expand(gf, forget_raw);
+            ggml_build_forward_expand(gf, gain_raw);
+        }
+        ggml_tensor * gain   = ggml_tanh(ctx, gain_raw);
+        ggml_tensor * forget = ggml_tanh(ctx, forget_raw);
 
         ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
         ggml_set_name(out, "out");
@@ -12630,10 +12640,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
     }
-    for (int64_t T : { 1, 4, 8 }) {
+    for (int64_t T : { 1, 16 }) {
+        for (int64_t Q : { 3, 4 }) {
+            test_cases.emplace_back(new test_depth_mix(2304, 5, Q, T, false, true));
+            test_cases.emplace_back(new test_depth_mix(2304, 5, Q, T, true,  true));
+        }
+        test_cases.emplace_back(new test_depth_mix(102, 2, 3, T, false, true));
+    }
+    for (int64_t T : { 1, 4, 8, 16 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
+    test_cases.emplace_back(new test_loop_ctrl(102, 32, 16));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

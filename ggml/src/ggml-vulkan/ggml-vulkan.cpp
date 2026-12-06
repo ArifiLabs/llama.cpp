@@ -869,6 +869,20 @@ static uint32_t arifi_inkling2_fuse_mask() {
     }();
     return mask;
 }
+static bool arifi_inkling2_prefill_ctrl_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_ARIFI_INKLING2_PREFILL_CTRL");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+static bool arifi_keep_sigmoid_mul_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_ARIFI_KEEP_SIGMOID_MUL");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
 // hq145 Lane 3B: On RDNA3, NVFP4 FP16-WMMA outperforms INT8 MMQ (which uses 2x scales + UE4M3 LUT); opt-in GGML_ARIFI_NVFP4_MMQ=1 restores INT8 MMQ.
 static bool arifi_nvfp4_mmq_env() {
     static const bool on = [] {
@@ -5582,9 +5596,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32,      ink2_sg_add ? "inkling2_depth_mix_f32_subgroup"      : "inkling2_depth_mix_f32",      ink2_sg_add ? inkling2_depth_mix_f32_subgroup_len      : inkling2_depth_mix_f32_len,      ink2_sg_add ? inkling2_depth_mix_f32_subgroup_data      : inkling2_depth_mix_f32_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,   1, 1}, {}, 1, false, ink2_sg_add);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32, ink2_sg_add ? "inkling2_loop_ctrl_down_f32_subgroup" : "inkling2_loop_ctrl_down_f32", ink2_sg_add ? inkling2_loop_ctrl_down_f32_subgroup_len : inkling2_loop_ctrl_down_f32_len, ink2_sg_add ? inkling2_loop_ctrl_down_f32_subgroup_data : inkling2_loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,   1, 1}, {}, 1, false, ink2_sg_add);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32,   ink2_sg_shf ? "inkling2_loop_ctrl_up_f32_subgroup"   : "inkling2_loop_ctrl_up_f32",   ink2_sg_shf ? inkling2_loop_ctrl_up_f32_subgroup_len   : inkling2_loop_ctrl_up_f32_len,   ink2_sg_shf ? inkling2_loop_ctrl_up_f32_subgroup_data   : inkling2_loop_ctrl_up_f32_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {8,   1, 1}, {}, 1, false, ink2_sg_shf);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_norm_f32, ink2_sg_add ? "inkling2_loop_ctrl_norm_f32_subgroup" : "inkling2_loop_ctrl_norm_f32", ink2_sg_add ? inkling2_loop_ctrl_norm_f32_subgroup_len : inkling2_loop_ctrl_norm_f32_len, ink2_sg_add ? inkling2_loop_ctrl_norm_f32_subgroup_data : inkling2_loop_ctrl_norm_f32_data, "main", 3, sizeof(vk_op_inkling2_loop_ctrl_norm_push_constants), {1,   1, 1}, {}, 1, false, ink2_sg_add);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_apply_f32,      "inkling2_loop_ctrl_apply_f32",      inkling2_loop_ctrl_apply_f32_len,      inkling2_loop_ctrl_apply_f32_data,      "main", 5, sizeof(vk_op_inkling2_loop_ctrl_apply_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_apply_f32_vec4, "inkling2_loop_ctrl_apply_f32_vec4", inkling2_loop_ctrl_apply_f32_vec4_len, inkling2_loop_ctrl_apply_f32_vec4_data, "main", 5, sizeof(vk_op_inkling2_loop_ctrl_apply_push_constants), {256, 1, 1}, {}, 1);
     if (ink2_sg_add) {
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32_vec4,      "inkling2_depth_mix_f32_vec4_subgroup",      inkling2_depth_mix_f32_vec4_subgroup_len,      inkling2_depth_mix_f32_vec4_subgroup_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,  1, 1}, {}, 1, false, true);
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32_vec4, "inkling2_loop_ctrl_down_f32_vec4_subgroup", inkling2_loop_ctrl_down_f32_vec4_subgroup_len, inkling2_loop_ctrl_down_f32_vec4_subgroup_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,  1, 1}, {}, 1, false, true);
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_norm_f32_vec4, "inkling2_loop_ctrl_norm_f32_vec4_subgroup", inkling2_loop_ctrl_norm_f32_vec4_subgroup_len, inkling2_loop_ctrl_norm_f32_vec4_subgroup_data, "main", 3, sizeof(vk_op_inkling2_loop_ctrl_norm_push_constants), {1,  1, 1}, {}, 1, false, true);
     }
     if (ink2_sg_shf) {
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_up_f32_vec4,   "inkling2_loop_ctrl_up_f32_vec4_subgroup",   inkling2_loop_ctrl_up_f32_vec4_subgroup_len,   inkling2_loop_ctrl_up_f32_vec4_subgroup_data,   "main", 6, sizeof(vk_op_inkling2_loop_ctrl_up_push_constants),   {16, 1, 1}, {}, 1, false, true);
@@ -17327,12 +17345,13 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         pc.cur_off   = mis_f32(cur);
         pc.query_off = mis_f32(query);
         pc.dst_off   = mis_f32(dst);
-        pc.norm_cur  = st.flag0 ? 1u : 0u;
+        pc.norm_cur  = (st.flag0 ? 1u : 0u) | (st.flag1 ? 2u : 0u);
         pc.eps       = st.f0;
         pc.scale     = st.f1;
 
         const bool use_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_depth_mix_f32_vec4 != nullptr &&
-            ((pc.n | pc.stack_s1 | pc.stack_s2 | pc.cur_s1 | pc.query_s1 | pc.stack_off | pc.cur_off | pc.query_off) & 3u) == 0u;
+            ((pc.n | pc.stack_s1 | pc.stack_s2 | pc.cur_s1 | pc.query_s1 | pc.stack_off | pc.cur_off | pc.query_off) & 3u) == 0u &&
+            ((pc.dst_off & 3u) == 0u || (!st.flag1 && pc.Q > 1u));
         vk_pipeline pipeline = use_vec4 ? ctx->device->pipeline_inkling2_depth_mix_f32_vec4
                                         : ctx->device->pipeline_inkling2_depth_mix_f32;
         if (use_vec4) {
@@ -17442,6 +17461,100 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         ggml_pipeline_request_descriptor_sets(ctx, p_up, 1);
 
         ggml_vk_dispatch_pipeline(ctx, subctx, p_up, { cur_buf, msg_buf, gate_buf, wg_buf, wf_buf, dst_buf }, pc_u, { n, T, 1u });
+        break;
+    }
+    case ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL_NORM: {
+        static const bool ink2_vec4_on = [] {
+            const char * e = getenv("GGML_ARIFI_INKLING2_VEC4");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        const ggml_tensor * cur = st.a;
+        const ggml_tensor * msg = st.b;
+        ggml_tensor *       dst = st.out0;
+
+        vk_op_inkling2_loop_ctrl_norm_push_constants pc{};
+        pc.n       = static_cast<uint32_t>(cur->ne[0]);
+        pc.cur_s1  = static_cast<uint32_t>(cur->nb[1] / sizeof(float));
+        pc.msg_s1  = static_cast<uint32_t>(msg->nb[1] / sizeof(float));
+        pc.dst_s1  = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
+        pc.cur_off = mis_f32(cur);
+        pc.msg_off = mis_f32(msg);
+        pc.dst_off = mis_f32(dst);
+        pc.eps     = st.f0;
+        const uint32_t T = static_cast<uint32_t>(cur->ne[1]);
+
+        const bool use_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_loop_ctrl_norm_f32_vec4 != nullptr &&
+            ((pc.n | pc.cur_s1 | pc.msg_s1 | pc.dst_s1 | pc.cur_off | pc.msg_off | pc.dst_off) & 3u) == 0u;
+        vk_pipeline pipeline = use_vec4 ? ctx->device->pipeline_inkling2_loop_ctrl_norm_f32_vec4
+                                        : ctx->device->pipeline_inkling2_loop_ctrl_norm_f32;
+        if (use_vec4) {
+            pc.n       /= 4u;
+            pc.cur_s1  /= 4u;
+            pc.msg_s1  /= 4u;
+            pc.dst_s1  /= 4u;
+            pc.cur_off /= 4u;
+            pc.msg_off /= 4u;
+            pc.dst_off /= 4u;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+            ggml_vk_tensor_subbuffer(ctx, cur, true),
+            ggml_vk_tensor_subbuffer(ctx, msg, true),
+            ggml_vk_tensor_subbuffer(ctx, dst, true),
+        }, pc, { 2u, T, 1u });
+        break;
+    }
+    case ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL_APPLY: {
+        static const bool ink2_vec4_on = [] {
+            const char * e = getenv("GGML_ARIFI_INKLING2_VEC4");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        const ggml_tensor * cur   = st.a;
+        const ggml_tensor * msg   = st.b;
+        const ggml_tensor * f_raw = st.c;
+        const ggml_tensor * g_raw = st.d;
+        ggml_tensor *       dst   = st.out0;
+
+        vk_op_inkling2_loop_ctrl_apply_push_constants pc{};
+        pc.n       = static_cast<uint32_t>(cur->ne[0]);
+        pc.T       = static_cast<uint32_t>(cur->ne[1]);
+        pc.cur_s1  = static_cast<uint32_t>(cur->nb[1]   / sizeof(float));
+        pc.msg_s1  = static_cast<uint32_t>(msg->nb[1]   / sizeof(float));
+        pc.f_s1    = static_cast<uint32_t>(f_raw->nb[1] / sizeof(float));
+        pc.g_s1    = static_cast<uint32_t>(g_raw->nb[1] / sizeof(float));
+        pc.dst_s1  = static_cast<uint32_t>(dst->nb[1]   / sizeof(float));
+        pc.cur_off = mis_f32(cur);
+        pc.msg_off = mis_f32(msg);
+        pc.f_off   = mis_f32(f_raw);
+        pc.g_off   = mis_f32(g_raw);
+        pc.dst_off = mis_f32(dst);
+
+        const bool use_vec4 = ink2_vec4_on && ctx->device->pipeline_inkling2_loop_ctrl_apply_f32_vec4 != nullptr &&
+            ((pc.n | pc.cur_s1 | pc.msg_s1 | pc.f_s1 | pc.g_s1 | pc.dst_s1 |
+              pc.cur_off | pc.msg_off | pc.f_off | pc.g_off | pc.dst_off) & 3u) == 0u;
+        vk_pipeline pipeline = use_vec4 ? ctx->device->pipeline_inkling2_loop_ctrl_apply_f32_vec4
+                                        : ctx->device->pipeline_inkling2_loop_ctrl_apply_f32;
+        if (use_vec4) {
+            pc.n       /= 4u;
+            pc.cur_s1  /= 4u;
+            pc.msg_s1  /= 4u;
+            pc.f_s1    /= 4u;
+            pc.g_s1    /= 4u;
+            pc.dst_s1  /= 4u;
+            pc.cur_off /= 4u;
+            pc.msg_off /= 4u;
+            pc.f_off   /= 4u;
+            pc.g_off   /= 4u;
+            pc.dst_off /= 4u;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+            ggml_vk_tensor_subbuffer(ctx, cur,   true),
+            ggml_vk_tensor_subbuffer(ctx, msg,   true),
+            ggml_vk_tensor_subbuffer(ctx, f_raw, true),
+            ggml_vk_tensor_subbuffer(ctx, g_raw, true),
+            ggml_vk_tensor_subbuffer(ctx, dst,   true),
+        }, pc, { pc.n, pc.T, 1u });
         break;
     }
     default:
@@ -20837,9 +20950,91 @@ static const char * ggml_vk_try_fuse_inkling2(ggml_backend_vk_context * ctx, ggm
                 }
             }
         }
+        // 4b. Prefill Loop Controller Norm (T > 8, or any T when 12-op decode path did not fire):
+        //     CONCAT(RESHAPE(cur), RESHAPE(msg), dim=1) -> RMS_NORM([n, 2, T])
+        if (arifi_inkling2_prefill_ctrl_enabled() && i + 2 <= cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->src[0] == node0 &&
+            node0->src[0] && node0->src[1] &&
+            node0->src[0]->op == GGML_OP_RESHAPE && node0->src[1]->op == GGML_OP_RESHAPE) {
+            const ggml_tensor * r0  = node0->src[0];
+            const ggml_tensor * r1  = node0->src[1];
+            const ggml_tensor * cur = r0->src[0];
+            const ggml_tensor * msg = r1->src[0];
+            ggml_tensor *       dst = cgraph->nodes[i + 1];
+            if (cur && msg && cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(cur) && ggml_is_contiguous(msg) && ggml_is_contiguous(dst) &&
+                ggml_are_same_shape(cur, msg) && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+                r0->ne[0] == cur->ne[0] && r0->ne[1] == 1 && r0->ne[2] == cur->ne[1] && r0->ne[3] == 1 &&
+                r1->ne[0] == cur->ne[0] && r1->ne[1] == 1 && r1->ne[2] == cur->ne[1] && r1->ne[3] == 1 &&
+                dst->ne[0] == cur->ne[0] && dst->ne[1] == 2 && dst->ne[2] == cur->ne[1] && dst->ne[3] == 1 &&
+                cur->ne[1] <= 65535) {
+                static constexpr ggml_op ops2[] = { GGML_OP_CONCAT, GGML_OP_RMS_NORM };
+                const int out = i + 1;
+                if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, &out, 1) &&
+                    ggml_vk_inkling2_check_ranges(cgraph, i, 2, &out, 1)) {
+                    ctx->num_additional_fused_ops = 1;
+                    ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL_NORM;
+                    ctx->fused_inkling2 = {};
+                    ctx->fused_inkling2.a    = cur;
+                    ctx->fused_inkling2.b    = msg;
+                    ctx->fused_inkling2.out0 = dst;
+                    ctx->fused_inkling2.f0   = ggml_get_op_params_f32(dst, 0);
+                    return "INKLING2_LOOP_CTRL_NORM";
+                }
+            }
+        }
     }
 
-    // 5. Depth Mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
+    // 4c. Prefill Loop Controller Elementwise Apply:
+    //     TANH(f_raw) -> MUL(cur) -> SUB(cur, .) -> TANH(g_raw) -> MUL(msg) -> ADD
+    if ((fmask & 16u) && arifi_inkling2_prefill_ctrl_enabled() &&
+        node0->op == GGML_OP_UNARY && ggml_get_unary_op(node0) == GGML_UNARY_OP_TANH && i + 6 <= cgraph->n_nodes) {
+        static constexpr ggml_op ops6[] = {
+            GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+        };
+        bool ok = true;
+        for (int k = 0; k < 6; ++k) { if (cgraph->nodes[i + k]->op != ops6[k]) { ok = false; break; } }
+        if (ok && ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_TANH) {
+            ggml_tensor ** nd = cgraph->nodes + i;
+            const ggml_tensor * f_raw = nd[0]->src[0];
+            const ggml_tensor * cur   = (nd[1]->src[0] == nd[0]) ? nd[1]->src[1] : (nd[1]->src[1] == nd[0] ? nd[1]->src[0] : nullptr);
+            const ggml_tensor * g_raw = nd[3]->src[0];
+            const ggml_tensor * msg   = (nd[4]->src[0] == nd[3]) ? nd[4]->src[1] : (nd[4]->src[1] == nd[3] ? nd[4]->src[0] : nullptr);
+            ggml_tensor *       dst   = nd[5];
+            const bool wired = cur && msg && f_raw && g_raw &&
+                nd[2]->src[0] == cur && nd[2]->src[1] == nd[1] &&
+                ((dst->src[0] == nd[2] && dst->src[1] == nd[4]) || (dst->src[0] == nd[4] && dst->src[1] == nd[2]));
+            if (wired && cur->ne[2] == 1 && cur->ne[3] == 1 && cur->ne[1] <= 65535) {
+                bool shapes_ok = true;
+                for (const ggml_tensor * t : { cur, msg, f_raw, g_raw, (const ggml_tensor *)dst }) {
+                    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(cur, t)) {
+                        shapes_ok = false;
+                    }
+                }
+                auto safe_ew_src = [&](const ggml_tensor * s) {
+                    if (!ggml_vk_inkling2_overlap(s, dst)) return true;
+                    return s->buffer == dst->buffer &&
+                           (vk_tensor_offset(s) + s->view_offs) == (vk_tensor_offset(dst) + dst->view_offs) &&
+                           s->nb[1] == dst->nb[1];
+                };
+                const int out = i + 5;
+                if (shapes_ok && ggml_can_fuse_subgraph(cgraph, i, 6, ops6, &out, 1) &&
+                    safe_ew_src(cur) && safe_ew_src(msg) && safe_ew_src(f_raw) && safe_ew_src(g_raw)) {
+                    ctx->num_additional_fused_ops = 5;
+                    ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL_APPLY;
+                    ctx->fused_inkling2 = {};
+                    ctx->fused_inkling2.a    = cur;
+                    ctx->fused_inkling2.b    = msg;
+                    ctx->fused_inkling2.c    = f_raw;
+                    ctx->fused_inkling2.d    = g_raw;
+                    ctx->fused_inkling2.out0 = dst;
+                    return "INKLING2_LOOP_CTRL_APPLY";
+                }
+            }
+        }
+    }
+
+    // 5. Depth Mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT [-> PERMUTE(2,0,1,3) -> CONT]
     if ((fmask & 8u) && (node0->op == GGML_OP_RMS_NORM || node0->op == GGML_OP_CONCAT)) {
         const bool has_norm = (node0->op == GGML_OP_RMS_NORM);
         const int j = i + (has_norm ? 1 : 0);
@@ -20848,7 +21043,7 @@ static const char * ggml_vk_try_fuse_inkling2(ggml_backend_vk_context * ctx, ggm
             if (cc->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cc, 0) == 1 &&
                 ((has_norm && cc->src[1] == node0) || (!has_norm && cc->src[1] && cc->src[1]->op == GGML_OP_RMS_NORM))) {
                 const bool has_rep = (cgraph->nodes[j + 1]->op == GGML_OP_REPEAT);
-                ggml_op ops[8];
+                ggml_op ops[10];
                 int n = 0;
                 if (has_norm) ops[n++] = GGML_OP_RMS_NORM;
                 ops[n++] = GGML_OP_CONCAT;
@@ -20886,20 +21081,58 @@ static const char * ggml_vk_try_fuse_inkling2(ggml_backend_vk_context * ctx, ggm
                             for (const ggml_tensor * t : { stack, cur, query, cc, mm1, sm, (const ggml_tensor *)mm2 }) {
                                 if (t->type != GGML_TYPE_F32) shapes_ok = false;
                             }
-                            const int out = i + n - 1;
-                            if (shapes_ok && ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) &&
-                                ggml_vk_inkling2_check_ranges(cgraph, i, n, &out, 1)) {
-                                ctx->num_additional_fused_ops = n - 1;
-                                ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_DEPTH_MIX;
-                                ctx->fused_inkling2 = {};
-                                ctx->fused_inkling2.a     = stack;
-                                ctx->fused_inkling2.b     = cur;
-                                ctx->fused_inkling2.c     = query;
-                                ctx->fused_inkling2.out0  = mm2;
-                                ctx->fused_inkling2.flag0 = has_norm;
-                                ctx->fused_inkling2.f0    = has_norm ? ggml_get_op_params_f32(node0, 0) : 0.0f;
-                                ctx->fused_inkling2.f1    = ggml_get_op_params_f32(sm, 0);
-                                return "INKLING2_DEPTH_MIX";
+                            if (shapes_ok) {
+                                // Wave 5B: absorb trailing PERMUTE(2,0,1,3) + CONT into [ne, T, Q] coalesced vec4 layout
+                                if (i + n + 2 <= cgraph->n_nodes &&
+                                    cgraph->nodes[i + n]->op == GGML_OP_PERMUTE &&
+                                    cgraph->nodes[i + n]->src[0] == mm2 &&
+                                    ggml_get_op_params_i32(cgraph->nodes[i + n], 0) == 2 &&
+                                    ggml_get_op_params_i32(cgraph->nodes[i + n], 1) == 0 &&
+                                    ggml_get_op_params_i32(cgraph->nodes[i + n], 2) == 1 &&
+                                    ggml_get_op_params_i32(cgraph->nodes[i + n], 3) == 3 &&
+                                    cgraph->nodes[i + n + 1]->op == GGML_OP_CONT &&
+                                    cgraph->nodes[i + n + 1]->src[0] == cgraph->nodes[i + n] &&
+                                    cgraph->nodes[i + n + 1]->type == GGML_TYPE_F32 &&
+                                    ggml_is_contiguous(cgraph->nodes[i + n + 1]) &&
+                                    cgraph->nodes[i + n + 1]->ne[0] == ne &&
+                                    cgraph->nodes[i + n + 1]->ne[1] == T &&
+                                    cgraph->nodes[i + n + 1]->ne[2] == Q &&
+                                    cgraph->nodes[i + n + 1]->ne[3] == 1) {
+                                    ops[n]     = GGML_OP_PERMUTE;
+                                    ops[n + 1] = GGML_OP_CONT;
+                                    const int out_dtq = i + n + 1;
+                                    if (ggml_can_fuse_subgraph(cgraph, i, n + 2, ops, &out_dtq, 1) &&
+                                        ggml_vk_inkling2_check_ranges(cgraph, i, n + 2, &out_dtq, 1)) {
+                                        ctx->num_additional_fused_ops = n + 1;
+                                        ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_DEPTH_MIX;
+                                        ctx->fused_inkling2 = {};
+                                        ctx->fused_inkling2.a     = stack;
+                                        ctx->fused_inkling2.b     = cur;
+                                        ctx->fused_inkling2.c     = query;
+                                        ctx->fused_inkling2.out0  = cgraph->nodes[i + n + 1];
+                                        ctx->fused_inkling2.flag0 = has_norm;
+                                        ctx->fused_inkling2.flag1 = true;
+                                        ctx->fused_inkling2.f0    = has_norm ? ggml_get_op_params_f32(node0, 0) : 0.0f;
+                                        ctx->fused_inkling2.f1    = ggml_get_op_params_f32(sm, 0);
+                                        return "INKLING2_DEPTH_MIX";
+                                    }
+                                }
+                                const int out = i + n - 1;
+                                if (ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) &&
+                                    ggml_vk_inkling2_check_ranges(cgraph, i, n, &out, 1)) {
+                                    ctx->num_additional_fused_ops = n - 1;
+                                    ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_DEPTH_MIX;
+                                    ctx->fused_inkling2 = {};
+                                    ctx->fused_inkling2.a     = stack;
+                                    ctx->fused_inkling2.b     = cur;
+                                    ctx->fused_inkling2.c     = query;
+                                    ctx->fused_inkling2.out0  = mm2;
+                                    ctx->fused_inkling2.flag0 = has_norm;
+                                    ctx->fused_inkling2.flag1 = false;
+                                    ctx->fused_inkling2.f0    = has_norm ? ggml_get_op_params_f32(node0, 0) : 0.0f;
+                                    ctx->fused_inkling2.f1    = ggml_get_op_params_f32(sm, 0);
+                                    return "INKLING2_DEPTH_MIX";
+                                }
                             }
                         }
                     }
@@ -22663,7 +22896,28 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     return 12;
                 }
             }
-            // 5. Depth Mix (6..8 nodes)
+            // 4b. Prefill Loop Controller Norm (2 nodes)
+            if ((fmask & 16u) && arifi_inkling2_prefill_ctrl_enabled() &&
+                n0->op == GGML_OP_CONCAT && ggml_get_op_params_i32(n0, 0) == 1 &&
+                i + 2 <= graph->n_nodes && graph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+                graph->nodes[i + 1]->src[0] == n0 &&
+                n0->src[0] && n0->src[1] &&
+                n0->src[0]->op == GGML_OP_RESHAPE && n0->src[1]->op == GGML_OP_RESHAPE) {
+                return 2;
+            }
+            // 4c. Prefill Loop Controller Elementwise Apply (6 nodes)
+            if ((fmask & 16u) && arifi_inkling2_prefill_ctrl_enabled() &&
+                n0->op == GGML_OP_UNARY && ggml_get_unary_op(n0) == GGML_UNARY_OP_TANH && i + 6 <= graph->n_nodes) {
+                static constexpr ggml_op ops6[6] = {
+                    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+                };
+                bool ok = true;
+                for (int k = 0; k < 6; ++k) { if (graph->nodes[i + k]->op != ops6[k]) { ok = false; break; } }
+                if (ok && ggml_get_unary_op(graph->nodes[i + 3]) == GGML_UNARY_OP_TANH) {
+                    return 6;
+                }
+            }
+            // 5. Depth Mix (6..10 nodes, with optional trailing PERMUTE(2,0,1,3) + CONT)
             if ((fmask & 8u) && (n0->op == GGML_OP_RMS_NORM || n0->op == GGML_OP_CONCAT)) {
                 const bool has_norm = (n0->op == GGML_OP_RMS_NORM);
                 const int j = i + (has_norm ? 1 : 0);
@@ -22679,7 +22933,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         graph->nodes[b + 2]->op == GGML_OP_TRANSPOSE &&
                         graph->nodes[b + 3]->op == GGML_OP_CONT &&
                         graph->nodes[b + 4]->op == GGML_OP_MUL_MAT) {
-                        return (b + 5) - i;
+                        int end = b + 5;
+                        if (end + 2 <= graph->n_nodes &&
+                            graph->nodes[end]->op == GGML_OP_PERMUTE &&
+                            graph->nodes[end]->src[0] == graph->nodes[b + 4] &&
+                            graph->nodes[end + 1]->op == GGML_OP_CONT &&
+                            graph->nodes[end + 1]->src[0] == graph->nodes[end]) {
+                            end += 2;
+                        }
+                        return end - i;
                     }
                 }
             }
@@ -22718,6 +22980,34 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         ink_member[idx + k] = true;
                     }
                     idx += sp;
+                    continue;
+                }
+            }
+            idx++;
+        }
+    }
+    // arifi v1.2.1 Wave 5B: keep adjacent {UNARY(SIGMOID), MUL} pairs together so graph_optimize
+    // does not hoist SIGMOID away from its gated MUL (recovers 48/48 gates on Inkling-2 + 8/10 QSA gates on Qwen4).
+    if (!ctx->device->disable_fusion && arifi_keep_sigmoid_mul_enabled()) {
+        for (int idx = 0; idx + 1 < graph->n_nodes; ) {
+            if (ink_member[idx] || ink_member[idx + 1]) {
+                idx++;
+                continue;
+            }
+            const ggml_tensor * n0 = graph->nodes[idx];
+            const ggml_tensor * n1 = graph->nodes[idx + 1];
+            if (n0->op == GGML_OP_UNARY && ggml_get_unary_op(n0) == GGML_UNARY_OP_SIGMOID &&
+                n1->op == GGML_OP_MUL && ggml_nelements(n1) >= 65536 &&
+                ggml_vk_can_fuse_unary_mul_pair(graph, idx)) {
+                // Defer to shexp_gate_add / shexp_gate_add2 when followed by ADD(..., mul)
+                const bool is_shexp = (idx + 2 < graph->n_nodes &&
+                    graph->nodes[idx + 2]->op == GGML_OP_ADD &&
+                    graph->nodes[idx + 2]->src[1] == n1);
+                if (!is_shexp) {
+                    ink_span[idx] = 2;
+                    ink_member[idx]     = true;
+                    ink_member[idx + 1] = true;
+                    idx += 2;
                     continue;
                 }
             }

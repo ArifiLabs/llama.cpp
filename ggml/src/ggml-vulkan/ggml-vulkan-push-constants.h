@@ -1160,6 +1160,19 @@ struct vk_op_inkling2_loop_ctrl_up_push_constants {
 };
 static_assert(sizeof(vk_op_inkling2_loop_ctrl_up_push_constants) <= 128, "inkling2_loop_ctrl_up pc > 128B");
 
+struct vk_op_inkling2_loop_ctrl_norm_push_constants {
+    uint32_t n, cur_s1, msg_s1, dst_s1;
+    uint32_t cur_off, msg_off, dst_off;
+    float eps;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_norm_push_constants) <= 128, "inkling2_loop_ctrl_norm pc > 128B");
+
+struct vk_op_inkling2_loop_ctrl_apply_push_constants {
+    uint32_t n, T, cur_s1, msg_s1, f_s1, g_s1, dst_s1;
+    uint32_t cur_off, msg_off, f_off, g_off, dst_off;
+};
+static_assert(sizeof(vk_op_inkling2_loop_ctrl_apply_push_constants) <= 128, "inkling2_loop_ctrl_apply pc > 128B");
+
 template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, T &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     GGML_UNUSED(p);
     GGML_UNUSED(src0);

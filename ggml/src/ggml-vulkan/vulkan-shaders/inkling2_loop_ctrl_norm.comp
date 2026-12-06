@@ -1,0 +1,104 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#ifdef USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// Fused Inkling-2 loop controller input normalization (prefill T > 8):
+//   dst[:, 0, t] = rms_norm(cur[:, t], eps)
+//   dst[:, 1, t] = rms_norm(msg[:, t], eps)
+// Replaces CONCAT(RESHAPE(cur), RESHAPE(msg), dim=1) + RMS_NORM([n, 2, T]).
+
+#ifdef ARIFI_VEC4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer Cur { vec4 data_cur[]; };
+layout(binding = 1) readonly  buffer Msg { vec4 data_msg[]; };
+layout(binding = 2) writeonly buffer Dst { vec4 data_dst[]; };
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer Cur { float data_cur[]; };
+layout(binding = 1) readonly  buffer Msg { float data_msg[]; };
+layout(binding = 2) writeonly buffer Dst { float data_dst[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint cur_s1;
+    uint msg_s1;
+    uint dst_s1;
+    uint cur_off;
+    uint msg_off;
+    uint dst_off;
+    float eps;
+} p;
+
+#ifdef USE_SUBGROUP_ADD
+shared float s_red[16];
+#else
+shared float s_red[256];
+#endif
+
+void main() {
+    const uint row = gl_WorkGroupID.x; // 0 = cur, 1 = msg
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint src_base = (row == 0u) ? (p.cur_off + t * p.cur_s1) : (p.msg_off + t * p.msg_s1);
+    const uint dst_base = p.dst_off + (2u * t + row) * p.dst_s1;
+
+    float sum = 0.0;
+#ifdef ARIFI_VEC4
+    for (uint i = tid; i < p.n; i += 128u) {
+        const vec4 x = (row == 0u) ? data_cur[src_base + i] : data_msg[src_base + i];
+        sum += dot(x, x);
+    }
+    const float sg = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+        tot += s_red[w];
+    }
+    const float sc = inversesqrt(tot / float(p.n * 4u) + p.eps);
+    for (uint i = tid; i < p.n; i += 128u) {
+        const vec4 x = (row == 0u) ? data_cur[src_base + i] : data_msg[src_base + i];
+        data_dst[dst_base + i] = x * sc;
+    }
+#else
+    for (uint i = tid; i < p.n; i += 256u) {
+        const float x = (row == 0u) ? data_cur[src_base + i] : data_msg[src_base + i];
+        sum += x * x;
+    }
+#ifdef USE_SUBGROUP_ADD
+    const float sg = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+        tot += s_red[w];
+    }
+#else
+    s_red[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[tid] += s_red[tid + s];
+        }
+        barrier();
+    }
+    const float tot = s_red[0];
+#endif
+    const float sc = inversesqrt(tot / float(p.n) + p.eps);
+    for (uint i = tid; i < p.n; i += 256u) {
+        const float x = (row == 0u) ? data_cur[src_base + i] : data_msg[src_base + i];
+        data_dst[dst_base + i] = x * sc;
+    }
+#endif
+}

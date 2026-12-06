@@ -1203,6 +1203,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_loop_ctrl_down_f32_vec4;
     vk_pipeline pipeline_inkling2_loop_ctrl_up_f32;
     vk_pipeline pipeline_inkling2_loop_ctrl_up_f32_vec4;
+    vk_pipeline pipeline_inkling2_loop_ctrl_norm_f32;
+    vk_pipeline pipeline_inkling2_loop_ctrl_norm_f32_vec4;
+    vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32;
+    vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32_vec4;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
@@ -1616,6 +1620,8 @@ struct ggml_backend_vk_context {
         INKLING2_FUSE_SHORT_CONV,
         INKLING2_FUSE_DEPTH_MIX,
         INKLING2_FUSE_LOOP_CTRL,
+        INKLING2_FUSE_LOOP_CTRL_NORM,
+        INKLING2_FUSE_LOOP_CTRL_APPLY,
     };
     inkling2_fuse_mode fused_inkling2_mode {INKLING2_FUSE_NONE};
     struct inkling2_fuse_state {
@@ -1629,6 +1635,7 @@ struct ggml_backend_vk_context {
         float f0 {}, f1 {}, f2 {}, f3 {}, f4 {}, f5 {}, f6 {}, f7 {};
         int64_t i0 {}, i1 {}, i2 {}, i3 {}, i4 {}, i5 {}, i6 {}, i7 {};
         bool flag0 {};
+        bool flag1 {};
     } fused_inkling2 {};
     // GDN_BANK (lane-299 c474cc1d93): per graph, GDN nodes that read/write the recurrent state cache in place,
     // and the state GET_ROWS / state CPY nodes they absorb (skipped)

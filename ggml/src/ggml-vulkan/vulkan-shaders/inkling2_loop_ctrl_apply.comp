@@ -1,0 +1,62 @@
+#version 450
+
+// Fused Inkling-2 loop controller elementwise tail (prefill T > 8):
+//   dst[d, t] = (cur[d, t] - tanh(f_raw[d, t]) * cur[d, t]) + tanh(g_raw[d, t]) * msg[d, t]
+// Replaces 6 kernels (2x TANH + 2x MUL + SUB + ADD) with 1 coalesced pass.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef ARIFI_VEC4
+layout(binding = 0) readonly  buffer Cur  { vec4 data_cur[]; };
+layout(binding = 1) readonly  buffer Msg  { vec4 data_msg[]; };
+layout(binding = 2) readonly  buffer Fraw { vec4 data_f[];   };
+layout(binding = 3) readonly  buffer Graw { vec4 data_g[];   };
+layout(binding = 4) writeonly buffer Dst  { vec4 data_dst[]; };
+#else
+layout(binding = 0) readonly  buffer Cur  { float data_cur[]; };
+layout(binding = 1) readonly  buffer Msg  { float data_msg[]; };
+layout(binding = 2) readonly  buffer Fraw { float data_f[];   };
+layout(binding = 3) readonly  buffer Graw { float data_g[];   };
+layout(binding = 4) writeonly buffer Dst  { float data_dst[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    uint n;
+    uint T;
+    uint cur_s1;
+    uint msg_s1;
+    uint f_s1;
+    uint g_s1;
+    uint dst_s1;
+    uint cur_off;
+    uint msg_off;
+    uint f_off;
+    uint g_off;
+    uint dst_off;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (i >= p.n || t >= p.T) {
+        return;
+    }
+
+#ifdef ARIFI_VEC4
+    const vec4 c = data_cur[p.cur_off + t * p.cur_s1 + i];
+    const vec4 m = data_msg[p.msg_off + t * p.msg_s1 + i];
+    const vec4 f = tanh(data_f[p.f_off + t * p.f_s1 + i]);
+    const vec4 g = tanh(data_g[p.g_off + t * p.g_s1 + i]);
+    precise vec4 fc = f * c;
+    precise vec4 gm = g * m;
+    data_dst[p.dst_off + t * p.dst_s1 + i] = (c - fc) + gm;
+#else
+    const float c = data_cur[p.cur_off + t * p.cur_s1 + i];
+    const float m = data_msg[p.msg_off + t * p.msg_s1 + i];
+    const float f = tanh(data_f[p.f_off + t * p.f_s1 + i]);
+    const float g = tanh(data_g[p.g_off + t * p.g_s1 + i]);
+    precise float fc = f * c;
+    precise float gm = g * m;
+    data_dst[p.dst_off + t * p.dst_s1 + i] = (c - fc) + gm;
+#endif
+}

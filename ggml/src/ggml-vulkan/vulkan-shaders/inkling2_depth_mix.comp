@@ -12,6 +12,7 @@ layout(binding = 0) readonly buffer Stack { vec4 data_stack[]; };
 layout(binding = 1) readonly buffer Cur   { vec4 data_cur[]; };
 layout(binding = 2) readonly buffer Query { vec4 data_query[]; };
 layout(binding = 3) writeonly buffer Dst  { float data_dst[]; };
+layout(binding = 3) writeonly buffer DstV4 { vec4 data_dst_v4[]; };
 #else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -106,7 +107,7 @@ void main() {
         acc[MAX_ROWS + 1u] = tot1;
     }
 
-    const float sc = (p.norm_cur != 0u) ? (1.0 / sqrt(acc[MAX_ROWS + 1u] / float(p.n * 4u) + p.eps)) : 1.0;
+    const float sc = ((p.norm_cur & 1u) != 0u) ? (1.0 / sqrt(acc[MAX_ROWS + 1u] / float(p.n * 4u) + p.eps)) : 1.0;
     const float cur_logit = p.scale * (sc * acc[MAX_ROWS]);
     float mx = cur_logit;
     for (uint r = 0u; r < p.B; ++r) {
@@ -128,17 +129,29 @@ void main() {
     p_cur *= inv * sc;
 
     const uint n_scalar = p.n * 4u;
-    for (uint i = tid; i < p.n; i += 128u) {
-        vec4 o = p_cur * data_cur[xc_base + i];
-        for (uint r = 0u; r < p.B; ++r) {
-            o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+    const bool layout_dtq = ((p.norm_cur & 2u) != 0u) || (p.Q == 1u);
+    if (layout_dtq) {
+        const uint dst_v4_base = (p.dst_off >> 2u) + (q * p.T + t) * p.n;
+        for (uint i = tid; i < p.n; i += 128u) {
+            vec4 o = p_cur * data_cur[xc_base + i];
+            for (uint r = 0u; r < p.B; ++r) {
+                o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+            }
+            data_dst_v4[dst_v4_base + i] = o;
         }
-        const uint base_i = i * 4u;
-        const uint dst_i = p.dst_off + (t * n_scalar + base_i) * p.Q + q;
-        data_dst[dst_i + 0u * p.Q] = o.x;
-        data_dst[dst_i + 1u * p.Q] = o.y;
-        data_dst[dst_i + 2u * p.Q] = o.z;
-        data_dst[dst_i + 3u * p.Q] = o.w;
+    } else {
+        for (uint i = tid; i < p.n; i += 128u) {
+            vec4 o = p_cur * data_cur[xc_base + i];
+            for (uint r = 0u; r < p.B; ++r) {
+                o += acc[r] * data_stack[st_base + r * p.stack_s1 + i];
+            }
+            const uint base_i = i * 4u;
+            const uint dst_i = p.dst_off + (t * n_scalar + base_i) * p.Q + q;
+            data_dst[dst_i + 0u * p.Q] = o.x;
+            data_dst[dst_i + 1u * p.Q] = o.y;
+            data_dst[dst_i + 2u * p.Q] = o.z;
+            data_dst[dst_i + 3u * p.Q] = o.w;
+        }
     }
 #else
     [[unroll]] for (uint r = 0u; r < MAX_ROWS + 2u; ++r) {
@@ -177,7 +190,7 @@ void main() {
         }
     }
 
-    const float sc = (p.norm_cur != 0u) ? (1.0 / sqrt(acc[MAX_ROWS + 1u] / float(p.n) + p.eps)) : 1.0;
+    const float sc = ((p.norm_cur & 1u) != 0u) ? (1.0 / sqrt(acc[MAX_ROWS + 1u] / float(p.n) + p.eps)) : 1.0;
     const float cur_logit = p.scale * (sc * acc[MAX_ROWS]);
     float mx = cur_logit;
     [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
@@ -218,7 +231,7 @@ void main() {
         barrier();
     }
 
-    const float sc = (p.norm_cur != 0u) ? (1.0 / sqrt(s_red[MAX_ROWS + 1u][0] / float(p.n) + p.eps)) : 1.0;
+    const float sc = ((p.norm_cur & 1u) != 0u) ? (1.0 / sqrt(s_red[MAX_ROWS + 1u][0] / float(p.n) + p.eps)) : 1.0;
     const float cur_logit = p.scale * (sc * s_red[MAX_ROWS][0]);
     float mx = cur_logit;
     [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
@@ -245,6 +258,7 @@ void main() {
     }
     p_cur *= inv * sc;
 
+    const bool layout_dtq = ((p.norm_cur & 2u) != 0u);
     for (uint i = tid; i < p.n; i += 256u) {
         float o = 0.0;
         [[unroll]] for (uint r = 0u; r < MAX_ROWS; ++r) {
@@ -253,7 +267,11 @@ void main() {
             }
         }
         o += p_cur * data_cur[xc_base + i];
-        data_dst[p.dst_off + (t * p.n + i) * p.Q + q] = o;
+        if (layout_dtq) {
+            data_dst[p.dst_off + (q * p.T + t) * p.n + i] = o;
+        } else {
+            data_dst[p.dst_off + (t * p.n + i) * p.Q + q] = o;
+        }
     }
 #endif
 }
