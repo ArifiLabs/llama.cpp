@@ -2059,7 +2059,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     std::vector<float>                    dmtp_block_state;
 
     // Compact FP16 history of target h_nextn per sequence so LCP prefix reuse restores exact h_{pos_beg-1} with zero holes
-    static constexpr int32_t              H_HIST_CAP = 4096;
+    static constexpr int32_t              H_HIST_CAP = 16384;
     std::vector<std::vector<ggml_fp16_t>> h_hist_f16;
 
     void save_h_hist(llama_seq_id seq_id, llama_pos pos, const float * h_row) {
@@ -2156,12 +2156,14 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         n_embd_mtp = llama_model_n_embd_out(model_tgt);
 
         // Create dedicated committed-only MTP context on the target model's weights
+        const bool tgt_unified = llama_n_seq_max(ctx_tgt) > 1 && llama_n_ctx(ctx_tgt) == llama_n_ctx_seq(ctx_tgt);
         llama_context_params mtp_cparams = llama_context_default_params();
         mtp_cparams.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
         mtp_cparams.n_ctx           = llama_n_ctx(ctx_tgt);
         mtp_cparams.n_batch         = llama_n_batch(ctx_tgt);
         mtp_cparams.n_ubatch        = llama_n_ubatch(ctx_tgt);
         mtp_cparams.n_seq_max       = llama_n_seq_max(ctx_tgt);
+        mtp_cparams.kv_unified      = tgt_unified;
         mtp_cparams.n_threads       = llama_n_threads(ctx_tgt);
         mtp_cparams.n_threads_batch = llama_n_threads_batch(ctx_tgt);
         mtp_cparams.type_k          = this->params.cache_type_k;
@@ -2289,8 +2291,20 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         }
 
         const size_t row_bytes = (size_t) n_embd_mtp * sizeof(float);
+        auto * mem_tgt = llama_get_memory(ctx_tgt);
         auto * mem_mtp = llama_get_memory(ctx_mtp.get());
         const int32_t n_ubatch_mtp = (int32_t) llama_n_ubatch(ctx_mtp.get());
+
+        // Mirror idle-slot evictions performed by server-context on ctx_tgt so unified ctx_mtp never leaks KV cells
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            if (i_beg[sid] < 0 && llama_memory_seq_pos_max(mem_tgt, sid) < 0 && llama_memory_seq_pos_max(mem_mtp, sid) >= 0) {
+                llama_memory_seq_rm(mem_mtp, sid, -1, -1);
+                has_pending_h[sid] = false;
+                pending_h_pos[sid] = -1;
+                h_hist_f16[sid].clear();
+                mtp_catchup[sid].clear();
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_beg[seq_id] < 0) {
@@ -2303,8 +2317,16 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
             // Verify batch (either drafted by us OR by a higher-priority speculator such as prompt-copy/ngram):
             // stash h_nextn/tokens/pos so accept() commits ONLY the accepted subset into ctx_mtp!
+            // Note: multi-chunk prompt prefills have output=false on non-final tokens, whereas every verify batch
+            // marks ALL rows [A, d1..dk] with output=true; require all_output so prefill chunks never trigger other_verify.
+            bool all_output = (n_rows > 1);
+            for (int32_t k = beg; all_output && k <= end; ++k) {
+                if (!batch_in.tokens[k].output) {
+                    all_output = false;
+                }
+            }
             const bool own_verify = expect_verify[seq_id] && pos_beg == draft_pos0[seq_id];
-            const bool other_verify = !own_verify && n_rows > 1 && pos_beg > 0 &&
+            const bool other_verify = !own_verify && all_output && pos_beg > 0 &&
                 has_pending_h[seq_id] && pending_h_pos[seq_id] == pos_beg - 1;
             if (own_verify || other_verify) {
                 expect_verify[seq_id]         = false;
