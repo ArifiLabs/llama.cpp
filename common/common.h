@@ -182,6 +182,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,       // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DMTP,     // D-MTP speculative decoding (Native MTP T1 -> DFlash2 T2..T7 cascade)
     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,    // DFly2 speculative decoding (target KV + sparse indexer sharing)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
@@ -243,6 +244,7 @@ struct common_params_sampling {
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
+    float   temp_think         = -1.0f;  // phase-aware temperature inside <think>...</think> (< 0 = disabled, use temp)
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
     float   dynatemp_exponent  = 1.00f;  // controls how entropy maps to temperature in dynamic temperature sampler
     int32_t penalty_last_n     = 64;     // last n tokens to penalize (0 = disable penalty)
@@ -410,6 +412,9 @@ struct common_params_speculative {
     float   curvek_alpha  = 0.50f; // EWMA smoothing factor
     int32_t curvek_probe  = 10;    // probe interval (steps) when k* == 0
 
+    // Prompt-copy n-gram lookup fast-path layered ahead of neural drafters (0 = disabled, e.g. 4 = 4-token suffix match)
+    int32_t prompt_copy_n = 0;
+
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
 
@@ -436,6 +441,7 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP    ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
         });

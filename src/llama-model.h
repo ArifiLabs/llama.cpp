@@ -950,6 +950,11 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_unary_scale = nullptr;
     struct ggml_tensor * dflash_selector_corr_scale  = nullptr;
 
+    // D-MTP FrozenT1LowRankResidualConditioner
+    struct ggml_tensor * dflash_mtp_prefix_norm      = nullptr;
+    struct ggml_tensor * dflash_mtp_prefix_down      = nullptr;
+    struct ggml_tensor * dflash_mtp_prefix_up        = nullptr;
+
     // DSpine code bridge (tencent/Qwen3.8-27B-DSpine-b16, Ajay9o9 port)
     struct ggml_tensor * dspine_codebook  = nullptr;
     struct ggml_tensor * dspine_gate      = nullptr;

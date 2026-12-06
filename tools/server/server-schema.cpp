@@ -119,6 +119,11 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_limits(0.0f, std::numeric_limits<float>::infinity())
         ->set_desc("Adjust the randomness of the generated text (0 = greedy)"));
 
+    add((new field_num("temp_think", params.sampling.temp_think))
+        ->set_limits(-1.0f, std::numeric_limits<float>::infinity())
+        ->add_alias("temperature_think")
+        ->set_desc("Phase-aware temperature inside <think>...</think> blocks (-1 = disabled, use temperature)"));
+
     add((new field_num("dynatemp_range", params.sampling.dynatemp_range))
         ->set_desc("Dynamic temperature range. The final temperature will be in [temperature - range, temperature + range] (0 = disabled)"));
 

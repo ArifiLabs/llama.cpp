@@ -365,6 +365,10 @@ common_models_handler common_models_handler_init(const common_params & params, l
                                             params.speculative.types.end(),
                                             COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
 
+    const bool spec_type_draft_dmtp = std::find(params.speculative.types.begin(),
+                                            params.speculative.types.end(),
+                                            COMMON_SPECULATIVE_TYPE_DRAFT_DMTP) != params.speculative.types.end();
+
     const bool spec_type_draft_lilicorr = std::find(params.speculative.types.begin(),
                                              params.speculative.types.end(),
                                              COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) != params.speculative.types.end();
@@ -397,7 +401,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.offline         = params.offline;
     opts.download_mtp    = spec_type_draft_mtp;
     opts.download_eagle3 = spec_type_draft_eagle3;
-    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_lilicorr || spec_type_draft_dfly2;
+    opts.download_dflash = spec_type_draft_dflash || spec_type_draft_dflash2 || spec_type_draft_dmtp || spec_type_draft_lilicorr || spec_type_draft_dfly2;
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
@@ -594,11 +598,24 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
     // infer the speculative type from the draft GGUF metadata when none is requested
     // note: reads only the first split - sharded drafts need an explicit --spec-type
-    if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-        const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
-        if (!types_gguf.empty()) {
-            params.speculative.types = types_gguf;
+    if (!params.speculative.draft.mparams.path.empty()) {
+        if (spec_types_is_default(params)) {
+            const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
+            if (!types_gguf.empty()) {
+                params.speculative.types = types_gguf;
+            }
+        } else if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end()) {
+            const auto types_gguf = common_speculative_types_from_gguf(params.speculative.draft.mparams.path);
+            if (!types_gguf.empty() && types_gguf[0] == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP) {
+                params.load_mtp = true;
+            }
         }
+    }
+
+    // D-MTP runs a trained 8-slot block ([A, T1, M1..M6] -> 7 proposals); default n_max=7 unless overridden
+    if (!params.speculative.draft.n_max_set &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DMTP) != params.speculative.types.end()) {
+        params.speculative.draft.n_max = 7;
     }
 
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
@@ -2041,6 +2058,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sampling.user_sampling_config |= common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
         }
     ).set_sampling().set_env("LLAMA_ARG_TEMPERATURE"));
+    add_opt(common_arg(
+        {"--temp-think", "--temperature-think"}, "N",
+        "phase-aware temperature inside <think>...</think> blocks; switches back to --temp for the answer (default: -1.0 = disabled)",
+        [](common_params & params, const std::string & value) {
+            params.sampling.temp_think = std::stof(value);
+            if (params.sampling.temp_think >= 0.0f) {
+                params.sampling.user_sampling_config |= common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_TEMP;
+            }
+        }
+    ).set_sampling().set_env("LLAMA_ARG_TEMP_THINK"));
     add_opt(common_arg(
         {"--top-k"}, "N",
         string_format("top-k sampling (default: %d, 0 = disabled)", params.sampling.top_k),
@@ -4291,6 +4318,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4341,6 +4369,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK_PROBE"));
+    add_opt(common_arg(
+        {"--spec-prompt-copy"}, "N",
+        "fast zero-cost prompt-copy n-gram lookup layered ahead of neural drafters (N = min match length, e.g. 4; 0 = disabled)",
+        [](common_params & params, int value) {
+            params.speculative.prompt_copy_n = std::max(0, value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_PROMPT_COPY"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

@@ -444,7 +444,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
-        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank == 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
@@ -3424,7 +3424,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     break;
                 }
                 // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
-                if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
+                if ((hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank == 0) || hparams.n_lora_kv > 0) {
                     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
                     res = new llama_kv_cache_iswa(
@@ -3821,6 +3821,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
         case llama_model_dflash::VARIANT_DSPARK:   return LLAMA_DFLASH_VARIANT_DSPARK;
         case llama_model_dflash::VARIANT_LILICORR: return LLAMA_DFLASH_VARIANT_LILICORR;
         case llama_model_dflash::VARIANT_DFLY2:    return LLAMA_DFLASH_VARIANT_DFLY2;
+        case llama_model_dflash::VARIANT_DMTP:     return LLAMA_DFLASH_VARIANT_DMTP;
         // DSpine packs the DFlash2 selector lattice, so it runs on the DFlash2 driver
         case llama_model_dflash::VARIANT_DSPINE:   return LLAMA_DFLASH_VARIANT_DFLASH2;
     }
@@ -3850,6 +3851,14 @@ int32_t llama_model_dflash_swa_window(const llama_model * model) {
         }
     }
     return (int32_t) model->hparams.n_swa;
+}
+
+bool llama_model_dflash_consecutive_mask(const llama_model * model) {
+    return model && model->hparams.dflash_consecutive_mask;
+}
+
+int32_t llama_model_dflash_mask_token_id(const llama_model * model) {
+    return model ? model->hparams.dflash_mask_token_id : -1;
 }
 
 int32_t llama_model_n_head(const llama_model * model) {
@@ -4083,8 +4092,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
                 return LLAMA_ROPE_TYPE_MROPE;
             }
-            // DSV4 and ML4 DSpark drafters use normal RoPE; legacy DFlash backbones are NeoX
-            return model->hparams.dsv4_hc_mult > 0 || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
+            // DSV4 and ML4 DSpark drafters use normal RoPE; legacy DFlash and Qwen4 HC backbones are NeoX
+            return (model->hparams.dsv4_hc_mult > 0 && model->hparams.hc_low_rank == 0) || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_SENSENOVA_U1:
         case LLM_ARCH_QWEN2VL:

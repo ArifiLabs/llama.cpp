@@ -262,6 +262,7 @@ extern "C" {
         LLAMA_DFLASH_VARIANT_DSPARK   = 2,
         LLAMA_DFLASH_VARIANT_LILICORR = 3,
         LLAMA_DFLASH_VARIANT_DFLY2    = 4,
+        LLAMA_DFLASH_VARIANT_DMTP     = 5,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -746,6 +747,12 @@ extern "C" {
 
     // DFlash/DSpine all-SWA window: returns n_swa (> 0) if every layer of the draft uses standard SWA, else 0
     LLAMA_API int32_t llama_model_dflash_swa_window(const struct llama_model * model);
+
+    // DFlash/D-MTP: true if slots 1..B-1 use consecutive mask IDs (mask_token_id + 0, +1, ...)
+    LLAMA_API bool llama_model_dflash_consecutive_mask(const struct llama_model * model);
+
+    // DFlash/D-MTP: explicit mask_token_id from GGUF metadata, or -1 if absent
+    LLAMA_API int32_t llama_model_dflash_mask_token_id(const struct llama_model * model);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

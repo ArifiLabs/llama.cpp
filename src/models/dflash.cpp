@@ -35,17 +35,32 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_MTP_PREFIX,       hparams.dflash_mtp_prefix,       false);
+    ml.get_key(LLM_KV_DFLASH_MTP_PREFIX_RANK,  hparams.dflash_mtp_prefix_rank,  false);
+    ml.get_key(LLM_KV_DFLASH_CONSECUTIVE_MASK, hparams.dflash_consecutive_mask, false);
+    ml.get_key(LLM_KV_DFLASH_CLIP_MLP_OUTPUT,  hparams.dflash_clip_mlp_output,  false);
+    {
+        uint32_t mask_id = 0;
+        if (ml.get_key(LLM_KV_DFLASH_MASK_TOKEN_ID, mask_id, false)) {
+            hparams.dflash_mask_token_id = (int32_t) mask_id;
+        }
+    }
 
-    const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
-    const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
-    const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
-    const bool has_dspine   = ml.get_tensor_meta("dspine_codebook.weight") != nullptr;
+    const bool has_markov     = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
+    const bool has_selector   = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
+    const bool has_mtp_prefix = hparams.dflash_mtp_prefix || ml.get_tensor_meta("mtp_prefix_norm.weight") != nullptr;
+    const bool has_lilicorr   = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
+    const bool has_dspine     = ml.get_tensor_meta("dspine_codebook.weight") != nullptr;
     if (has_markov) {
         variant = VARIANT_DSPARK;
         ml.get_key(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn, false);
         if (!hparams.dspark_f_rnn && ml.get_tensor_meta("markov_ctx_norm.weight")) {
             throw std::runtime_error("DSpark model has 'markov_ctx_norm.weight' but 'has_markov_context' is not true in GGUF metadata");
         }
+    } else if (has_selector && has_mtp_prefix) {
+        variant = VARIANT_DMTP;
+        hparams.dflash_mtp_prefix = true;
+        ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
     } else if (has_selector) {
         variant = VARIANT_DFLASH2;
         ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
@@ -105,8 +120,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
     if (ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false) && hparams.dsv4_hc_mult > 0) {
-        load_hparams_dsv4(ml);
-        backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
+        if (ml.get_key(LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank, false) && hparams.hc_low_rank > 0) {
+            load_hparams_qwen4_hc(ml);
+            backbone = BACKBONE_QWEN4_HC;
+        } else {
+            load_hparams_dsv4(ml);
+            backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
+        }
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
         load_hparams_mistral_large4(ml);
         backbone = BACKBONE_MISTRAL_LARGE4;
@@ -143,6 +163,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
         case VARIANT_DFLASH2:  load_tensors_dflash2();             break;
+        case VARIANT_DMTP:     load_tensors_dmtp();                break;
         case VARIANT_LILICORR: load_tensors_lilicorr();            break;
         case VARIANT_DSPINE:   load_tensors_dspine();              break;
         case VARIANT_DFLASH:
@@ -151,10 +172,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     // drafts with per-layer context K/V (ctx_mix) or DFly2 target KV reuse have no shared fc
     const int fc_flags = (backbone == BACKBONE_GLM53_DFLY2 || backbone == BACKBONE_HY4_DFLY2 || backbone == BACKBONE_DSV41_DFLY2 || ml->get_tensor_meta("blk.0.ctx_mix.weight")) ? TENSOR_NOT_REQUIRED : 0;
+    const int out_norm_flags = (backbone == BACKBONE_QWEN4_HC) ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
-    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
+    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, out_norm_flags); // decoder final norm
 
     // optional: norm of the anchor embedding
     tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -171,6 +193,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_GLM53_DFLY2:    load_tensors_dfly2_glm53();           break;
         case BACKBONE_HY4_DFLY2:      load_tensors_dfly2_hy4();             break;
         case BACKBONE_DSV41_DFLY2:    load_tensors_dfly2_dsv41();           break;
+        case BACKBONE_QWEN4_HC:       load_tensors_layers_qwen4_hc();       break;
     }
 }
 
@@ -673,10 +696,12 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_GLM53_DFLY2:    return std::make_unique<graph_dfly2_glm53>(params);
                 case BACKBONE_HY4_DFLY2:      return std::make_unique<graph_dfly2_hy4>(params);
                 case BACKBONE_DSV41_DFLY2:    return std::make_unique<graph_dfly2_dsv41>(params);
+                case BACKBONE_QWEN4_HC:       return std::make_unique<graph_qwen4_hc>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);
-                case VARIANT_DFLASH2:  return std::make_unique<graph_dflash2>(params);
+                case VARIANT_DFLASH2:
+                case VARIANT_DMTP:     return std::make_unique<graph_dflash2>(params);
                 case VARIANT_DSPARK:   return std::make_unique<graph_dspark>(params);
                 case VARIANT_LILICORR: return std::make_unique<graph_lilicorr>(params);
                 case VARIANT_DSPINE:   return std::make_unique<graph_dspine>(params);

@@ -792,6 +792,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
         return cparams.embeddings_layer_inp_next_mix;
     }();
+    // D-MTP post_next_hc_mix for completed last layer (il=39) taps head_mix.cur at slot n_layer (=40)
+    const bool tap_final_mix = use_next_layer_mix &&
+            (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
     const auto * la = model.loop_adapter.get();
     if (!la || !la->active() || cparams.loop_passes_override == 1) {
@@ -822,14 +825,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 cb(res->t_layer_inp[il], "layer_inp", il);
             }
 
-            const bool crop_last_attn = (il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
+            const bool crop_last_attn = (!tap_final_mix && il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
             if (hparams.is_recr(il)) {
                 cur = build_layer_attn_linear(inp->get_recr(), cur, il);
             } else {
                 cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, 0, -1, crop_last_attn ? inp_out_ids : nullptr);
             }
 
-            if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            if (!tap_final_mix && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 // everything below is per token, so drop the rows that produce no output
                 if (!crop_last_attn) {
                     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
@@ -895,14 +898,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 cb(res->t_layer_inp[il], "layer_inp", il);
             }
 
-            const bool crop_last_attn = (pass == 0 && il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
+            const bool crop_last_attn = (!tap_final_mix && pass == 0 && il == n_layer - 1 && !hparams.is_recr(il) && crop_before_nextn(inp_out_ids));
             if (hparams.is_recr(il)) {
                 cur = build_layer_attn_linear(inp->get_recr(), cur, il, pass, il_mem);
             } else {
                 cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, pass, il_mem, crop_last_attn ? inp_out_ids : nullptr);
             }
 
-            if (pass == 0 && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            if (!tap_final_mix && pass == 0 && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 if (!crop_last_attn) {
                     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
                 }
@@ -1039,7 +1042,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    if (crop_after_nextn(inp_out_ids)) {
+    if (!tap_final_mix && crop_after_nextn(inp_out_ids)) {
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
         res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
@@ -1050,6 +1053,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
             nullptr, nullptr, -1);
     ggml_tensor * cur = head_mix.cur;
+
+    if (tap_final_mix) {
+        res->t_layer_inp[n_layer] = cur;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        if (inp_out_ids && (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids))) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

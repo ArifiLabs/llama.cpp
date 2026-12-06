@@ -16,6 +16,162 @@
 #include <unordered_map>
 #include <vector>
 
+// Phase-aware thinking temperature sampler (--temp-think):
+// Uses temp_think inside <think>...</think> blocks and temp_answer outside.
+// Supports exact greedy (temp == 0.0f) in either phase and clean clone/reset for speculative rollback.
+namespace {
+
+struct llama_sampler_temp_think_ctx {
+    float                     temp_answer;
+    float                     temp_think;
+    std::vector<llama_token>  start_seq;
+    std::vector<llama_tokens> end_seqs;
+    std::vector<llama_token>  recent;
+    std::vector<llama_token>  initial_recent;
+    size_t                    max_seq_len      = 1;
+    bool                      in_think         = false;
+    bool                      initial_in_think = false;
+
+    static bool ends_with(const std::vector<llama_token> & buf, const std::vector<llama_token> & pat) {
+        if (pat.empty() || buf.size() < pat.size()) {
+            return false;
+        }
+        return std::equal(pat.begin(), pat.end(), buf.end() - (ptrdiff_t) pat.size());
+    }
+};
+
+static const char * llama_sampler_temp_think_name(const struct llama_sampler * /*smpl*/) {
+    return "temp-think";
+}
+
+static void llama_sampler_temp_think_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_temp_think_ctx *) smpl->ctx;
+    ctx->recent.push_back(token);
+    if (ctx->recent.size() > ctx->max_seq_len) {
+        ctx->recent.erase(ctx->recent.begin());
+    }
+    if (!ctx->in_think) {
+        if (llama_sampler_temp_think_ctx::ends_with(ctx->recent, ctx->start_seq)) {
+            ctx->in_think = true;
+        }
+    } else {
+        for (const auto & es : ctx->end_seqs) {
+            if (llama_sampler_temp_think_ctx::ends_with(ctx->recent, es)) {
+                ctx->in_think = false;
+                break;
+            }
+        }
+    }
+}
+
+static void llama_sampler_temp_think_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_temp_think_ctx *) smpl->ctx;
+    if (cur_p->size == 0) {
+        return;
+    }
+    const float t = ctx->in_think ? ctx->temp_think : ctx->temp_answer;
+    if (t <= 0.0f) {
+        size_t best = 0;
+        for (size_t i = 1; i < cur_p->size; ++i) {
+            if (cur_p->data[i].logit > cur_p->data[best].logit) {
+                best = i;
+            }
+        }
+        cur_p->data[0]  = cur_p->data[best];
+        cur_p->size     = 1;
+        cur_p->selected = 0;
+        return;
+    }
+    const float inv_t = 1.0f / t;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        cur_p->data[i].logit *= inv_t;
+    }
+}
+
+static void llama_sampler_temp_think_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_temp_think_ctx *) smpl->ctx;
+    ctx->recent   = ctx->initial_recent;
+    ctx->in_think = ctx->initial_in_think;
+}
+
+static struct llama_sampler * llama_sampler_temp_think_clone(const struct llama_sampler * smpl) {
+    const auto * src = (const llama_sampler_temp_think_ctx *) smpl->ctx;
+    auto * dst = new llama_sampler_temp_think_ctx(*src);
+    return llama_sampler_init(smpl->iface, dst);
+}
+
+static void llama_sampler_temp_think_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_temp_think_ctx *) smpl->ctx;
+}
+
+static void llama_sampler_temp_think_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    *(llama_sampler_temp_think_ctx *) dst->ctx = *(const llama_sampler_temp_think_ctx *) src->ctx;
+}
+
+static struct llama_sampler_i llama_sampler_temp_think_i = {
+    /* .name              = */ llama_sampler_temp_think_name,
+    /* .accept            = */ llama_sampler_temp_think_accept,
+    /* .apply             = */ llama_sampler_temp_think_apply,
+    /* .reset             = */ llama_sampler_temp_think_reset,
+    /* .clone             = */ llama_sampler_temp_think_clone,
+    /* .free              = */ llama_sampler_temp_think_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ llama_sampler_temp_think_copy_state,
+};
+
+static llama_sampler * common_temp_think_init(
+        const llama_vocab * vocab,
+        float temp_answer,
+        float temp_think,
+        const std::vector<llama_token>  & start_in,
+        const std::vector<llama_tokens> & ends_in,
+        const std::vector<llama_token>  & prefill_tokens) {
+    auto * ctx = new llama_sampler_temp_think_ctx{};
+    ctx->temp_answer = temp_answer;
+    ctx->temp_think  = temp_think;
+    ctx->start_seq   = start_in;
+    ctx->end_seqs    = ends_in;
+
+    // Fallback: resolve standard <think> / </think> tags from vocab when chat template didn't populate reasoning_budget_*
+    if (ctx->start_seq.empty() && vocab != nullptr) {
+        for (const char * tag : { "<think>", "<|thought|>", "<thought>" }) {
+            auto toks = common_tokenize(vocab, tag, false, true);
+            if (!toks.empty()) {
+                ctx->start_seq = std::move(toks);
+                break;
+            }
+        }
+    }
+    if (ctx->end_seqs.empty() && vocab != nullptr) {
+        for (const char * tag : { "</think>", "<|/thought|>", "</thought>" }) {
+            auto toks = common_tokenize(vocab, tag, false, true);
+            if (!toks.empty()) {
+                ctx->end_seqs.push_back(std::move(toks));
+                break;
+            }
+        }
+    }
+
+    ctx->max_seq_len = std::max<size_t>(1, ctx->start_seq.size());
+    for (const auto & es : ctx->end_seqs) {
+        ctx->max_seq_len = std::max(ctx->max_seq_len, es.size());
+    }
+
+    llama_sampler * smpl = llama_sampler_init(&llama_sampler_temp_think_i, ctx);
+    for (const auto & tok : prefill_tokens) {
+        llama_sampler_accept(smpl, tok);
+    }
+    ctx->initial_recent   = ctx->recent;
+    ctx->initial_in_think = ctx->in_think;
+    return smpl;
+}
+
+} // namespace
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
 template<typename T>
@@ -384,7 +540,14 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    if (params.temp_think >= 0.0f && params.temp_think != params.temp) {
+                        samplers.push_back(common_temp_think_init(
+                                vocab, params.temp, params.temp_think,
+                                params.reasoning_budget_start, params.reasoning_budget_end,
+                                prefill_tokens));
+                    } else {
+                        samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
                     samplers.push_back(llama_sampler_init_infill(vocab));
@@ -408,7 +571,8 @@ struct common_sampler * common_sampler_init(
             samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
         } else {
             // Keep distribution sampling when callers request probabilities.
-            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+            const bool think_non_greedy = params.temp_think > 0.0f;
+            const bool greedy = params.n_probs == 0 && !think_non_greedy && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));

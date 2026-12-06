@@ -310,7 +310,11 @@ struct llama_hparams {
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
-    int32_t  dflash_mask_token_id    = -1;    // DFly2: mask token ID from GGUF metadata
+    bool     dflash_mtp_prefix       = false; // D-MTP: dual-anchor [A, T1, MASK*6] with T1 residual conditioner
+    uint32_t dflash_mtp_prefix_rank  = 0;     // D-MTP: low-rank T1 residual bottleneck rank (e.g. 256)
+    bool     dflash_consecutive_mask = false; // D-MTP/DFlash2: consecutive mask IDs [mask+0, mask+1, ...] on slots 1..B-1
+    float    dflash_clip_mlp_output  = 0.0f;  // Qwen4 HC DFlash: symmetric clamp on MLP output (e.g. 1000.0)
+    int32_t  dflash_mask_token_id    = -1;    // DFly2/D-MTP: mask token ID from GGUF metadata
     bool     dflash_causal           = false; // DFly2: causal within draft block (NoPE MLA)
     uint32_t dflash_target_index_topk = 0;    // DFly2: sparse indexer top-k budget (e.g. 2048)
     uint32_t dflash_hc_intermediate_size = 0; // DFly2: hidden_correction SwiGLU intermediate dim

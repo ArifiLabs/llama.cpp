@@ -1661,6 +1661,7 @@ struct llama_model_dflash : public llama_model_base {
         VARIANT_LILICORR,
         VARIANT_DFLY2,
         VARIANT_DSPINE,
+        VARIANT_DMTP,
     };
 
     enum backbone_type {
@@ -1671,6 +1672,7 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_GLM53_DFLY2,
         BACKBONE_HY4_DFLY2,
         BACKBONE_DSV41_DFLY2,
+        BACKBONE_QWEN4_HC,
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1682,8 +1684,10 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_dfly2_glm53(llama_model_loader & ml);
     void load_hparams_dfly2_hy4(llama_model_loader & ml);
     void load_hparams_dfly2_dsv41(llama_model_loader & ml);
+    void load_hparams_qwen4_hc(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
+    void load_tensors_dmtp();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
     void load_tensors_dspine();
@@ -1693,6 +1697,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dfly2_glm53();
     void load_tensors_dfly2_hy4();
     void load_tensors_dfly2_dsv41();
+    void load_tensors_layers_qwen4_hc();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1779,6 +1784,11 @@ struct llama_model_dflash : public llama_model_base {
         graph_dfly2_dsv41(const llm_graph_params & params);
     };
 
+    // Qwen4 HC DFlash2 / D-MTP: 5-layer GatedResidual HC + attention output gate + DFlash2 conv/selector + optional FrozenT1LowRankResidualConditioner
+    struct graph_qwen4_hc : public graph_base {
+        graph_qwen4_hc(const llm_graph_params & params);
+    };
+
     // graph helpers shared by the backbones
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
@@ -1786,6 +1796,7 @@ struct llama_model_dflash : public llama_model_base {
 
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
+    static void          build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens);
 
     // DSpine code bridge write after layer il, run by the base layers of DSpine drafts
     static ggml_tensor * build_dspine_write(llm_graph_context & g, const llama_model & model,

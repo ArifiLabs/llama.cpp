@@ -43,6 +43,7 @@ json task_params::to_json(bool only_metrics) const {
         return json {
             {"seed",                      sampling.seed},
             {"temperature",               sampling.temp},
+            {"temp_think",                sampling.temp_think},
             {"dynatemp_range",            sampling.dynatemp_range},
             {"dynatemp_exponent",         sampling.dynatemp_exponent},
             {"top_k",                     sampling.top_k},
@@ -95,6 +96,7 @@ json task_params::to_json(bool only_metrics) const {
     return json {
         {"seed",                      sampling.seed},
         {"temperature",               sampling.temp},
+        {"temp_think",                sampling.temp_think},
         {"dynatemp_range",            sampling.dynatemp_range},
         {"dynatemp_exponent",         sampling.dynatemp_exponent},
         {"top_k",                     sampling.top_k},
