@@ -4258,8 +4258,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
     result.loop_adapter_path.clear();
-    result.loop_passes   = 0;
-    result.loop_cd_omega = 0.0f;
+    result.loop_passes       = 0;
+    result.loop_cd_omega     = 0.0f;
+    result.loop_think_only   = false;
+    result.loop_prompt_split = false;
 
     if (has_draft) {
         // default to global devices value

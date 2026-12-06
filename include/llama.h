@@ -393,9 +393,9 @@ extern "C" {
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
 
-        // Optional looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next .safetensors)
+        // Optional looped recurrent-core adapter (e.g. Loop4-HC v3.0, Looped-Qwen3.8-Flash-Next .safetensors)
         const char * loop_adapter_path; // NULL or empty disables
-        int32_t      loop_passes;       // T >= 2 enables looping (<= 1 disables)
+        int32_t      loop_passes;       // 0 = adapter default (3 for loop4-hc-v3, 2 otherwise); 1 = off; 2..8 = looped
         float        loop_cd_omega;     // optional LoopCD-Hidden weight (0.0 disables)
     };
 
@@ -458,7 +458,8 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
-        bool loop_think_only; // when --loop-adapter is active, run T passes only during prefill and <think>...</think>; drop to 1 pass for the final answer
+        bool loop_think_only;   // when --loop-adapter is active, run T passes only during prefill and <think>...</think>; drop to 1 pass for the final answer
+        bool loop_prompt_split; // when --loop-adapter is active, bypass loop bridges during prompt prefill (populate per-pass caches from anchor & emit pass-0 m0), applying full T-pass recurrence during generation
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

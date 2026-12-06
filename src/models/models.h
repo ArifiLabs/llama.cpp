@@ -3294,6 +3294,27 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   pass_idx,
                             int   core_step);
 
+        ggml_tensor * build_loop_depth_attnres_mix(
+                    ggml_tensor * ref,
+              const std::vector<ggml_tensor *> & prevs,
+                    ggml_tensor * q_proj,
+                    ggml_tensor * k_proj,
+                    ggml_tensor * q_hor,
+                    ggml_tensor * slot_biases,
+                    ggml_tensor * rms_ref,
+                          float   eps);
+
+        ggml_tensor * build_loop_v3_workspace_entry(
+                    ggml_tensor * anchor,
+              const std::vector<ggml_tensor *> & prev_exits,
+                            int   pass_idx);
+
+        ggml_tensor * build_loop_v3_cross_pass_mixer(
+                    ggml_tensor * x,
+              const std::vector<ggml_tensor *> & prev_taps,
+                            int   pass_idx,
+                            int   core_step);
+
         ggml_tensor * build_loop_cd_hidden(
                     ggml_tensor * m_cur,
                     ggml_tensor * m_ref,

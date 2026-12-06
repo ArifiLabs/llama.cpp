@@ -3046,14 +3046,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--loop-adapter"}, "FNAME",
-        "load a looped recurrent-core adapter (.safetensors, e.g. Looped-Qwen3.8-Flash-Next)",
+        "load a looped recurrent-core adapter (.safetensors or dir, e.g. Loop4-HC v3.0 or Looped-Qwen3.8-Flash-Next)",
         [](common_params & params, const std::string & value) {
             params.loop_adapter_path = value;
         }
     ));
     add_opt(common_arg(
         {"--loop-passes"}, "N",
-        "number of recurrent core passes when --loop-adapter is set (1 = off, 2..8 = looped; default: 2)",
+        "number of recurrent core passes when --loop-adapter is set (0 = auto [3 for Loop4-HC v3, 2 otherwise], 1 = off, 2..8 = looped)",
         [](common_params & params, int value) {
             params.loop_passes = value;
         }
@@ -3070,6 +3070,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "when --loop-adapter is active, run T recurrent passes only during prefill and <think>...</think>, then drop to 1-pass base speed for the final answer",
         [](common_params & params) {
             params.loop_think_only = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-prompt-split"},
+        "when --loop-adapter is active (e.g. Loop4-HC v3.0), run Prompt-Split (T_prompt=1 -> T_gen=T): preserve stock prompt KV/GDN caches during prefill and apply full T-pass bridges during generation",
+        [](common_params & params) {
+            params.loop_prompt_split = true;
         }
     ));
     add_opt(common_arg(

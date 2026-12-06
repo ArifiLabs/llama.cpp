@@ -370,7 +370,19 @@ llama_context::llama_context(
     cparams.op_offload      = params.op_offload;
     cparams.kv_unified      = params.kv_unified;
     cparams.kv_quantized    = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
-    cparams.loop_think_only = params.loop_think_only;
+    cparams.loop_think_only   = params.loop_think_only;
+    cparams.loop_prompt_split = params.loop_prompt_split;
+    if (!cparams.loop_prompt_split) {
+        if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
+            if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
+                cparams.loop_prompt_split = true;
+            }
+        }
+    }
+    if (cparams.loop_prompt_split && model.loop_adapter && model.loop_adapter->active()) {
+        LLAMA_LOG_INFO("%s: loop_prompt_split     = true (T_prompt=1 -> T_gen=%d)\n",
+                __func__, model.loop_adapter->num_passes);
+    }
     cparams.loop_passes_override = 0;
 
     if (cparams.loop_think_only && model.loop_adapter && model.loop_adapter->active()) {
@@ -2443,6 +2455,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // --loop-prompt-split (T_prompt=1 -> T_gen=T): bypass loop bridges on prompt prefill batches while still
+    // populating isolated per-pass caches from anchor (emitting pass-0 m0), then apply full T-pass bridges on decode.
+    const bool ps_active = cparams.loop_prompt_split && model.loop_adapter && model.loop_adapter->active();
+    std::unordered_map<llama_seq_id, int32_t>   ps_seq_cnt;
+    std::unordered_map<llama_seq_id, llama_pos> ps_seq_min_pos;
+    if (ps_active) {
+        for (const auto & tok : batch_inp.tokens) {
+            const llama_pos p = tok.pos[0];
+            for (const llama_seq_id sid : tok.seq_ids) {
+                ps_seq_cnt[sid] += 1;
+                auto it = ps_seq_min_pos.find(sid);
+                if (it == ps_seq_min_pos.end() || p < it->second) {
+                    ps_seq_min_pos[sid] = p;
+                }
+            }
+        }
+    }
+
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -2568,6 +2598,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
+        }
+
+        if (ps_active && cparams.loop_passes_override != 1) {
+            bool any_decode = false;
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                const llama_seq_id sid = ubatch.seq_id_unq[s];
+                auto it_c = ps_seq_cnt.find(sid);
+                auto it_p = ps_seq_min_pos.find(sid);
+                if (it_c != ps_seq_cnt.end() && it_p != ps_seq_min_pos.end() &&
+                    it_c->second == 1 && it_p->second > 0) {
+                    any_decode = true;
+                    break;
+                }
+            }
+            cparams.loop_passes_override = any_decode ? 0 : 2;
         }
 
         ggml_status status;
@@ -4866,6 +4911,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.loop_think_only             =*/ false,
+        /*.loop_prompt_split           =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

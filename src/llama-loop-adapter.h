@@ -53,17 +53,28 @@ struct llama_loop_workspace_entry {
     std::vector<ggml_tensor *> entry_a_pass; // [extra_passes] -> [2 * n_embd, entry_rank] F32 (per-stream mode)
     std::vector<ggml_tensor *> entry_b_pass; // [extra_passes] -> [entry_rank, n_embd] F32 (per-stream mode)
     std::vector<bool>          entry_is_zero; // [extra_passes] -> true iff gs==0 && gm==0
-    std::vector<ggml_tensor *> gs_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded)
-    std::vector<ggml_tensor *> gm_eff; // [extra_passes] -> [n_embd, hc] F32
+    std::vector<ggml_tensor *> gs_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded; g_open_eff for Loop4-HC v3)
+    std::vector<ggml_tensor *> gm_eff; // [extra_passes] -> [n_embd, hc] F32 (g_mix_eff for Loop4-HC v3)
+    // Loop4-HC v3.0 Depth-AttnRes fields (non-null iff adapter.depth_attnres == true)
+    ggml_tensor * q_proj = nullptr; // [n_embd, query_dim, hc] F32
+    ggml_tensor * k_proj = nullptr; // [n_embd, query_dim, hc] F32
+    std::vector<ggml_tensor *> q_hor;       // [extra_passes] -> [query_dim, 1, hc] F32
+    std::vector<ggml_tensor *> slot_biases; // [extra_passes] -> [p + 1, 1, hc] F32
     bool per_stream = false;
 };
 
 struct llama_loop_cross_pass_mixer {
-    ggml_tensor * norm_w = nullptr; // [n_embd, hc] F32
+    ggml_tensor * norm_w = nullptr; // [n_embd, hc] F32 (1 + w pre-folded for Loop4-HC v3)
     ggml_tensor * mix_a  = nullptr; // [hc_dim, mixer_rank] F32
     ggml_tensor * mix_b  = nullptr; // [mixer_rank, hc_dim] F32
-    std::vector<ggml_tensor *> g_eff;           // [extra_passes] -> [n_embd, hc] F32
-    std::vector<ggml_tensor *> one_plus_dk_eff; // [extra_passes] -> [n_embd, hc] F32 (1 + delta_kappa)
+    std::vector<ggml_tensor *> g_eff;           // [extra_passes] -> [n_embd, hc] F32 (gamma_eff for Loop4-HC v3)
+    std::vector<ggml_tensor *> one_plus_dk_eff; // [extra_passes] -> [n_embd, hc] F32 (1 + delta_kappa, v1/v2/v4)
+    // Loop4-HC v3.0 Depth-AttnRes fields
+    ggml_tensor * q_proj = nullptr; // [n_embd, query_dim, hc] F32
+    ggml_tensor * k_proj = nullptr; // [n_embd, query_dim, hc] F32
+    std::vector<ggml_tensor *> q_hor;       // [extra_passes] -> [query_dim, 1, hc] F32
+    std::vector<ggml_tensor *> slot_biases; // [extra_passes] -> [p + 1, 1, hc] F32
+    std::vector<ggml_tensor *> g_state_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded)
 };
 
 // Backend-agnostic looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next).
@@ -78,6 +89,9 @@ struct llama_loop_adapter {
     float cd_omega         = 0.0f;  // optional LoopCD-Hidden weight
     bool  cd_ref_first     = false; // false = "prev" (m_{T-2}), true = "first" (m_0)
     bool  delta_rms_match  = false; // Open-Channel v4: per-stream RMS-match delta to target stream before tanh gates
+    bool  depth_attnres    = false; // Loop4-HC v3.0: Depth-AttnRes WorkspaceEntry + post-layer CrossPassMixers
+    int   query_dim        = 0;     // Loop4-HC v3.0 Depth-AttnRes query projection dim (e.g. 64)
+    float rms_eps          = 1e-6f; // RMSNorm epsilon for loop bridges
     int64_t n_layers       = 48;
     int64_t n_embd         = 2560;
     int64_t hc             = 4;

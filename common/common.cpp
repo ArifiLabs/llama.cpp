@@ -1875,7 +1875,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
 
     if (!params.loop_adapter_path.empty()) {
         mparams.loop_adapter_path = params.loop_adapter_path.c_str();
-        mparams.loop_passes       = params.loop_passes > 0 ? params.loop_passes : 2;
+        mparams.loop_passes       = params.loop_passes;
         mparams.loop_cd_omega     = params.loop_cd_omega;
     }
 
@@ -1966,6 +1966,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
     cparams.loop_think_only   = params.loop_think_only;
+    cparams.loop_prompt_split = params.loop_prompt_split;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

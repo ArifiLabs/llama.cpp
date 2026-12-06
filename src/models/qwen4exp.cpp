@@ -596,6 +596,133 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cross_pass_mixer(
     return out;
 }
 
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_depth_attnres_mix(
+        ggml_tensor * ref,
+        const std::vector<ggml_tensor *> & prevs,
+        ggml_tensor * q_proj,
+        ggml_tensor * k_proj,
+        ggml_tensor * q_hor,
+        ggml_tensor * slot_biases,
+        ggml_tensor * rms_ref,
+        float         eps) {
+    const int64_t H  = hparams.dsv4_hc_mult;
+    const int64_t nt = ref->ne[2];
+    const int64_t Q  = q_proj->ne[1];
+    const int64_t K  = 1 + (int64_t) prevs.size();
+
+    std::vector<ggml_tensor *> cands;
+    cands.reserve((size_t) K);
+    cands.push_back(ref);
+    for (ggml_tensor * prev : prevs) {
+        cands.push_back(ggml_mul(ctx0, ggml_rms_norm(ctx0, prev, eps), rms_ref));
+    }
+
+    // q = einsum("thd,hdq->thq", rms_norm(ref), q_proj) + q_hor -> [Q, nt, H]
+    ggml_tensor * ref_unit = ggml_rms_norm(ctx0, ref, eps);
+    ggml_tensor * ref_u_p  = ggml_cont(ctx0, ggml_permute(ctx0, ref_unit, 0, 2, 1, 3));
+    ggml_tensor * q        = ggml_add(ctx0, ggml_mul_mat(ctx0, q_proj, ref_u_p), q_hor);
+
+    // k = einsum("tkhd,hdq->tkhq", rms_norm(cands), k_proj) -> [Q, nt, K, H]
+    ggml_tensor * cand_cat = cands[0];
+    for (int64_t j = 1; j < K; ++j) {
+        cand_cat = ggml_concat(ctx0, cand_cat, cands[(size_t) j], 2);
+    }
+    ggml_tensor * c_unit = ggml_rms_norm(ctx0, cand_cat, eps);
+    ggml_tensor * c_u_p  = ggml_cont(ctx0, ggml_permute(ctx0, c_unit, 0, 2, 1, 3));
+    ggml_tensor * k_flat = ggml_mul_mat(ctx0, k_proj, c_u_p);
+    ggml_tensor * k4     = ggml_reshape_4d(ctx0, k_flat, Q, nt, K, H);
+
+    // logits[j, t, h] = (sum_q k4[q, t, j, h] * q[q, t, h]) / sqrt(Q) + slot_biases[j, 0, h]
+    ggml_tensor * q4     = ggml_reshape_4d(ctx0, q, Q, nt, 1, H);
+    ggml_tensor * dots   = ggml_sum_rows(ctx0, ggml_mul(ctx0, k4, q4));
+    ggml_tensor * dots3  = ggml_reshape_3d(ctx0, dots, nt, K, H);
+    ggml_tensor * logits = ggml_cont(ctx0, ggml_permute(ctx0, dots3, 1, 0, 2, 3));
+    logits = ggml_scale(ctx0, logits, 1.0f / sqrtf((float) Q));
+    logits = ggml_add(ctx0, logits, slot_biases);
+
+    // alpha = softmax(logits, dim=0) -> [K, nt, H] -> permute to [H, nt, K]
+    ggml_tensor * alpha    = ggml_soft_max(ctx0, logits);
+    ggml_tensor * alpha_3d = ggml_cont(ctx0, ggml_permute(ctx0, alpha, 2, 1, 0, 3));
+
+    ggml_tensor * mixed = nullptr;
+    for (int64_t j = 0; j < K; ++j) {
+        ggml_tensor * alpha_j = ggml_view_3d(ctx0, alpha_3d, 1, H, nt,
+                alpha_3d->nb[0], alpha_3d->nb[1], (size_t) j * alpha_3d->nb[2]);
+        ggml_tensor * term = ggml_mul(ctx0, cands[(size_t) j], alpha_j);
+        mixed = (j == 0) ? term : ggml_add(ctx0, mixed, term);
+    }
+    return mixed;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_v3_workspace_entry(
+        ggml_tensor * anchor,
+        const std::vector<ggml_tensor *> & prev_exits,
+        int           pass_idx) {
+    const auto & la      = *model.loop_adapter;
+    const auto & we      = la.we;
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+    const int64_t nt     = anchor->ne[2];
+    const float   eps    = la.rms_eps;
+
+    ggml_tensor * a_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, anchor)), 1.0f / (float) n_embd);
+    ggml_tensor * rms_a = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, a_ms, 1.0f, eps));
+
+    ggml_tensor * s_tilde = build_loop_depth_attnres_mix(
+            anchor, prev_exits, we.q_proj, we.k_proj,
+            we.q_hor[(size_t) pass_idx], we.slot_biases[(size_t) pass_idx], rms_a, eps);
+
+    ggml_tensor * ns  = ggml_mul(ctx0, ggml_rms_norm(ctx0, s_tilde, eps), we.norm_s_w);
+    ggml_tensor * na  = ggml_mul(ctx0, ggml_rms_norm(ctx0, anchor,  eps), we.norm_a_w);
+    ggml_tensor * cat = ggml_concat(ctx0,
+            ggml_reshape_2d(ctx0, ns, hc_dim, nt),
+            ggml_reshape_2d(ctx0, na, hc_dim, nt), 0);
+    ggml_tensor * tmp   = ggml_mul_mat(ctx0, we.entry_a, cat);
+    ggml_tensor * delta = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, we.entry_b, tmp), n_embd, hc, nt);
+    delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), rms_a);
+
+    ggml_tensor * out = ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_tilde, anchor), we.gs_eff[(size_t) pass_idx]));
+    out               = ggml_add(ctx0, out,    ggml_mul(ctx0, delta, we.gm_eff[(size_t) pass_idx]));
+    cb(out, "loop_v3_workspace_entry", pass_idx);
+    return out;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_v3_cross_pass_mixer(
+        ggml_tensor * x,
+        const std::vector<ggml_tensor *> & prev_taps,
+        int           pass_idx,
+        int           core_step) {
+    const auto & la      = *model.loop_adapter;
+    if ((size_t) core_step >= la.mixers.size()) {
+        return x;
+    }
+    const auto & mx      = la.mixers[(size_t) core_step];
+    if (!mx.mix_a || !mx.mix_b) {
+        return x;
+    }
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+    const int64_t nt     = x->ne[2];
+    const float   eps    = la.rms_eps;
+
+    ggml_tensor * x_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, x)), 1.0f / (float) n_embd);
+    ggml_tensor * rms_x = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, x_ms, 1.0f, eps));
+
+    ggml_tensor * m_tilde = build_loop_depth_attnres_mix(
+            x, prev_taps, mx.q_proj, mx.k_proj,
+            mx.q_hor[(size_t) pass_idx], mx.slot_biases[(size_t) pass_idx], rms_x, eps);
+
+    ggml_tensor * u     = ggml_mul(ctx0, ggml_rms_norm(ctx0, m_tilde, eps), mx.norm_w);
+    ggml_tensor * tmp   = ggml_mul_mat(ctx0, mx.mix_a, ggml_reshape_2d(ctx0, u, hc_dim, nt));
+    ggml_tensor * delta = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, mx.mix_b, tmp), n_embd, hc, nt);
+    delta = ggml_mul(ctx0, ggml_rms_norm(ctx0, delta, eps), rms_x);
+
+    ggml_tensor * out = ggml_add(ctx0, x,   ggml_mul(ctx0, ggml_sub(ctx0, m_tilde, x), mx.g_state_eff[(size_t) pass_idx]));
+    out               = ggml_add(ctx0, out, ggml_mul(ctx0, delta, mx.g_eff[(size_t) pass_idx]));
+    cb(out, "loop_v3_cross_pass_mixer", core_step);
+    return out;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_loop_cd_hidden(
         ggml_tensor * m_cur,
         ggml_tensor * m_ref,
@@ -794,32 +921,86 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
         ggml_tensor * anchor = res_hc;
 
-        // 2. Core pass 0: [core_start, core_end)
-        for (int il = la->core_start; il < la->core_end; ++il) {
-            run_layer(il, 0);
-        }
-        ggml_tensor * m0       = res_hc;
-        ggml_tensor * m_prev   = m0;
-        ggml_tensor * m_penult = m0;
+        // 2-4. Looped core [core_start, core_end)
+        const bool apply_bridges = (cparams.loop_passes_override != 2);
+        if (la->depth_attnres) {
+            std::vector<std::vector<ggml_tensor *>> prev_taps((size_t) la->core_len());
 
-        // 3. Extra core passes: p = 1 .. T-1
-        for (int p = 1; p < la->num_passes; ++p) {
-            m_penult = m_prev;
-            res_hc = build_loop_workspace_entry(anchor, m_prev, p - 1);
+            // Core pass 0: [core_start, core_end)
             for (int il = la->core_start; il < la->core_end; ++il) {
-                res_hc = build_loop_cross_pass_mixer(res_hc, m_prev, p - 1, il - la->core_start);
-                run_layer(il, p);
-                if (p == la->num_passes - 1 && il + 1 < la->core_end) {
-                    maybe_tap_layer_inp(il + 1);
+                run_layer(il, 0);
+                const int step = il - la->core_start;
+                if ((size_t) step < la->mixers.size() && la->mixers[(size_t) step].mix_a != nullptr) {
+                    prev_taps[(size_t) step].push_back(res_hc);
                 }
             }
-            m_prev = res_hc;
-        }
+            ggml_tensor * m0       = res_hc;
+            ggml_tensor * m_prev   = m0;
+            ggml_tensor * m_penult = m0;
+            std::vector<ggml_tensor *> prev_exits;
+            prev_exits.push_back(m0);
 
-        // 4. Optional LoopCD-Hidden (ratio-preserving per-stream RMS match)
-        if (la->cd_omega != 0.0f) {
-            ggml_tensor * m_ref = la->cd_ref_first ? m0 : m_penult;
-            res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
+            // Extra core passes: p = 1 .. T-1
+            for (int p = 1; p < la->num_passes; ++p) {
+                m_penult = m_prev;
+                res_hc = apply_bridges
+                    ? build_loop_v3_workspace_entry(anchor, prev_exits, p - 1)
+                    : anchor;
+                for (int il = la->core_start; il < la->core_end; ++il) {
+                    run_layer(il, p);
+                    const int step = il - la->core_start;
+                    if ((size_t) step < la->mixers.size() && la->mixers[(size_t) step].mix_a != nullptr) {
+                        if (apply_bridges) {
+                            res_hc = build_loop_v3_cross_pass_mixer(res_hc, prev_taps[(size_t) step], p - 1, step);
+                        }
+                        prev_taps[(size_t) step].push_back(res_hc);
+                    }
+                    if (p == la->num_passes - 1 && il + 1 < la->core_end) {
+                        maybe_tap_layer_inp(il + 1);
+                    }
+                }
+                prev_exits.push_back(res_hc);
+                m_prev = res_hc;
+            }
+
+            if (!apply_bridges) {
+                res_hc = m0;
+            } else if (la->cd_omega != 0.0f) {
+                ggml_tensor * m_ref = la->cd_ref_first ? m0 : m_penult;
+                res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
+            }
+        } else {
+            // Legacy gated_workspace / Open-Channel v4 path
+            for (int il = la->core_start; il < la->core_end; ++il) {
+                run_layer(il, 0);
+            }
+            ggml_tensor * m0       = res_hc;
+            ggml_tensor * m_prev   = m0;
+            ggml_tensor * m_penult = m0;
+
+            for (int p = 1; p < la->num_passes; ++p) {
+                m_penult = m_prev;
+                res_hc = apply_bridges
+                    ? build_loop_workspace_entry(anchor, m_prev, p - 1)
+                    : anchor;
+                for (int il = la->core_start; il < la->core_end; ++il) {
+                    if (apply_bridges) {
+                        res_hc = build_loop_cross_pass_mixer(res_hc, m_prev, p - 1, il - la->core_start);
+                    }
+                    run_layer(il, p);
+                    if (p == la->num_passes - 1 && il + 1 < la->core_end) {
+                        maybe_tap_layer_inp(il + 1);
+                    }
+                }
+                m_prev = res_hc;
+            }
+
+            if (!apply_bridges) {
+                res_hc = m0;
+            } else if (la->cd_omega != 0.0f) {
+                ggml_tensor * m_ref = la->cd_ref_first ? m0 : m_penult;
+                res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
+            }
         }
         maybe_tap_layer_inp(la->core_end);
 
