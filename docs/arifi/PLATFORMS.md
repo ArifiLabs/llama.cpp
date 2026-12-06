@@ -8,8 +8,8 @@
 
 | Platform | Reference Hardware | Vulkan Driver / Runtime | Status |
 |---|---|---|---|
-| **Windows 11 x64** | Minisforum AI X1 Pro (Ryzen AI 9 HX 370, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Gen4 NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (10/10 models settled GREEN)** |
-| **Linux x64** | AMD RDNA 3 / 3.5 iGPU (CachyOS / Arch / Ubuntu 24.04) | Mesa RADV Vulkan (`Vulkan0`) | **First-class CI target (build + unit tests gated on every push)** |
+| **Windows 11 x64** | Minisforum AI X1 Pro-470 (Ryzen AI 9 HX 470, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Samsung 9100 PRO NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (11/11 families settled GREEN)** |
+| **Linux x64** | Beelink SER7 Pro (Radeon 780M iGPU, 48 GB DDR5, CachyOS / Arch / Ubuntu 24.04) | Mesa RADV Vulkan `wave64` (`Vulkan0`) | **First-class CI + dual-rig validated (`2,901/2,901` TBO, `0` resets)** |
 
 ---
 

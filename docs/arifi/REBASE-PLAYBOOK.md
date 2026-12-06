@@ -49,18 +49,20 @@ git rebase upstream/master
 3. Push `rebase/bXXXXX` as a PR (or branch) to GitHub to verify **both Windows x64 Vulkan AND Linux x64 Vulkan CI pass green**.
 
 ### 5. Hardware Verification Gate (Settled X1 Box)
-Run our canonical 5-model smoke check against the previous release (`v1.0.0-b12898` baselines in `docs/PERFORMANCE.md`):
-- **Ornith-1.5-35B** (Plain `pp2k` ≥ `739`, DFlash2 Bellman DP coding ≥ `41.5`, chat ≥ `44.0`, `TOKENS_EXACT`)
-- **Qwen3.8-Flash-Next 125B** (Plain `pp2k` ≥ `253`, DFlash2 chat ≥ `27.5`, `TOKENS_EXACT`)
-- **Qwen3.8-27B Dense** (Plain ≥ `4.68`, DFlash2 chat ≥ `14.0`, `TOKENS_EXACT`)
-- **Tencent Hy4-Flash 220B** (Plain load + lazy Engram ≥ `8.8`, Native 0-KV `DFly2` coding ≥ `12.0` / ceil ≥ `22.0`)
-- **DeepSeek-V4.1-Flash-1017 763B** (Auto NVMe MoE pool + DSpark chat ≥ `14.0`, bit-exact to Plain)
+Run our canonical smoke check against the previous release (`v1.2.1-b12977` baselines in `docs/arifi/PERFORMANCE.md`):
+- **Qwen4-35B-A3B** (Plain `pp2k` ≥ `520`, DFlash2 `next_layer_mix` coding ≥ `43.5`, ceil ≥ `80.0`, `50K` sparse ≥ `490` `3/3` needles)
+- **Flint-v1.1 NVFP4** (Plain short ≥ `40.0`, bench `pp2048` ≥ `810`, `36K` `3/3` needles ≥ `405`)
+- **Inkling-2-Mini GSQ-RCO IQ3_S** (`DFlash2` ceil ≥ `43.0`, `pp2k` ≥ `370`, `32K` `3/3` needles ≥ `310`, `0× CONT`)
+- **Ornith-1.5-35B** (Plain `pp2k` ≥ `739`, `32K` ≥ `490` `3/3` needles, DFlash2 Bellman DP coding ≥ `45.0`)
+- **DeepSeek-V4.1-Flash-1017 763B** (Auto NVMe MoE pool + Hyperflare + 0-KV DFly2-B6 / DSpark ≥ `14.0`, bit-exact to Plain)
 
 ### 6. Promote & Tag Release
+> **Build-Number Hygiene:** Always commit all README/docs/asset changes FIRST, read the exact `N = git rev-list --count HEAD`, verify README matches `vX.Y.Z-bN`, and then tag `vX.Y.Z-bN` so README and GitHub tag never drift by 1 commit.
 ```bash
 git checkout main
 git merge --ff-only rebase/bXXXXX
-git tag -a v1.1.0-bXXXXX -m "ArifiLabs llama.cpp v1.1.0-bXXXXX"
+N=$(git rev-list --count HEAD)
+git tag -a v1.2.2-b${N} -m "ArifiLabs llama.cpp v1.2.2-b${N}"
 git push origin main --tags
 ```
 Pushing the `v*` tag automatically triggers `.github/workflows/arifi-release.yml` to build and publish **both Windows `.zip` and Linux `.tar.gz`** binaries with SHA-256 checksums on GitHub Releases!
