@@ -43,9 +43,19 @@ layout (push_constant) uniform parameter
 #endif
 } p;
 
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 1;
+layout (constant_id = 2) const uint NUM_COLS = 1;
+
 #ifdef MUL_MAT_ID
 uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+#endif
+
+#ifdef MUL_MAT_ID_PACKED
+uint packed_b_off[NUM_COLS];
+uint packed_d_off[NUM_COLS];
+uint tile_nrows;
 #endif
 
 #ifdef MUL_MAT_ID_GATHER
@@ -61,6 +71,30 @@ uint gather_linear() {
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
+#if defined(MUL_MAT_ID_PACKED)
+    // arifi v1.2.2: expert-grouped multi-column MUL_MAT_ID via count_experts + indirect dispatch.
+    // data_ids holds expert_count_buf: [total_tiles, (expert, nrows)*, ..., packed (tok<<16|slot)* @ p.expert_i1].
+    const uint tile_idx = gl_WorkGroupID.y;
+    expert_id   = uint(data_ids[1u + 2u * tile_idx]);
+    tile_nrows  = uint(data_ids[1u + 2u * tile_idx + 1u]);
+    expert_skip = false;
+    a_offset    = expert_id * (p.batch_stride_a / QUANT_K);
+    b_offset    = 0u;
+    d_offset    = 0u;
+    const uint row_ids_base = p.expert_i1 + tile_idx * NUM_COLS;
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        if (j < tile_nrows) {
+            const uint packed_id = uint(data_ids[row_ids_base + j]);
+            const uint tok_j  = packed_id >> 16u;
+            const uint slot_j = packed_id & 0xffffu;
+            packed_b_off[j] = (slot_j % p.ne11) * p.stride_b + tok_j * p.batch_stride_b;
+            packed_d_off[j] = slot_j * p.stride_d + tok_j * p.batch_stride_d;
+        } else {
+            packed_b_off[j] = 0u;
+            packed_d_off[j] = 0u;
+        }
+    }
+#else
 #if defined(MUL_MAT_ID_GATHER)
     const uint slot = gather_linear() % gl_NumWorkGroups.y;
     const uint expert_i1 = slot / p.nei0;
@@ -107,11 +141,8 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #else
             batch_idx * p.batch_stride_d;
 #endif
+#endif
 }
-
-layout (constant_id = 0) const uint BLOCK_SIZE = 32;
-layout (constant_id = 1) const uint NUM_ROWS = 1;
-layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef ARIFI_SUBROW
 // arifi lane-306 (rows 65/66/70): Strata's sub-warp rows. A subgroup holds SUB_ROWS rows of SUB_LANES lanes each;
@@ -119,14 +150,9 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 // spec-constant division at global scope). The host's row count per workgroup is NUM_ROWS * SUB_ROWS.
 layout (constant_id = 15) const uint SUB_LANES = 16;
 layout (constant_id = 16) const uint SUB_ROWS = 4;
-#define GCOL_IF(j)
 #define ROW_TID (gl_LocalInvocationID.x % SUB_LANES)
 #define ROW_WG SUB_LANES
 #define ROW_BS SUB_LANES
-#define B_COL(j) ((j)*p.batch_stride_b)
-#define D_COL(j) ((j)*p.batch_stride_d)
-#define FCOL(j) (j)
-#define GATHER_WRITE(j)
 #define WG_ROWBLOCK (WG_ROWBLOCK0 * SUB_ROWS + gl_LocalInvocationID.x / SUB_LANES)
 #elif defined(ARIFI_CSPLIT)
 // arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column split (own SPIR-V, MUL_MAT only).
@@ -137,25 +163,36 @@ layout (constant_id = 20) const uint CS_LANES = 64;
 layout (constant_id = 21) const uint CS_TOTAL = 8;
 layout (constant_id = 22) const uint CS_PLANT = 0;
 uint cs_c0 = 0;
-#define GCOL_IF(j) if (cs_c0 + (j) < CS_TOTAL)
 #define ROW_TID (gl_LocalInvocationID.x % CS_LANES)
 #define ROW_WG CS_LANES
 #define ROW_BS CS_LANES
+#define WG_ROWBLOCK WG_ROWBLOCK0
+#else
+#define ROW_TID gl_LocalInvocationID.x
+#define ROW_WG gl_WorkGroupSize.x
+#define ROW_BS BLOCK_SIZE
+#define WG_ROWBLOCK WG_ROWBLOCK0
+#endif
+
+// Column-offset mapping is orthogonal to ARIFI_SUBROW so MUL_MAT_ID_PACKED composes with sub-warp rows.
+#ifdef ARIFI_CSPLIT
+#define GCOL_IF(j) if (cs_c0 + (j) < CS_TOTAL)
 #define B_COL(j) (min(cs_c0 + (j) + CS_PLANT, CS_TOTAL - 1u)*p.batch_stride_b)
 #define D_COL(j) ((cs_c0 + (j))*p.batch_stride_d)
 #define FCOL(j) (cs_c0 + (j))
 #define GATHER_WRITE(j) if (cs_c0 + (j) < CS_TOTAL)
-#define WG_ROWBLOCK WG_ROWBLOCK0
+#elif defined(MUL_MAT_ID_PACKED)
+#define GCOL_IF(j) if ((j) < tile_nrows)
+#define B_COL(j) packed_b_off[j]
+#define D_COL(j) packed_d_off[j]
+#define FCOL(j) (j)
+#define GATHER_WRITE(j) if ((j) < tile_nrows)
 #else
 #define GCOL_IF(j)
-#define ROW_TID gl_LocalInvocationID.x
-#define ROW_WG gl_WorkGroupSize.x
-#define ROW_BS BLOCK_SIZE
 #define B_COL(j) ((j)*p.batch_stride_b)
 #define D_COL(j) ((j)*p.batch_stride_d)
 #define FCOL(j) (j)
 #define GATHER_WRITE(j)
-#define WG_ROWBLOCK WG_ROWBLOCK0
 #endif
 
 #ifdef MUL_MAT_ID
@@ -183,6 +220,7 @@ uint cs_c0 = 0;
 #ifndef ARIFI_GATE_UP_SWIGLU
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        GCOL_IF(j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
 #ifdef ARIFI_SUBROW
             for (uint o = 1; o < SUB_LANES; o <<= 1) {
@@ -191,6 +229,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
 #else
             temp[j][n] = subgroupAdd(temp[j][n]);
 #endif
+        }
         }
     }
 
@@ -231,6 +270,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
 #else
 void reduce_result_gate_up(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        GCOL_IF(j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
 #ifdef ARIFI_SUBROW
             for (uint o = 1; o < SUB_LANES; o <<= 1) {
@@ -241,6 +281,7 @@ void reduce_result_gate_up(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FL
             temp_g[j][n] = subgroupAdd(temp_g[j][n]);
             temp_u[j][n] = subgroupAdd(temp_u[j][n]);
 #endif
+        }
         }
     }
 
@@ -290,6 +331,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     barrier();
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 temp[j][n] = FLOAT_TYPE(0);
                 [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
@@ -319,7 +361,8 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+            }
             }
         }
     }
@@ -343,6 +386,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     }
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 APPLY_WEIGHT_SCALE(tmpsh[j][n][0], first_row + n);
 #ifdef MUL_MAT_ID
@@ -368,7 +412,8 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+            }
             }
         }
     }
@@ -413,6 +458,7 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
     barrier();
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 FLOAT_TYPE sum_u = FLOAT_TYPE(0);
                 [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
@@ -427,7 +473,8 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
                     res = 0.0f;
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(res);
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(res);
+            }
             }
         }
     }
@@ -475,6 +522,7 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
     }
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 FLOAT_TYPE sg = sum_g[j][n];
                 FLOAT_TYPE su = tmpsh[j][n][0];
@@ -487,7 +535,8 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
                     res = 0.0f;
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(res);
+                data_d[D_COL(j) + d_offset + first_row + n] = D_TYPE(res);
+            }
             }
         }
     }

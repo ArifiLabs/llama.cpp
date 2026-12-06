@@ -251,6 +251,11 @@ bool is_moe_gather_q8_1_type(const std::string& type_name) {
            type_name == "iq3_s" || type_name == "iq4_xs" || type_name == "iq4_nl";
 }
 
+// arifi v1.2.2: types with expert-grouped multi-column q8_1 DP4A MUL_MAT_ID (MUL_MAT_ID_PACKED)
+bool is_moe_packed_q8_1_type(const std::string& type_name) {
+    return is_moe_gather_q8_1_type(type_name) || type_name == "iq1_s" || type_name == "iq1_m";
+}
+
 bool is_legacy_quant(const std::string& type_name) {
     return type_name == "q2_0" || type_name == "q4_0" || type_name == "q4_1" || type_name == "q5_0" || type_name == "q5_1" || type_name == "q8_0";
 }
@@ -972,12 +977,27 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
-            // arifi v1.1.6-rc3: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID & gather (100% wave64 util on k=512).
+            // arifi v1.2.2: expert-grouped multi-column q8_1 DP4A MUL_MAT_ID (MUL_MAT_ID_PACKED, BN=4 & BN=8 via spec const NUM_COLS)
+            if (is_moe_packed_q8_1_type(tname)) {
+                std::map<std::string, std::string> mmvq_idp = merge_maps(mmvq_id, {{"MUL_MAT_ID_PACKED", "1"}});
+                string_to_spv("mul_mat_vec_idp_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idp);
+                string_to_spv("mul_mat_vec_idp_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idp, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_idp_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idp, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+                std::map<std::string, std::string> mmvq_idp_gu = merge_maps(mmvq_idp, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idp_gu);
+                string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idp_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idp_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
+            // arifi v1.1.6-rc3 + v1.2.2: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID, gather & packed (100% wave64 util on k=512).
             if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
                 std::map<std::string, std::string> mmvq_id_sub = merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}});
                 string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", mmvq_id_sub);
                 if (is_moe_gather_q8_1_type(tname)) {
                     string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_id_sub, {{"MUL_MAT_ID_GATHER", "1"}}));
+                }
+                if (is_moe_packed_q8_1_type(tname)) {
+                    string_to_spv("mul_mat_vec_idp_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_id_sub, {{"MUL_MAT_ID_PACKED", "1"}}));
                 }
             }
             // arifi lane-304 / lane-310 (rows 80, 81, 86): cross-subgroup column-split MMVQ variants for Q4_K / Q5_K.
@@ -1625,6 +1645,17 @@ void write_output_files() {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (is_moe_gather_q8_1_type(tname)) {
             for (const std::string pfx : {"idg_", "gu_", "id_gu_", "idg_gu_"}) {
+                const std::string n = pfx + tname + "_q8_1_f32";
+                hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+                hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+                if (basename(input_filepath) == "mul_mat_vec.comp") {
+                    src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                    src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
+                }
+            }
+        }
+        if (is_moe_packed_q8_1_type(tname)) {
+            for (const std::string pfx : {"idp_", "idp_gu_"}) {
                 const std::string n = pfx + tname + "_q8_1_f32";
                 hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
                 hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
