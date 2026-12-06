@@ -1173,6 +1173,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_concat_f32;
+    vk_pipeline pipeline_ssm_conv_concat_silu_f32;
+    vk_pipeline pipeline_ssm_conv_concat_bias_silu_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1573,6 +1576,17 @@ struct ggml_backend_vk_context {
     struct gdn_bank_fusion { const ggml_tensor * bank; const ggml_tensor * ridx; uint32_t n_written, wrow0, wstride, rrow0; };
     std::unordered_map<const ggml_tensor *, gdn_bank_fusion> gdn_bank;
     std::set<const ggml_tensor *> gdn_bank_skip;
+
+    // SSM_CONV_CONCAT: per graph, SSM_CONV nodes that absorb CONCAT(conv_state, TRANSPOSE(qkv)) [+ CPY(tail -> cell)],
+    // eliminating the transposed intermediate buffer and reading qkv / writing dst coalesced along channels.
+    struct ssm_conv_concat_fusion {
+        const ggml_tensor * cs;
+        const ggml_tensor * qkv_t;
+        const ggml_tensor * cell;
+        bool alias_inplace; // true if dst==qkv or cell==cs (forces single-pass t_chunk>=n_t)
+    };
+    std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
+    std::set<const ggml_tensor *> ssm_conv_concat_skip;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

@@ -870,6 +870,18 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_ssm_conv_concat_push_constants {
+    uint32_t cs_s1, cs_s2;
+    uint32_t qkv_s0, qkv_s2;
+    uint32_t w_s1;
+    uint32_t d_s1, d_s2;
+    uint32_t cell_s2;
+    uint32_t cs_off, qkv_off, w_off, bias_off, d_off, cell_off;
+    uint32_t nc, nr, n_t, n_s;
+    uint32_t t_chunk, flags;
+};
+static_assert(sizeof(vk_op_ssm_conv_concat_push_constants) <= 128, "ssm_conv_concat pc > 128B");
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;

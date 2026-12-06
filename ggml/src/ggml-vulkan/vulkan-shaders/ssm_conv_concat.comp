@@ -1,0 +1,134 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 64;
+layout(constant_id = 1) const bool APPLY_BIAS = false;
+layout(constant_id = 2) const bool APPLY_SILU = false;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer ConvState { float cs[]; };
+layout(binding = 1) readonly buffer Qkv       { float qkv[]; };
+layout(binding = 2) readonly buffer Weights   { float w[]; };
+layout(binding = 3) readonly buffer Bias      { float bias[]; };
+layout(binding = 4) writeonly buffer Dst      { float dst[]; };
+layout(binding = 5) writeonly buffer Cell     { float cell[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint cs_s1;    uint cs_s2;
+    uint qkv_s0;   uint qkv_s2;
+    uint w_s1;
+    uint d_s1;     uint d_s2;
+    uint cell_s2;
+    uint cs_off;   uint qkv_off;  uint w_off;    uint bias_off; uint d_off;    uint cell_off;
+    uint nc;       uint nr;       uint n_t;      uint n_s;
+    uint t_chunk;  uint flags;    // bit 0: write cell in last chunk
+};
+
+// Fused CONCAT(conv_state, TRANSPOSE(qkv)) + CPY(tail -> cell) + SSM_CONV(+BIAS)(+SILU).
+// Zero transpose, zero LDS, zero barriers, zero intermediate buffer:
+// reads qkv coalesced along channel dim c, keeps nc-1 sliding history in registers,
+// writes dst coalesced along channel dim c, and updates conv_state cell directly.
+// When t_chunk >= n_t (1 WG in y), each thread owns all t=0..n_t-1 for channel c,
+// making exact in-place dst==qkv and cell==cs 100% race-free.
+void main() {
+    const uint c  = gl_GlobalInvocationID.x;
+    const uint i3 = gl_WorkGroupID.z;
+    if (c >= nr || i3 >= n_s) {
+        return;
+    }
+
+    const uint t0 = gl_WorkGroupID.y * t_chunk;
+    if (t0 >= n_t) {
+        return;
+    }
+    const uint t_end     = min(t0 + t_chunk, n_t);
+    const uint n_cols    = nc - 1u;
+    const uint cs_base   = cs_off   + i3 * cs_s2   + c * cs_s1;
+    const uint qkv_base  = qkv_off  + i3 * qkv_s2  + c;
+    const uint w_base    = w_off    + c * w_s1;
+    const uint d_base    = d_off    + i3 * d_s2    + c;
+    const uint cell_base = cell_off + i3 * cell_s2 + c * n_cols;
+    const float b_val    = APPLY_BIAS ? bias[bias_off + c] : 0.0f;
+
+    if (nc == 4u) {
+        const vec4 wv = vec4(w[w_base], w[w_base + 1u], w[w_base + 2u], w[w_base + 3u]);
+
+        float x0, x1, x2;
+        if (t0 == 0u) {
+            x0 = cs[cs_base + 0u];
+            x1 = cs[cs_base + 1u];
+            x2 = cs[cs_base + 2u];
+        } else if (t0 >= 3u) {
+            x0 = qkv[qkv_base + (t0 - 3u) * qkv_s0];
+            x1 = qkv[qkv_base + (t0 - 2u) * qkv_s0];
+            x2 = qkv[qkv_base + (t0 - 1u) * qkv_s0];
+        } else {
+            x0 = (t0 + 0u < 3u) ? cs[cs_base + t0 + 0u] : qkv[qkv_base + (t0 + 0u - 3u) * qkv_s0];
+            x1 = (t0 + 1u < 3u) ? cs[cs_base + t0 + 1u] : qkv[qkv_base + (t0 + 1u - 3u) * qkv_s0];
+            x2 = (t0 + 2u < 3u) ? cs[cs_base + t0 + 2u] : qkv[qkv_base + (t0 + 2u - 3u) * qkv_s0];
+        }
+
+        for (uint t = t0; t < t_end; ++t) {
+            const float x3 = qkv[qkv_base + t * qkv_s0];
+            float sum = dot(vec4(x0, x1, x2, x3), wv);
+            if (APPLY_BIAS) {
+                sum += b_val;
+            }
+            if (APPLY_SILU) {
+                sum = sum / (1.0f + exp(-sum));
+            }
+            dst[d_base + t * d_s1] = sum;
+            x0 = x1;
+            x1 = x2;
+            x2 = x3;
+        }
+
+        if (t_end == n_t && (flags & 1u) != 0u) {
+            cell[cell_base + 0u] = x0;
+            cell[cell_base + 1u] = x1;
+            cell[cell_base + 2u] = x2;
+        }
+    } else {
+        float wv[8];
+        for (uint k = 0u; k < nc; ++k) {
+            wv[k] = w[w_base + k];
+        }
+        float hist[7];
+        for (uint k = 0u; k < n_cols; ++k) {
+            const uint pos = t0 + k;
+            hist[k] = (pos < n_cols)
+                ? cs[cs_base + pos]
+                : qkv[qkv_base + (pos - n_cols) * qkv_s0];
+        }
+
+        for (uint t = t0; t < t_end; ++t) {
+            const float x_new = qkv[qkv_base + t * qkv_s0];
+            float sum = 0.0f;
+            for (uint k = 0u; k < n_cols; ++k) {
+                sum += hist[k] * wv[k];
+            }
+            sum += x_new * wv[n_cols];
+            if (APPLY_BIAS) {
+                sum += b_val;
+            }
+            if (APPLY_SILU) {
+                sum = sum / (1.0f + exp(-sum));
+            }
+            dst[d_base + t * d_s1] = sum;
+            for (uint k = 0u; k + 1u < n_cols; ++k) {
+                hist[k] = hist[k + 1u];
+            }
+            hist[n_cols - 1u] = x_new;
+        }
+
+        if (t_end == n_t && (flags & 1u) != 0u) {
+            for (uint k = 0u; k < n_cols; ++k) {
+                cell[cell_base + k] = hist[k];
+            }
+        }
+    }
+}
