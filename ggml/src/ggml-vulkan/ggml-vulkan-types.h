@@ -637,6 +637,30 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_edges {
     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
+// arifi v1.2.1 (Wave 4D): hc_post_gate(+3) + rms_norm + weight mul (dual-output res_hc + xn)
+static constexpr std::initializer_list<ggml_op> hc_post_gate_rms_norm_mul_pattern {
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_rms_norm_mul_edges {
+    { 1, 0, 0 }, // sigmoid->src[0]  == scale_in
+    { 2, 0, 1 }, // scale_out->src[0] == sigmoid
+    { 3, 2, 2 }, // hc_post->src[2]  == scale_out
+    { 4, 0, 3 }, // rms_norm->src[0] == hc_post
+    { 5, 0, 4 }, // mul->src[0]      == rms_norm
+};
+
+static constexpr std::initializer_list<ggml_op> hc_post_gate3_rms_norm_mul_pattern {
+    GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_rms_norm_mul_edges {
+    { 1, 0, 0 }, // scale_out->src[0] == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2]   == scale_out
+    { 3, 0, 2 }, // rms_norm->src[0]  == hc_post
+    { 4, 0, 3 }, // mul->src[0]       == rms_norm
+};
+
 // arifi v1.2.1: fused build_amax_src1_f16 (Flint/Mellum/Laguna MoE down_exps activation rescaling)
 static constexpr std::initializer_list<ggml_op> amax_scale_f16_pattern {
     GGML_OP_UNARY,   // 0: abs(x)
@@ -1122,6 +1146,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1548,6 +1578,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_rms_norm {};
     bool fused_moe_weighted_sum {};
     bool fused_amax_scale_f16 {};
     bool fused_gate_up_swiglu {};

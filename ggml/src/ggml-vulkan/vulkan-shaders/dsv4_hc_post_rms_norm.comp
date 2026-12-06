@@ -1,0 +1,253 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// arifi v1.2.1 (Wave 4D): Fused DSV4_HC_POST (+ optional sigmoid gate) + RMS_NORM + weight MUL.
+// 1 workgroup per (stream idst in 0..3, token it in 0..n_tokens-1).
+// Supports both scalar (VEC4 == 0) and 128-bit vec4 (VEC4 == 1) paths.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
+layout(constant_id = 1) const uint HAS_COMB = 1;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;                       // always in scalar floats (for mean = sum / n_embd)
+    uint n_tokens;
+
+    uint nbx1;                         // in VEC4 units when VEC4==1, else scalar floats
+    uint nbr1; uint nbr2;
+    uint nbp0; uint nbp1;              // always in scalar floats
+    uint nbc0; uint nbc1; uint nbc2;   // always in scalar floats
+    uint nbd1; uint nbd2;
+    uint nbw1; uint nbw2;
+    uint nbxn1; uint nbxn2;
+
+    uint x_offset;
+    uint r_offset;
+    uint p_offset;                     // always in scalar floats
+    uint c_offset;                     // always in scalar floats
+    uint d_offset;
+    uint w_offset;
+    uint xn_offset;
+
+    uint  gate;                        // post = gate_scale_out * sigmoid(gate_scale_in * p)
+    float gate_scale_in;
+    float gate_scale_out;
+    float eps;
+};
+
+#if VEC4
+#define VEC_T vec4
+#else
+#define VEC_T float
+#endif
+
+layout(binding = 0, std430) readonly  buffer X  { VEC_T data_x[];  };
+layout(binding = 1, std430) readonly  buffer R  { VEC_T data_r[];  };
+layout(binding = 2, std430) readonly  buffer P  { float data_p[];  };
+layout(binding = 3, std430) readonly  buffer C  { float data_c[];  };
+layout(binding = 4, std430) buffer           D  { VEC_T data_d[];  };
+layout(binding = 5, std430) readonly  buffer W  { VEC_T data_w[];  };
+layout(binding = 6, std430) writeonly buffer XN { VEC_T data_xn[]; };
+
+#if USE_SUBGROUP_ADD
+shared float sumsh[64];
+#else
+shared float sumsh[BLOCK_SIZE];
+#endif
+
+float reduce_scale(const uint tid, float sum) {
+#if USE_SUBGROUP_ADD
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        sumsh[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = 0.0f;
+    if (gl_NumSubgroups <= 4u) {
+        [[unroll]] for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += sumsh[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+#else
+    sumsh[tid] = sum;
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (tid < uint(s)) {
+            sum += sumsh[tid + uint(s)];
+            sumsh[tid] = sum;
+        }
+        barrier();
+    }
+    sum = sumsh[0];
+#endif
+    const float mean = sum / float(n_embd);
+    return inversesqrt(mean + eps);
+}
+
+void main() {
+    const uint idst = gl_WorkGroupID.x;
+    const uint it   = gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y;
+    if (it >= n_tokens) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+
+    // Workgroup-uniform gate weight for this (idst, it)
+    const float p = data_p[p_offset + idst * nbp0 + it * nbp1];
+    const float post_w = gate != 0u ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    if (HAS_COMB == 1u) {
+        const uint cb = c_offset + idst * nbc0 + it * nbc2;
+        c0 = data_c[cb + 0u * nbc1];
+        c1 = data_c[cb + 1u * nbc1];
+        c2 = data_c[cb + 2u * nbc1];
+        c3 = data_c[cb + 3u * nbc1];
+    }
+
+    const uint xb  = x_offset  + it * nbx1;
+    const uint rb  = r_offset  + it * nbr2;
+    const uint rbs = rb + idst * nbr1;
+    const uint db  = d_offset  + idst * nbd1  + it * nbd2;
+    const uint wb  = w_offset  + idst * nbw1  + it * nbw2;
+    const uint xnb = xn_offset + idst * nbxn1 + it * nbxn2;
+
+#if VEC4
+    const uint n_vec = n_embd >> 2u;
+#else
+    const uint n_vec = n_embd;
+#endif
+
+    float sum = 0.0f;
+
+#if VEC4
+    if (n_vec <= BLOCK_SIZE) {
+        VEC_T v0 = VEC_T(0.0f);
+        if (tid < n_vec) {
+            const VEC_T xv = data_x[xb + tid];
+            VEC_T res = xv * post_w;
+            if (HAS_COMB == 1u) {
+                res = fma(data_r[rb + tid + 0u * nbr1], VEC_T(c0), res);
+                res = fma(data_r[rb + tid + 1u * nbr1], VEC_T(c1), res);
+                res = fma(data_r[rb + tid + 2u * nbr1], VEC_T(c2), res);
+                res = fma(data_r[rb + tid + 3u * nbr1], VEC_T(c3), res);
+            } else {
+                res += data_r[rbs + tid];
+            }
+            data_d[db + tid] = res;
+            v0 = res;
+            sum = dot(res, res);
+        }
+        const float scale = reduce_scale(tid, sum);
+        if (tid < n_vec) {
+            data_xn[xnb + tid] = (scale * v0) * data_w[wb + tid];
+        }
+    } else if (n_vec <= 2u * BLOCK_SIZE) {
+        VEC_T v[2];
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            if (col < n_vec) {
+                const VEC_T xv = data_x[xb + col];
+                VEC_T res = xv * post_w;
+                if (HAS_COMB == 1u) {
+                    res = fma(data_r[rb + col + 0u * nbr1], VEC_T(c0), res);
+                    res = fma(data_r[rb + col + 1u * nbr1], VEC_T(c1), res);
+                    res = fma(data_r[rb + col + 2u * nbr1], VEC_T(c2), res);
+                    res = fma(data_r[rb + col + 3u * nbr1], VEC_T(c3), res);
+                } else {
+                    res += data_r[rbs + col];
+                }
+                data_d[db + col] = res;
+                v[k] = res;
+                sum += dot(res, res);
+            }
+        }
+        const float scale = reduce_scale(tid, sum);
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            if (col < n_vec) {
+                data_xn[xnb + col] = (scale * v[k]) * data_w[wb + col];
+            }
+        }
+    } else {
+        for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
+            const VEC_T xv = data_x[xb + col];
+            VEC_T res = xv * post_w;
+            if (HAS_COMB == 1u) {
+                res = fma(data_r[rb + col + 0u * nbr1], VEC_T(c0), res);
+                res = fma(data_r[rb + col + 1u * nbr1], VEC_T(c1), res);
+                res = fma(data_r[rb + col + 2u * nbr1], VEC_T(c2), res);
+                res = fma(data_r[rb + col + 3u * nbr1], VEC_T(c3), res);
+            } else {
+                res += data_r[rbs + col];
+            }
+            data_d[db + col] = res;
+            sum += dot(res, res);
+        }
+        const float scale = reduce_scale(tid, sum);
+        for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
+            data_xn[xnb + col] = (scale * data_d[db + col]) * data_w[wb + col];
+        }
+    }
+#else
+    if (n_vec <= 4u * BLOCK_SIZE) {
+        float v[4];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            if (col < n_vec) {
+                const float xv = data_x[xb + col];
+                float res = xv * post_w;
+                if (HAS_COMB == 1u) {
+                    res = fma(data_r[rb + col + 0u * nbr1], c0, res);
+                    res = fma(data_r[rb + col + 1u * nbr1], c1, res);
+                    res = fma(data_r[rb + col + 2u * nbr1], c2, res);
+                    res = fma(data_r[rb + col + 3u * nbr1], c3, res);
+                } else {
+                    res += data_r[rbs + col];
+                }
+                data_d[db + col] = res;
+                v[k] = res;
+                sum += res * res;
+            }
+        }
+        const float scale = reduce_scale(tid, sum);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint col = tid + k * BLOCK_SIZE;
+            if (col < n_vec) {
+                data_xn[xnb + col] = scale * v[k] * data_w[wb + col];
+            }
+        }
+    } else {
+        for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
+            const float xv = data_x[xb + col];
+            float res = xv * post_w;
+            if (HAS_COMB == 1u) {
+                res = fma(data_r[rb + col + 0u * nbr1], c0, res);
+                res = fma(data_r[rb + col + 1u * nbr1], c1, res);
+                res = fma(data_r[rb + col + 2u * nbr1], c2, res);
+                res = fma(data_r[rb + col + 3u * nbr1], c3, res);
+            } else {
+                res += data_r[rbs + col];
+            }
+            data_d[db + col] = res;
+            sum += res * res;
+        }
+        const float scale = reduce_scale(tid, sum);
+        for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
+            data_xn[xnb + col] = scale * data_d[db + col] * data_w[wb + col];
+        }
+    }
+#endif
+}

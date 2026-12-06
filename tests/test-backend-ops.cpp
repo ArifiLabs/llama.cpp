@@ -5525,6 +5525,56 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+struct test_dsv4_hc_post_rms_norm : public test_case {
+    static constexpr int64_t hc = 4;
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    identity;
+    const bool    gate3_view;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, identity, gate3_view);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 1e-6;
+    }
+
+    test_dsv4_hc_post_rms_norm(int64_t n_embd = 2048, int64_t n_tokens = 64, bool identity = true, bool gate3_view = true)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gate3_view(gate3_view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * post     = nullptr;
+        if (gate3_view) {
+            constexpr int64_t n_lo = 128;
+            ggml_tensor * lo_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
+            ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], ggml_row_size(GGML_TYPE_F32, n_lo));
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+        } else {
+            ggml_tensor * inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f / (float) hc)), 2.0f);
+        }
+        ggml_tensor * comb = identity ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
+        ggml_tensor * res_hc = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        ggml_tensor * xn     = ggml_mul(ctx, ggml_rms_norm(ctx, res_hc, 1e-6f), w_norm);
+        // Combine both outputs so both res_hc (dual output #1) and xn (dual output #2) stay live & verified
+        ggml_tensor * out    = ggml_add(ctx, res_hc, ggml_scale(ctx, xn, 0.5f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
@@ -12551,6 +12601,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
     }
+    for (int64_t n_tokens : {1, 64, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, n_tokens, true,  true));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, n_tokens, true,  false));
+        test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2048, n_tokens, false, true));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(2560, 64, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(4096, 64, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post_rms_norm(31,   17, true, true));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
