@@ -3807,8 +3807,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  matmul_mxfp4_q8_1_cm1_len,  matmul_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   matmul_q3_k_q8_1_cm1_len,   matmul_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   matmul_q4_k_q8_1_cm1_len,   matmul_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            if (!rdna4 && !(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            if (!(rdna3 && !arifi_rdna3_cm1_int_env(device))) { cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
+            cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
         }
         if (device->coopmat_acc_f16_support) {
@@ -9270,9 +9270,22 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }();
     const bool iq3s_cm1_skip = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
     const bool iq3s_verify_cm1 = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
-    const bool q5k_smallm_skip = src0->type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 && ne01 < 1024;
+    static const int q5k_cm1_mode = [] {
+        const char * e = getenv("GGML_ARIFI_Q5K_CM1");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1; // arifi v1.2.2: Q5_K INT8-CM1 beats FP16-WMMA on RDNA3 AMDVLK & RADV (0 = off)
+    }();
+    static const int q6k_cm1_mode = [] {
+        const char * e = getenv("GGML_ARIFI_Q6K_CM1");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1; // arifi v1.2.2: Q6_K INT8-CM1 beats FP16-WMMA on RDNA3 AMDVLK & RADV (+5.2% Qwen4, +4.2% Nemotron, +1.3% Flint Q4_K_M; 0 = off)
+    }();
+    const bool q5k_cm1_skip = src0->type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
+                              (q5k_cm1_mode == 0 || ne01 < 1024);
+    const bool q6k_cm1_skip = src0->type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
+                              q6k_cm1_mode == 0;
     const bool iq4xs_prefill_skip = ((src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
-                                     !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_smallm_skip;
+                                     !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_cm1_skip || q6k_cm1_skip;
     const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
                               (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
     const bool cm1_int_width_ok = !iq4xs_prefill_skip &&
