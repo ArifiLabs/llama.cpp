@@ -46,7 +46,8 @@ shared float tmpsh[row_split];
 const uint32_t qstride = HSK_pad / 4 + 2;
 shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 1 : (Br * qstride)];
 
-const uint psh_stride = Br / 4 + 2;
+// Avoid bank-conflict padding on Psh at HSK >= 512 so 32KB LDS GPUs fit coopmat1 (saves 1 KB).
+const uint psh_stride = (HSK >= 512) ? (Br / 4) : (Br / 4 + 2);
 const uint32_t qchunk_dtiles = 4;
 const uint32_t qchunk_stride = qchunk_dtiles * 16 / 4 + 2;
 const uint32_t psh_size = Bc * psh_stride;
@@ -102,15 +103,18 @@ FLOAT_TYPEV4 k_slice_load(const bool kv_active, const uint32_t kcol, const uint3
     return K_Tf;
 }
 
-// row-tiled builds stage the PV result through sfsh
+// row-tiled builds (and HSK >= 512 so 32KB LDS GPUs fit coopmat1) stage the PV result through sfsh.
+// Avoid a spec-constant || chain (glslang OpPhi bug) by using integer arithmetic.
+const uint32_t pv_in_sfsh_u = (q_tiles > 1 ? 1u : 0u) + (HSK >= 512 ? 1u : 0u);
+const bool pv_in_sfsh = pv_in_sfsh_u != 0u;
 const uint32_t osh_stride = row_split * MatBr / 4;
-shared O_TYPEV4 pvsh[q_tiles > 1 ? 2 : Br * osh_stride];
+shared O_TYPEV4 pvsh[pv_in_sfsh ? 2 : Br * osh_stride];
 
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
 #if defined(FLOAT16) && !defined(ACC_TYPE_MAX)
 const uint32_t pv_per_acc = 2;
 O_TYPEV4 pvsh_load(const uint32_t i) {
-    if (q_tiles == 1) {
+    if (!pv_in_sfsh) {
         return pvsh[i];
     }
     const uvec2 u = floatBitsToUint(vec2(sfsh[i / 2][(i % 2) * 2], sfsh[i / 2][(i % 2) * 2 + 1]));
@@ -119,7 +123,7 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
 #else
 const uint32_t pv_per_acc = 1;
 O_TYPEV4 pvsh_load(const uint32_t i) {
-    if (q_tiles == 1) {
+    if (!pv_in_sfsh) {
         return pvsh[i];
     }
     return O_TYPEV4(sfsh[i]);
@@ -810,9 +814,11 @@ void fa_main() {
                     }
                 }
 
-                if (q_tiles > 1) {
+                if (pv_in_sfsh) {
                     coopMatStore(PVMat0, sfsh, o_offset / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatStore(PVMat1, sfsh, (o_offset + MatBc * osh_stride) / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
+                    if (q_tiles > 1) {
+                        coopMatStore(PVMat1, sfsh, (o_offset + MatBc * osh_stride) / pv_per_acc, osh_stride / pv_per_acc, gl_CooperativeMatrixLayoutRowMajor);
+                    }
                 } else {
                     coopMatStore(PVMat0, pvsh, o_offset, osh_stride, gl_CooperativeMatrixLayoutRowMajor);
                 }

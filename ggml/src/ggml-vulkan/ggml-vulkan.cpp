@@ -1925,8 +1925,15 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     }
 
     if (path == FA_COOPMAT1) {
+        static const bool cm1_hsk512_on = [] {
+            const char * e = getenv("GGML_ARIFI_FA_CM1_HSK512");
+            return !(e != nullptr && e[0] == '0');
+        }();
         bool shape_ok = (f32acc && device->coopmat_support_16x16x16_f32acc) ||
                         (!f32acc && device->coopmat_support_16x16x16_f16acc);
+        if (!cm1_hsk512_on && hsk >= 512 && device->properties.limits.maxComputeSharedMemorySize <= 32768) {
+            shape_ok = false;
+        }
         vk_fa_tuning_params params = get_fa_tuning_params_coopmat1(device, hsk, hsv, n_rows, n_kv, n_kv_heads, k_type, v_type, f32acc, qk_ratio, kv_rows, allow_flip);
         bool shmem_ok = ggml_vk_flash_attn_coopmat_shmem_support(device, params, hsk, hsv, f32acc, k_type, v_type);
         if (!shmem_ok && params.flip) {
@@ -1940,8 +1947,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         }
     }
 
-    // scalar is faster than coopmat when N==1
-    if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
+    // scalar is faster than coopmat when N==1 (and at HSK>=512 when folded rows < 16, where Br=16 wastes most of the tile)
+    if ((n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) ||
+        (hsk >= 512 && n_rows < 16 && path == FA_COOPMAT1)) {
         path = FA_SCALAR;
     }
 
@@ -11724,7 +11732,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t qstride = hsk_pad / 4 + 2;
     const uint32_t Qf = (params.q_in_regs ? 1 : Br * qstride) * f16vec4;
 
-    const uint32_t psh_stride = Br / 4 + 2;
+    const uint32_t psh_stride = (hsk >= 512) ? (Br / 4) : (Br / 4 + 2);
     const uint32_t qchunk_stride = 4 * 16 / 4 + 2;
     const uint32_t Psh = std::max(Bc * psh_stride, params.q_in_regs ? Br * qchunk_stride : 0) * f16vec4;
 
@@ -11739,12 +11747,10 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t sparse_col = Bc * sizeof(int32_t); // lane-301 sparseColSh (sparse pipelines; counted for all)
     const uint32_t col_live = (Bc + 1) * sizeof(uint32_t); // lane-300 colLiveSh + lane-309 deadTileSh
 
-    uint32_t pvsh = 0;
-    if (Br <= MatBr) {
-        const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
-        const uint32_t osh_stride = params.row_split * MatBr / 4;
-        pvsh = Br * osh_stride * pvsh_elem_size;
-    }
+    const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
+    const bool pv_in_sfsh = (Br > MatBr) || (hsk >= 512);
+    const uint32_t osh_stride = params.row_split * MatBr / 4;
+    const uint32_t pvsh = (pv_in_sfsh ? 2u : Br * osh_stride) * pvsh_elem_size;
 
     const uint32_t kv_rows_sh = (params.kv_rows ? std::max(Bc, 128u) : 4u) * (uint32_t)sizeof(uint32_t);
 
