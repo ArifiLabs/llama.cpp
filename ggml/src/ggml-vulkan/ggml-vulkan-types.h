@@ -1176,6 +1176,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_concat_f32;
     vk_pipeline pipeline_ssm_conv_concat_silu_f32;
     vk_pipeline pipeline_ssm_conv_concat_bias_silu_f32;
+    vk_pipeline pipeline_rms_norm_mul_silu_f32;
+    vk_pipeline pipeline_rms_norm_mul_sigmoid_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1587,6 +1589,17 @@ struct ggml_backend_vk_context {
     };
     std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
     std::set<const ggml_tensor *> ssm_conv_concat_skip;
+
+    // RMS_NORM_MUL_GATED: per graph, MUL(MUL(RMS_NORM(x), w), UNARY(SILU|SIGMOID, gate)) fused into one pass.
+    struct rms_norm_gated_fusion {
+        const ggml_tensor * x;
+        const ggml_tensor * w;
+        const ggml_tensor * gate;
+        float eps;
+        uint32_t gate_op; // 0 = SILU, 1 = SIGMOID
+    };
+    std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion> rms_norm_gated;
+    std::set<const ggml_tensor *> rms_norm_gated_skip;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

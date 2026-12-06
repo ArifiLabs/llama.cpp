@@ -882,6 +882,16 @@ struct vk_op_ssm_conv_concat_push_constants {
 };
 static_assert(sizeof(vk_op_ssm_conv_concat_push_constants) <= 128, "ssm_conv_concat pc > 128B");
 
+struct vk_op_rms_norm_mul_gated_push_constants {
+    uint32_t ne0, ne1, ne2, ne3;
+    uint32_t a_s1, a_s2, a_s3;
+    uint32_t g_s1, g_s2, g_s3;
+    uint32_t d_s1, d_s2, d_s3;
+    uint32_t a_off, w_off, g_off, d_off;
+    float eps;
+};
+static_assert(sizeof(vk_op_rms_norm_mul_gated_push_constants) <= 128, "rms_norm_mul_gated pc > 128B");
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;

@@ -1,0 +1,130 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#ifdef USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 64;
+layout(constant_id = 1) const uint GATE_OP    = 0; // 0 = SILU, 1 = SIGMOID
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer A { float data_a[]; };
+layout(binding = 1, std430) readonly buffer W { float data_w[]; };
+layout(binding = 2, std430) readonly buffer G { float data_g[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint ne0;  uint ne1;  uint ne2;  uint ne3;
+    uint a_s1; uint a_s2; uint a_s3;
+    uint g_s1; uint g_s2; uint g_s3;
+    uint d_s1; uint d_s2; uint d_s3;
+    uint a_off; uint w_off; uint g_off; uint d_off;
+    float eps;
+} p;
+
+#ifdef USE_SUBGROUP_ADD
+shared float s_sum[16];
+#else
+shared float s_sum[64];
+#endif
+
+float apply_gate(float g) {
+    if (GATE_OP == 0u) {
+        return g / (1.0f + exp(-g));
+    }
+    return 1.0f / (1.0f + exp(-g));
+}
+
+float reduce_sum(float v, uint tid) {
+#ifdef USE_SUBGROUP_ADD
+    v = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return v;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sum[gl_SubgroupID] = v;
+    }
+    barrier();
+    float tot = 0.0f;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_sum[s];
+    }
+    barrier();
+    return tot;
+#else
+    s_sum[tid] = v;
+    barrier();
+    [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            v += s_sum[tid + s];
+            s_sum[tid] = v;
+        }
+        barrier();
+    }
+    const float tot = s_sum[0];
+    barrier();
+    return tot;
+#endif
+}
+
+// Fused build_norm_gated: dst = (rms_norm(x, eps) * w) * act(gate), where act is SiLU or Sigmoid.
+// Register-caches x on ne0 == 128 (all GDN models) so x is read only once and in-place dst==x / dst==gate is race-free.
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint i1  = gl_WorkGroupID.x;
+    if (i1 >= p.ne1) {
+        return;
+    }
+
+    for (uint i3 = gl_WorkGroupID.z; i3 < p.ne3; i3 += gl_NumWorkGroups.z) {
+        for (uint i2 = gl_WorkGroupID.y; i2 < p.ne2; i2 += gl_NumWorkGroups.y) {
+            const uint a_base = p.a_off + i3 * p.a_s3 + i2 * p.a_s2 + i1 * p.a_s1;
+            const uint g_base = p.g_off + i3 * p.g_s3 + i2 * p.g_s2 + i1 * p.g_s1;
+            const uint d_base = p.d_off + i3 * p.d_s3 + i2 * p.d_s2 + i1 * p.d_s1;
+
+            if (p.ne0 == 128u) {
+                const float x0 = data_a[a_base + tid];
+                const float x1 = data_a[a_base + tid + 64u];
+                const float sum = reduce_sum(x0 * x0, tid) + reduce_sum(x1 * x1, tid);
+                const float scale = inversesqrt(sum / 128.0f + p.eps);
+                const float g0 = data_g[g_base + tid];
+                const float g1 = data_g[g_base + tid + 64u];
+                data_d[d_base + tid]       = (scale * x0 * data_w[p.w_off + tid])       * apply_gate(g0);
+                data_d[d_base + tid + 64u] = (scale * x1 * data_w[p.w_off + tid + 64u]) * apply_gate(g1);
+            } else if (p.ne0 == 64u) {
+                const float x0 = data_a[a_base + tid];
+                const float sum = reduce_sum(x0 * x0, tid);
+                const float scale = inversesqrt(sum * (1.0f / 64.0f) + p.eps);
+                const float g0 = data_g[g_base + tid];
+                data_d[d_base + tid] = (scale * x0 * data_w[p.w_off + tid]) * apply_gate(g0);
+            } else if (p.ne0 == 256u) {
+                const float x0 = data_a[a_base + tid];
+                const float x1 = data_a[a_base + tid + 64u];
+                const float x2 = data_a[a_base + tid + 128u];
+                const float x3 = data_a[a_base + tid + 192u];
+                const float sum = reduce_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, tid);
+                const float scale = inversesqrt(sum * (1.0f / 256.0f) + p.eps);
+                data_d[d_base + tid]        = (scale * x0 * data_w[p.w_off + tid])        * apply_gate(data_g[g_base + tid]);
+                data_d[d_base + tid + 64u]  = (scale * x1 * data_w[p.w_off + tid + 64u])  * apply_gate(data_g[g_base + tid + 64u]);
+                data_d[d_base + tid + 128u] = (scale * x2 * data_w[p.w_off + tid + 128u]) * apply_gate(data_g[g_base + tid + 128u]);
+                data_d[d_base + tid + 192u] = (scale * x3 * data_w[p.w_off + tid + 192u]) * apply_gate(data_g[g_base + tid + 192u]);
+            } else {
+                float sum = 0.0f;
+                for (uint col = tid; col < p.ne0; col += BLOCK_SIZE) {
+                    const float xi = data_a[a_base + col];
+                    sum += xi * xi;
+                }
+                sum = reduce_sum(sum, tid);
+                const float scale = inversesqrt(sum / float(p.ne0) + p.eps);
+                for (uint col = tid; col < p.ne0; col += BLOCK_SIZE) {
+                    data_d[d_base + col] = (scale * data_a[a_base + col] * data_w[p.w_off + col]) * apply_gate(data_g[g_base + col]);
+                }
+            }
+        }
+    }
+}
