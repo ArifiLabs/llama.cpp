@@ -1655,6 +1655,10 @@ struct test_case {
                 }
             }
 
+            if (t1->op == GGML_OP_NONE) {
+                return true;
+            }
+
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));

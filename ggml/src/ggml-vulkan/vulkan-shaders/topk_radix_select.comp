@@ -34,15 +34,28 @@ layout (push_constant) uniform parameter {
     uint n_stream; // QSA only
 } p;
 
-#define RADIX_BITS 8
-#define UNROLL 4
-#define RADIX_SIZE (1 << RADIX_BITS)
+// 11-bit + 11-bit + 10-bit radix with early-exit and Pass-1 LDS candidate compaction:
+// cuts typical global reads from 5*ncols down to 2*ncols while staying <= 25 KiB LDS.
+#define RADIX_BITS_HI 11
+#define RADIX_SIZE    (1u << RADIX_BITS_HI) // 2048
+#define RADIX_BITS_LO 10
+#define RADIX_SIZE_LO (1u << RADIX_BITS_LO) // 1024
+#define UNROLL        4
+#if USE_SUBGROUPS
+#define CAND_CAP      2048u
+#else
+#define CAND_CAP      1024u
+#endif
 
 shared uint histo[RADIX_SIZE];
+shared uint cand_key[CAND_CAP];
+shared uint cand_idx[CAND_CAP];
 shared uint sh_bucket;
 shared uint sh_above;
 shared uint sh_tied;
+shared uint sh_chunk_tot;
 shared uint out_count;
+shared uint cand_count;
 #if USE_SUBGROUPS
 shared uint sg_tied[NUM_SUBGROUPS];
 #else
@@ -85,128 +98,74 @@ float load(uint row, uint i, bool first) {
     return scratch[off];
 }
 
-// one workgroup per row: radix-select the K-th largest, then compact it plus enough ties
-void topk(const uint row) {
-    const uint tid = gl_LocalInvocationID.x;
-    const uint ncols = p.ncols;
-    const uint row_out = row * p.k;
-
-    uint prefix  = 0;     // fixed high bits of the threshold key
-    uint desired = p.k;   // count still needed from the candidate range
-
-    [[unroll]] for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-        for (uint i = tid; i < RADIX_SIZE; i += BLOCK_SIZE) {
-            histo[i] = 0;
-        }
-        barrier();
-
-        const bool first     = (shift == 32 - RADIX_BITS);
-        const uint hi_mask   = (shift + RADIX_BITS >= 32) ? 0u : (0xFFFFFFFFu << uint(shift + RADIX_BITS));
-        const uint prefix_hi = prefix & hi_mask;
-        uint run_b = RADIX_SIZE;
-        uint run_n = 0;
-        for (uint i0 = tid; i0 < ncols; i0 += UNROLL * BLOCK_SIZE) {
-            uint keys[UNROLL];
-            [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
-                const uint i = i0 + u * BLOCK_SIZE;
-                keys[u] = f2ui(load(row, min(i, ncols - 1), first));
-            }
-            [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
-                const uint key = keys[u];
-                if (i0 + u * BLOCK_SIZE < ncols && (key & hi_mask) == prefix_hi) {
-                    const uint b = (key >> uint(shift)) & (RADIX_SIZE - 1);
-                    if (b != run_b) {
-                        if (run_n != 0) {
-                            atomicAdd(histo[run_b], run_n);
-                        }
-                        run_b = b;
-                        run_n = 0;
-                    }
-                    run_n++;
-                }
-            }
-        }
-        if (run_n != 0) {
-            atomicAdd(histo[run_b], run_n);
-        }
-        barrier();
-
-        // top-down scan for the bucket holding the K-th value
+// top-down prefix scan over histo[0..nbuckets-1] (nbuckets is a multiple of BLOCK_SIZE: 1024 or 2048)
+void scan_top_down(const uint tid, const uint nbuckets, const uint desired) {
+    uint running_above = 0u;
+    for (uint c0 = 0u; c0 < nbuckets; c0 += uint(BLOCK_SIZE)) {
+        const uint idx = c0 + tid;
+        const uint c = idx < nbuckets ? histo[nbuckets - 1u - idx] : 0u;
 #if USE_SUBGROUPS
-        uint c = 0, incl = 0;
-        if (tid < RADIX_SIZE) {
-            c = histo[RADIX_SIZE - 1 - tid];
-            incl = subgroupInclusiveAdd(c);
-            if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
-                sg_tied[gl_SubgroupID] = incl;
+        const uint sg = gl_SubgroupID;
+        const uint lane = gl_SubgroupInvocationID;
+        const uint incl = subgroupInclusiveAdd(c);
+        if (lane == gl_SubgroupSize - 1u) {
+            sg_tied[sg] = incl;
+        }
+        barrier();
+
+        if (sg == 0u) {
+            uint acc = 0u;
+            for (uint s0 = 0u; s0 < NUM_SUBGROUPS; s0 += uint(SUBGROUP_SIZE)) {
+                const uint s = s0 + lane;
+                const uint t = s < NUM_SUBGROUPS ? sg_tied[s] : 0u;
+                const uint e = subgroupExclusiveAdd(t);
+                if (s < NUM_SUBGROUPS) {
+                    sg_tied[s] = acc + e;
+                }
+                acc += subgroupAdd(t);
+            }
+            if (lane == 0u) {
+                sh_chunk_tot = acc;
             }
         }
         barrier();
-        if (tid < RADIX_SIZE) {
-            for (uint s = 0; s < gl_SubgroupID; ++s) {
-                incl += sg_tied[s];
-            }
-            if (incl - c < desired && incl >= desired) {
-                sh_bucket = RADIX_SIZE - 1 - tid;
-                sh_above  = incl - c;
-                sh_tied   = c;
-            }
-        }
-        barrier();
+
+        const uint full_incl = incl + sg_tied[sg];
+        const uint chunk_tot = sh_chunk_tot;
 #else
-        uint c = 0;
-        if (tid < RADIX_SIZE) {
-            c = histo[RADIX_SIZE - 1 - tid];
-            tie_scan[tid] = c;
-        }
+        uint src = 0u;
+        tie_scan[tid] = c;
         barrier();
-        uint src = 0;
-        [[unroll]] for (uint off = 1; off < RADIX_SIZE; off <<= 1) {
-            if (tid < RADIX_SIZE) {
-                const uint v = tie_scan[src + tid];
-                tie_scan[(RADIX_SIZE - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
-            }
-            src = RADIX_SIZE - src;
+        for (uint off = 1u; off < uint(BLOCK_SIZE); off <<= 1u) {
+            const uint v = tie_scan[src + tid];
+            tie_scan[(uint(BLOCK_SIZE) - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
+            src = uint(BLOCK_SIZE) - src;
             barrier();
         }
-        if (tid < RADIX_SIZE) {
-            const uint incl = tie_scan[src + tid];
-            if (incl - c < desired && incl >= desired) {
-                sh_bucket = RADIX_SIZE - 1 - tid;
-                sh_above  = incl - c;
+        const uint full_incl = tie_scan[src + tid];
+        const uint chunk_tot = tie_scan[src + uint(BLOCK_SIZE) - 1u];
+#endif
+        if (running_above + chunk_tot >= desired) {
+            if (c > 0u && running_above + full_incl - c < desired && running_above + full_incl >= desired) {
+                sh_bucket = nbuckets - 1u - idx;
+                sh_above  = running_above + full_incl - c;
                 sh_tied   = c;
             }
+            barrier();
+            return;
         }
-        barrier();
-#endif
-
-        prefix  |= sh_bucket << uint(shift);
-        desired -= sh_above;
+        running_above += chunk_tot;
         barrier();
     }
+}
 
-    const uint threshold = prefix;
-    const bool all_ties  = sh_tied == desired;
-
-    if (tid == 0) {
-        out_count = 0;
-    }
-    barrier();
-
-    if (all_ties) {
-        for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-            if (f2ui(load(row, i, false)) >= threshold) {
-                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
-            }
-        }
-        return;
-    }
-
-    // more ties than slots: rank them in invocation order, which does not depend on the scheduling
-    uint ct = 0;
-    for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+// deterministic invocation-order tie emission over global memory; optionally emits key > threshold too
+void emit_ties_global(const uint row, const uint tid, const uint ncols, const uint row_out,
+                      const uint threshold, const uint desired, const bool emit_gt) {
+    uint ct = 0u;
+    for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
         const uint key = f2ui(load(row, i, false));
-        if (key > threshold) {
+        if (emit_gt && key > threshold) {
             data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
         }
         ct += key == threshold ? 1u : 0u;
@@ -219,10 +178,10 @@ void topk(const uint row) {
     }
     barrier();
 
-    if (sg == 0) {
+    if (sg == 0u) {
         const uint lane = gl_SubgroupInvocationID;
-        uint acc = 0;
-        for (uint c0 = 0; c0 < NUM_SUBGROUPS; c0 += SUBGROUP_SIZE) {
+        uint acc = 0u;
+        for (uint c0 = 0u; c0 < NUM_SUBGROUPS; c0 += uint(SUBGROUP_SIZE)) {
             const uint c = c0 + lane;
             const uint t = c < NUM_SUBGROUPS ? sg_tied[c] : 0u;
             const uint e = subgroupExclusiveAdd(t);
@@ -236,28 +195,346 @@ void topk(const uint row) {
 
     uint pos = p.k - desired + sg_tied[sg] + subgroupExclusiveAdd(ct);
 #else
-    // inclusive Hillis-Steele scan, ping-ponging between the two halves
-    uint src = 0;
+    uint src = 0u;
     tie_scan[tid] = ct;
     barrier();
-    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+    for (uint off = 1u; off < uint(BLOCK_SIZE); off <<= 1u) {
         const uint v = tie_scan[src + tid];
-        tie_scan[(BLOCK_SIZE - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
-        src = BLOCK_SIZE - src;
+        tie_scan[(uint(BLOCK_SIZE) - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
+        src = uint(BLOCK_SIZE) - src;
         barrier();
     }
     uint pos = p.k - desired + tie_scan[src + tid] - ct;
 #endif
     const uint pos_end = min(p.k, pos + ct);
-    for (uint i = tid; i < ncols && pos < pos_end; i += BLOCK_SIZE) {
+    for (uint i = tid; i < ncols && pos < pos_end; i += uint(BLOCK_SIZE)) {
         if (f2ui(load(row, i, false)) == threshold) {
             data_d[row_out + pos++] = int(i);
         }
     }
 }
 
+// finish selection inside LDS candidates for the last 10 bits (histo[0..1023] already built)
+void finish_lo_lds(const uint row, const uint tid, const uint ncols, const uint row_out,
+                   uint prefix, uint desired, const uint n_cand) {
+    scan_top_down(tid, RADIX_SIZE_LO, desired);
+    prefix  |= sh_bucket;
+    desired -= sh_above;
+    const uint threshold = prefix;
+    const bool all_ties  = sh_tied == desired;
+    barrier();
+
+    if (all_ties) {
+        for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
+            if (cand_key[c] >= threshold) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+            }
+        }
+        return;
+    }
+
+    for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
+        if (cand_key[c] > threshold) {
+            data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+        }
+    }
+    barrier();
+    emit_ties_global(row, tid, ncols, row_out, threshold, desired, false);
+}
+
+// one workgroup per row: 11+11+10 radix-select with early-exit + LDS candidate compaction
+void topk(const uint row) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ncols = p.ncols;
+    const uint row_out = row * p.k;
+
+    if (ncols <= p.k) {
+        for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
+            data_d[row_out + i] = int(i);
+        }
+        return;
+    }
+
+    // ---- Pass 0: bits [31:21] (11-bit = 2048 buckets) ----
+    for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
+        histo[i] = 0u;
+    }
+    barrier();
+
+    uint run_b = RADIX_SIZE;
+    uint run_n = 0u;
+    for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
+        uint keys[UNROLL];
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            const uint i = i0 + u * uint(BLOCK_SIZE);
+            keys[u] = f2ui(load(row, min(i, ncols - 1u), true));
+        }
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            if (i0 + u * uint(BLOCK_SIZE) < ncols) {
+                const uint b = keys[u] >> 21u;
+                if (b != run_b) {
+                    if (run_n != 0u) {
+                        atomicAdd(histo[run_b], run_n);
+                    }
+                    run_b = b;
+                    run_n = 0u;
+                }
+                run_n++;
+            }
+        }
+    }
+    if (run_n != 0u) {
+        atomicAdd(histo[run_b], run_n);
+    }
+    barrier();
+
+    scan_top_down(tid, RADIX_SIZE, p.k);
+    const uint b0     = sh_bucket;
+    const uint tied0  = sh_tied;
+    uint prefix       = b0 << 21u;
+    uint desired      = p.k - sh_above;
+    barrier();
+
+    // Fast exit 0: exact split after 11 bits (2 global reads total)
+    if (tied0 == desired) {
+        if (tid == 0u) {
+            out_count = 0u;
+        }
+        barrier();
+        for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
+            if ((f2ui(load(row, i, false)) >> 21u) >= b0) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+            }
+        }
+        return;
+    }
+
+    // Fast path: compact Pass-0 boundary bucket into LDS while emitting strictly greater keys
+    // AND building the Pass-1 histogram simultaneously -> ONLY 2 global reads total!
+    if (tied0 <= CAND_CAP) {
+        for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
+            histo[i] = 0u;
+        }
+        if (tid == 0u) {
+            out_count  = 0u;
+            cand_count = 0u;
+        }
+        barrier();
+
+        for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
+            uint keys[UNROLL];
+            [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+                const uint i = i0 + u * uint(BLOCK_SIZE);
+                keys[u] = f2ui(load(row, min(i, ncols - 1u), false));
+            }
+            [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+                const uint i = i0 + u * uint(BLOCK_SIZE);
+                if (i < ncols) {
+                    const uint key = keys[u];
+                    const uint hi  = key >> 21u;
+                    if (hi > b0) {
+                        data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+                    } else if (hi == b0) {
+                        const uint cpos = atomicAdd(cand_count, 1u);
+                        cand_key[cpos] = key;
+                        cand_idx[cpos] = i;
+                        atomicAdd(histo[(key >> 10u) & (RADIX_SIZE - 1u)], 1u);
+                    }
+                }
+            }
+        }
+        barrier();
+
+        const uint n_cand = cand_count;
+        scan_top_down(tid, RADIX_SIZE, desired);
+        const uint b1    = sh_bucket;
+        const uint tied1 = sh_tied;
+        prefix  |= b1 << 10u;
+        desired -= sh_above;
+        barrier();
+
+        if (tied1 == desired) {
+            const uint p1 = prefix >> 10u;
+            for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
+                if ((cand_key[c] >> 10u) >= p1) {
+                    data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+                }
+            }
+            return;
+        }
+
+        // Pass 2 entirely inside LDS (bits [9:0], 1024 buckets)
+        for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
+            histo[i] = 0u;
+        }
+        barrier();
+
+        const uint p1_hi = prefix & 0xFFFFFC00u;
+        for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
+            const uint key = cand_key[c];
+            if ((key & 0xFFFFFC00u) == p1_hi) {
+                atomicAdd(histo[key & (RADIX_SIZE_LO - 1u)], 1u);
+            }
+        }
+        barrier();
+
+        finish_lo_lds(row, tid, ncols, row_out, prefix, desired, n_cand);
+        return;
+    }
+
+    // ---- Fallback Pass 1: bits [20:10] over global memory (tied0 > CAND_CAP) ----
+    for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
+        histo[i] = 0u;
+    }
+    barrier();
+
+    run_b = RADIX_SIZE;
+    run_n = 0u;
+    for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
+        uint keys[UNROLL];
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            const uint i = i0 + u * uint(BLOCK_SIZE);
+            keys[u] = f2ui(load(row, min(i, ncols - 1u), false));
+        }
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            if (i0 + u * uint(BLOCK_SIZE) < ncols && (keys[u] >> 21u) == b0) {
+                const uint b = (keys[u] >> 10u) & (RADIX_SIZE - 1u);
+                if (b != run_b) {
+                    if (run_n != 0u) {
+                        atomicAdd(histo[run_b], run_n);
+                    }
+                    run_b = b;
+                    run_n = 0u;
+                }
+                run_n++;
+            }
+        }
+    }
+    if (run_n != 0u) {
+        atomicAdd(histo[run_b], run_n);
+    }
+    barrier();
+
+    scan_top_down(tid, RADIX_SIZE, desired);
+    const uint b1    = sh_bucket;
+    const uint tied1 = sh_tied;
+    prefix  |= b1 << 10u;
+    desired -= sh_above;
+    barrier();
+
+    const uint p1 = prefix >> 10u;
+    if (tied1 == desired) {
+        if (tid == 0u) {
+            out_count = 0u;
+        }
+        barrier();
+        for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
+            if ((f2ui(load(row, i, false)) >> 10u) >= p1) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+            }
+        }
+        return;
+    }
+
+    // Second-chance LDS compaction after 22 bits (3 global reads total)
+    if (tied1 <= CAND_CAP) {
+        for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
+            histo[i] = 0u;
+        }
+        if (tid == 0u) {
+            out_count  = 0u;
+            cand_count = 0u;
+        }
+        barrier();
+
+        for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
+            uint keys[UNROLL];
+            [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+                const uint i = i0 + u * uint(BLOCK_SIZE);
+                keys[u] = f2ui(load(row, min(i, ncols - 1u), false));
+            }
+            [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+                const uint i = i0 + u * uint(BLOCK_SIZE);
+                if (i < ncols) {
+                    const uint key = keys[u];
+                    const uint hi  = key >> 10u;
+                    if (hi > p1) {
+                        data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+                    } else if (hi == p1) {
+                        const uint cpos = atomicAdd(cand_count, 1u);
+                        cand_key[cpos] = key;
+                        cand_idx[cpos] = i;
+                        atomicAdd(histo[key & (RADIX_SIZE_LO - 1u)], 1u);
+                    }
+                }
+            }
+        }
+        barrier();
+
+        finish_lo_lds(row, tid, ncols, row_out, prefix, desired, cand_count);
+        return;
+    }
+
+    // ---- Fallback Pass 2: bits [9:0] over global memory (1024 buckets) ----
+    for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
+        histo[i] = 0u;
+    }
+    barrier();
+
+    const uint p1_hi = prefix & 0xFFFFFC00u;
+    run_b = RADIX_SIZE_LO;
+    run_n = 0u;
+    for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
+        uint keys[UNROLL];
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            const uint i = i0 + u * uint(BLOCK_SIZE);
+            keys[u] = f2ui(load(row, min(i, ncols - 1u), false));
+        }
+        [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
+            if (i0 + u * uint(BLOCK_SIZE) < ncols && (keys[u] & 0xFFFFFC00u) == p1_hi) {
+                const uint b = keys[u] & (RADIX_SIZE_LO - 1u);
+                if (b != run_b) {
+                    if (run_n != 0u) {
+                        atomicAdd(histo[run_b], run_n);
+                    }
+                    run_b = b;
+                    run_n = 0u;
+                }
+                run_n++;
+            }
+        }
+    }
+    if (run_n != 0u) {
+        atomicAdd(histo[run_b], run_n);
+    }
+    barrier();
+
+    scan_top_down(tid, RADIX_SIZE_LO, desired);
+    prefix  |= sh_bucket;
+    desired -= sh_above;
+    const uint threshold = prefix;
+    const bool all_ties  = sh_tied == desired;
+
+    if (tid == 0u) {
+        out_count = 0u;
+    }
+    barrier();
+
+    if (all_ties) {
+        for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
+            if (f2ui(load(row, i, false)) >= threshold) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+            }
+        }
+        return;
+    }
+
+    emit_ties_global(row, tid, ncols, row_out, threshold, desired, true);
+}
+
 void main() {
     for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
         topk(row);
+        barrier();
     }
 }
