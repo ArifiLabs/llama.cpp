@@ -109,13 +109,14 @@ llama_kv_cache::llama_kv_cache(
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> scale_ctx_map;
 
     // create a context for each buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 2)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -126,6 +127,29 @@ llama_kv_cache::llama_kv_cache(
             }
 
             ctx_map.emplace(buft, ctx);
+
+            return ctx;
+        }
+
+        return it->second.get();
+    };
+
+    // constant unit scales live in attn_rot_bufs (separate from ctxs_bufs so clear(true) never zeroes them)
+    auto scale_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = scale_ctx_map.find(buft);
+        if (it == scale_ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*n_layer*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            scale_ctx_map.emplace(buft, ctx);
 
             return ctx;
         }
@@ -256,13 +280,21 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * v_scale = use_model_kv_scales ? model.layers[il_p].v_cache_s : nullptr;
 
         if (use_model_kv_scales && has_k && ggml_needs_scale(type_k) && k_scale == nullptr) {
-            k_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_context * sctx = scale_ctx_for_buft(buft);
+            if (!sctx) {
+                throw std::runtime_error("failed to allocate ggml context for kv unit scales");
+            }
+            k_scale = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, 1);
             ggml_format_name(k_scale, "cache_%sk_scale_l%d", name_tag, il);
             unit_scales.push_back(k_scale);
         }
 
         if (use_model_kv_scales && has_v && ggml_needs_scale(type_v) && v_scale == nullptr) {
-            v_scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_context * sctx = scale_ctx_for_buft(buft);
+            if (!sctx) {
+                throw std::runtime_error("failed to allocate ggml context for kv unit scales");
+            }
+            v_scale = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, 1);
             ggml_format_name(v_scale, "cache_%sv_scale_l%d", name_tag, il);
             unit_scales.push_back(v_scale);
         }
@@ -301,6 +333,11 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    for (auto & [buft, sctx] : scale_ctx_map) {
+        ggml_backend_buffer_t buf = attn_rot_bufs.emplace(std::move(sctx), buft, "kv unit scales");
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     }
 
     if (!no_alloc) {

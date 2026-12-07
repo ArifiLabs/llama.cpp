@@ -300,6 +300,13 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_F8_E4M3)
+void quantize(uint dst_idx, uint src_idx)
+{
+    data_q[dst_idx] = A_TYPE(fp32_to_e4m3(float(data_s[src_idx])));
+}
+#endif
+
 #if defined(SET_ROWS)
 
 void main() {

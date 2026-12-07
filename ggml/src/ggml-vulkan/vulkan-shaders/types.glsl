@@ -12,7 +12,7 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
-#if defined(DATA_A_F8_E4M3)
+#if defined(DATA_A_F8_E4M3) || defined(DATA_D_F8_E4M3)
 #extension GL_EXT_shader_8bit_storage : require
 #endif
 
@@ -1098,6 +1098,47 @@ vec4 e4m3_to_fp32(u8vec4 x) {
                 e4m3_to_fp32(uint(x.z)), e4m3_to_fp32(uint(x.w)));
 }
 #endif
+
+// Saturating OCP FP8 E4M3FN conversion matching ggml_fp32_to_f8_e4m3 bit-for-bit.
+uint8_t fp32_to_e4m3(float x) {
+    const uint bits  = floatBitsToUint(x);
+    const uint sign  = (bits >> 24u) & 0x80u;
+    const uint abits = bits & 0x7FFFFFFFu;
+    if (abits > 0x7F800000u) {
+        return uint8_t(0x7Fu);
+    }
+    if (abits == 0u) {
+        return uint8_t(sign);
+    }
+    if (abits >= 0x43E00000u) {
+        return uint8_t(sign | 0x7Eu);
+    }
+    if (abits < 0x3C800000u) {
+        const float scaled = uintBitsToFloat(abits) * 512.0f;
+        uint v = uint(floor(scaled));
+        const float frac = scaled - float(v);
+        if (frac > 0.5f || (frac == 0.5f && (v & 1u) != 0u)) {
+            v += 1u;
+        }
+        return uint8_t(sign | v);
+    }
+    const uint fp32_exp = abits >> 23u;
+    const uint fp32_man = abits & 0x7FFFFFu;
+    uint enc_exp = fp32_exp - 120u;
+    uint enc_man = fp32_man >> 20u;
+    const uint rem = fp32_man & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (enc_man & 1u) != 0u)) {
+        enc_man += 1u;
+        if (enc_man == 8u) {
+            enc_man = 0u;
+            enc_exp += 1u;
+        }
+    }
+    if (enc_exp > 15u || (enc_exp == 15u && enc_man > 6u)) {
+        return uint8_t(sign | 0x7Eu);
+    }
+    return uint8_t(sign | (enc_exp << 3u) | enc_man);
+}
 
 vec4 bf16_to_fp32(uvec4 u)
 {

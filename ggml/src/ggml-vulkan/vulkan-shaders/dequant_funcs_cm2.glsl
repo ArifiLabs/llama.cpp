@@ -21,6 +21,23 @@ float16_t dequantFuncF32(const in decodeBufF32 bl, const in uint blockCoords[2],
     return vf16[idx];
 }
 
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufF8_E4M3_4 {
+   readonly uint block;
+};
+
+float16_t dequantFuncF8_E4M3_4(const in decodeBufF8_E4M3_4 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const uint idx = coordInBlock[1];
+    return float16_t(e4m3_to_fp32((bl.block >> (idx * 8u)) & 0xFFu));
+}
+
+f16vec4 dequantFuncF8_E4M3_4_v(const in decodeBufF8_E4M3_4 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const uint w = bl.block;
+    return f16vec4(e4m3_to_fp32(w & 0xFFu), e4m3_to_fp32((w >> 8u) & 0xFFu),
+                   e4m3_to_fp32((w >> 16u) & 0xFFu), e4m3_to_fp32(w >> 24u));
+}
+
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufQ1_0 {
    readonly block_q1_0 block;
 };
