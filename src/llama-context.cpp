@@ -1970,6 +1970,22 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::set_adapter_ablate(
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd,
+                  float   scale,
+                int32_t   il_start,
+                int32_t   il_end) {
+    LLAMA_LOG_DEBUG("%s: scale = %.4f, il_start = %d, il_end = %d\n", __func__, scale, il_start, il_end);
+
+    bool res = cvec->ablate_apply(model, data, len, n_embd, scale, il_start, il_end);
+
+    sched_need_reserve = true;
+
+    return res;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -5422,6 +5438,19 @@ int32_t llama_set_adapter_cvec(
               int32_t   il_start,
               int32_t   il_end) {
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
+
+    return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_ablate(
+        llama_context * ctx,
+          const float * data,
+               size_t   len,
+              int32_t   n_embd,
+                float   scale,
+              int32_t   il_start,
+              int32_t   il_end) {
+    bool res = ctx->set_adapter_ablate(data, len, n_embd, scale, il_start, il_end);
 
     return res ? 0 : -1;
 }

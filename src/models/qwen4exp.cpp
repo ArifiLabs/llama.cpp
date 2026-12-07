@@ -848,6 +848,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
             }
 
+            cur = build_ablate_write(cur, il);
             res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
             hc_mix ffn_mix = build_hc_mix(res_hc,
@@ -862,9 +863,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_ffn(cur, il);
             cb(cur, "ffn_out", il);
 
+            cur = build_ablate_write(cur, il);
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
-            res_hc = build_cvec(res_hc, il);
+            res_hc = build_cvec(res_hc, il, /*apply_ablate=*/false);
             cb(res_hc, "l_last", il);
         }
     } else {
@@ -920,6 +922,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
             }
 
+            cur = build_ablate_write(cur, il);
             res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
             hc_mix ffn_mix = build_hc_mix(res_hc,
@@ -934,8 +937,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_ffn(cur, il, pass);
             cb(cur, "ffn_out", il);
 
+            cur = build_ablate_write(cur, il);
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-            res_hc = build_cvec(res_hc, il);
+            res_hc = build_cvec(res_hc, il, /*apply_ablate=*/false);
             cb(res_hc, "l_last", il);
         };
 

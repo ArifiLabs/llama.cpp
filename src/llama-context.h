@@ -169,6 +169,14 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    bool set_adapter_ablate(
+            const float * data,
+                 size_t   len,
+                int32_t   n_embd,
+                  float   scale,
+                int32_t   il_start,
+                int32_t   il_end);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation

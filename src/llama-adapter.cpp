@@ -5,8 +5,10 @@
 #include "llama-model.h"
 
 #include <map>
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -130,6 +132,156 @@ bool llama_adapter_cvec::apply(
         if (off + n_embd <= len) {
             ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
         }
+    }
+
+    return true;
+}
+
+ggml_tensor * llama_adapter_cvec::ablate_tensor_for(int il) const {
+    if (ablate_scale == 0.0f || il < 0 || il < ablate_layer_start || il > ablate_layer_end || (size_t) il >= ablate_tensors.size()) {
+        return nullptr;
+    }
+
+    return ablate_tensors[il];
+}
+
+ggml_tensor * llama_adapter_cvec::apply_ablate_to(ggml_context * ctx, ggml_tensor * cur, int il, bool is_write) const {
+    ggml_tensor * dir = ablate_tensor_for(il);
+    if (dir == nullptr) {
+        return cur;
+    }
+
+    // Orthogonal projection: cur <- cur - s * (cur . d) * d.
+    // On residual writes (attn_out / ffn_out), use full ablate_scale (e.g. maya.ablate.scale = 1.75).
+    // On accumulated residual streams (generic build_cvec fallback), clamp to <= 1.0 to avoid oscillation.
+    const float s = is_write ? ablate_scale : std::min(ablate_scale, 1.0f);
+    if (s == 0.0f) {
+        return cur;
+    }
+
+    ggml_tensor * proj  = ggml_mul_mat(ctx, dir, cur); // [1, ne1, ne2, ne3]
+    if (s != 1.0f) {
+        proj = ggml_scale(ctx, proj, s);
+    }
+    ggml_tensor * dir_t = ggml_reshape_2d(ctx, dir, 1, dir->ne[0]); // [1, n_embd]
+    ggml_tensor * delta = ggml_mul_mat(ctx, dir_t, proj);          // [n_embd, ne1, ne2, ne3]
+    return ggml_sub(ctx, cur, delta);
+}
+
+bool llama_adapter_cvec::ablate_init(const llama_model & model) {
+    const auto & hparams = model.hparams;
+
+    GGML_ASSERT(ablate_tensors.empty());
+    GGML_ASSERT(ablate_ctxs.empty());
+    GGML_ASSERT(ablate_bufs.empty());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ (hparams.n_layer() + 1) * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            ablate_ctxs.emplace_back(ctx);
+            return ctx;
+        }
+        return it->second;
+    };
+
+    ablate_tensors.reserve(hparams.n_layer());
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        ggml_backend_buffer_type_t buft = model.select_buft(il);
+        ggml_context * ctx = ctx_for_buft(buft);
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to allocate context for ablation vector\n", __func__);
+            return false;
+        }
+        ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, 1);
+        ablate_tensors.push_back(tensor);
+    }
+
+    ablate_bufs.reserve(ctx_map.size());
+    for (auto it : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(it.second, it.first);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for ablation vector\n", __func__);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        ablate_bufs.emplace_back(buf);
+    }
+
+    return true;
+}
+
+bool llama_adapter_cvec::ablate_apply(
+        const llama_model & model,
+        const float * data,
+        size_t len,
+        int32_t n_embd,
+        float scale,
+        int32_t il_start,
+        int32_t il_end) {
+    const auto & hparams = model.hparams;
+
+    if (data == nullptr || len == 0 || scale == 0.0f) {
+        ablate_layer_start = -1;
+        ablate_layer_end   = -1;
+        ablate_scale       = 0.0f;
+        return true;
+    }
+
+    if (n_embd != (int32_t) hparams.n_embd) {
+        LLAMA_LOG_ERROR("%s: ablation vector n_embd (%d) does not match model (%u)\n", __func__, n_embd, hparams.n_embd);
+        return false;
+    }
+
+    const bool shared = (len == (size_t) n_embd);
+    if (!shared && len < (size_t) n_embd * hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: ablation vector length (%zu) must be %d (shared) or %zu (per-layer)\n",
+                __func__, len, n_embd, (size_t) n_embd * hparams.n_layer());
+        return false;
+    }
+
+    if (ablate_tensors.empty()) {
+        if (!ablate_init(model)) {
+            return false;
+        }
+    }
+
+    ablate_layer_start = il_start < 0 ? 0 : il_start;
+    ablate_layer_end   = il_end   < 0 ? (int32_t) hparams.n_layer() - 1 : std::min<int32_t>(il_end, (int32_t) hparams.n_layer() - 1);
+    ablate_scale       = scale;
+
+    std::vector<float> unit((size_t) n_embd);
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        const float * src = shared ? data : (data + il * (size_t) n_embd);
+        double norm2 = 0.0;
+        for (int32_t j = 0; j < n_embd; ++j) {
+            if (!std::isfinite(src[j])) {
+                LLAMA_LOG_ERROR("%s: non-finite value in ablation vector at layer %zu\n", __func__, il);
+                return false;
+            }
+            norm2 += (double) src[j] * (double) src[j];
+        }
+        if (norm2 > 0.0) {
+            const float inv = (float) (1.0 / std::sqrt(norm2));
+            for (int32_t j = 0; j < n_embd; ++j) {
+                unit[(size_t) j] = src[j] * inv;
+            }
+        } else {
+            std::fill(unit.begin(), unit.end(), 0.0f);
+        }
+        ggml_backend_tensor_set(ablate_tensors[il], unit.data(), 0, (size_t) n_embd * sizeof(float));
     }
 
     return true;

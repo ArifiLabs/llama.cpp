@@ -27,8 +27,22 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    ggml_tensor * ablate_tensor_for(int il) const;
+
+    ggml_tensor * apply_ablate_to(ggml_context * ctx, ggml_tensor * cur, int il, bool is_write) const;
+
+    bool ablate_apply(
+            const llama_model & model,
+            const float * data,
+            size_t len,
+            int32_t n_embd,
+            float scale,
+            int32_t il_start,
+            int32_t il_end);
+
 private:
     bool init(const llama_model & model);
+    bool ablate_init(const llama_model & model);
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
@@ -37,6 +51,15 @@ private:
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     std::vector<ggml_tensor *> tensors; // per layer
+
+    int32_t ablate_layer_start = -1;
+    int32_t ablate_layer_end   = -1;
+    float   ablate_scale       = 0.0f;
+
+    std::vector<ggml_context_ptr> ablate_ctxs;
+    std::vector<ggml_backend_buffer_ptr> ablate_bufs;
+
+    std::vector<ggml_tensor *> ablate_tensors; // per layer [0 .. n_layer - 1], 2D [n_embd, 1] F32 unit vectors
 };
 
 using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;

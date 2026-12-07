@@ -3112,6 +3112,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--ablate-vector"}, "FNAME",
+        "load an external orthogonal directional ablation GGUF (off by default; compatible with Project Maya refusal-direction.gguf and per-layer direction.* GGUFs)",
+        [](common_params & params, const std::string & value) {
+            params.ablate_vector_path = value;
+        }
+    ).set_env("LLAMA_ARG_ABLATE_VECTOR"));
+    add_opt(common_arg(
+        {"--ablate-vector-scale"}, "SCALE",
+        "override directional ablation projection scale (default: GGUF maya.ablate.scale / ablate.scale or 1.0; 0 disables)",
+        [](common_params & params, const std::string & value) {
+            params.ablate_vector_scale = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_ABLATE_VECTOR_SCALE"));
+    add_opt(common_arg(
+        {"--ablate-vector-layer-range"}, "START", "END",
+        "0-based inclusive layer range to apply --ablate-vector to (default: all layers)",
+        [](common_params & params, const std::string & start, const std::string & end) {
+            params.ablate_vector_layer_start = std::stoi(start);
+            params.ablate_vector_layer_end = std::stoi(end);
+        }
+    ));
+    add_opt(common_arg(
         {"--loop-adapter"}, "FNAME",
         "load a looped recurrent-core adapter (.safetensors or dir, e.g. Loop4-HC v3.0 or Looped-Qwen3.8-Flash-Next)",
         [](common_params & params, const std::string & value) {

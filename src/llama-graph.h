@@ -1270,6 +1270,11 @@ struct llm_graph_context {
 
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
+                     int   il,
+                    bool   apply_ablate = true) const;
+
+    ggml_tensor * build_ablate_write(
+             ggml_tensor * cur,
                      int   il) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any

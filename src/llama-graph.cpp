@@ -1845,8 +1845,18 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
-                 int   il) const {
+                 int   il,
+                bool   apply_ablate) const {
+    if (apply_ablate) {
+        cur = cvec->apply_ablate_to(ctx0, cur, il, /*is_write=*/false);
+    }
     return cvec->apply_to(ctx0, cur, il);
+}
+
+ggml_tensor * llm_graph_context::build_ablate_write(
+         ggml_tensor * cur,
+                 int   il) const {
+    return cvec->apply_ablate_to(ctx0, cur, il, /*is_write=*/true);
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(

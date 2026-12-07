@@ -1612,6 +1612,31 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
     }
 
+    if (!params.ablate_vector_path.empty()) {
+        const int32_t n_layer = llama_model_n_layer(model);
+        const auto avec = common_ablate_vector_load(params.ablate_vector_path, n_layer);
+        if (avec.n_embd == -1) {
+            return res;
+        }
+        const float   scale    = params.ablate_vector_scale >= 0.0f ? params.ablate_vector_scale : avec.scale;
+        const int32_t il_start = params.ablate_vector_layer_start >= 0 ? params.ablate_vector_layer_start : 0;
+        const int32_t il_end   = params.ablate_vector_layer_end   >= 0 ? params.ablate_vector_layer_end   : (n_layer - 1);
+
+        int err = llama_set_adapter_ablate(
+                lctx,
+                avec.data.data(),
+                avec.data.size(),
+                avec.n_embd,
+                scale,
+                il_start,
+                il_end);
+        if (err) {
+            return res;
+        }
+        COM_INF("ablate vector loaded from '%s' (n_embd=%d, shared=%s, scale=%.3f, layers=%d..%d)\n",
+                params.ablate_vector_path.c_str(), avec.n_embd, avec.shared ? "yes" : "no", scale, il_start, il_end);
+    }
+
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
         bool ok = true;
 
@@ -2324,6 +2349,111 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
         result.data.clear();
     }
 
+    return result;
+}
+
+common_ablate_vector_data common_ablate_vector_load(const std::string & fname, int32_t n_layer) {
+    common_ablate_vector_data result;
+
+    ggml_context * ctx = nullptr;
+    struct gguf_init_params meta_gguf_params = {
+        /* .no_alloc = */ false,
+        /* .ctx      = */ &ctx,
+    };
+    struct gguf_context * ctx_gguf = gguf_init_from_file(fname.c_str(), meta_gguf_params);
+    if (!ctx_gguf) {
+        COM_ERR("failed to load ablation vector file from %s\n", fname.c_str());
+        return result;
+    }
+
+    // Read optional default scale metadata (Project Maya GGUF: "maya.ablate.scale", or generic "ablate.scale").
+    for (const char * key : { "maya.ablate.scale", "ablate.scale" }) {
+        const int64_t kid = gguf_find_key(ctx_gguf, key);
+        if (kid >= 0 && gguf_get_kv_type(ctx_gguf, kid) == GGUF_TYPE_FLOAT32) {
+            result.scale = gguf_get_val_f32(ctx_gguf, kid);
+            break;
+        }
+    }
+
+    const int32_t n_tensors = gguf_get_n_tensors(ctx_gguf);
+    if (n_tensors <= 0) {
+        COM_ERR("no direction tensors found in ablation vector file %s\n", fname.c_str());
+        gguf_free(ctx_gguf);
+        ggml_free(ctx);
+        return result;
+    }
+
+    // Single shared direction tensor (e.g. Project Maya direction.1 with controlvector.layer_count = 1).
+    if (n_tensors == 1) {
+        const std::string name = gguf_get_tensor_name(ctx_gguf, 0);
+        struct ggml_tensor * tensor = ggml_get_tensor(ctx, name.c_str());
+        if (!tensor || tensor->type != GGML_TYPE_F32 || ggml_n_dims(tensor) != 1) {
+            COM_ERR("invalid shared ablation direction tensor '%s' in %s (expected 1D F32)\n", name.c_str(), fname.c_str());
+        } else {
+            result.n_embd = (int) ggml_nelements(tensor);
+            result.shared = true;
+            result.data.resize((size_t) result.n_embd);
+            std::memcpy(result.data.data(), tensor->data, (size_t) result.n_embd * sizeof(float));
+        }
+        gguf_free(ctx_gguf);
+        ggml_free(ctx);
+        return result;
+    }
+
+    // Multi-layer direction tensors (supports both 0-based direction.0..N-1 and 1-based direction.1..N).
+    bool has_zero = false;
+    for (int i = 0; i < n_tensors; ++i) {
+        std::string name = gguf_get_tensor_name(ctx_gguf, i);
+        size_t dotpos = name.find('.');
+        if (dotpos != std::string::npos && name.substr(0, dotpos) == "direction") {
+            try {
+                if (std::stoi(name.substr(dotpos + 1)) == 0) {
+                    has_zero = true;
+                }
+            } catch (...) {}
+        }
+    }
+
+    for (int i = 0; i < n_tensors; ++i) {
+        std::string name = gguf_get_tensor_name(ctx_gguf, i);
+        int raw_idx = -1;
+        size_t dotpos = name.find('.');
+        if (dotpos != std::string::npos && name.substr(0, dotpos) == "direction") {
+            try {
+                raw_idx = std::stoi(name.substr(dotpos + 1));
+            } catch (...) {
+                raw_idx = -1;
+            }
+        }
+        const int il = has_zero ? raw_idx : (raw_idx - 1);
+        if (raw_idx < 0 || il < 0 || il >= n_layer) {
+            COM_ERR("invalid ablation direction tensor '%s' (layer %d out of 0..%d) in %s\n", name.c_str(), il, n_layer - 1, fname.c_str());
+            result.n_embd = -1;
+            result.data.clear();
+            break;
+        }
+        struct ggml_tensor * tensor = ggml_get_tensor(ctx, name.c_str());
+        if (!tensor || tensor->type != GGML_TYPE_F32 || ggml_n_dims(tensor) != 1) {
+            COM_ERR("invalid ablation direction tensor '%s' in %s (expected 1D F32)\n", name.c_str(), fname.c_str());
+            result.n_embd = -1;
+            result.data.clear();
+            break;
+        }
+        const int ne = (int) ggml_nelements(tensor);
+        if (result.n_embd == -1) {
+            result.n_embd = ne;
+            result.data.assign((size_t) result.n_embd * (size_t) n_layer, 0.0f);
+        } else if (ne != result.n_embd) {
+            COM_ERR("ablation direction tensor '%s' size mismatch in %s\n", name.c_str(), fname.c_str());
+            result.n_embd = -1;
+            result.data.clear();
+            break;
+        }
+        std::memcpy(result.data.data() + (size_t) il * (size_t) result.n_embd, tensor->data, (size_t) result.n_embd * sizeof(float));
+    }
+
+    gguf_free(ctx_gguf);
+    ggml_free(ctx);
     return result;
 }
 

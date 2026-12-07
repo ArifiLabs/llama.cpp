@@ -587,6 +587,11 @@ struct common_params {
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
 
+    std::string ablate_vector_path;              // optional external directional ablation GGUF (empty = off)
+    float       ablate_vector_scale       = -1.0f; // < 0 = use GGUF maya.ablate.scale / ablate.scale (default 1.0)
+    int32_t     ablate_vector_layer_start = -1;    // 0-based inclusive start layer (< 0 = 0)
+    int32_t     ablate_vector_layer_end   = -1;    // 0-based inclusive end layer (< 0 = n_layer - 1)
+
     std::string loop_adapter_path; // optional looped recurrent-core adapter (.safetensors or dir)
     int32_t     loop_passes   = 0; // 0 = adapter default (3 for loop4-hc-v3, 2 otherwise); 1 = off; 2..8 = looped
     float       loop_cd_omega = 0.0f; // optional LoopCD-Hidden weight (0.0 disables)
@@ -1307,6 +1312,18 @@ struct common_control_vector_load_info {
 // Direction layer indices must be in [1, n_layer].
 // On error, returns {-1, empty}
 common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
+
+struct common_ablate_vector_data {
+    int   n_embd = -1;
+    float scale  = 1.0f; // from GGUF maya.ablate.scale / ablate.scale (or 1.0f)
+    bool  shared = false;
+    // If shared: size == n_embd; otherwise size == n_embd * n_layer (0-based layers).
+    std::vector<float> data;
+};
+
+// Load an external directional ablation GGUF (Project Maya refusal-direction.gguf or per-layer direction.* GGUF).
+// On error, returns n_embd == -1.
+common_ablate_vector_data common_ablate_vector_load(const std::string & fname, int32_t n_layer);
 
 //
 // Split utils

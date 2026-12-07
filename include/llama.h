@@ -828,6 +828,20 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Apply an orthogonal directional ablation vector to a llama_context, or if data is NULL
+    // (or scale == 0), disable directional ablation.
+    // Projects out the unit direction d via: y <- y - scale * (y . d) * d.
+    // len == n_embd broadcasts one shared direction across layers [il_start, il_end];
+    // len == n_embd * n_layer provides per-layer directions starting from layer 0.
+    LLAMA_API int32_t llama_set_adapter_ablate(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                           float   scale,
+                         int32_t   il_start,
+                         int32_t   il_end);
+
     //
     // Memory
     //
