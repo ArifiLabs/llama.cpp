@@ -373,6 +373,10 @@ llama_context::llama_context(
     cparams.kv_quantized    = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
     cparams.loop_think_only   = params.loop_think_only;
     cparams.loop_prompt_split = params.loop_prompt_split;
+    cparams.qsa_photon        = params.qsa_photon;
+    cparams.qsa_photon_alpha  = params.qsa_photon_alpha > 0.0f ? params.qsa_photon_alpha : 1.0f;
+    cparams.qsa_photon_topk   = params.qsa_photon_topk;
+    cparams.photon_open       = params.photon_open;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -422,10 +426,12 @@ llama_context::llama_context(
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
-        if (!LLAMA_KV_ROWS_DISABLE) {
+        if (!LLAMA_KV_ROWS_DISABLE && !cparams.qsa_photon && cparams.photon_open < 0.0f) {
             cparams.auto_fkvr = cparams.kv_unified;
         } else {
-            LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+            if (LLAMA_KV_ROWS_DISABLE) {
+                LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+            }
             cparams.auto_fkvr = false;
         }
     }
@@ -485,6 +491,12 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
+    if (cparams.qsa_photon) {
+        LLAMA_LOG_INFO("%s: qsa_photon            = true (alpha=%.3f, topk=%d)\n", __func__, cparams.qsa_photon_alpha, cparams.qsa_photon_topk);
+    }
+    if (cparams.photon_open >= 0.0f) {
+        LLAMA_LOG_INFO("%s: photon_open           = %.3f\n", __func__, cparams.photon_open);
+    }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
@@ -4938,6 +4950,10 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.loop_think_only             =*/ false,
         /*.loop_prompt_split           =*/ false,
+        /*.qsa_photon                  =*/ false,
+        /*.qsa_photon_alpha            =*/ 1.0f,
+        /*.qsa_photon_topk             =*/ 0,
+        /*.photon_open                 =*/ -1.0f,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

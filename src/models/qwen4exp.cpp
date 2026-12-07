@@ -1447,8 +1447,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
-    // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    // the top blocks plus the tail (optionally clamped by --qsa-photon-topk)
+    const uint32_t top_k_eff = (cparams.qsa_photon_topk > 0)
+        ? std::max<uint32_t>(kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
+        : hparams.indexer_top_k;
+    inp->n_sel = kpool*std::min<uint32_t>(n_pool, top_k_eff / kpool) + kpool - 1;
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1533,7 +1536,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    const uint32_t top_k_eff = (cparams.qsa_photon_topk > 0)
+        ? std::max<uint32_t>((uint32_t) kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
+        : hparams.indexer_top_k;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, (int64_t) (top_k_eff / kpool));
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
@@ -1655,7 +1661,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * full_mask = (cparams.qsa_photon && inp->self_attn_mask.rows == nullptr) ? inp->self_attn_mask.raw : nullptr;
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il, nullptr, nullptr, full_mask);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

@@ -1,0 +1,146 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer A  { float data_a[]; };    // raw split_k_buf
+layout (binding = 1) readonly  buffer AT { float data_atom[]; }; // PHOTON atom_buf
+layout (binding = 2) readonly  buffer B  { float data_s[]; };    // optional sinks
+layout (binding = 3) writeonly buffer D  { float data_d[]; };    // dst_buf
+
+layout (push_constant) uniform parameter {
+    uint D;
+    uint ne1;
+    uint ne2;
+    uint ne3;
+    uint k_num;
+    uint atom_splits;
+    uint sinks;
+} p;
+
+shared float tmpsh[BLOCK_SIZE];
+
+void main() {
+    const uint n   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint i2  = gl_WorkGroupID.z % p.ne2;
+    const uint i3  = gl_WorkGroupID.z / p.ne2;
+
+    const uint D           = p.D;
+    const uint k_num       = p.k_num;
+    const uint atom_splits = p.atom_splits;
+    const uint lm_stride   = p.ne1 * 2u;
+
+    const uint l_off_raw  = D * p.ne1 * p.ne2 * p.ne3 * k_num + lm_stride * (k_num * (i2 + p.ne2 * i3)) + n;
+    const uint m_off_raw  = l_off_raw + p.ne1;
+
+    const uint l_off_atom = D * p.ne1 * p.ne2 * p.ne3 * atom_splits + lm_stride * (atom_splits * (i2 + p.ne2 * i3)) + n;
+    const uint m_off_atom = l_off_atom + p.ne1;
+
+    // 1. Global max m_max across all non-empty raw splits + non-empty atom splits
+    float m_max = -1.0 / 0.0;
+    for (uint k = 0u; k + tid < k_num; k += BLOCK_SIZE) {
+        const float l = data_a[l_off_raw + (k + tid) * lm_stride];
+        if (l > 0.0) {
+            m_max = max(m_max, data_a[m_off_raw + (k + tid) * lm_stride]);
+        }
+    }
+    for (uint a = 0u; a + tid < atom_splits; a += BLOCK_SIZE) {
+        const float l = data_atom[l_off_atom + (a + tid) * lm_stride];
+        if (l > 0.0) {
+            m_max = max(m_max, data_atom[m_off_atom + (a + tid) * lm_stride]);
+        }
+    }
+
+    tmpsh[tid] = m_max;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            m_max = max(m_max, tmpsh[tid + s]);
+            tmpsh[tid] = m_max;
+        }
+        barrier();
+    }
+    m_max = tmpsh[0];
+    barrier();
+
+    // 2. Global denominator L in exact F32 log-sum-exp
+    float L = 0.0;
+    for (uint k = 0u; k + tid < k_num; k += BLOCK_SIZE) {
+        const float l = data_a[l_off_raw + (k + tid) * lm_stride];
+        if (l > 0.0) {
+            const float m = data_a[m_off_raw + (k + tid) * lm_stride];
+            L += exp(m - m_max) * l;
+        }
+    }
+    for (uint a = 0u; a + tid < atom_splits; a += BLOCK_SIZE) {
+        const float l = data_atom[l_off_atom + (a + tid) * lm_stride];
+        if (l > 0.0) {
+            const float m = data_atom[m_off_atom + (a + tid) * lm_stride];
+            L += exp(m - m_max) * l;
+        }
+    }
+
+    tmpsh[tid] = L;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            L += tmpsh[tid + s];
+            tmpsh[tid] = L;
+        }
+        barrier();
+    }
+    L = tmpsh[0];
+
+    float sink = 0.0;
+    if (p.sinks != 0u) {
+        sink = (p.sinks == 2u) ? data_s[(i3 * p.ne2 + i2) * p.ne1 + n] : data_s[n];
+
+        float ms = 1.0;
+        float vs = 1.0;
+
+        if (sink > m_max) {
+            ms = exp(m_max - sink);
+        } else {
+            vs = exp(sink - m_max);
+        }
+
+        L = L * ms + vs;
+    }
+
+    const float inv_L = (L == 0.0) ? 0.0 : (1.0 / L);
+
+    // 3. Accumulate O across raw splits + atom splits and normalize
+    const uint d = tid + gl_WorkGroupID.y * BLOCK_SIZE;
+    if (d < D) {
+        float O = 0.0;
+        for (uint k = 0u; k < k_num; ++k) {
+            const float l = data_a[l_off_raw + k * lm_stride];
+            if (l > 0.0) {
+                const uint o_off = D * p.ne1 * (k + k_num * (i2 + p.ne2 * i3)) + D * n + d;
+                const float m = data_a[m_off_raw + k * lm_stride];
+                O += exp(m - m_max) * data_a[o_off];
+            }
+        }
+        for (uint a = 0u; a < atom_splits; ++a) {
+            const float l = data_atom[l_off_atom + a * lm_stride];
+            if (l > 0.0) {
+                const uint o_off = D * p.ne1 * (a + atom_splits * (i2 + p.ne2 * i3)) + D * n + d;
+                const float m = data_atom[m_off_atom + a * lm_stride];
+                O += exp(m - m_max) * data_atom[o_off];
+            }
+        }
+        if (p.sinks != 0u && sink > m_max) {
+            O *= exp(m_max - sink);
+        }
+        O *= inv_L;
+
+        const float FLT_MAX = uintBitsToFloat(0x7F7FFFFFu);
+        O = clamp(O, -FLT_MAX, FLT_MAX);
+
+        data_d[(i3 * p.ne2 + i2) * p.ne1 * D + D * n + d] = O;
+    }
+}

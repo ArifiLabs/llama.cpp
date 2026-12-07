@@ -5708,6 +5708,21 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_photon(
+        struct ggml_tensor * a,
+        int32_t              mode,
+        float                param,
+        struct ggml_tensor * full_mask) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(mode >= 0 && mode <= 2);
+
+    ggml_set_op_params_i32(a, 5, mode);
+    ggml_set_op_params_f32(a, 6, param);
+    if (full_mask != NULL) {
+        a->src[8] = full_mask;
+    }
+}
+
 void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {

@@ -461,6 +461,11 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool loop_think_only;   // when --loop-adapter is active, run T passes only during prefill and <think>...</think>; drop to 1 pass for the final answer
         bool loop_prompt_split; // when --loop-adapter is active, bypass loop bridges during prompt prefill (populate per-pass caches from anchor & emit pass-0 m0), applying full T-pass recurrence during generation
+        bool qsa_photon;        // opt-in native Vulkan PHOTON-Hopfield Zero-Drop QSA residual (default: false)
+
+        float   qsa_photon_alpha; // log-weight multiplier alpha for QSA Hopfield residual (default: 1.0)
+        int32_t qsa_photon_topk;  // clamp QSA raw top-k selection budget (0 = model default)
+        float   photon_open;      // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio in [0.0, 1.0] (< 0 = disabled)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

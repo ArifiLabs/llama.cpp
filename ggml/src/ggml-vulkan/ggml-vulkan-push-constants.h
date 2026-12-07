@@ -1108,6 +1108,93 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t n_kv_max;
 };
 
+struct vk_op_photon_build_atoms_push_constants {
+    uint32_t HD;
+    uint32_t KV;
+    uint32_t nek2;
+    uint32_t cap_blks;
+    uint32_t n_tok;
+    uint32_t fm_ne3;
+    uint32_t fm_s1;
+    uint32_t fm_s3;
+    uint32_t k_type;
+    uint32_t v_type;
+    uint32_t k_s1;
+    uint32_t k_s2;
+    uint32_t k_s3;
+    uint32_t v_s1;
+    uint32_t v_s2;
+    uint32_t v_s3;
+};
+static_assert(sizeof(vk_op_photon_build_atoms_push_constants) <= 128, "photon_build_atoms pc > 128B");
+
+struct vk_op_photon_score_dense_push_constants {
+    uint32_t HD;
+    uint32_t n_blks;
+    uint32_t cap_blks;
+    uint32_t neq1;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t q_s1;
+    uint32_t q_s2;
+    uint32_t q_s3;
+    float    scale;
+};
+static_assert(sizeof(vk_op_photon_score_dense_push_constants) <= 128, "photon_score_dense pc > 128B");
+
+struct vk_op_photon_select_dense_push_constants {
+    uint32_t n_blks;
+    uint32_t neq1;
+    uint32_t neq2;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t fm_ne3;
+    uint32_t fm_s1;
+    uint32_t fm_s3;
+    uint32_t n_kv_max;
+    uint32_t max_open_blks;
+    float    open_ratio;
+};
+static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
+
+struct vk_op_photon_atom_attn_push_constants {
+    uint32_t HD;
+    uint32_t n_blks;
+    uint32_t cap_blks;
+    uint32_t atom_splits;
+    uint32_t neq1;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t q_s1;
+    uint32_t q_s2;
+    uint32_t q_s3;
+    uint32_t fm_ne3;
+    uint32_t fm_s1;
+    uint32_t fm_s3;
+    uint32_t sm_ne3;
+    uint32_t sm_s1;
+    uint32_t sm_s3;
+    uint32_t mode;
+    float    scale;
+    float    log_alpha;
+};
+static_assert(sizeof(vk_op_photon_atom_attn_push_constants) <= 128, "photon_atom_attn pc > 128B");
+
+struct vk_op_photon_merge_reduce_push_constants {
+    uint32_t D;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+    uint32_t k_num;
+    uint32_t atom_splits;
+    uint32_t sinks;
+};
+static_assert(sizeof(vk_op_photon_merge_reduce_push_constants) <= 128, "photon_merge_reduce pc > 128B");
+
 struct vk_op_inkling2_situ_push_constants {
     uint32_t ne0, ne1, ne2, nrows;
     uint32_t g_s1, g_s2, g_s3;

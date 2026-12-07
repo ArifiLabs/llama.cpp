@@ -1969,6 +1969,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     cparams.loop_think_only   = params.loop_think_only;
     cparams.loop_prompt_split = params.loop_prompt_split;
+    cparams.qsa_photon        = params.qsa_photon;
+    cparams.qsa_photon_alpha  = params.qsa_photon_alpha;
+    cparams.qsa_photon_topk   = params.qsa_photon_topk;
+    cparams.photon_open       = params.photon_open;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

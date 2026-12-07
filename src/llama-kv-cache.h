@@ -272,6 +272,8 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    void invalidate_photon(int32_t min_cell = 0, int32_t max_cell = -1) const;
+
     const llama_model & model;
     const llama_hparams & hparams;
 

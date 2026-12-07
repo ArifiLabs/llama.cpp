@@ -2340,6 +2340,14 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Opt-in native PHOTON-Hopfield attention (mode: 0=off, 1=QSA residual, 2=Dense hierarchical).
+    // full_mask is the optional full causal visibility mask (src[8]) used when mask (src[3]) is a sparse QSA selection.
+    GGML_API void ggml_flash_attn_ext_set_photon(
+            struct ggml_tensor * a,
+            int32_t              mode,
+            float                param,
+            struct ggml_tensor * full_mask);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

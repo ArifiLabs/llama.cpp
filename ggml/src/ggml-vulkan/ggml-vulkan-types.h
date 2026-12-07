@@ -820,6 +820,19 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+struct vk_photon_bank {
+    vk_buffer ak;
+    vk_buffer av;
+    vk_buffer alw;
+    vk_buffer d_built;
+    uint32_t cap_blks = 0;
+    uint32_t HD       = 0;
+    uint32_t nek2     = 0;
+    uint32_t nek3     = 0;
+    bool     need_full_clear = true;
+    std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -1266,6 +1279,12 @@ struct vk_device_struct {
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
+    vk_pipeline pipeline_photon_build_atoms;
+    vk_pipeline pipeline_photon_score_dense;
+    vk_pipeline pipeline_photon_select_dense;
+    vk_pipeline pipeline_photon_atom_attn;
+    vk_pipeline pipeline_photon_merge_reduce;
+    bool photon_supported = false;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
@@ -1279,6 +1298,9 @@ struct vk_device_struct {
     vk_buffer sync_staging;
 
     vk_buffer iq_grid_buf;
+
+    std::mutex photon_mutex;
+    std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_photon_bank> photon_banks;
 
     ggml_backend_buffer_type buffer_type;
 
@@ -1558,6 +1580,7 @@ struct ggml_backend_vk_context {
     // lane-308 (d3c419a017): n=1 (one-row) accounting of the ADD -> RMS partials budget, so every width admits the same pairs
     size_t add_rms_partials_logical_offset {};
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, small_upload_buf;
+    vk_buffer photon_atom_buf, photon_hscore_buf, photon_opened_buf, photon_bscore_buf;
     size_t small_upload_off = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

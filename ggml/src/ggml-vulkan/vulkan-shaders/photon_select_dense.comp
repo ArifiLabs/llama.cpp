@@ -1,0 +1,405 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef SG_SIZE
+#define SG_SIZE 32u
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer FM     { uint16_t data_fm[]; };
+layout (binding = 1) readonly  buffer HSCORE { float    data_hscore[]; };
+layout (binding = 2) buffer           OPENED { uint     data_opened[]; }; // 0=unopened full, 1=opened raw, 2=invisible
+layout (binding = 3) buffer           BSCORE { float    data_bscore[]; }; // per-block combined score + vis scratch
+layout (binding = 4) writeonly buffer IDX    { int      data_idx[]; };    // sparse indices_buf for flash_attn
+
+layout (push_constant) uniform parameter {
+    uint n_blks;
+    uint neq1;
+    uint neq2;
+    uint nem1;
+    uint nem2;
+    uint fm_ne3;
+    uint fm_s1;
+    uint fm_s3;
+    uint n_kv_max;
+    uint max_open_blks;
+    float open_ratio;
+} p;
+
+const uint N_SG = 256u / SG_SIZE;
+
+shared float s_red_f[32];
+shared uint  s_red_u[32];
+shared float s_head_max[128];
+shared uint  s_hist[256];
+shared uint  s_open_list[256];
+shared uint  s_scan[256];
+
+shared uint  s_first_full;
+shared uint  s_last_full;
+shared uint  s_prev_full;
+shared uint  s_fixed_open;
+shared uint  s_n_mid;
+shared uint  s_k_req;
+shared uint  s_cut;
+shared uint  s_cnt;
+shared float s_lo;
+shared float s_inv_span;
+shared uint  s_out_blk;
+
+uint wg_sum_u32(uint v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_u[gl_SubgroupID] = v;
+    }
+    barrier();
+    uint tot = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_red_u[s];
+    }
+    barrier();
+    return tot;
+}
+
+uint wg_min_u32(uint v) {
+    v = subgroupMin(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_u[gl_SubgroupID] = v;
+    }
+    barrier();
+    uint res = 0xFFFFFFFFu;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        res = min(res, s_red_u[s]);
+    }
+    barrier();
+    return res;
+}
+
+uint wg_max_u32(uint v) {
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_u[gl_SubgroupID] = v;
+    }
+    barrier();
+    uint res = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        res = max(res, s_red_u[s]);
+    }
+    barrier();
+    return res;
+}
+
+float wg_min_f32(float v) {
+    v = subgroupMin(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_f[gl_SubgroupID] = v;
+    }
+    barrier();
+    float res = 1.0e30;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        res = min(res, s_red_f[s]);
+    }
+    barrier();
+    return res;
+}
+
+float wg_max_f32(float v) {
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_f[gl_SubgroupID] = v;
+    }
+    barrier();
+    float res = -1.0e30;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        res = max(res, s_red_f[s]);
+    }
+    barrier();
+    return res;
+}
+
+void main() {
+    const uint tok   = gl_WorkGroupID.x;
+    const uint iq3   = gl_WorkGroupID.z;
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg    = gl_SubgroupID;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint row_z = iq3 * p.neq1 + tok;
+
+    const uint fm_row  = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
+    const uint om_base = row_z * p.n_blks;
+
+    // Pass 1: Classify every 64-token block from full_mask (0=invisible, 1=partial, 2=full)
+    // Temporarily store vis in data_opened[om_base + blk]: 2=invisible, 1=partial, 3=full
+    uint my_first = 0xFFFFFFFFu;
+    uint my_last_p1 = 0u;
+    uint my_partial = 0u;
+
+    for (uint blk = sg; blk < p.n_blks; blk += N_SG) {
+        uint c_vis = 0u;
+        for (uint c = lane; c < 64u; c += SG_SIZE) {
+            uint16_t m = data_fm[fm_row + blk * 64u + c];
+            if ((m & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                c_vis += 1u;
+            }
+        }
+        uint tot_vis = subgroupAdd(c_vis);
+        if (lane == 0u) {
+            if (tot_vis == 64u) {
+                data_opened[om_base + blk] = 3u;
+                my_first = min(my_first, blk);
+                my_last_p1 = max(my_last_p1, blk + 1u);
+            } else if (tot_vis > 0u) {
+                data_opened[om_base + blk] = 1u;
+                my_partial += 1u;
+            } else {
+                data_opened[om_base + blk] = 2u;
+            }
+        }
+    }
+    barrier();
+
+    const uint first_full = wg_min_u32(my_first);
+    const uint last_p1    = wg_max_u32(my_last_p1);
+    const uint n_partial  = wg_sum_u32(my_partial);
+    const uint last_full  = (last_p1 > 0u) ? (last_p1 - 1u) : 0xFFFFFFFFu;
+
+    // Find prev_full = highest full block strictly below last_full
+    uint my_prev_p1 = 0u;
+    if (last_full != 0xFFFFFFFFu) {
+        for (uint blk = tid; blk < last_full; blk += 256u) {
+            if (data_opened[om_base + blk] == 3u) {
+                my_prev_p1 = max(my_prev_p1, blk + 1u);
+            }
+        }
+    }
+    const uint prev_p1   = wg_max_u32(my_prev_p1);
+    const uint prev_full = (prev_p1 > 0u) ? (prev_p1 - 1u) : 0xFFFFFFFFu;
+
+    // Convert temporary state 3 (full) into final initial opened_mask:
+    //   first_full, last_full, prev_full -> 1u (always opened raw: sink + 2 recent full blocks)
+    //   all other full blocks -> 0u (middle candidates)
+    uint my_mid = 0u;
+    uint my_fixed_full = 0u;
+    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+        if (data_opened[om_base + blk] == 3u) {
+            if (blk == first_full || blk == last_full || blk == prev_full) {
+                data_opened[om_base + blk] = 1u;
+                my_fixed_full += 1u;
+            } else {
+                data_opened[om_base + blk] = 0u;
+                my_mid += 1u;
+            }
+        }
+    }
+    barrier();
+
+    const uint n_mid = wg_sum_u32(my_mid);
+    const uint fixed_open = n_partial + wg_sum_u32(my_fixed_full);
+
+    if (tid == 0u) {
+        s_first_full = first_full;
+        s_last_full  = last_full;
+        s_prev_full  = prev_full;
+        s_fixed_open = fixed_open;
+        s_n_mid      = n_mid;
+        uint avail   = (p.max_open_blks > fixed_open) ? (p.max_open_blks - fixed_open) : 0u;
+        uint k_req   = 0u;
+        if (n_mid > 0u) {
+            if (p.open_ratio >= 0.999) {
+                k_req = min(n_mid, avail);
+            } else if (p.open_ratio > 0.0) {
+                k_req = uint(floor(float(n_mid) * p.open_ratio));
+                if (k_req < 4u) {
+                    k_req = 4u;
+                }
+                k_req = min(k_req, min(n_mid, avail));
+            }
+        }
+        s_k_req = k_req;
+    }
+    barrier();
+
+    const uint k_req = s_k_req;
+    const uint hscore_row_base = (row_z * p.neq2) * p.n_blks;
+
+    if (k_req > 0u && k_req >= n_mid) {
+        // Open ALL middle blocks (e.g. --photon-open 1.0 or small n_mid)
+        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+            if (data_opened[om_base + blk] == 0u) {
+                data_opened[om_base + blk] = 1u;
+            }
+        }
+        barrier();
+    } else if (k_req > 0u) {
+        // Step A: Per-head log-sum-exp over middle candidate blocks (true attention mass normalization:
+        // sharp retrieval heads get ~1.0 mass on needle blocks while flat/uniform heads contribute only ~1/n_mid)
+        for (uint h = sg; h < p.neq2; h += N_SG) {
+            const uint hb = hscore_row_base + h * p.n_blks;
+            float hm = -1.0e20;
+            for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
+                if (data_opened[om_base + blk] == 0u) {
+                    hm = max(hm, data_hscore[hb + blk]);
+                }
+            }
+            hm = subgroupMax(hm);
+            float hsum = 0.0;
+            for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
+                if (data_opened[om_base + blk] == 0u) {
+                    hsum += exp(data_hscore[hb + blk] - hm);
+                }
+            }
+            hsum = subgroupAdd(hsum);
+            if (lane == 0u) {
+                s_head_max[h] = hm + log(max(hsum, 1.0e-20));
+            }
+        }
+        barrier();
+
+        // Step B: Total expected attention mass log(sum_h P_h(blk)) across all heads + min/max for histogram
+        float lmin = 1.0e30;
+        float lmax = -1.0e30;
+        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+            if (data_opened[om_base + blk] == 0u) {
+                float mass = 0.0;
+                for (uint h = 0u; h < p.neq2; ++h) {
+                    mass += exp(data_hscore[hscore_row_base + h * p.n_blks + blk] - s_head_max[h]);
+                }
+                float score = log(mass + 1.0e-12);
+                data_bscore[om_base + blk] = score;
+                lmin = min(lmin, score);
+                lmax = max(lmax, score);
+            }
+        }
+        const float mn = wg_min_f32(lmin);
+        const float mx = wg_max_f32(lmax);
+
+        s_hist[tid] = 0u;
+        if (tid == 0u) {
+            s_lo       = mn;
+            s_inv_span = (mx - mn > 1.0e-6) ? (255.0 / (mx - mn)) : 0.0;
+            s_cnt      = 0u;
+        }
+        barrier();
+
+        // Step C: O(N) 256-bin histogram top-K
+        const float lo = s_lo;
+        const float ispan = s_inv_span;
+        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+            if (data_opened[om_base + blk] == 0u) {
+                int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
+                bin = clamp(bin, 0, 255);
+                atomicAdd(s_hist[bin], 1u);
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            uint acc = 0u;
+            uint cut = 0u;
+            for (int i = 255; i >= 0; --i) {
+                acc += s_hist[i];
+                if (acc >= k_req) {
+                    cut = uint(i);
+                    break;
+                }
+            }
+            s_cut = cut;
+        }
+        barrier();
+
+        const uint cut = s_cut;
+        // Pass 3a: strictly above cut
+        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+            if (data_opened[om_base + blk] == 0u) {
+                int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
+                bin = clamp(bin, 0, 255);
+                if (uint(bin) > cut) {
+                    uint idx = atomicAdd(s_cnt, 1u);
+                    if (idx < k_req) {
+                        data_opened[om_base + blk] = 1u;
+                    }
+                }
+            }
+        }
+        barrier();
+
+        // Pass 3b: tie-break on cut
+        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+            if (data_opened[om_base + blk] == 0u) {
+                int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
+                bin = clamp(bin, 0, 255);
+                if (uint(bin) == cut) {
+                    uint idx = atomicAdd(s_cnt, 1u);
+                    if (idx < k_req) {
+                        data_opened[om_base + blk] = 1u;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Step D: Emit opened raw cells into indices_buf in STRICT ASCENDING KV ORDER
+    // Layout matches flash_attn_sparse_compact.comp (nem2 == 1): ((iq3 * nem2 + 0) * nem1 + tok) * n_kv_max
+    const uint out_idx_base = ((iq3 * p.nem2) * p.nem1 + tok) * p.n_kv_max;
+    if (tid == 0u) {
+        s_out_blk = 0u;
+    }
+    barrier();
+
+    for (uint b0 = 0u; b0 < p.n_blks; b0 += 256u) {
+        const uint blk = b0 + tid;
+        const uint is_open = (blk < p.n_blks && data_opened[om_base + blk] == 1u) ? 1u : 0u;
+
+        // Inclusive prefix sum across the 256 threads in this chunk (Hillis-Steele)
+        s_scan[tid] = is_open;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1u) {
+            uint add = (tid >= off) ? s_scan[tid - off] : 0u;
+            barrier();
+            s_scan[tid] += add;
+            barrier();
+        }
+        const uint chunk_cnt = s_scan[255];
+        if (is_open != 0u) {
+            s_open_list[s_scan[tid] - 1u] = blk;
+        }
+        barrier();
+
+        const uint base_ob = s_out_blk;
+        // Emit 4 opened blocks (256 cells) per iteration with coalesced writes
+        for (uint j = 0u; j < chunk_cnt; j += 4u) {
+            const uint loc_b = tid >> 6;     // 0..3
+            const uint c     = tid & 63u;    // 0..63
+            if (j + loc_b < chunk_cnt) {
+                const uint ob = base_ob + j + loc_b;
+                const uint dst_pos = ob * 64u + c;
+                if (dst_pos < p.n_kv_max) {
+                    const uint b_id = s_open_list[j + loc_b];
+                    const uint cell = b_id * 64u + c;
+                    uint16_t m = data_fm[fm_row + cell];
+                    bool finite_m = (m & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
+                    data_idx[out_idx_base + dst_pos] = finite_m ? int(cell) : -1;
+                }
+            }
+        }
+        barrier();
+        if (tid == 0u) {
+            s_out_blk = base_ob + chunk_cnt;
+        }
+        barrier();
+    }
+
+    // Pad remaining slots up to n_kv_max with -1
+    const uint used_cells = min(s_out_blk * 64u, p.n_kv_max);
+    for (uint s = used_cells + tid; s < p.n_kv_max; s += 256u) {
+        data_idx[out_idx_base + s] = -1;
+    }
+}

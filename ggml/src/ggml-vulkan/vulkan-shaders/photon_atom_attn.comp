@@ -1,0 +1,217 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef SG_SIZE
+#define SG_SIZE 32u
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
+layout (binding = 1) readonly  buffer AK     { float16_t data_ak[]; };
+layout (binding = 2) readonly  buffer AV     { float16_t data_av[]; };
+layout (binding = 3) readonly  buffer ALW    { float     data_alw[]; };
+layout (binding = 4) readonly  buffer BUILT  { uint      data_built[]; };
+layout (binding = 5) readonly  buffer FM     { uint16_t  data_fm[]; };
+layout (binding = 6) readonly  buffer SM     { uint16_t  data_sm[]; };
+layout (binding = 7) readonly  buffer OPENED { uint      data_opened[]; };
+layout (binding = 8) writeonly buffer ATOM   { float     data_atom[]; };
+
+layout (push_constant) uniform parameter {
+    uint HD;
+    uint n_blks;
+    uint cap_blks;
+    uint atom_splits;
+    uint neq1;
+    uint neq2;
+    uint neq3;
+    uint nek2;
+    uint nek3;
+    uint q_s1;
+    uint q_s2;
+    uint q_s3;
+    uint fm_ne3;
+    uint fm_s1;
+    uint fm_s3;
+    uint sm_ne3;
+    uint sm_s1;
+    uint sm_s3;
+    uint mode;       // 0 = QSA Hopfield Residual (#8511), 1 = Dense PHOTON (#8510)
+    float scale;
+    float log_alpha;
+} p;
+
+const uint N_SG    = 256u / SG_SIZE;
+const uint MAX_DPL = 256u / SG_SIZE;
+const uint MAX_HPW = 16u / N_SG;
+
+shared uint  s_red_u[32];
+shared float s_ak[2][256];
+shared float s_av[2][256];
+shared float s_alw[2];
+
+uint wg_sum_u32(uint v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_u[gl_SubgroupID] = v;
+    }
+    barrier();
+    uint tot = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_red_u[s];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    const uint split = gl_WorkGroupID.x;
+    const uint kvh   = gl_WorkGroupID.y;
+    const uint row_z = gl_WorkGroupID.z;
+    const uint tok   = row_z % p.neq1;
+    const uint iq3   = row_z / p.neq1;
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint G   = p.neq2 / p.nek2;
+    const uint ik3 = iq3 / (p.neq3 / p.nek3);
+
+    // Load G query heads for this KV head into registers (compile-time constant indexing -> zero spills)
+    float q_reg[MAX_HPW][MAX_DPL];
+    float acc_reg[MAX_HPW][MAX_DPL];
+    float m_run[MAX_HPW];
+    float l_run[MAX_HPW];
+
+    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+        const uint h_loc = sg + hi * N_SG;
+        m_run[hi] = -1.0e38;
+        l_run[hi] = 0.0;
+        const uint h_glob = kvh * G + h_loc;
+        const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
+        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+            const uint d = lane + e * SG_SIZE;
+            acc_reg[hi][e] = 0.0;
+            q_reg[hi][e]   = (h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+        }
+    }
+
+    const uint fm_row  = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
+    const uint sm_row  = (iq3 % p.sm_ne3) * p.sm_s3 + tok * p.sm_s1;
+    const uint om_base = row_z * p.n_blks;
+
+    for (uint blk = split; blk < p.n_blks; blk += p.atom_splits) {
+        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+        if (data_built[built_idx] == 0u) {
+            continue;
+        }
+
+        float log_adj = 0.0;
+        if (p.mode == 0u) {
+            // Mode 0: QSA Zero-Drop Hopfield Residual (#8511)
+            // Exact per-cell visibility + QSA coverage count in a single packed reduction
+            uint packed_cnt = 0u;
+            if (tid < 64u) {
+                const uint cell = blk * 64u + tid;
+                bool fv = (data_fm[fm_row + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
+                bool sv = (data_sm[sm_row + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
+                packed_cnt = (fv ? (1u << 16) : 0u) + ((fv && sv) ? 1u : 0u);
+            }
+            const uint tot_packed = wg_sum_u32(packed_cnt);
+            const uint full_vis   = tot_packed >> 16;
+            const uint covered    = tot_packed & 0xFFFFu;
+            if (full_vis != 64u || covered >= 64u) {
+                continue;
+            }
+            const uint rem = 64u - covered;
+            log_adj = p.log_alpha + (rem < 64u ? log(float(rem) * (1.0 / 64.0)) : 0.0);
+        } else {
+            // Mode 1: Dense-KV PHOTON (#8510) — only unopened full visible blocks (opened_mask == 0)
+            if (data_opened[om_base + blk] != 0u) {
+                continue;
+            }
+        }
+
+        const uint abase = built_idx * 2u;
+        if (tid < p.HD) {
+            s_ak[0][tid] = float(data_ak[(abase + 0u) * p.HD + tid]);
+            s_ak[1][tid] = float(data_ak[(abase + 1u) * p.HD + tid]);
+            s_av[0][tid] = float(data_av[(abase + 0u) * p.HD + tid]);
+            s_av[1][tid] = float(data_av[(abase + 1u) * p.HD + tid]);
+        }
+        if (tid < 2u) {
+            s_alw[tid] = data_alw[abase + tid] + log_adj;
+        }
+        barrier();
+
+        [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+            const float lw = s_alw[a];
+            if (lw <= -1.0e10) {
+                continue;
+            }
+            float k_r[MAX_DPL];
+            float v_r[MAX_DPL];
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                k_r[e] = (d < p.HD) ? s_ak[a][d] : 0.0;
+                v_r[e] = (d < p.HD) ? s_av[a][d] : 0.0;
+            }
+            [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                const uint h_loc = sg + hi * N_SG;
+                if (h_loc >= G) {
+                    continue;
+                }
+                float dot = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    dot = fma(q_reg[hi][e], k_r[e], dot);
+                }
+                const float sc    = subgroupAdd(dot) + lw;
+                const float m_old = m_run[hi];
+                const float m_new = max(m_old, sc);
+                const float e_old = (l_run[hi] > 0.0) ? exp(m_old - m_new) : 0.0;
+                const float e_new = exp(sc - m_new);
+                l_run[hi] = l_run[hi] * e_old + e_new;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    acc_reg[hi][e] = fma(e_new, v_r[e], acc_reg[hi][e] * e_old);
+                }
+                m_run[hi] = m_new;
+            }
+        }
+        barrier();
+    }
+
+    // Write partial (O, L, M) in exact flash_attn split_k_buf layout:
+    //   ne1 = neq2, ne2 = neq1, ne3 = neq3, k_num = atom_splits, D = HD
+    const uint ne1 = p.neq2;
+    const uint ne2 = p.neq1;
+    const uint ne3 = p.neq3;
+    const uint D   = p.HD;
+    const uint o_slot_base  = D * ne1 * (split + p.atom_splits * (tok + ne2 * iq3));
+    const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.atom_splits + ne1 * 2u * (split + p.atom_splits * (tok + ne2 * iq3));
+
+    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+        const uint h_loc = sg + hi * N_SG;
+        if (h_loc >= G) {
+            continue;
+        }
+        const uint h_glob = kvh * G + h_loc;
+        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+            const uint d = lane + e * SG_SIZE;
+            if (d < D) {
+                data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][e];
+            }
+        }
+        if (lane == 0u) {
+            data_atom[lm_slot_base + h_glob]       = l_run[hi];
+            data_atom[lm_slot_base + ne1 + h_glob] = m_run[hi];
+        }
+    }
+}

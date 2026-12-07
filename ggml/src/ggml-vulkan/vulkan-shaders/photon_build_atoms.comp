@@ -1,0 +1,216 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "types.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// K aliased views (binding 0): 0 = F16, 1 = Q8_0, 2 = Q4_0
+layout (binding = 0) readonly buffer K_F16  { float16_t           data[]; } k_f16;
+layout (binding = 0) readonly buffer K_Q8   { block_q8_0_packed16 data[]; } k_q8;
+layout (binding = 0) readonly buffer K_Q4   { block_q4_0_packed16 data[]; } k_q4;
+
+// V aliased views (binding 1): 0 = F16, 1 = Q8_0, 2 = Q4_0
+layout (binding = 1) readonly buffer V_F16  { float16_t           data[]; } v_f16;
+layout (binding = 1) readonly buffer V_Q8   { block_q8_0_packed16 data[]; } v_q8;
+layout (binding = 1) readonly buffer V_Q4   { block_q4_0_packed16 data[]; } v_q4;
+
+// Full causal multi-slot visibility mask (F16 bits)
+layout (binding = 2) readonly buffer FM     { uint16_t            data_fm[]; };
+
+// Persistent Hopfield atom bank outputs
+layout (binding = 3) writeonly buffer AK    { float16_t           data_ak[]; };
+layout (binding = 4) writeonly buffer AV    { float16_t           data_av[]; };
+layout (binding = 5) writeonly buffer ALW   { float               data_alw[]; };
+layout (binding = 6) buffer           BUILT { uint                data_built[]; };
+
+layout (push_constant) uniform parameter {
+    uint HD;
+    uint KV;
+    uint nek2;
+    uint cap_blks;
+    uint n_tok;
+    uint fm_ne3;
+    uint fm_s1;
+    uint fm_s3;
+    uint k_type;
+    uint v_type;
+    uint k_s1;
+    uint k_s2;
+    uint k_s3;
+    uint v_s1;
+    uint v_s2;
+    uint v_s3;
+} p;
+
+shared float s_red_f[32];
+shared uint  s_red_u[32];
+shared uint  s_valid_blk;
+
+float wg_sum_f32(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_f[gl_SubgroupID] = v;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_red_f[s];
+    }
+    barrier();
+    return tot;
+}
+
+uint wg_sum_u32(uint v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_u[gl_SubgroupID] = v;
+    }
+    barrier();
+    uint tot = 0u;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_red_u[s];
+    }
+    barrier();
+    return tot;
+}
+
+float load_k(uint ik3, uint kvh, uint cell, uint d) {
+    if (p.k_type == 0u) {
+        return float(k_f16.data[ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + d]);
+    } else if (p.k_type == 1u) {
+        uint b_idx = ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        int qs16 = int(k_q8.data[b_idx].qs[iqs >> 1]);
+        int q = bitfieldExtract(qs16, int((iqs & 1u) << 3), 8);
+        return float(k_q8.data[b_idx].d) * float(q);
+    } else {
+        uint b_idx = ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint vui = uint(k_q4.data[b_idx].qs[(iqs & 15u) >> 1]);
+        vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
+        return float(k_q4.data[b_idx].d) * float(int(vui & 0xFu) - 8);
+    }
+}
+
+float load_v(uint ik3, uint kvh, uint cell, uint d) {
+    if (p.v_type == 0u) {
+        return float(v_f16.data[ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + d]);
+    } else if (p.v_type == 1u) {
+        uint b_idx = ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        int qs16 = int(v_q8.data[b_idx].qs[iqs >> 1]);
+        int q = bitfieldExtract(qs16, int((iqs & 1u) << 3), 8);
+        return float(v_q8.data[b_idx].d) * float(q);
+    } else {
+        uint b_idx = ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint vui = uint(v_q4.data[b_idx].qs[(iqs & 15u) >> 1]);
+        vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
+        return float(v_q4.data[b_idx].d) * float(int(vui & 0xFu) - 8);
+    }
+}
+
+void main() {
+    const uint blk = gl_WorkGroupID.x;
+    const uint kvh = gl_WorkGroupID.y;
+    const uint ik3 = gl_WorkGroupID.z;
+    const uint d   = gl_LocalInvocationID.x;
+
+    const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+    if (data_built[built_idx] != 0u) {
+        return;
+    }
+
+    // Only build a 64-token block once ALL 64 cells are visible to at least one query token
+    // in this batch (prevents ever summarizing padded/empty/partial tail cells).
+    if (d == 0u) {
+        s_valid_blk = 0u;
+    }
+    barrier();
+
+    const uint c0 = blk * 64u;
+    const uint fm_s = (ik3 % p.fm_ne3) * p.fm_s3;
+    for (int tok = int(p.n_tok) - 1; tok >= 0; --tok) {
+        uint bad = 0u;
+        if (d < 64u) {
+            uint m_idx = fm_s + uint(tok) * p.fm_s1 + c0 + d;
+            if ((data_fm[m_idx] & uint16_t(0x7c00u)) == uint16_t(0x7c00u)) {
+                bad = 1u;
+            }
+        }
+        if (wg_sum_u32(bad) == 0u) {
+            if (d == 0u) {
+                s_valid_blk = 1u;
+            }
+            barrier();
+            break;
+        }
+    }
+    if (s_valid_blk == 0u) {
+        return;
+    }
+
+    // Pass 1: block mean mu
+    float mu = 0.0;
+    if (d < p.HD) {
+        for (uint i = 0u; i < 64u; ++i) {
+            mu += load_k(ik3, kvh, c0 + i, d);
+        }
+        mu *= (1.0 / 64.0);
+    }
+
+    // Pass 2: furthest-point token from mean as deterministic 2-means split axis
+    float best_d2 = -1.0;
+    uint best_i = 0u;
+    for (uint i = 0u; i < 64u; ++i) {
+        float diff = (d < p.HD) ? (load_k(ik3, kvh, c0 + i, d) - mu) : 0.0;
+        float d2 = wg_sum_f32(diff * diff);
+        if (d2 > best_d2) {
+            best_d2 = d2;
+            best_i = i;
+        }
+    }
+    float axis = (d < p.HD) ? (load_k(ik3, kvh, c0 + best_i, d) - mu) : 0.0;
+
+    // Pass 3: partition 64 cells by sign of (K[i] - mu) . axis and compute exact cluster means
+    float k0 = 0.0, k1 = 0.0, v0 = 0.0, v1 = 0.0;
+    uint cnt0 = 0u, cnt1 = 0u;
+    for (uint i = 0u; i < 64u; ++i) {
+        float kv = (d < p.HD) ? load_k(ik3, kvh, c0 + i, d) : 0.0;
+        float dot = wg_sum_f32((kv - mu) * axis);
+        float vv = (d < p.HD) ? load_v(ik3, kvh, c0 + i, d) : 0.0;
+        if (dot >= 0.0) {
+            k1 += kv;
+            v1 += vv;
+            cnt1 += 1u;
+        } else {
+            k0 += kv;
+            v0 += vv;
+            cnt0 += 1u;
+        }
+    }
+
+    const uint abase = ((ik3 * p.cap_blks + blk) * p.nek2 + kvh) * 2u;
+    const float inv0 = (cnt0 > 0u) ? (1.0 / float(cnt0)) : 0.0;
+    const float inv1 = (cnt1 > 0u) ? (1.0 / float(cnt1)) : 0.0;
+    if (d < p.HD) {
+        data_ak[(abase + 0u) * p.HD + d] = float16_t(k0 * inv0);
+        data_av[(abase + 0u) * p.HD + d] = float16_t(v0 * inv0);
+        data_ak[(abase + 1u) * p.HD + d] = float16_t(k1 * inv1);
+        data_av[(abase + 1u) * p.HD + d] = float16_t(v1 * inv1);
+    }
+    if (d == 0u) {
+        data_alw[abase + 0u] = (cnt0 > 0u) ? log(float(cnt0)) : -1.0e20;
+        data_alw[abase + 1u] = (cnt1 > 0u) ? log(float(cnt1)) : -1.0e20;
+        data_built[built_idx] = 1u;
+    }
+}

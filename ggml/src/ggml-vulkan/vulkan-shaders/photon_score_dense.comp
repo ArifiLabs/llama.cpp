@@ -1,0 +1,89 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef SG_SIZE
+#define SG_SIZE 32u
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
+layout (binding = 1) readonly  buffer AK     { float16_t data_ak[]; };
+layout (binding = 2) readonly  buffer ALW    { float     data_alw[]; };
+layout (binding = 3) readonly  buffer BUILT  { uint      data_built[]; };
+layout (binding = 4) writeonly buffer HSCORE { float     data_hscore[]; };
+
+layout (push_constant) uniform parameter {
+    uint HD;
+    uint n_blks;
+    uint cap_blks;
+    uint neq1;
+    uint neq2;
+    uint neq3;
+    uint nek2;
+    uint nek3;
+    uint q_s1;
+    uint q_s2;
+    uint q_s3;
+    float scale;
+} p;
+
+const uint N_SG    = 256u / SG_SIZE;
+const uint MAX_DPL = 256u / SG_SIZE;
+
+void main() {
+    const uint h   = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint iq3 = gl_WorkGroupID.z;
+
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint qk_ratio = p.neq2 / p.nek2;
+    const uint kvh      = h / qk_ratio;
+    const uint ik3      = iq3 / (p.neq3 / p.nek3);
+    const uint row_z    = iq3 * p.neq1 + tok;
+
+    // Load scaled query vector for head h into registers (compile-time constant indexing -> zero spills)
+    const uint q_base = iq3 * p.q_s3 + h * p.q_s2 + tok * p.q_s1;
+    float q_reg[MAX_DPL];
+    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+        const uint d = lane + e * SG_SIZE;
+        q_reg[e] = (d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+    }
+
+    const uint out_base = (row_z * p.neq2 + h) * p.n_blks;
+
+    for (uint blk = sg; blk < p.n_blks; blk += N_SG) {
+        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+        float best = -1.0e20;
+        if (data_built[built_idx] != 0u) {
+            const uint abase = built_idx * 2u;
+            [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+                const float lw = data_alw[abase + a];
+                if (lw <= -1.0e10) {
+                    continue;
+                }
+                const uint k_off = (abase + a) * p.HD;
+                float dot = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    const uint d = lane + e * SG_SIZE;
+                    if (d < p.HD) {
+                        dot = fma(q_reg[e], float(data_ak[k_off + d]), dot);
+                    }
+                }
+                float sc = subgroupAdd(dot) + lw;
+                best = max(best, sc);
+            }
+        }
+        if (lane == 0u) {
+            data_hscore[out_base + blk] = best;
+        }
+    }
+}

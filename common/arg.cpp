@@ -1767,6 +1767,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--qsa-photon"},
+        {"--no-qsa-photon"},
+        "enable native Vulkan PHOTON-Hopfield Zero-Drop QSA residual for unselected 64-token blocks (default: disabled)",
+        [](common_params & params, bool value) {
+            params.qsa_photon = value;
+        }
+    ).set_env("LLAMA_ARG_QSA_PHOTON"));
+    add_opt(common_arg(
+        {"--qsa-photon-alpha"}, "F",
+        "log-weight mass multiplier alpha for --qsa-photon Hopfield residual (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (!(v > 0.0f)) {
+                throw std::runtime_error(string_format("error: --qsa-photon-alpha must be > 0 (got '%s')\n", value.c_str()));
+            }
+            params.qsa_photon_alpha = v;
+        }
+    ).set_env("LLAMA_ARG_QSA_PHOTON_ALPHA"));
+    add_opt(common_arg(
+        {"--qsa-photon-topk"}, "N",
+        "clamp QSA raw top-k selection budget when using --qsa-photon (e.g. 512, 1024; default: 0 = model default)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: --qsa-photon-topk must be >= 0 (got %d)\n", value));
+            }
+            params.qsa_photon_topk = value;
+        }
+    ).set_env("LLAMA_ARG_QSA_PHOTON_TOPK"));
+    add_opt(common_arg(
+        {"--photon-open"}, "R",
+        "enable native Vulkan PHOTON-Hopfield hierarchical dense KV attention opening fraction R in [0.0, 1.0] of middle 64-token blocks raw (e.g. 0.12 or 0.05; default: disabled)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::runtime_error(string_format("error: --photon-open must be in [0.0, 1.0] (got '%s')\n", value.c_str()));
+            }
+            params.photon_open = v;
+        }
+    ).set_env("LLAMA_ARG_PHOTON_OPEN"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

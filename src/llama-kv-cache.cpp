@@ -425,6 +425,22 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::invalidate_photon(int32_t min_cell, int32_t max_cell) const {
+    using fn_t = void (*)(ggml_backend_buffer_t, int32_t, int32_t);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    fn_t fn = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_photon_invalidate") : nullptr;
+    if (!fn) {
+        return;
+    }
+    ggml_backend_buffer_t last_buf = nullptr;
+    for (const auto & layer : layers) {
+        if (layer.k && layer.k->buffer && layer.k->buffer != last_buf) {
+            last_buf = layer.k->buffer;
+            fn(last_buf, min_cell, max_cell);
+        }
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -432,6 +448,7 @@ void llama_kv_cache::clear(bool data) {
     }
 
     kv_zero_pending = !data;
+    invalidate_photon(0, -1);
 
     if (data) {
         for (auto & d : v_dirty) {
@@ -470,11 +487,15 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
 
         // If we freed up a slot, set head to it so searching can start there.
-        if (new_head != cells.size() && new_head < head) {
-            head = new_head;
+        if (new_head != cells.size()) {
+            invalidate_photon((int32_t) new_head, -1);
+            if (new_head < head) {
+                head = new_head;
+            }
         }
     } else {
         // match any sequence
+        uint32_t min_rm = std::numeric_limits<uint32_t>::max();
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
             auto & head  = v_heads[s];
@@ -494,9 +515,15 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
 
             // If we freed up a slot, set head to it so searching can start there.
-            if (new_head != cells.size() && new_head < head) {
-                head = new_head;
+            if (new_head != cells.size()) {
+                min_rm = std::min(min_rm, new_head);
+                if (new_head < head) {
+                    head = new_head;
+                }
             }
+        }
+        if (min_rm != std::numeric_limits<uint32_t>::max()) {
+            invalidate_photon((int32_t) min_rm, -1);
         }
     }
 
@@ -567,6 +594,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     // the whole stream buffer is copied, stale bytes included
     std::fill(v_dirty[s1].begin(), v_dirty[s1].end(), 1);
     kv_zero_pending = true;
+    invalidate_photon(0, -1);
 
     v_cells[s1].reset();
     for (uint32_t i = 0; i < v_cells[s0].size(); ++i) {
@@ -623,8 +651,11 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 
     // If we freed up a slot, set head to it so searching can start there.
-    if (new_head != cells.size() && new_head < head) {
-        head = new_head;
+    if (new_head != cells.size()) {
+        invalidate_photon((int32_t) new_head, -1);
+        if (new_head < head) {
+            head = new_head;
+        }
     }
 }
 
@@ -676,6 +707,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+    invalidate_photon(0, -1);
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -715,6 +747,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+    invalidate_photon(0, -1);
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -904,6 +937,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 }
             }
         }
+        invalidate_photon(0, -1);
     }
 
     if (do_shift) {
@@ -945,6 +979,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             cells.reset_shift();
         }
+        invalidate_photon(0, -1);
     }
 
     return updated;
@@ -2952,6 +2987,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     // restored rows land where the meta says; mark the stream conservatively
     std::fill(v_dirty[strm].begin(), v_dirty[strm].end(), 1);
     kv_zero_pending = true;
+    invalidate_photon(0, -1);
 
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t

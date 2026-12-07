@@ -627,6 +627,10 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool qsa_photon        = false; // opt-in native Vulkan PHOTON-Hopfield Zero-Drop QSA residual (#8511)
+    float qsa_photon_alpha = 1.0f;  // QSA Hopfield residual log-weight multiplier alpha
+    int32_t qsa_photon_topk = 0;    // clamp QSA raw top-k selection budget (0 = model default)
+    float photon_open      = -1.0f; // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio [0.0, 1.0] (< 0 = disabled)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation

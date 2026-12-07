@@ -63,6 +63,10 @@ struct llama_cparams {
     bool loop_think_only = false; // dynamic T-pass inside <think>...</think>, 1-pass outside
     bool loop_prompt_split = false; // Prompt-Split (T_prompt=1 -> T_gen=T): bypass bridges on prompt prefill, apply on decode
     int32_t loop_passes_override = 0; // 0 = adapter default T, 1 = 1-pass base model, 2 = prompt-split prefill (no bridges, emit m0)
+    bool    qsa_photon       = false; // opt-in native Vulkan PHOTON-Hopfield QSA residual
+    float   qsa_photon_alpha = 1.0f;  // QSA Hopfield residual mass multiplier
+    int32_t qsa_photon_topk  = 0;     // clamp QSA raw selection budget (0 = model default)
+    float   photon_open      = -1.0f; // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio (< 0 = disabled)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
