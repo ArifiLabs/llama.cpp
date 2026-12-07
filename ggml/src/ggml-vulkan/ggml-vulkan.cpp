@@ -867,14 +867,14 @@ static bool arifi_bf16_f16_cm1_env() {
     return on;
 }
 
-// hq145 Lane 3A: Inkling-2 fused op chains (situ, l2_clip, short_conv, depth_mix, loop_ctrl; port of CUDA #33060).
-// Default ON = 0x1F (all 5); opt-out: GGML_ARIFI_INKLING2_FUSE=0; selective bitmask: 0x01=situ, 0x02=l2_clip, 0x04=short_conv, 0x08=depth_mix, 0x10=loop_ctrl.
+// hq145 Lane 3A: Inkling-2 fused op chains (situ, l2_clip, short_conv, depth_mix, loop_ctrl, rel_bias; port of CUDA #33060 + #33726).
+// Default ON = 0x3F (all 6); opt-out: GGML_ARIFI_INKLING2_FUSE=0; selective bitmask: 0x01=situ, 0x02=l2_clip, 0x04=short_conv, 0x08=depth_mix, 0x10=loop_ctrl, 0x20=rel_bias.
 static uint32_t arifi_inkling2_fuse_mask() {
     static const uint32_t mask = []() -> uint32_t {
         const char * e = getenv("GGML_ARIFI_INKLING2_FUSE");
-        if (!e || !e[0]) return 0x1Fu;
+        if (!e || !e[0]) return 0x3Fu;
         if (e[0] == '0' && e[1] == '\0') return 0u;
-        if (e[0] == '1' && e[1] == '\0') return 0x1Fu;
+        if (e[0] == '1' && e[1] == '\0') return 0x3Fu;
         return static_cast<uint32_t>(strtoul(e, nullptr, 0));
     }();
     return mask;
@@ -5778,6 +5778,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_norm_f32, ink2_sg_add ? "inkling2_loop_ctrl_norm_f32_subgroup" : "inkling2_loop_ctrl_norm_f32", ink2_sg_add ? inkling2_loop_ctrl_norm_f32_subgroup_len : inkling2_loop_ctrl_norm_f32_len, ink2_sg_add ? inkling2_loop_ctrl_norm_f32_subgroup_data : inkling2_loop_ctrl_norm_f32_data, "main", 3, sizeof(vk_op_inkling2_loop_ctrl_norm_push_constants), {1,   1, 1}, {}, 1, false, ink2_sg_add);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_apply_f32,      "inkling2_loop_ctrl_apply_f32",      inkling2_loop_ctrl_apply_f32_len,      inkling2_loop_ctrl_apply_f32_data,      "main", 5, sizeof(vk_op_inkling2_loop_ctrl_apply_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_apply_f32_vec4, "inkling2_loop_ctrl_apply_f32_vec4", inkling2_loop_ctrl_apply_f32_vec4_len, inkling2_loop_ctrl_apply_f32_vec4_data, "main", 5, sizeof(vk_op_inkling2_loop_ctrl_apply_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_inkling2_rel_bias_f32,             "inkling2_rel_bias_f32",             inkling2_rel_bias_f32_len,             inkling2_rel_bias_f32_data,             "main", 4, sizeof(vk_op_inkling2_rel_bias_push_constants),        {64,  1, 1}, {}, 1);
     if (ink2_sg_add) {
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32_vec4,      "inkling2_depth_mix_f32_vec4_subgroup",      inkling2_depth_mix_f32_vec4_subgroup_len,      inkling2_depth_mix_f32_vec4_subgroup_data,      "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants),      {1,  1, 1}, {}, 1, false, true);
         ggml_vk_create_pipeline(device, device->pipeline_inkling2_loop_ctrl_down_f32_vec4, "inkling2_loop_ctrl_down_f32_vec4_subgroup", inkling2_loop_ctrl_down_f32_vec4_subgroup_len, inkling2_loop_ctrl_down_f32_vec4_subgroup_data, "main", 4, sizeof(vk_op_inkling2_loop_ctrl_down_push_constants), {1,  1, 1}, {}, 1, false, true);
@@ -18291,6 +18292,37 @@ static void ggml_vk_inkling2_dispatch(ggml_backend_vk_context * ctx, vk_context 
         }, pc, { pc.n, pc.T, 1u });
         break;
     }
+    case ggml_backend_vk_context::INKLING2_FUSE_REL_BIAS: {
+        vk_pipeline pipeline = ctx->device->pipeline_inkling2_rel_bias_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const ggml_tensor * w   = st.a;
+        const ggml_tensor * r   = st.b;
+        const ggml_tensor * s   = st.c;
+        ggml_tensor *       dst = st.out0;
+
+        vk_op_inkling2_rel_bias_push_constants pc{};
+        pc.K        = static_cast<uint32_t>(w->ne[0]);
+        pc.nrows_w  = static_cast<uint32_t>(w->ne[1]);
+        pc.nrows    = static_cast<uint32_t>(dst->ne[0]);
+        pc.ncols    = static_cast<uint32_t>(ggml_nrows(dst));
+        pc.w_off    = mis_f32(w);
+        pc.r_off    = mis_f32(r);
+        pc.s_off    = s ? mis_f32(s) : 0u;
+        pc.d_off    = mis_f32(dst);
+        pc.has_sink = s ? 1u : 0u;
+
+        vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+        vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, r,   true);
+        vk_subbuffer s_buf = s ? ggml_vk_tensor_subbuffer(ctx, s, true) : r_buf;
+        vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+        const uint32_t n_col_tiles = (pc.ncols + 7u) / 8u;
+        const uint32_t grid_y = std::min<uint32_t>(n_col_tiles, 64u);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+            w_buf, r_buf, s_buf, d_buf,
+        }, pc, { pc.nrows, grid_y, 1u });
+        break;
+    }
     default:
         GGML_ABORT("unexpected inkling2_fuse_mode");
     }
@@ -21880,6 +21912,96 @@ static const char * ggml_vk_try_fuse_inkling2(ggml_backend_vk_context * ctx, ggm
         }
     }
 
+    // 6. Relative-position bias (port of CUDA #33726): PAD(w, rp1 >= 0) -> MUL_MAT(pad, r) [-> SUB(s)]
+    if ((fmask & 0x20u) && node0->op == GGML_OP_PAD && i + 2 <= cgraph->n_nodes) {
+        constexpr int64_t REL_BIAS_MAX_K = 16;
+        const ggml_tensor * pad = node0;
+        const ggml_tensor * mm  = cgraph->nodes[i + 1];
+        bool pad_ok = true;
+        for (int p = 0; p < 9; ++p) {
+            const int32_t v = ggml_get_op_params_i32(pad, p);
+            if (p == 3 ? v < 0 : v != 0) {
+                pad_ok = false;
+                break;
+            }
+        }
+        if (pad_ok && mm->op == GGML_OP_MUL_MAT && mm->src[0] == pad &&
+            mm->src[1] && mm->src[1] != pad &&
+            !ggml_get_src_scale(mm, 0) && !ggml_get_src_scale(mm, 1)) {
+            const ggml_tensor * w = pad->src[0];
+            const ggml_tensor * r = mm->src[1];
+            auto rel_bias_common_ok = [&](const ggml_tensor * dst) -> bool {
+                if (!w || !r || !dst || ggml_is_empty(dst)) {
+                    return false;
+                }
+                if (w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(w) || !ggml_is_contiguous(r) || !ggml_is_contiguous(dst)) {
+                    return false;
+                }
+                if (w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] < 1 || w->ne[0] > REL_BIAS_MAX_K ||
+                    r->ne[0] != w->ne[0] || dst->ne[0] != pad->ne[1] || w->ne[1] > dst->ne[0]) {
+                    return false;
+                }
+                const int64_t ncols = ggml_nrows(dst);
+                if (ncols <= 0 || ggml_nrows(r) != ncols || dst->ne[0] > INT32_MAX - 64 || ncols > UINT32_MAX) {
+                    return false;
+                }
+                const uint64_t d_off = get_misalign_bytes(ctx, dst) / sizeof(float);
+                const uint64_t r_off = get_misalign_bytes(ctx, r)   / sizeof(float);
+                const uint64_t w_off = get_misalign_bytes(ctx, w)   / sizeof(float);
+                if ((uint64_t) ncols * (uint64_t) dst->ne[0] + d_off > UINT32_MAX ||
+                    (uint64_t) ncols * (uint64_t) w->ne[0]   + r_off > UINT32_MAX ||
+                    (uint64_t) w->ne[1] * (uint64_t) w->ne[0] + w_off > UINT32_MAX) {
+                    return false;
+                }
+                return true;
+            };
+
+            // Try 3-op chain first: PAD -> MUL_MAT -> SUB(s)
+            if (i + 3 <= cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_SUB) {
+                ggml_tensor * sub = cgraph->nodes[i + 2];
+                const ggml_tensor * s = sub->src[1];
+                static constexpr ggml_op ops3[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+                const int out3 = i + 2;
+                if (sub->src[0] == mm && s && s != pad && s != mm &&
+                    s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
+                    s->ne[0] == 1 && s->ne[1] == sub->ne[1] && s->ne[2] == sub->ne[2] && s->ne[3] == sub->ne[3] &&
+                    rel_bias_common_ok(sub) &&
+                    (uint64_t) ggml_nrows(sub) + get_misalign_bytes(ctx, s) / sizeof(float) <= UINT32_MAX &&
+                    ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1) &&
+                    ggml_vk_inkling2_check_ranges(cgraph, i, 3, &out3, 1) &&
+                    !ggml_vk_inkling2_overlap(w, sub) && !ggml_vk_inkling2_overlap(r, sub) && !ggml_vk_inkling2_overlap(s, sub)) {
+                    ctx->num_additional_fused_ops = 2;
+                    ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_REL_BIAS;
+                    ctx->fused_inkling2 = {};
+                    ctx->fused_inkling2.a    = w;
+                    ctx->fused_inkling2.b    = r;
+                    ctx->fused_inkling2.c    = s;
+                    ctx->fused_inkling2.out0 = sub;
+                    return "INKLING2_REL_BIAS";
+                }
+            }
+
+            // 2-op chain: PAD -> MUL_MAT (default PQSINK=1 path where sinks go directly to FLASH_ATTN_EXT)
+            ggml_tensor * dst = cgraph->nodes[i + 1];
+            static constexpr ggml_op ops2[] = { GGML_OP_PAD, GGML_OP_MUL_MAT };
+            const int out2 = i + 1;
+            if (rel_bias_common_ok(dst) &&
+                ggml_can_fuse_subgraph(cgraph, i, 2, ops2, &out2, 1) &&
+                ggml_vk_inkling2_check_ranges(cgraph, i, 2, &out2, 1) &&
+                !ggml_vk_inkling2_overlap(w, dst) && !ggml_vk_inkling2_overlap(r, dst)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_REL_BIAS;
+                ctx->fused_inkling2 = {};
+                ctx->fused_inkling2.a    = w;
+                ctx->fused_inkling2.b    = r;
+                ctx->fused_inkling2.c    = nullptr;
+                ctx->fused_inkling2.out0 = dst;
+                return "INKLING2_REL_BIAS";
+            }
+        }
+    }
+
     return nullptr;
 }
 
@@ -23683,6 +23805,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                         return end - i;
                     }
                 }
+            }
+            // 6. Rel Bias: PAD -> MUL_MAT [-> SUB] (2 or 3 nodes, #33726)
+            if ((fmask & 0x20u) && n0->op == GGML_OP_PAD && i + 2 <= graph->n_nodes &&
+                graph->nodes[i + 1]->op == GGML_OP_MUL_MAT && graph->nodes[i + 1]->src[0] == n0) {
+                if (i + 3 <= graph->n_nodes && graph->nodes[i + 2]->op == GGML_OP_SUB &&
+                    graph->nodes[i + 2]->src[0] == graph->nodes[i + 1]) {
+                    return 3;
+                }
+                return 2;
             }
             return 0;
         };

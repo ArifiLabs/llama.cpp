@@ -4980,6 +4980,54 @@ struct test_l2_clip : public test_case {
     }
 };
 
+// the relative-position bias of Inkling 2: w padded with zero rows, times r, optionally minus one sink value per column (#33726)
+struct test_rel_bias : public test_case {
+    const int64_t K;
+    const int64_t n_rows;
+    const int     n_pad;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int     n_pad_before; // zero rows before w, which the fusion does not handle
+    const int     n_pad_k;      // zero columns after the K values of w, which the fusion does not handle
+    const bool    with_sink;    // true: 3-op PAD->MUL_MAT->SUB, false: 2-op PAD->MUL_MAT (PQSINK path)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_BIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(K, n_rows, n_pad, n_head, n_tokens, n_pad_before, n_pad_k, with_sink);
+    }
+
+    test_rel_bias(int64_t K = 16, int64_t n_rows = 1024, int n_pad = 1, int64_t n_head = 24, int64_t n_tokens = 1,
+            int n_pad_before = 0, int n_pad_k = 0, bool with_sink = true)
+        : K(K), n_rows(n_rows), n_pad(n_pad), n_head(n_head), n_tokens(n_tokens),
+          n_pad_before(n_pad_before), n_pad_k(n_pad_k), with_sink(with_sink) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_rows);
+        ggml_set_name(w, "w");
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K + n_pad_k, n_head, n_tokens);
+        ggml_set_name(r, "r");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, ggml_pad_ext(ctx, w, 0, n_pad_k, n_pad_before, n_pad, 0, 0, 0, 0), r);
+        if (with_sink) {
+            ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_head, n_tokens);
+            ggml_set_name(s, "s");
+            out = ggml_sub(ctx, out, s);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the causal short conv of Inkling 2 as convolve() builds it: CONCAT(past, cur^T), the state store (a CPY of the last
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it
@@ -12620,6 +12668,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    for (bool with_sink : { true, false }) {
+        for (int64_t n_tokens : { 1, 3, 32 }) {
+            test_cases.emplace_back(new test_rel_bias(16, 1024, 1, 24, n_tokens, 0, 0, with_sink));
+        }
+    }
+    test_cases.emplace_back(new test_rel_bias(16, 33, 0, 3, 2));
+    test_cases.emplace_back(new test_rel_bias(4, 7, 4, 63, 8201));     // several column tiles per block and a partial last tile
+    test_cases.emplace_back(new test_rel_bias(5, 37, 1, 6, 11));       // K < 16 and a partial last column tile
+    test_cases.emplace_back(new test_rel_bias(17, 50, 1, 6, 3));       // K > 16 takes the unfused path, the case checks only the result
+    test_cases.emplace_back(new test_rel_bias(16, 50, 1, 6, 3, 1));    // a zero row before w takes the unfused path, the case checks only the result
+    test_cases.emplace_back(new test_rel_bias(16, 50, 1, 6, 3, 0, 1)); // a zero column after the K values of w takes the unfused path, the case checks only the result
     for (int64_t H : { 0, 8 }) {
         for (int64_t n_slots : { 0, 4 }) {
             for (bool res : { false, true }) {

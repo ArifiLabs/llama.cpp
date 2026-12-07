@@ -1,0 +1,115 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Port of CUDA #33726: Inkling-2 relative-position bias fusion
+//   PAD(w, rp1 >= 0) -> MUL_MAT(pad, r) [-> SUB(s)]
+// Supports both 2-op (has_sink == 0, default PQSINK=1 path) and 3-op (has_sink == 1).
+const uint REL_BIAS_COLS  = 8u;
+const uint REL_BIAS_MAX_K = 16u;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer WBuf   { float data_w[]; };
+layout(binding = 1) readonly  buffer RBuf   { float data_r[]; };
+layout(binding = 2) readonly  buffer SBuf   { float data_s[]; };
+layout(binding = 3) writeonly buffer DstBuf { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint K;
+    uint nrows_w;
+    uint nrows;
+    uint ncols;
+    uint w_off;
+    uint r_off;
+    uint s_off;
+    uint d_off;
+    uint has_sink;
+} p;
+
+shared float r_tile[REL_BIAS_COLS][REL_BIAS_MAX_K];
+shared float s_tile[REL_BIAS_COLS];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint j   = gl_GlobalInvocationID.x;
+    const uint tile_step = gl_NumWorkGroups.y * REL_BIAS_COLS;
+
+    if (p.K == 16u) {
+        vec4 w0 = vec4(0.0), w1 = vec4(0.0), w2 = vec4(0.0), w3 = vec4(0.0);
+        if (j < p.nrows_w) {
+            const uint wb = p.w_off + j * 16u;
+            w0 = vec4(data_w[wb +  0u], data_w[wb +  1u], data_w[wb +  2u], data_w[wb +  3u]);
+            w1 = vec4(data_w[wb +  4u], data_w[wb +  5u], data_w[wb +  6u], data_w[wb +  7u]);
+            w2 = vec4(data_w[wb +  8u], data_w[wb +  9u], data_w[wb + 10u], data_w[wb + 11u]);
+            w3 = vec4(data_w[wb + 12u], data_w[wb + 13u], data_w[wb + 14u], data_w[wb + 15u]);
+        }
+
+        for (uint c0 = gl_WorkGroupID.y * REL_BIAS_COLS; c0 < p.ncols; c0 += tile_step) {
+            const uint nc = min(REL_BIAS_COLS, p.ncols - c0);
+            const uint nk = nc * 16u;
+
+            barrier();
+            if (lid < nk) {
+                r_tile[lid >> 4u][lid & 15u] = data_r[p.r_off + c0 * 16u + lid];
+            }
+            if (lid + 64u < nk) {
+                const uint t = lid + 64u;
+                r_tile[t >> 4u][t & 15u] = data_r[p.r_off + c0 * 16u + t];
+            }
+            if (p.has_sink != 0u && lid < nc) {
+                s_tile[lid] = data_s[p.s_off + c0 + lid];
+            }
+            barrier();
+
+            if (j < p.nrows) {
+                for (uint c = 0u; c < nc; ++c) {
+                    vec4 r0 = vec4(r_tile[c][ 0], r_tile[c][ 1], r_tile[c][ 2], r_tile[c][ 3]);
+                    vec4 r1 = vec4(r_tile[c][ 4], r_tile[c][ 5], r_tile[c][ 6], r_tile[c][ 7]);
+                    vec4 r2 = vec4(r_tile[c][ 8], r_tile[c][ 9], r_tile[c][10], r_tile[c][11]);
+                    vec4 r3 = vec4(r_tile[c][12], r_tile[c][13], r_tile[c][14], r_tile[c][15]);
+                    float acc = dot(w0, r0) + dot(w1, r1) + dot(w2, r2) + dot(w3, r3);
+                    if (p.has_sink != 0u) {
+                        acc -= s_tile[c];
+                    }
+                    data_d[p.d_off + (c0 + c) * p.nrows + j] = acc;
+                }
+            }
+        }
+        return;
+    }
+
+    float wj[REL_BIAS_MAX_K];
+    [[unroll]] for (uint k = 0u; k < REL_BIAS_MAX_K; ++k) {
+        wj[k] = (k < p.K && j < p.nrows_w) ? data_w[p.w_off + j * p.K + k] : 0.0;
+    }
+
+    for (uint c0 = gl_WorkGroupID.y * REL_BIAS_COLS; c0 < p.ncols; c0 += tile_step) {
+        const uint nc = min(REL_BIAS_COLS, p.ncols - c0);
+
+        barrier();
+        const uint nk = nc * p.K;
+        for (uint t = lid; t < nk; t += 64u) {
+            r_tile[t / p.K][t % p.K] = data_r[p.r_off + c0 * p.K + t];
+        }
+        if (p.has_sink != 0u && lid < nc) {
+            s_tile[lid] = data_s[p.s_off + c0 + lid];
+        }
+        barrier();
+
+        if (j < p.nrows) {
+            for (uint c = 0u; c < nc; ++c) {
+                float acc = 0.0;
+                [[unroll]] for (uint k = 0u; k < REL_BIAS_MAX_K; ++k) {
+                    if (k < p.K) {
+                        acc += wj[k] * r_tile[c][k];
+                    }
+                }
+                if (p.has_sink != 0u) {
+                    acc -= s_tile[c];
+                }
+                data_d[p.d_off + (c0 + c) * p.nrows + j] = acc;
+            }
+        }
+    }
+}

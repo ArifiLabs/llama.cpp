@@ -1227,6 +1227,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_loop_ctrl_norm_f32_vec4;
     vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32;
     vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32_vec4;
+    vk_pipeline pipeline_inkling2_rel_bias_f32;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
@@ -1652,6 +1653,7 @@ struct ggml_backend_vk_context {
         INKLING2_FUSE_LOOP_CTRL,
         INKLING2_FUSE_LOOP_CTRL_NORM,
         INKLING2_FUSE_LOOP_CTRL_APPLY,
+        INKLING2_FUSE_REL_BIAS,
     };
     inkling2_fuse_mode fused_inkling2_mode {INKLING2_FUSE_NONE};
     struct inkling2_fuse_state {
