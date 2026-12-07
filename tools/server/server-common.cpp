@@ -1670,6 +1670,20 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // reasoning_effort "off"/"none" given in chat_template_kwargs closes thinking cleanly as well (e.g. Qwen4
+    // raises "Conflicting thinking settings" -> HTTP 500 when enable_thinking=true with reasoning_effort=off).
+    {
+        const auto re_kwarg = json_value(inputs.chat_template_kwargs, "reasoning_effort", std::string(""));
+        if (re_kwarg == "\"off\"" || re_kwarg == "\"none\"") {
+            inputs.enable_thinking = false;
+            const std::string raw_level = re_kwarg.substr(1, re_kwarg.size() - 2);
+            const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+            if (std::find(levels.begin(), levels.end(), raw_level) == levels.end()) {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
+        }
+    }
+
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
