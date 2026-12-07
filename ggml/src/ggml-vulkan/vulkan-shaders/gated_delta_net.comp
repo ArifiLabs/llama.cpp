@@ -223,6 +223,46 @@ void main() {
         const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
+
+#if GDN_PROLOGUE
+        // Fused 9-op GDN prologue (port of CUDA #33868, wave32 + wave64 via reduce_partial):
+        //   q = scale(rms_norm(q_raw, eps), qk_scale), k = scale(rms_norm(k_raw, eps), qk_scale),
+        //   g = exp(softplus(alpha + dt[h]) * a[h]), beta = sigmoid(beta_raw).
+        // Reuses unused REPLAY==0 bindings (data_pk = dt, data_pv = a) and push constants
+        // (spk1=eps, spk2=qk_scale, spk3=q_off, spv1=k_off, spv2=alpha_off, spv3=beta_off, spg1=dt_off, spg2=a_off).
+        const FLOAT_TYPE beta_raw_val = FLOAT_TYPE(data_beta[spv3 + gb_off]);
+        const FLOAT_TYPE beta_val = FLOAT_TYPE(1.0) / (FLOAT_TYPE(1.0) + exp(-beta_raw_val));
+
+        FLOAT_TYPE k_reg[ROWS_PER_LANE];
+        FLOAT_TYPE q_reg[ROWS_PER_LANE];
+        FLOAT_TYPE k_ss = FLOAT_TYPE(0.0);
+        FLOAT_TYPE q_ss = FLOAT_TYPE(0.0);
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            const uint i = row_index(r, lane);
+            const FLOAT_TYPE kv = FLOAT_TYPE(data_k[spv1 + k_off + i]);
+            const FLOAT_TYPE qv = FLOAT_TYPE(data_q[spk3 + q_off + i]);
+            k_reg[r] = kv;
+            q_reg[r] = qv;
+            k_ss += kv * kv;
+            q_ss += qv * qv;
+        }
+        const FLOAT_TYPE pro_eps      = FLOAT_TYPE(uintBitsToFloat(spk1));
+        const FLOAT_TYPE pro_qk_scale = FLOAT_TYPE(uintBitsToFloat(spk2));
+        const FLOAT_TYPE scale_k = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + pro_eps);
+        const FLOAT_TYPE scale_q = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + pro_eps);
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            k_reg[r] = (scale_k * k_reg[r]) * pro_qk_scale;
+            q_reg[r] = (scale_q * q_reg[r]) * pro_qk_scale;
+        }
+
+        const FLOAT_TYPE alpha_val = FLOAT_TYPE(data_g[spv2 + gb_off]) + FLOAT_TYPE(data_pk[spg1 + head_id]);
+        const FLOAT_TYPE g_log = ((alpha_val > FLOAT_TYPE(20.0)) ? alpha_val : log(FLOAT_TYPE(1.0) + exp(alpha_val))) * FLOAT_TYPE(data_pv[spg2 + head_id]);
+        const FLOAT_TYPE g_val = exp(g_log);
+        FLOAT_TYPE g_exp[ROWS_PER_LANE];
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            g_exp[r] = g_val;
+        }
+#else
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
 
         FLOAT_TYPE k_reg[ROWS_PER_LANE];
@@ -246,6 +286,7 @@ void main() {
                 g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
             }
         }
+#endif
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
 

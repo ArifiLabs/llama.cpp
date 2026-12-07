@@ -1239,6 +1239,7 @@ struct vk_device_struct {
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_bank[4][2][2]; // GDN_BANK: state read from / written to the cache in place
+    vk_pipeline pipeline_gated_delta_net_pro[4][2];     // [size_idx][bank]: GDN_PROLOGUE (KDA=0, REPLAY=0)
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -1674,6 +1675,21 @@ struct ggml_backend_vk_context {
     struct gdn_bank_fusion { const ggml_tensor * bank; const ggml_tensor * ridx; uint32_t n_written, wrow0, wstride, rrow0; };
     std::unordered_map<const ggml_tensor *, gdn_bank_fusion> gdn_bank;
     std::set<const ggml_tensor *> gdn_bank_skip;
+
+    // GDN_PROLOGUE (port of #33868): per graph, GDN nodes that absorb their 9-op prologue
+    // (q/k RMS_NORM+SCALE, alpha ADD+SOFTPLUS+MUL+RESHAPE, beta SIGMOID) directly into the recurrence kernel.
+    struct gdn_prologue_fusion {
+        const ggml_tensor * q_raw;
+        const ggml_tensor * k_raw;
+        const ggml_tensor * alpha;
+        const ggml_tensor * dt;
+        const ggml_tensor * a;
+        const ggml_tensor * beta_raw;
+        float eps;
+        float qk_scale;
+    };
+    std::unordered_map<const ggml_tensor *, gdn_prologue_fusion> gdn_prologue;
+    std::set<const ggml_tensor *> gdn_prologue_skip;
 
     // SSM_CONV_CONCAT: per graph, SSM_CONV nodes that absorb CONCAT(conv_state, TRANSPOSE(qkv)) [+ CPY(tail -> cell)],
     // eliminating the transposed intermediate buffer and reading qkv / writing dst coalesced along channels.
