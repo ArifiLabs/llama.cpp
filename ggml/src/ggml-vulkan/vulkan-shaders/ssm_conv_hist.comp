@@ -1,0 +1,70 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Port of CUDA #33868 (ssm_conv_hist): fuses build_conv_state_replay (10 ops -> 1):
+//   GET_ROWS(hist, cols) -> CONCAT(win, x, dim=1) -> tail CPY(store) -> TRANSPOSE -> CONT -> SSM_CONV(d_conv=4) -> SILU
+// Zero LDS, zero barriers, coalesced channel-major reads/writes, safe when store aliases hist.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer HistBuf  { float data_hist[];  };
+layout(binding = 1) readonly  buffer ColsBuf  { int   data_cols[];  };
+layout(binding = 2) readonly  buffer XBuf     { float data_x[];     };
+layout(binding = 3) readonly  buffer WBuf     { float data_w[];     };
+layout(binding = 4) writeonly buffer DstBuf   { float data_dst[];   };
+layout(binding = 5) writeonly buffer StoreBuf { float data_store[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint C, n_t, S, n_dst;
+    uint hist_s1, hist_s2;
+    uint cols_s1;
+    uint x_s1, x_s2;
+    uint w_s1;
+    uint d_s1, d_s2;
+    uint store_s1, store_s2;
+    uint hist_off, cols_off, x_off, w_off, d_off, store_off;
+};
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint s = gl_WorkGroupID.z;
+    if (c >= C || s >= S) {
+        return;
+    }
+
+    const uint wb = w_off + c * w_s1;
+    const vec4 wv = vec4(data_w[wb], data_w[wb + 1u], data_w[wb + 2u], data_w[wb + 3u]);
+
+    // Read all 3 history window columns BEFORE writing store (safe when store aliases hist).
+    const uint hb = hist_off + s * hist_s2 + c;
+    const uint cb = cols_off + s * cols_s1;
+    const float win0 = data_hist[hb + uint(data_cols[cb + 0u]) * hist_s1];
+    const float win1 = data_hist[hb + uint(data_cols[cb + 1u]) * hist_s1];
+    const float win2 = data_hist[hb + uint(data_cols[cb + 2u]) * hist_s1];
+
+    const uint xb = x_off + s * x_s2 + c;
+    const uint db = d_off + s * d_s2 + c;
+
+    float x0 = win0, x1 = win1, x2 = win2;
+    for (uint t = 0u; t < n_t; ++t) {
+        const float x3 = data_x[xb + t * x_s1];
+        float sum = dot(vec4(x0, x1, x2, x3), wv);
+        sum = sum / (1.0f + exp(-sum));
+        data_dst[db + t * d_s1] = sum;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+
+    const uint sb = store_off + s * store_s2 + c;
+    const uint first = 3u + n_t - n_dst;
+    for (uint k = 0u; k < n_dst; ++k) {
+        const uint col_idx = first + k;
+        float val;
+        if (col_idx == 0u)      val = win0;
+        else if (col_idx == 1u) val = win1;
+        else if (col_idx == 2u) val = win2;
+        else                    val = data_x[xb + (col_idx - 3u) * x_s1];
+        data_store[sb + k * store_s1] = val;
+    }
+}

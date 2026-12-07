@@ -1485,6 +1485,7 @@ void process_shaders() {
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
     string_to_spv("ssm_conv_concat_f32", "ssm_conv_concat.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv_hist_f32",   "ssm_conv_hist.comp",   {});
     string_to_spv("rms_norm_mul_gated_f32", "rms_norm_mul_gated.comp", {});
     string_to_spv("rms_norm_mul_gated_f32_subgroup", "rms_norm_mul_gated.comp", {{"USE_SUBGROUP_ADD", "1"}});
 

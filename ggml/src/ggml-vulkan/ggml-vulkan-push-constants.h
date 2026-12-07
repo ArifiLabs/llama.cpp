@@ -925,6 +925,18 @@ struct vk_op_ssm_conv_concat_push_constants {
 };
 static_assert(sizeof(vk_op_ssm_conv_concat_push_constants) <= 128, "ssm_conv_concat pc > 128B");
 
+struct vk_op_ssm_conv_hist_push_constants {
+    uint32_t C, n_t, S, n_dst;
+    uint32_t hist_s1, hist_s2;
+    uint32_t cols_s1;
+    uint32_t x_s1, x_s2;
+    uint32_t w_s1;
+    uint32_t d_s1, d_s2;
+    uint32_t store_s1, store_s2;
+    uint32_t hist_off, cols_off, x_off, w_off, d_off, store_off;
+};
+static_assert(sizeof(vk_op_ssm_conv_hist_push_constants) <= 128, "ssm_conv_hist pc > 128B");
+
 struct vk_op_rms_norm_mul_gated_push_constants {
     uint32_t ne0, ne1, ne2, ne3;
     uint32_t a_s1, a_s2, a_s3;

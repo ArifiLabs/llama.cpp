@@ -6487,6 +6487,97 @@ struct test_gated_delta_net_replay : public test_case {
     }
 };
 
+// the conv state of a recurrent layer, then silu(ssm_conv) (#33868):
+// replay: GET_ROWS(hist, cols) -> CONCAT(win, x, dim=1) -> tail CPY(hist_dst) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
+// else:   CONCAT(state, x^T, dim=0) -> tail CPY(cell) -> SSM_CONV -> SILU
+struct test_ssm_conv_state : public test_case {
+    const int64_t C, Ts, S;
+    const bool    replay;
+    const bool    keep;
+
+    static constexpr int64_t n_conv = 3;
+    static constexpr int64_t n_hist = n_conv + 4;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_STATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(C, Ts, S, replay, keep);
+    }
+
+    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true)
+        : C(C), Ts(Ts), S(S), replay(replay), keep(keep) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> cols(n_conv * S);
+                for (int64_t i = 0; i < n_conv * S; ++i) {
+                    cols[i] = (int32_t) ((i / n_conv) % (n_hist - n_conv + 1) + i % n_conv);
+                }
+                ggml_backend_tensor_set(t, cols.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t n_cols = replay ? n_hist : n_conv;
+
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C * n_cols, S + 2);
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, Ts, S);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, C);
+        ggml_set_name(state, "state");
+
+        ggml_tensor * rows = ggml_view_2d(ctx, state, C * n_cols, S, state->nb[1], state->nb[1]);
+
+        ggml_tensor * conv_x;
+        ggml_tensor * st;
+        if (replay) {
+            ggml_tensor * cols = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_conv, S);
+            ggml_tensor * hist = ggml_reshape_3d(ctx, rows, C, n_hist, S);
+            ggml_tensor * cat  = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+
+            const int64_t n_dst = keep ? n_conv + Ts : n_conv;
+            GGML_ASSERT(n_dst <= n_hist);
+
+            ggml_tensor * tail     = ggml_view_3d(ctx, cat, C, n_dst, S, cat->nb[1], cat->nb[2], (n_conv + Ts - n_dst) * cat->nb[1]);
+            ggml_tensor * hist_all = ggml_reshape_3d(ctx, state, C, n_hist, S + 2);
+            ggml_tensor * hist_dst = ggml_view_3d(ctx, hist_all, C, n_dst, S, hist_all->nb[1], hist_all->nb[2], hist_all->nb[2]);
+            st     = ggml_cpy(ctx, tail, hist_dst);
+            conv_x = ggml_cont(ctx, ggml_transpose(ctx, cat));
+        } else {
+            conv_x = ggml_concat(ctx, ggml_reshape_3d(ctx, rows, n_conv, C, S), ggml_transpose(ctx, x), 0);
+
+            ggml_tensor * last = ggml_view_3d(ctx, conv_x, n_conv, C, S, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, Ts));
+            ggml_tensor * cell = ggml_view_2d(ctx, state, n_conv * C, S, state->nb[1], state->nb[1]);
+            st = ggml_cpy(ctx, last, cell);
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, st);
+        }
+        verify.push_back(st);
+
+        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+};
+
 // the gated delta net of a recurrent layer and its inputs (build_recurrent_attn, #33868):
 // q, k = rms_norm + scale of the conv output, gate = softplus(alpha + dt)*a, beta = sigmoid(beta_raw), gdn, state store
 struct test_gdn_prologue : public test_case {
@@ -16375,6 +16466,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
         }
     }
+
+    // conv state + store + ssm_conv + silu fusion (#33868)
+    for (bool keep : { true, false }) {
+        test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
+        test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
+        test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, true, keep));
+    }
+    test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
+    for (int64_t Ts : { 1, 2, 8, 32, 40 }) {
+        test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
+    }
+    test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
 
     // gdn + prologue fusion (#33868)
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));

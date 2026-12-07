@@ -1257,6 +1257,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_concat_f32;
     vk_pipeline pipeline_ssm_conv_concat_silu_f32;
     vk_pipeline pipeline_ssm_conv_concat_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_hist_f32;
     vk_pipeline pipeline_rms_norm_mul_silu_f32;
     vk_pipeline pipeline_rms_norm_mul_sigmoid_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
@@ -1701,6 +1702,19 @@ struct ggml_backend_vk_context {
     };
     std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
     std::set<const ggml_tensor *> ssm_conv_concat_skip;
+
+    // SSM_CONV_HIST (port of #33868): per graph, SILU nodes that absorb replay conv history
+    // (GET_ROWS(hist, cols) -> CONCAT(win, x, dim=1) -> tail CPY(store) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU).
+    struct ssm_conv_hist_fusion {
+        const ggml_tensor * hist;
+        const ggml_tensor * cols;
+        const ggml_tensor * x;
+        const ggml_tensor * w;
+        const ggml_tensor * store;
+        uint32_t n_dst;
+    };
+    std::unordered_map<const ggml_tensor *, ssm_conv_hist_fusion> ssm_conv_hist;
+    std::set<const ggml_tensor *> ssm_conv_hist_skip;
 
     // RMS_NORM_MUL_GATED: per graph, MUL(MUL(RMS_NORM(x), w), UNARY(SILU|SIGMOID, gate)) fused into one pass.
     struct rms_norm_gated_fusion {
