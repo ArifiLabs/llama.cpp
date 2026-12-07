@@ -8,19 +8,19 @@
 
 | Platform | Reference Hardware | Vulkan Driver / Runtime | Status |
 |---|---|---|---|
-| **Windows 11 x64** | Minisforum AI X1 Pro-470 (Ryzen AI 9 HX 470, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Samsung 9100 PRO NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (11/11 families settled GREEN)** |
-| **Linux x64** | Beelink SER7 Pro (Radeon 780M iGPU, 48 GB DDR5, CachyOS / Arch / Ubuntu 24.04) | Mesa RADV Vulkan `wave64` (`Vulkan0`) | **First-class CI + dual-rig validated (`2,901/2,901` TBO, `0` resets)** |
+| **Windows 11 x64** | Minisforum AI X1 Pro-470 (Ryzen AI 9 HX 470, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Samsung 9100 PRO NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (11/11 families settled GREEN, `12/12` high-ctx needles, `0` resets)** |
+| **Linux x64** | Beelink SER7 Pro (Radeon 780M iGPU, 48 GB DDR5, CachyOS / Arch / Ubuntu 24.04) | Mesa `26.3.1` RADV Vulkan `wave64` (`Vulkan0`) | **First-class CI + dual-rig validated (`8,167/8,167` TBO, `51/51` QSA + `36/36` Dense needles, `0` resets, `0` env vars)** |
 
 ---
 
 ## Portable Core (~98% of ArifiLabs Code)
 Everything below is **100% OS-independent C++17 / GLSL Vulkan**:
-- All custom GLSL compute shaders (`mul_mat_vec_*`, `mul_mmq_cm1`, `flash_attn*`, `inkling2_*`, `soft_max_short`, `sum_rows_short`, `gated_delta_net`, `rms_norm_partials`)
-- Native 0-KV `DFly2` (`dfly2-glm53.cpp`, `dfly2-hy4.cpp`) + GPU top-1 softmax `p_min` gating
-- `DFlash2` + UBTree Option-A + Exact Expected-Length Bellman DP
-- Native `--loop-adapter` (`F16` / `Q8_0`) + `LoopCD-Hidden`
-- `Inkling-2-Mini` 5-op fusions + 1D banded FA + PQSink
-- UMA device-local-first allocator, lazy pipeline compile, KV-zero freed cells, `arifi-op-probe`
+- All custom GLSL compute shaders (`mul_mat_vec_*`, `mul_mmq_cm1`, `mul_mat_id_packed`, `flash_attn*`, 5 **PHOTON-Hopfield** `wave16`/`32`/`64` shaders, `inkling2_*`, `soft_max_short`, `sum_rows_short`, `gated_delta_net`, `rms_norm_partials`, `amax_scale_f16`, `moe_weighted_sum`)
+- Driver-aware automatic `!is_radv` dispatch guarding AMDVLK-specific CoopMat1/F32 tiles cleanly on Linux Mesa RADV `wave64` (zero env vars required)
+- Native Vulkan `D-MTP` cascade, 0-KV `DFly2` (`dfly2-glm53.cpp`, `dfly2-hy4.cpp`), `DFlash2` + Bellman DP, `--temp-think`, `--spec-prompt-copy`
+- Native `--loop-adapter` (`F32`/`BF16`/`F16`/`Q8_0`) + `--loop-think-only` + `--loop-prompt-split` + `LoopCD-Hidden`
+- `Inkling-2-Mini` 5-op fusions + zero-copy `depth_mix` (`0× CONT`) + 1D banded FA + PQSink
+- UMA device-local-first allocator, lazy Engram mapping (`--lazy-mode on`), lazy pipeline compile, KV-zero freed cells, `arifi-op-probe`
 
 ---
 

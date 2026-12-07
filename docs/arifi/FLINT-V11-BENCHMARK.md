@@ -1,10 +1,10 @@
-# Flint 1.1 on an Integrated GPU: Native NVFP4 vs Q4_K_M vs Upstream (`v1.2.1-b12977`)
+# Flint 1.1 on an Integrated GPU: Native NVFP4 vs Q4_K_M vs Upstream (`v1.2.2-b12985`)
 
 <p align="center">
   <img src="./assets/flint-v11-x-article-cover.png" alt="Flint 1.1 NVFP4 on an iGPU — +31% Speed & -21.8% PPL" width="100%" />
 </p>
 
-> **`v1.2.1-b12977` (`1300160af8`) Update:** Stacking `TOPK_MOE_SIGMOID_NORM` (`-68%` router), fused MoE F32 NVFP4 `gate+up+SwiGLU`, `FA_SCALAR MMQ` (`+11.1%` @ `16K` / **`+17.0%` @ `32K` -> `28.21 t/s`**), early last-layer crop, and Wave 5C FP16-WMMA `MUL_MAT_ID BM=128×64` (**`+5.4%` -> `816.92 t/s` bench `pp2048`**) on top of `AMAX_SCALE` + `MOE_WEIGHTED_SUM`, **Flint-v1.1 NVFP4** now hits **`41.34 t/s`** (`tg64`) / **`40.23` short** / **`39.81` coding** / **`39.92` ceil** / **`645.6` server pp2k (`816.9` bench)** and **`410.34 t/s` prefill at `36K` (`+14.2%` vs v1.2.0, `3/3` needles PASS)** on Windows 890M — and **`28.41 t/s` tg64 / `540.04 t/s` `pp2k` peak (`5/5 TOKENS_EXACT`)** on Linux SER7 780M Mesa RADV `wave64` (`Q4_K_M` on 890M: **`30.52` short / `650.4–713.6` pp2k**).
+> **`v1.2.2-b12985` (`afbad97894`) End-to-End `llama-server` Update:** Stacking Wave 1 `MUL_MAT_ID_PACKED` + fused `idp_gu` + Wave 2A/2D (with automatic `!is_radv` Linux guards) on top of `TOPK_MOE_SIGMOID_NORM`, `FA_SCALAR MMQ`, `AMAX_SCALE`, `MOE_WEIGHTED_SUM`, and Wave 5C `BM=128×64`, **Flint-v1.1 NVFP4** now hits a new **end-to-end `llama-server` `pp2k` record of `708.78 t/s` (`+9.8%` vs `v1.2.1` `645.6`)**, **`39.4–40.9 t/s` plain decode**, and **`403.95 pp / 21.32 tg` at `36K` (`3/3` needles PASS)** on Windows 890M — while **`Q4_K_M`** jumps to **`793.48 t/s` server `pp2k` (`+11.2%` record)**, and Linux SER7 780M Mesa RADV `wave64` holds **`28.41 t/s` decode / `540.04 t/s` `pp2k` peak (`5/5 TOKENS_EXACT`, `0` resets)**. The tables and charts below preserve the original `v1.0.0` head-to-head `NVFP4` vs `Q4_K_M` vs upstream `b12898` case study verbatim.
 
 Head-to-head benchmark of [`ggml-org/Flint-v1.1-GGUF`](https://huggingface.co/ggml-org/Flint-v1.1-GGUF) ([`RecursiveSI/flint-v1.1`](https://huggingface.co/RecursiveSI/flint-v1.1) — 39.8B MoE, ~2.5B active parameters, 256 routed experts `6+1`, 262K context, Apache-2.0) on a quiet, settled **AMD Radeon 890M integrated GPU** (Ryzen AI 9 HX 470 mini-PC · 96 GB DDR5-5600 UMA · 72 GiB BIOS VRAM carve · Windows `ggml-vulkan`) and **AMD Radeon 780M** (Linux Mesa RADV `wave64`).
 

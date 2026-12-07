@@ -28,3 +28,16 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
 
 7. **Radical Benchmark Transparency (Never Mix Prompts)**
    - *Decision:* Every benchmark table separates **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** with `temperature=0`, `seed=42`, and `TOKENS_EXACT` checks.
+
+
+8. **100% End-to-End `llama-server` Transparency Policy (`v1.2.2-b12985`)**
+   - *Decision:* Every live headline, hero card, README table, and website benchmark card reports **end-to-end `llama-server` HTTP API** measurements (including tokenization, slot management, KV sync, and streaming) with `0` manual env vars — never synthetic `llama-bench` numbers passed off as live server speeds.
+   - *Why:* Users run `llama-server`, not synthetic single-prompt microbenchmarks. `llama-bench` remains a great internal kernel A/B profiler, while every public release metric reflects real production serving throughput.
+
+9. **Opt-In Native Vulkan PHOTON-Hopfield (`#8510` Dense + `#8511` QSA) with Zero-Overhead OFF Guarantee**
+   - *Decision:* Keep both `--photon-open` (Dense KV hierarchical routing) and `--qsa-photon` / `--qsa-photon-topk` (QSA Hopfield residual) strictly **opt-in** (default OFF) with an exact identity check at `--photon-open 1.0 == stock`.
+   - *Why:* Guarantees zero regression and bit-exact stock behavior for every existing workflow while unlocking `1.36–1.59×` 28K dense decode and `+11.5–13.1%` QSA prefill (`51/51` QSA & `36/36` Dense needles) whenever users explicitly enable long-context routing.
+
+10. **Driver-Aware Automatic `!is_radv` Guards over Manual Env Vars (`6315db706b`)**
+    - *Decision:* Automatically guard AMDVLK-tuned Wave 2A (`Q5_K`/`Q6_K` INT8-CM1) and Wave 2D (`128×128` F32 `m ∈ (32, 64]`) tiles off on Linux Mesa RADV `wave64`, rather than asking Linux users to export workaround env vars.
+    - *Why:* Delivers `8,167/8,167` SER7 Linux Vulkan0 TBO PASS, `0` AMDGPU resets, and automatic `+11.3%` Inkling / `+8.6%` Nemotron gains across both Windows AMDVLK and Linux Mesa RADV from a single portable binary.

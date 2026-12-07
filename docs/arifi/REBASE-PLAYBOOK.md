@@ -48,13 +48,15 @@ git rebase upstream/master
    ```
 3. Push `rebase/bXXXXX` as a PR (or branch) to GitHub to verify **both Windows x64 Vulkan AND Linux x64 Vulkan CI pass green**.
 
-### 5. Hardware Verification Gate (Settled X1 Box)
-Run our canonical smoke check against the previous release (`v1.2.1-b12977` baselines in `docs/arifi/PERFORMANCE.md`):
-- **Qwen4-35B-A3B** (Plain `pp2k` ≥ `520`, DFlash2 `next_layer_mix` coding ≥ `43.5`, ceil ≥ `80.0`, `50K` sparse ≥ `490` `3/3` needles)
-- **Flint-v1.1 NVFP4** (Plain short ≥ `40.0`, bench `pp2048` ≥ `810`, `36K` `3/3` needles ≥ `405`)
-- **Inkling-2-Mini GSQ-RCO IQ3_S** (`DFlash2` ceil ≥ `43.0`, `pp2k` ≥ `370`, `32K` `3/3` needles ≥ `310`, `0× CONT`)
-- **Ornith-1.5-35B** (Plain `pp2k` ≥ `739`, `32K` ≥ `490` `3/3` needles, DFlash2 Bellman DP coding ≥ `45.0`)
-- **DeepSeek-V4.1-Flash-1017 763B** (Auto NVMe MoE pool + Hyperflare + 0-KV DFly2-B6 / DSpark ≥ `14.0`, bit-exact to Plain)
+### 5. Hardware Verification Gate (Settled X1 & SER7 Boxes)
+Run our canonical end-to-end `llama-server` smoke check against the previous release (`v1.2.2-b12985` baselines in `docs/arifi/PERFORMANCE.md`):
+- **Qwen4-35B-A3B** (Plain `pp2k` ≥ `590`, DFlash2 coding ≥ `42.5`, D-MTP `10.2K` warm ≥ `62.0` `6/6` exact, `50K` sparse ≥ `500` `3/3` needles, PHOTON QSA `12.2K` `3/3` needles)
+- **PHOTON-Hopfield Dense** (`--photon-open 1.0` == `EXACT_MATCH` stock; `--photon-open 0.05` 28K `>= 1.45×` 890M / `>= 1.30×` 780M, `36/36` needles)
+- **Flint-v1.1 NVFP4** (Plain short ≥ `39.4`, server `pp2k` ≥ `695`, `36K` `3/3` needles ≥ `400`)
+- **Inkling-2-Mini GSQ-RCO IQ3_S** (`DFlash2` ceil ≥ `43.5`, `pp2k` ≥ `380`, `32K` `3/3` needles ≥ `310`, `0× CONT`)
+- **Ornith-1.5-35B** (Plain `pp2k` ≥ `765`, `32K` ≥ `490` `3/3` needles, DFlash2 ceil ≥ `108.0`)
+- **DeepSeek-V4.1-Flash-1017 763B** (Auto NVMe MoE pool + Hyperflare + 0-KV DFly2-B6 ≥ `15.0` ceil / `8.4` code, bit-exact to Plain)
+- **Linux SER7 780M Mesa RADV `wave64`:** `test-backend-ops` (`8,167/8,167` PASS), `0` AMDGPU resets, `0` env vars.
 
 ### 6. Promote & Tag Release
 > **Build-Number Hygiene:** Always commit all README/docs/asset changes FIRST, read the exact `N = git rev-list --count HEAD`, verify README matches `vX.Y.Z-bN`, and then tag `vX.Y.Z-bN` so README and GitHub tag never drift by 1 commit.
@@ -62,7 +64,7 @@ Run our canonical smoke check against the previous release (`v1.2.1-b12977` base
 git checkout main
 git merge --ff-only rebase/bXXXXX
 N=$(git rev-list --count HEAD)
-git tag -a v1.2.2-b${N} -m "ArifiLabs llama.cpp v1.2.2-b${N}"
+git tag -a v1.2.3-b${N} -m "ArifiLabs llama.cpp v1.2.3-b${N}"
 git push origin main --tags
 ```
 Pushing the `v*` tag automatically triggers `.github/workflows/arifi-release.yml` to build and publish **both Windows `.zip` and Linux `.tar.gz`** binaries with SHA-256 checksums on GitHub Releases!
