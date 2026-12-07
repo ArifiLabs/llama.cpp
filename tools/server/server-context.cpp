@@ -382,6 +382,13 @@ struct server_slot {
         return true;
     }
 
+    bool prompt_save_disk(server_prompt_cache & prompt_cache) const {
+        if (!prompt_cache.disk_enabled() || prompt.tokens.size() == 0) {
+            return false;
+        }
+        return prompt_cache.save_disk(prompt, ctx_tgt, ctx_dft, id);
+    }
+
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
         if (!res) {
@@ -1627,15 +1634,57 @@ private:
             params_base.cache_idle_slots = false;
         }
 
-        if (params_base.cache_ram_mib != 0) {
-            if (params_base.cache_ram_mib < 0) {
-                SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-            } else {
-                SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+        const bool ram_cache_on  = params_base.cache_ram_mib != 0;
+        const bool disk_cache_on = !params_base.cache_disk_dir.empty();
+        if (ram_cache_on || disk_cache_on) {
+            if (ram_cache_on) {
+                if (params_base.cache_ram_mib < 0) {
+                    SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
+                } else {
+                    SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+                }
+                SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
             }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, ram_cache_on);
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (disk_cache_on) {
+                auto fp_mix = [](uint64_t h, const void * p, size_t n) {
+                    const auto * b = static_cast<const uint8_t *>(p);
+                    for (size_t i = 0; i < n; ++i) {
+                        h ^= b[i];
+                        h *= 1099511628211ull;
+                    }
+                    return h;
+                };
+                uint64_t fp = 14695981039346656037ull;
+                char desc_buf[256] = {};
+                llama_model_desc(model_tgt, desc_buf, sizeof(desc_buf));
+                fp = fp_mix(fp, desc_buf, std::strlen(desc_buf));
+                const int64_t meta_vals[] = {
+                    (int64_t) llama_vocab_n_tokens(vocab),
+                    (int64_t) llama_model_n_layer(model_tgt),
+                    (int64_t) llama_model_n_embd(model_tgt),
+                    (int64_t) llama_model_n_head(model_tgt),
+                    (int64_t) llama_model_n_head_kv(model_tgt),
+                    (int64_t) params_base.cache_type_k,
+                    (int64_t) params_base.cache_type_v,
+                    (int64_t) n_ctx,
+                    (int64_t) (ctx_dft != nullptr ? 1 : 0),
+                };
+                fp = fp_mix(fp, meta_vals, sizeof(meta_vals));
+                if (model_dft != nullptr) {
+                    char ddesc[256] = {};
+                    llama_model_desc(model_dft, ddesc, sizeof(ddesc));
+                    fp = fp_mix(fp, ddesc, std::strlen(ddesc));
+                    const int64_t dmeta[] = {
+                        (int64_t) llama_model_n_layer(model_dft),
+                        (int64_t) llama_model_n_embd(model_dft),
+                    };
+                    fp = fp_mix(fp, dmeta, sizeof(dmeta));
+                }
+                prompt_cache->init_disk(params_base.cache_disk_dir, params_base.cache_disk_mib,
+                                        params_base.cache_disk_min_tok, fp, params_base.n_ctx_checkpoints);
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1861,6 +1910,9 @@ private:
         const int64_t t_start = ggml_time_us();
 
         slot.prompt_save(*prompt_cache);
+        if (prompt_cache->disk_enabled()) {
+            slot.prompt_save_disk(*prompt_cache);
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -2450,6 +2502,11 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        // persist long prefixes atomically to NVMe before sending response so hard kills never lose state
+        if (prompt_cache && prompt_cache->disk_enabled() && slot.task->params.cache_prompt) {
+            slot.prompt_save_disk(*prompt_cache);
+        }
 
         queue_results.send(std::move(res));
     }

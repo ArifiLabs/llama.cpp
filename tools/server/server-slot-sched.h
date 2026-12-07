@@ -77,11 +77,32 @@ struct server_prompt_cache_state {
     }
 };
 
+struct server_prompt_disk_lora {
+    std::string path;
+    float       scale = 0.0f;
+};
+
+struct server_prompt_disk_entry {
+    std::string path;
+    server_tokens tokens;
+    std::vector<server_prompt_disk_lora> lora;
+    uint64_t file_bytes     = 0;
+    uint64_t payload_offset = 0;
+    uint64_t main_size      = 0;
+    uint64_t drft_size      = 0;
+    uint32_t n_ckpt         = 0;
+    uint64_t token_hash     = 0;
+    int64_t  lru_tick       = 0;
+};
+
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, bool ram_on = true) {
+        this->ram_enabled  = ram_on;
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
+
+    bool ram_enabled = true;
 
     std::list<server_prompt_cache_state> states;
 
@@ -90,6 +111,25 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // L2 restart-persistent NVMe/SSD prefix cache (opt-in via --cache-disk-dir)
+    std::string disk_dir;
+    uint64_t    disk_limit_bytes  = 0; // 0 = no limit
+    size_t      disk_min_tokens   = 512;
+    uint64_t    disk_model_fp     = 0;
+    int32_t     disk_max_ckpts    = 32;
+    int64_t     disk_lru_clock    = 0;
+    std::list<server_prompt_disk_entry> disk_entries;
+
+    bool disk_enabled() const { return !disk_dir.empty(); }
+
+    void init_disk(const std::string & dir, int32_t limit_mib, int32_t min_tokens, uint64_t model_fp, int32_t max_ckpts);
+
+    bool save_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+
+    size_t disk_size() const;
+
+    void evict_disk();
 
     size_t size() const;
 
@@ -102,9 +142,11 @@ struct server_prompt_cache {
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
 
+    std::list<server_prompt_disk_entry>::const_iterator find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_out, float & f_sim_out) const;
+
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
+    // restore the result of find_better (RAM L1 or NVMe L2) into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();

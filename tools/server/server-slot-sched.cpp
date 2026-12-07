@@ -5,6 +5,10 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 
 //
 // server_prompt
@@ -61,6 +65,441 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 // server_prompt_cache
 //
 
+namespace {
+
+static constexpr uint32_t AKVC_MAGIC   = 0x43564B41u; // "AKVC"
+static constexpr uint32_t AKVC_VERSION = 1u;
+
+static uint64_t fnv1a64_update(uint64_t h, const void * data, size_t n) {
+    const auto * p = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t fnv1a64_init() {
+    return 14695981039346656037ull;
+}
+
+static std::vector<server_prompt_disk_lora> extract_disk_loras(const std::vector<common_adapter_lora_info> & loras) {
+    std::vector<server_prompt_disk_lora> out;
+    for (const auto & l : loras) {
+        if (l.scale != 0.0f) {
+            out.push_back({ l.path, l.scale });
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const server_prompt_disk_lora & a, const server_prompt_disk_lora & b) {
+        return a.path < b.path;
+    });
+    return out;
+}
+
+static bool disk_loras_equal(const std::vector<server_prompt_disk_lora> & a, const std::vector<common_adapter_lora_info> & b_raw) {
+    const auto b = extract_disk_loras(b_raw);
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].path != b[i].path || a[i].scale != b[i].scale) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t hash_tokens_and_loras(const llama_tokens & toks, const std::vector<server_prompt_disk_lora> & loras) {
+    uint64_t h = fnv1a64_init();
+    if (!toks.empty()) {
+        h = fnv1a64_update(h, toks.data(), toks.size() * sizeof(llama_token));
+    }
+    for (const auto & l : loras) {
+        h = fnv1a64_update(h, l.path.data(), l.path.size());
+        h = fnv1a64_update(h, &l.scale, sizeof(l.scale));
+    }
+    return h;
+}
+
+template <typename T>
+static bool akvc_read_pod(std::ifstream & ifs, T & v) {
+    return static_cast<bool>(ifs.read(reinterpret_cast<char *>(&v), sizeof(T)));
+}
+
+template <typename T>
+static bool akvc_write_pod(std::ofstream & ofs, const T & v) {
+    return static_cast<bool>(ofs.write(reinterpret_cast<const char *>(&v), sizeof(T)));
+}
+
+template <typename Buf>
+static bool akvc_write_buf(std::ofstream & ofs, const Buf & buf) {
+    const uint64_t n = buf.size();
+    if (!akvc_write_pod(ofs, n)) {
+        return false;
+    }
+    return n == 0 || static_cast<bool>(ofs.write(reinterpret_cast<const char *>(buf.data()), n));
+}
+
+template <typename Buf>
+static bool akvc_read_buf(std::ifstream & ifs, Buf & buf, uint64_t & remaining) {
+    uint64_t n = 0;
+    if (remaining < sizeof(n) || !akvc_read_pod(ifs, n)) {
+        return false;
+    }
+    remaining -= sizeof(n);
+    if (n > remaining) {
+        return false;
+    }
+    buf.resize(n);
+    if (n > 0 && !ifs.read(reinterpret_cast<char *>(buf.data()), n)) {
+        return false;
+    }
+    remaining -= n;
+    return true;
+}
+
+} // namespace
+
+size_t server_prompt_cache::disk_size() const {
+    size_t res = 0;
+    for (const auto & e : disk_entries) {
+        res += (size_t) e.file_bytes;
+    }
+    return res;
+}
+
+void server_prompt_cache::evict_disk() {
+    if (!disk_enabled() || disk_limit_bytes == 0) {
+        return;
+    }
+    std::error_code ec;
+    while (!disk_entries.empty() && disk_size() > disk_limit_bytes) {
+        const auto & oldest = disk_entries.front();
+        SRV_INF("NVMe prefix cache evicting LRU entry '%s' (%.2f MiB)\n",
+                oldest.path.c_str(), oldest.file_bytes / (1024.0 * 1024.0));
+        std::filesystem::remove(oldest.path, ec);
+        disk_entries.pop_front();
+    }
+}
+
+void server_prompt_cache::init_disk(const std::string & dir, int32_t limit_mib, int32_t min_tokens, uint64_t model_fp, int32_t max_ckpts) {
+    disk_dir.clear();
+    disk_entries.clear();
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        SRV_WRN("NVMe prefix cache disabled: failed to create directory '%s': %s\n", dir.c_str(), ec.message().c_str());
+        return;
+    }
+
+    disk_dir         = dir;
+    disk_limit_bytes = limit_mib < 0 ? 0ull : (uint64_t) limit_mib * 1024ull * 1024ull;
+    disk_min_tokens  = min_tokens < 0 ? 0u : (size_t) min_tokens;
+    disk_model_fp    = model_fp;
+    disk_max_ckpts   = std::max<int32_t>(1, max_ckpts);
+
+    struct loaded_item {
+        std::filesystem::file_time_type mtime;
+        server_prompt_disk_entry        entry;
+    };
+    std::vector<loaded_item> found;
+
+    const int64_t t0 = ggml_time_us();
+    for (const auto & de : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!de.is_regular_file(ec)) {
+            continue;
+        }
+        const auto p = de.path();
+        const std::string fname = p.filename().string();
+        if (fname.size() > 9 && fname.compare(fname.size() - 9, 9, ".akvc.tmp") == 0) {
+            std::filesystem::remove(p, ec);
+            continue;
+        }
+        if (p.extension() != ".akvc") {
+            continue;
+        }
+        const uint64_t fsz = de.file_size(ec);
+        if (ec || fsz < 56) {
+            continue;
+        }
+
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) {
+            continue;
+        }
+        uint32_t magic = 0, version = 0, n_tokens = 0, n_lora = 0, n_ckpt = 0, flags = 0;
+        uint64_t fp = 0, main_sz = 0, drft_sz = 0, tok_hash = 0;
+        if (!akvc_read_pod(ifs, magic)    || magic != AKVC_MAGIC ||
+            !akvc_read_pod(ifs, version)  || version != AKVC_VERSION ||
+            !akvc_read_pod(ifs, fp)       ||
+            !akvc_read_pod(ifs, n_tokens) ||
+            !akvc_read_pod(ifs, n_lora)   ||
+            !akvc_read_pod(ifs, n_ckpt)   ||
+            !akvc_read_pod(ifs, flags)    ||
+            !akvc_read_pod(ifs, main_sz)  ||
+            !akvc_read_pod(ifs, drft_sz)  ||
+            !akvc_read_pod(ifs, tok_hash)) {
+            continue;
+        }
+        if (fp != model_fp || n_tokens == 0 || n_tokens > (1u << 24) || n_lora > 256u) {
+            continue;
+        }
+        const uint64_t tok_bytes = (uint64_t) n_tokens * sizeof(llama_token);
+        if (56ull + tok_bytes > fsz) {
+            continue;
+        }
+        llama_tokens toks(n_tokens);
+        if (!ifs.read(reinterpret_cast<char *>(toks.data()), tok_bytes)) {
+            continue;
+        }
+        std::vector<server_prompt_disk_lora> loras;
+        loras.reserve(n_lora);
+        bool lora_ok = true;
+        for (uint32_t i = 0; i < n_lora; ++i) {
+            uint32_t plen = 0;
+            if (!akvc_read_pod(ifs, plen) || plen > 4096u) {
+                lora_ok = false;
+                break;
+            }
+            std::string lp(plen, '\0');
+            float sc = 0.0f;
+            if ((plen > 0 && !ifs.read(lp.data(), plen)) || !akvc_read_pod(ifs, sc)) {
+                lora_ok = false;
+                break;
+            }
+            loras.push_back({ std::move(lp), sc });
+        }
+        if (!lora_ok) {
+            continue;
+        }
+        const auto pos_now = ifs.tellg();
+        if (pos_now < 0) {
+            continue;
+        }
+        const uint64_t payload_off = (uint64_t) pos_now;
+        if (payload_off + main_sz + drft_sz > fsz) {
+            continue;
+        }
+        if (hash_tokens_and_loras(toks, loras) != tok_hash) {
+            SRV_WRN("NVMe prefix cache ignoring corrupted entry '%s'\n", p.string().c_str());
+            continue;
+        }
+
+        server_prompt_disk_entry ent;
+        ent.path           = p.string();
+        ent.tokens         = server_tokens(toks, false);
+        ent.lora           = std::move(loras);
+        ent.file_bytes     = fsz;
+        ent.payload_offset = payload_off;
+        ent.main_size      = main_sz;
+        ent.drft_size      = drft_sz;
+        ent.n_ckpt         = n_ckpt;
+        ent.token_hash     = tok_hash;
+
+        auto mt = de.last_write_time(ec);
+        found.push_back({ mt, std::move(ent) });
+    }
+
+    std::sort(found.begin(), found.end(), [](const loaded_item & a, const loaded_item & b) {
+        return a.mtime < b.mtime;
+    });
+    for (auto & item : found) {
+        item.entry.lru_tick = ++disk_lru_clock;
+        disk_entries.push_back(std::move(item.entry));
+    }
+    evict_disk();
+
+    SRV_INF("NVMe prefix cache ready at '%s': %zu matching entries (%.2f MiB / limit %s, min_tokens=%zu, scan %.2f ms)\n",
+            disk_dir.c_str(), disk_entries.size(), disk_size() / (1024.0 * 1024.0),
+            disk_limit_bytes == 0 ? "unlimited" : (std::to_string(disk_limit_bytes / (1024ull * 1024ull)) + " MiB").c_str(),
+            disk_min_tokens, (ggml_time_us() - t0) / 1000.0);
+}
+
+bool server_prompt_cache::save_disk(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    if (!disk_enabled() || prompt.tokens.empty() || prompt.tokens.has_mtmd) {
+        return false;
+    }
+    const size_t n_tok = prompt.tokens.size();
+    if (n_tok < disk_min_tokens) {
+        return false;
+    }
+
+    // skip if already fully contained in an existing disk entry with matching lora
+    for (auto it = disk_entries.begin(); it != disk_entries.end(); ++it) {
+        if (disk_loras_equal(it->lora, prompt.lora) &&
+            it->tokens.get_common_prefix(prompt.tokens) == n_tok) {
+            it->lru_tick = ++disk_lru_clock;
+            disk_entries.splice(disk_entries.end(), disk_entries, it);
+            return true;
+        }
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    const size_t main_size =           llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t drft_size = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    if (main_size == 0) {
+        return false;
+    }
+
+    size_t ckpt_bytes = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        ckpt_bytes += ckpt->size() + 40;
+    }
+    const uint64_t est_bytes = 64ull + n_tok * sizeof(llama_token) + main_size + drft_size + ckpt_bytes;
+    if (disk_limit_bytes > 0 && est_bytes > disk_limit_bytes) {
+        SRV_WRN("NVMe prefix cache: entry %.2f MiB exceeds disk limit %.2f MiB, skipping\n",
+                est_bytes / (1024.0 * 1024.0), disk_limit_bytes / (1024.0 * 1024.0));
+        return false;
+    }
+
+    common_state_data main_buf;
+    common_state_data drft_buf;
+    try {
+        main_buf.resize(main_size);
+        drft_buf.resize(drft_size);
+    } catch (const std::bad_alloc &) {
+        SRV_WRN("%s", "NVMe prefix cache: out of host memory staging state, skipping\n");
+        return false;
+    }
+
+    if (llama_state_seq_get_data_ext(ctx_tgt, main_buf.data(), main_size, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != main_size) {
+        return false;
+    }
+    if (ctx_dft && drft_size > 0 &&
+        llama_state_seq_get_data_ext(ctx_dft, drft_buf.data(), drft_size, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != drft_size) {
+        return false;
+    }
+
+    const auto & toks  = prompt.tokens.get_tokens();
+    const auto   loras = extract_disk_loras(prompt.lora);
+    const uint64_t tok_hash = hash_tokens_and_loras(toks, loras);
+
+    char fname[128];
+    snprintf(fname, sizeof(fname), "akvc_%016llx_%016llx_%zu.akvc",
+             (unsigned long long) disk_model_fp, (unsigned long long) tok_hash, n_tok);
+    const std::filesystem::path final_path = std::filesystem::path(disk_dir) / fname;
+    const std::filesystem::path tmp_path   = std::filesystem::path(disk_dir) / (std::string(fname) + ".tmp");
+
+    uint64_t payload_offset = 0;
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            SRV_WRN("NVMe prefix cache: failed to open '%s' for write\n", tmp_path.string().c_str());
+            return false;
+        }
+        const uint32_t magic    = AKVC_MAGIC;
+        const uint32_t version  = AKVC_VERSION;
+        const uint32_t n_u32    = (uint32_t) n_tok;
+        const uint32_t nl_u32   = (uint32_t) loras.size();
+        const uint32_t nc_u32   = (uint32_t) prompt.checkpoints.size();
+        const uint32_t flags    = 0u;
+        const uint64_t msz_u64  = main_size;
+        const uint64_t dsz_u64  = drft_size;
+
+        bool ok = akvc_write_pod(ofs, magic)   &&
+                  akvc_write_pod(ofs, version) &&
+                  akvc_write_pod(ofs, disk_model_fp) &&
+                  akvc_write_pod(ofs, n_u32)   &&
+                  akvc_write_pod(ofs, nl_u32)  &&
+                  akvc_write_pod(ofs, nc_u32)  &&
+                  akvc_write_pod(ofs, flags)   &&
+                  akvc_write_pod(ofs, msz_u64) &&
+                  akvc_write_pod(ofs, dsz_u64) &&
+                  akvc_write_pod(ofs, tok_hash);
+        if (ok) {
+            ok = static_cast<bool>(ofs.write(reinterpret_cast<const char *>(toks.data()), n_tok * sizeof(llama_token)));
+        }
+        for (const auto & l : loras) {
+            if (!ok) {
+                break;
+            }
+            const uint32_t plen = (uint32_t) l.path.size();
+            ok = akvc_write_pod(ofs, plen) &&
+                 (plen == 0 || static_cast<bool>(ofs.write(l.path.data(), plen))) &&
+                 akvc_write_pod(ofs, l.scale);
+        }
+        if (ok) {
+            payload_offset = (uint64_t) ofs.tellp();
+            ok = static_cast<bool>(ofs.write(reinterpret_cast<const char *>(main_buf.data()), main_size));
+        }
+        if (ok && drft_size > 0) {
+            ok = static_cast<bool>(ofs.write(reinterpret_cast<const char *>(drft_buf.data()), drft_size));
+        }
+        for (const auto & ckpt : prompt.checkpoints) {
+            if (!ok) {
+                break;
+            }
+            const auto & cur = *ckpt;
+            ok = akvc_write_pod(ofs, cur.n_tokens) &&
+                 akvc_write_pod(ofs, cur.pos_min)  &&
+                 akvc_write_pod(ofs, cur.pos_max)  &&
+                 akvc_write_buf(ofs, cur.data_tgt) &&
+                 akvc_write_buf(ofs, cur.data_dft) &&
+                 akvc_write_buf(ofs, cur.data_spec);
+        }
+        ofs.flush();
+        if (!ok || !ofs.good()) {
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            SRV_WRN("NVMe prefix cache: failed writing '%s'\n", tmp_path.string().c_str());
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    const uint64_t written_bytes = std::filesystem::file_size(tmp_path, ec);
+    if (std::filesystem::exists(final_path, ec)) {
+        std::filesystem::remove(final_path, ec);
+    }
+    std::filesystem::rename(tmp_path, final_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        SRV_WRN("NVMe prefix cache: atomic rename failed for '%s': %s\n", final_path.string().c_str(), ec.message().c_str());
+        return false;
+    }
+
+    // remove older strict-prefix disk entries superseded by this longer prefix
+    for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
+        if (it->path == final_path.string()) {
+            it = disk_entries.erase(it);
+        } else if (disk_loras_equal(it->lora, prompt.lora) &&
+                   it->tokens.get_common_prefix(prompt.tokens) == it->tokens.size()) {
+            std::filesystem::remove(it->path, ec);
+            it = disk_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    server_prompt_disk_entry ent;
+    ent.path           = final_path.string();
+    ent.tokens         = server_tokens(toks, false);
+    ent.lora           = loras;
+    ent.file_bytes     = written_bytes;
+    ent.payload_offset = payload_offset;
+    ent.main_size      = main_size;
+    ent.drft_size      = drft_size;
+    ent.n_ckpt         = (uint32_t) prompt.checkpoints.size();
+    ent.token_hash     = tok_hash;
+    ent.lru_tick       = ++disk_lru_clock;
+    disk_entries.push_back(std::move(ent));
+    evict_disk();
+
+    const double dt_s = std::max(1e-6, (ggml_time_us() - t_start) / 1e6);
+    SRV_INF("slot %d: NVMe prefix cache SAVED '%s' (%zu tokens, %.2f MiB, %zu ckpts) in %.1f ms (%.2f GB/s)\n",
+            id_slot, fname, n_tok, written_bytes / (1024.0 * 1024.0), prompt.checkpoints.size(),
+            dt_s * 1000.0, (written_bytes / (1024.0 * 1024.0 * 1024.0)) / dt_s);
+    return true;
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -82,6 +521,9 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    if (!ram_enabled) {
+        return nullptr;
+    }
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -212,19 +654,180 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
+std::list<server_prompt_disk_entry>::const_iterator server_prompt_cache::find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_out, float & f_sim_out) const {
+    f_keep_out = -1.0f;
+    f_sim_out  = 0.0f;
+    if (!disk_enabled() || disk_entries.empty() || tokens_new.empty()) {
+        lcp = 0;
+        return disk_entries.cend();
+    }
+
+    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+
+    lcp = is_empty ? 0 : (int) prompt.tokens.get_common_prefix(tokens_new);
+
+    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
+    float f_sim_best  = float(lcp) / tokens_new.size();
+
+    auto it_best = disk_entries.cend();
+
+    for (auto it = disk_entries.cbegin(); it != disk_entries.cend(); ++it) {
+        if (!disk_loras_equal(it->lora, lora_new)) {
+            continue;
+        }
+        const int lcp_cur = (int) it->tokens.get_common_prefix(tokens_new);
+        if (lcp_cur <= 0) {
+            continue;
+        }
+        const float f_keep_cur = float(lcp_cur) / it->tokens.size();
+        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            f_keep_best = f_keep_cur;
+            f_sim_best  = f_sim_cur;
+            lcp         = lcp_cur;
+            it_best     = it;
+        }
+    }
+
+    if (it_best != disk_entries.cend()) {
+        f_keep_out = f_keep_best;
+        f_sim_out  = f_sim_best;
+    }
+    return it_best;
+}
+
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
     int lcp = 0;
-
-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+    if (find_better(prompt, tokens_new, lora_new, lcp) != states.cend()) {
+        return true;
+    }
+    int lcp_d = 0;
+    float fk = -1.0f, fs = 0.0f;
+    return find_better_disk(prompt, tokens_new, lora_new, lcp_d, fk, fs) != disk_entries.cend();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    int lcp_best = 0;
+    int lcp_ram  = 0;
+    int lcp_disk = 0;
+    float fk_disk = -1.0f, fs_disk = 0.0f;
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    const auto it_found_ram  = find_better(prompt, tokens_new, lora_new, lcp_ram);
+    const auto it_found_disk = find_better_disk(prompt, tokens_new, lora_new, lcp_disk, fk_disk, fs_disk);
+
+    // prefer RAM L1 unless NVMe L2 has a strictly longer common prefix
+    const bool use_disk = it_found_disk != disk_entries.cend() &&
+                          (it_found_ram == states.cend() || lcp_disk > lcp_ram);
+
+    if (use_disk) {
+        const auto it_disk = disk_entries.erase(it_found_disk, it_found_disk);
+        const int64_t t_start = ggml_time_us();
+
+        std::ifstream ifs(it_disk->path, std::ios::binary);
+        if (!ifs || !ifs.seekg((std::streamoff) it_disk->payload_offset)) {
+            SRV_WRN("slot %d: NVMe prefix cache missing/unreadable '%s' - dropping index entry\n",
+                    id_slot, it_disk->path.c_str());
+            disk_entries.erase(it_disk);
+            return false;
+        }
+
+        uint64_t remaining = it_disk->file_bytes - it_disk->payload_offset;
+        if (it_disk->main_size + it_disk->drft_size > remaining) {
+            SRV_WRN("slot %d: NVMe prefix cache truncated '%s' - removing\n", id_slot, it_disk->path.c_str());
+            std::error_code ec;
+            ifs.close();
+            std::filesystem::remove(it_disk->path, ec);
+            disk_entries.erase(it_disk);
+            return false;
+        }
+
+        common_state_data main_buf;
+        common_state_data drft_buf;
+        try {
+            main_buf.resize((size_t) it_disk->main_size);
+            drft_buf.resize((size_t) it_disk->drft_size);
+        } catch (const std::bad_alloc &) {
+            SRV_ERR("slot %d: NVMe prefix cache OOM staging %.2f MiB\n",
+                    id_slot, (it_disk->main_size + it_disk->drft_size) / (1024.0 * 1024.0));
+            return false;
+        }
+
+        if ((it_disk->main_size > 0 && !ifs.read(reinterpret_cast<char *>(main_buf.data()), it_disk->main_size)) ||
+            (it_disk->drft_size > 0 && !ifs.read(reinterpret_cast<char *>(drft_buf.data()), it_disk->drft_size))) {
+            SRV_WRN("slot %d: NVMe prefix cache read error '%s'\n", id_slot, it_disk->path.c_str());
+            return false;
+        }
+        remaining -= (it_disk->main_size + it_disk->drft_size);
+
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+        for (uint32_t i = 0; i < it_disk->n_ckpt; ++i) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            auto & cur = *ckpt;
+            cur.id_task = -1;
+            const uint64_t hdr_sz = sizeof(cur.n_tokens) + sizeof(cur.pos_min) + sizeof(cur.pos_max);
+            if (remaining < hdr_sz ||
+                !akvc_read_pod(ifs, cur.n_tokens) ||
+                !akvc_read_pod(ifs, cur.pos_min)  ||
+                !akvc_read_pod(ifs, cur.pos_max)) {
+                checkpoints.clear();
+                break;
+            }
+            remaining -= hdr_sz;
+            if (!akvc_read_buf(ifs, cur.data_tgt, remaining) ||
+                !akvc_read_buf(ifs, cur.data_dft, remaining) ||
+                !akvc_read_buf(ifs, cur.data_spec, remaining) ||
+                cur.data_tgt.empty()) {
+                checkpoints.clear();
+                break;
+            }
+            checkpoints.push_back(std::move(ckpt));
+            while (checkpoints.size() > (size_t) disk_max_ckpts) {
+                checkpoints.pop_front();
+            }
+        }
+
+        const size_t n_tgt = llama_state_seq_set_data_ext(ctx_tgt, main_buf.data(), main_buf.size(), id_slot, 0);
+        if (n_tgt != main_buf.size()) {
+            SRV_WRN("slot %d: NVMe prefix cache failed restoring target state (%zu/%zu bytes)\n",
+                    id_slot, n_tgt, main_buf.size());
+            return false;
+        }
+        if (!drft_buf.empty()) {
+            if (!ctx_dft) {
+                return false;
+            }
+            const size_t n_dft = llama_state_seq_set_data_ext(ctx_dft, drft_buf.data(), drft_buf.size(), id_slot, 0);
+            if (n_dft != drft_buf.size()) {
+                SRV_WRN("slot %d: NVMe prefix cache failed restoring draft state (%zu/%zu bytes)\n",
+                        id_slot, n_dft, drft_buf.size());
+                return false;
+            }
+        }
+
+        prompt.tokens      = it_disk->tokens.clone();
+        prompt.lora        = lora_new;
+        prompt.checkpoints = std::move(checkpoints);
+
+        // refresh LRU order without deleting the persistent NVMe file
+        it_disk->lru_tick = ++disk_lru_clock;
+        disk_entries.splice(disk_entries.end(), disk_entries, it_disk);
+
+        const double dt_s = std::max(1e-6, (ggml_time_us() - t_start) / 1e6);
+        SRV_INF("slot %d: NVMe prefix cache HIT '%s' (lcp=%d/%zu tokens, %.2f MiB, %zu ckpts) restored in %.1f ms (%.2f GB/s)\n",
+                id_slot, std::filesystem::path(it_disk->path).filename().string().c_str(),
+                lcp_disk, it_disk->tokens.size(), it_disk->file_bytes / (1024.0 * 1024.0),
+                prompt.checkpoints.size(), dt_s * 1000.0,
+                (it_disk->file_bytes / (1024.0 * 1024.0 * 1024.0)) / dt_s);
+        return true;
+    }
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
-    const auto it_best = states.erase(it_found, it_found);
+    const auto it_best = states.erase(it_found_ram, it_found_ram);
+    const int lcp_best = lcp_ram;
 
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();

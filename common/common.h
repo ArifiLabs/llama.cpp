@@ -702,6 +702,9 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_dir  = "";    // NVMe/SSD directory for restart-persistent bit-exact prefix cache (empty = off)
+    int32_t cache_disk_mib      = 16384; // max NVMe prefix cache size in MiB (-1 = unlimited)
+    int32_t cache_disk_min_tok  = 512;   // min prompt tokens required before persisting to NVMe disk cache
 
     // llama-connect params
     bool        server_connect      = false;
