@@ -1099,7 +1099,8 @@ llama_model_glm5_next::graph::build_dsa_layer(
         ggml_build_forward_expand(gf, sel);
     }
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale,
+            nullptr, nullptr, il);
     cb(out, "kqv_out", il);
 
     out = build_lora_mm(layer.wo, out);
