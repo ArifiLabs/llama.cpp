@@ -1200,6 +1200,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_shexp_gate_add2_vec4_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+    vk_pipeline pipeline_top_k_indices;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;

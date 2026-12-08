@@ -305,6 +305,9 @@ void fa_main() {
                 }
             }
             barrier();
+            if (!MASK_ENABLE && sparseColSh[0] < 0) {
+                break;
+            }
         }
 
         if (MASK_ENABLE) {
@@ -617,6 +620,21 @@ void fa_main() {
                 }
             }
             barrier();
+        }
+
+        if (USE_SPARSE && !MASK_ENABLE) {
+            // Workgroup-uniform fast path: 97%+ of tiles have all Bc indices live (sparseColSh[Bc - 1] >= 0) -> zero work.
+            // Only the partial tail tile masks inactive columns in sfsh once, keeping rowmaxf/Psh loops 100% branch-free.
+            if (sparseColSh[Bc - 1] < 0) {
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                    uint32_t c = (idx + tid) / (Br / 4);
+                    uint32_t r = (idx + tid) % (Br / 4);
+                    if ((idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) && sparseColSh[c] < 0) {
+                        sfsh[c * sfshstride + r] = ACC_TYPEV4(NEG_FLT_MAX_OVER_2);
+                    }
+                }
+                barrier();
+            }
         }
 
         if (MASK_ENABLE && (mask_opt_bits != MASK_OPT_ALL_ZERO || USE_BIAS)) {

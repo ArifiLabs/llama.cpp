@@ -5635,8 +5635,12 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
         GGML_ASSERT(ggml_is_contiguous(mask));
+        if (mask->type == GGML_TYPE_I32) {
+            GGML_ASSERT(kv_rows == NULL);
+            GGML_ASSERT(max_bias == 0.0f && logit_softcap == 0.0f);
+        }
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
@@ -6967,6 +6971,49 @@ struct ggml_tensor * ggml_top_k_mask(
 
     result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = mask;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_top_k_indices(
+        struct ggml_context * ctx,
+        int64_t               n_kv,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra) {
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+
+    if (score) {
+        GGML_ASSERT(score->type == GGML_TYPE_F32);
+        GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    }
+
+    if (blocks) {
+        GGML_ASSERT(blocks->type == GGML_TYPE_I32);
+        GGML_ASSERT(blocks->ne[2] == 1 && blocks->ne[3] == 1);
+        GGML_ASSERT(!score || blocks->ne[1] == score->ne[0]);
+    }
+
+    if (extra) {
+        GGML_ASSERT(extra->type == GGML_TYPE_I32);
+        GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    }
+
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t n_sel   = n_blk * top_k->ne[0] + n_extra;
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_sel, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    ggml_set_op_params_i32(result, 0, (int32_t) n_kv);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = top_k;
     result->src[1] = top_k;
     result->src[2] = score;
     result->src[3] = blocks;

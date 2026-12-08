@@ -168,6 +168,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_top_k_indices_probe = {
+    /*.op               =*/ LLM_FUSED_OP_TOP_K_INDICES,
+    /*.name             =*/ "direct-indexed top-k sparse attention",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -337,8 +343,14 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    cparams.fused_top_k_mask    = true;
+    cparams.auto_ftkm           = hparams.indexer_top_k > 0;
+    cparams.fused_top_k_indices = false;
+    {
+        const char * e = getenv("GGML_ARIFI_SPARSE_I32");
+        const bool i32_on = !(e != nullptr && e[0] == '0');
+        cparams.auto_ftki = hparams.indexer_top_k > 0 && i32_on;
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -744,7 +756,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            if (device_fused != device_layer ||
+                (probe.op == LLM_FUSED_OP_TOP_K_INDICES && (!device_fused || !ggml_backend_dev_supports_op(device_fused, node.tensor)))) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -789,6 +802,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_ftki) {
+        cparams.fused_top_k_indices = cparams.flash_attn && cparams.fused_top_k_mask && !cparams.qsa_photon;
+        if (cparams.fused_top_k_indices) {
+            LLAMA_LOG_INFO("%s: resolving direct-indexed top-k sparse attention support:\n", func);
+            resolve(llm_fused_op_top_k_indices_probe, cparams.fused_top_k_indices);
+        }
+        cparams.auto_ftki = false;
     }
 }
 

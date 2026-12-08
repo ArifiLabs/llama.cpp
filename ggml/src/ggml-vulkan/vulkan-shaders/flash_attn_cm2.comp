@@ -204,6 +204,7 @@ ACC_TYPE faAddSparseMask(const uint32_t row, const uint32_t col, const ACC_TYPE 
     const uint32_t kvslot = jblk * Bc + col;
     uint r;
     if (!fa_kv_index(kvslot, r)) { return ACC_TYPE_NEG; }
+    if (!MASK_ENABLE) { return elem; }
     ACC_TYPE mv = ACC_TYPE(data_mf16[g_m_off_elem + row * m_stride + r]);
     uint32_t bq, bh;
     if (USE_BIAS && fa_bias_row(row, bq, bh)) {
@@ -514,7 +515,7 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && USE_SPARSE) {
+        if (USE_SPARSE) {
             coopMatPerElementNV(S, S, faAddSparseMask, j);
         } else if (MASK_ENABLE) {
             coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> mva = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(mv);

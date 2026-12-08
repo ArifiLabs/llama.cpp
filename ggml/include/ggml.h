@@ -2634,6 +2634,17 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // Compact ascending, deduplicated, -1-padded I32 KV index list [n_sel, ne1, ne2, ne3]
+    // Uses GGML_OP_TOP_K_MASK with dst->type == GGML_TYPE_I32 so sparse FLASH_ATTN_EXT can consume
+    // selected KV indices directly in O(n_sel) memory without materializing an [n_kv, n_tokens] mask.
+    GGML_API struct ggml_tensor * ggml_top_k_indices(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

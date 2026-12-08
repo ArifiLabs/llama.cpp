@@ -1592,6 +1592,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
+        // On multi-token prefill when KV < 2*n_sel (~4102), dense Br=32 FA beats sparse GQA Br=16 by 3x
+        // while the F16 mask is <= 8 MiB. Above 2*n_sel (and on all decode/probe batches), emit compact I32 indices.
+        const bool use_i32_sel = cparams.fused_top_k_indices && cparams.flash_attn && !cparams.qsa_photon &&
+                                 (cparams.auto_ftki || n_tokens <= 16 || inp_kpool->n_kv >= 2 * inp_kpool->n_sel);
+        if (use_i32_sel) {
+            ggml_tensor * sel = ggml_top_k_indices(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_sel, n_tokens] I32
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
+            cb(sel, "indexer_sel", il);
+
+            return sel;
+        }
+
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
@@ -1698,7 +1710,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    GGML_ASSERT((sel->type == GGML_TYPE_I32 || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 

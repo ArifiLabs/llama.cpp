@@ -12424,22 +12424,85 @@ void ggml_compute_forward_top_k_mask(
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    GGML_ASSERT(dst->type == mask->type);
     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
 
-    const int64_t n_kv    = mask->ne[0];
     const int64_t ne1     = dst->ne[1];
     const int64_t ne2     = dst->ne[2];
     const int64_t n_rows  = ggml_nrows(dst);
     const int64_t n_top   = top_k->ne[0];
     const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
-    const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
-
-    const size_t ts = ggml_type_size(dst->type);
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (dst->type == GGML_TYPE_I32) {
+        const int64_t n_kv   = ggml_get_op_params_i32(dst, 0);
+        const int64_t n_sel  = dst->ne[0];
+        const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+        std::vector<int32_t> vals;
+        vals.reserve((size_t) n_sel);
+
+        for (int64_t ir = ith; ir < n_rows; ir += nth) {
+            const int64_t i1 = ir % ne1;
+            const int64_t i2 = (ir / ne1) % ne2;
+            const int64_t i3 = ir / (ne1*ne2);
+
+            vals.clear();
+            const char * top_k_row = (const char *) top_k->data + i1*top_k->nb[1] + i2*top_k->nb[2] + i3*top_k->nb[3];
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
+                if (p < 0 || p >= n_pick) {
+                    continue;
+                }
+                if (score) {
+                    const float s = *(const float *) ((const char *) score->data
+                        + p*score->nb[0] + i1*score->nb[1] + i2*score->nb[2] + i3*score->nb[3]);
+                    if (!(s > -INFINITY)) {
+                        continue;
+                    }
+                }
+                if (!blocks) {
+                    if (p < n_kv) {
+                        vals.push_back(p);
+                    }
+                    continue;
+                }
+                for (int64_t k = 0; k < n_blk; ++k) {
+                    const int32_t c = *(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]);
+                    if (c >= 0 && c < n_kv) {
+                        vals.push_back(c);
+                    }
+                }
+            }
+            if (extra) {
+                const char * extra_row = (const char *) extra->data + i1*extra->nb[1] + i2*extra->nb[2] + i3*extra->nb[3];
+                for (int64_t j = 0; j < n_extra; ++j) {
+                    const int32_t c = *(const int32_t *) (extra_row + j*extra->nb[0]);
+                    if (c >= 0 && c < n_kv) {
+                        vals.push_back(c);
+                    }
+                }
+            }
+            std::sort(vals.begin(), vals.end());
+            vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+
+            int32_t * dst_row = (int32_t *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+            const int64_t n_wr = std::min<int64_t>(n_sel, (int64_t) vals.size());
+            for (int64_t j = 0; j < n_wr; ++j) {
+                dst_row[j] = vals[j];
+            }
+            for (int64_t j = n_wr; j < n_sel; ++j) {
+                dst_row[j] = -1;
+            }
+        }
+        return;
+    }
+
+    GGML_ASSERT(dst->type == mask->type);
+    const int64_t n_kv   = mask->ne[0];
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    const size_t  ts     = ggml_type_size(dst->type);
 
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
         const int64_t i1 = ir % ne1;

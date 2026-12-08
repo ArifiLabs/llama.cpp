@@ -52,8 +52,10 @@ struct llama_cparams {
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;
-    bool fused_top_k_mask;   // use fused top-k sparse attention mask
+    bool fused_top_k_mask;    // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_top_k_indices; // use direct-indexed I32 sparse attention indices (skips [n_kv, n_tokens] FP16 mask)
+    bool auto_ftki;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool no_perf;

@@ -977,6 +977,14 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
             ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
             GGML_ASSERT(kpool*n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
 
+            if (cparams.fused_top_k_indices && cparams.flash_attn && !cparams.qsa_photon) {
+                ggml_tensor * sel = ggml_top_k_indices(ctx0, n_kv, top_k, score, inp_kpool->pool_idxs, tail); // [n_sel, n_tokens] I32
+                res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
+                cb(sel, "indexer_sel", il);
+
+                return sel;
+            }
+
             ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_kv), 0.0f);
             ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, tail); // [n_kv, n_tokens]
             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
@@ -1081,7 +1089,7 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        GGML_ASSERT((sel->type == GGML_TYPE_I32 || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
