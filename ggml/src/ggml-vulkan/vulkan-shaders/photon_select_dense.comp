@@ -14,7 +14,7 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer FM     { uint16_t data_fm[]; };
-layout (binding = 1) readonly  buffer HSCORE { float    data_hscore[]; };
+layout (binding = 1) readonly  buffer HSCORE { vec2     data_hscore[]; };
 layout (binding = 2) buffer           OPENED { uint     data_opened[]; }; // 0=unopened full, 1=opened raw, 2=invisible
 layout (binding = 3) buffer           BSCORE { float    data_bscore[]; }; // per-block combined score + vis scratch
 layout (binding = 4) writeonly buffer IDX    { int      data_idx[]; };    // sparse indices_buf for flash_attn
@@ -38,6 +38,7 @@ const uint N_SG = 256u / SG_SIZE;
 shared float s_red_f[32];
 shared uint  s_red_u[32];
 shared float s_head_max[128];
+shared float s_head_hull_max[128];
 shared uint  s_hist[256];
 shared uint  s_open_list[256];
 shared uint  s_scan[256];
@@ -238,38 +239,51 @@ void main() {
         }
         barrier();
     } else if (k_req > 0u) {
-        // Step A: Per-head log-sum-exp over middle candidate blocks (true attention mass normalization:
-        // sharp retrieval heads get ~1.0 mass on needle blocks while flat/uniform heads contribute only ~1/n_mid)
+        // Step A: Per-head log-sum-exp over middle candidate blocks for BOTH Hopfield mass (.x)
+        // and Lux Post-RoPE Convex Hull Zero-Breaker upper bound (.y) so sharp single-token needle heads
+        // lock onto buried needle blocks even when 63/64 tokens in the block are unrelated filler.
         for (uint h = sg; h < p.neq2; h += N_SG) {
             const uint hb = hscore_row_base + h * p.n_blks;
             float hm = -1.0e20;
+            float um = -1.0e20;
             for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
                 if (data_opened[om_base + blk] == 0u) {
-                    hm = max(hm, data_hscore[hb + blk]);
+                    const vec2 hs = data_hscore[hb + blk];
+                    hm = max(hm, hs.x);
+                    um = max(um, hs.y);
                 }
             }
             hm = subgroupMax(hm);
+            um = subgroupMax(um);
             float hsum = 0.0;
+            float usum = 0.0;
             for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
                 if (data_opened[om_base + blk] == 0u) {
-                    hsum += exp(data_hscore[hb + blk] - hm);
+                    const vec2 hs = data_hscore[hb + blk];
+                    hsum += exp(hs.x - hm);
+                    usum += exp(hs.y - um);
                 }
             }
             hsum = subgroupAdd(hsum);
+            usum = subgroupAdd(usum);
             if (lane == 0u) {
-                s_head_max[h] = hm + log(max(hsum, 1.0e-20));
+                s_head_max[h]      = hm + log(max(hsum, 1.0e-20));
+                s_head_hull_max[h] = um + log(max(usum, 1.0e-20));
             }
         }
         barrier();
 
-        // Step B: Total expected attention mass log(sum_h P_h(blk)) across all heads + min/max for histogram
+        // Step B: Total combined attention mass log(sum_h max(P_hop(h, blk), P_hull(h, blk))) across heads
         float lmin = 1.0e30;
         float lmax = -1.0e30;
         for (uint blk = tid; blk < p.n_blks; blk += 256u) {
             if (data_opened[om_base + blk] == 0u) {
                 float mass = 0.0;
                 for (uint h = 0u; h < p.neq2; ++h) {
-                    mass += exp(data_hscore[hscore_row_base + h * p.n_blks + blk] - s_head_max[h]);
+                    const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
+                    const float p_hop  = exp(hs.x - s_head_max[h]);
+                    const float p_hull = exp(hs.y - s_head_hull_max[h]);
+                    mass += max(p_hop, p_hull);
                 }
                 float score = log(mass + 1.0e-12);
                 data_bscore[om_base + blk] = score;

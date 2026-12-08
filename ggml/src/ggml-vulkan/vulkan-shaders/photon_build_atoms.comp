@@ -13,24 +13,31 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-// K aliased views (binding 0): 0 = F16, 1 = Q8_0, 2 = Q4_0
-layout (binding = 0) readonly buffer K_F16  { float16_t           data[]; } k_f16;
-layout (binding = 0) readonly buffer K_Q8   { block_q8_0_packed16 data[]; } k_q8;
-layout (binding = 0) readonly buffer K_Q4   { block_q4_0_packed16 data[]; } k_q4;
+// K aliased views (binding 0): 0 = F16, 1 = Q8_0, 2 = Q4_0, 3 = F8_E4M3, 4 = IQ4_NL, 5 = IQ2_NL
+layout (binding = 0) readonly buffer K_F16  { float16_t             data[]; } k_f16;
+layout (binding = 0) readonly buffer K_Q8   { block_q8_0_packed16   data[]; } k_q8;
+layout (binding = 0) readonly buffer K_Q4   { block_q4_0_packed16   data[]; } k_q4;
+layout (binding = 0) readonly buffer K_F8   { uint8_t               data[]; } k_f8;
+layout (binding = 0) readonly buffer K_IQ4  { block_iq4_nl_packed16 data[]; } k_iq4;
+layout (binding = 0) readonly buffer K_IQ2  { block_iq2_nl_packed16 data[]; } k_iq2;
 
-// V aliased views (binding 1): 0 = F16, 1 = Q8_0, 2 = Q4_0
-layout (binding = 1) readonly buffer V_F16  { float16_t           data[]; } v_f16;
-layout (binding = 1) readonly buffer V_Q8   { block_q8_0_packed16 data[]; } v_q8;
-layout (binding = 1) readonly buffer V_Q4   { block_q4_0_packed16 data[]; } v_q4;
+// V aliased views (binding 1): 0 = F16, 1 = Q8_0, 2 = Q4_0, 3 = F8_E4M3, 4 = IQ4_NL, 5 = IQ2_NL
+layout (binding = 1) readonly buffer V_F16  { float16_t             data[]; } v_f16;
+layout (binding = 1) readonly buffer V_Q8   { block_q8_0_packed16   data[]; } v_q8;
+layout (binding = 1) readonly buffer V_Q4   { block_q4_0_packed16   data[]; } v_q4;
+layout (binding = 1) readonly buffer V_F8   { uint8_t               data[]; } v_f8;
+layout (binding = 1) readonly buffer V_IQ4  { block_iq4_nl_packed16 data[]; } v_iq4;
+layout (binding = 1) readonly buffer V_IQ2  { block_iq2_nl_packed16 data[]; } v_iq2;
 
 // Full causal multi-slot visibility mask (F16 bits)
-layout (binding = 2) readonly buffer FM     { uint16_t            data_fm[]; };
+layout (binding = 2) readonly buffer FM     { uint16_t              data_fm[]; };
 
-// Persistent Hopfield atom bank outputs
-layout (binding = 3) writeonly buffer AK    { float16_t           data_ak[]; };
-layout (binding = 4) writeonly buffer AV    { float16_t           data_av[]; };
-layout (binding = 5) writeonly buffer ALW   { float               data_alw[]; };
-layout (binding = 6) buffer           BUILT { uint                data_built[]; };
+// Persistent Hopfield atom bank + Lux Post-RoPE Convex Hull outputs
+layout (binding = 3) writeonly buffer AK    { float16_t             data_ak[]; };
+layout (binding = 4) writeonly buffer AV    { float16_t             data_av[]; };
+layout (binding = 5) writeonly buffer ALW   { float                 data_alw[]; };
+layout (binding = 6) buffer           BUILT { uint                  data_built[]; };
+layout (binding = 7) writeonly buffer HULL  { float16_t             data_hull[]; };
 
 layout (push_constant) uniform parameter {
     uint HD;
@@ -50,6 +57,11 @@ layout (push_constant) uniform parameter {
     uint v_s2;
     uint v_s3;
 } p;
+
+const float kvalues_iq4nl_f[16] = float[](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
 
 shared float s_red_f[32];
 shared uint  s_red_u[32];
@@ -92,12 +104,28 @@ float load_k(uint ik3, uint kvh, uint cell, uint d) {
         int qs16 = int(k_q8.data[b_idx].qs[iqs >> 1]);
         int q = bitfieldExtract(qs16, int((iqs & 1u) << 3), 8);
         return float(k_q8.data[b_idx].d) * float(q);
-    } else {
+    } else if (p.k_type == 2u) {
         uint b_idx = ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + (d >> 5);
         uint iqs = d & 31u;
         uint vui = uint(k_q4.data[b_idx].qs[(iqs & 15u) >> 1]);
         vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
         return float(k_q4.data[b_idx].d) * float(int(vui & 0xFu) - 8);
+    } else if (p.k_type == 3u) {
+        return e4m3_to_fp32(uint(k_f8.data[ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + d]));
+    } else if (p.k_type == 4u) {
+        uint b_idx = ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint vui = uint(k_iq4.data[b_idx].qs[(iqs & 15u) >> 1]);
+        vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
+        return float(k_iq4.data[b_idx].d) * kvalues_iq4nl_f[vui & 0xFu];
+    } else {
+        uint b_idx = ik3 * p.k_s3 + kvh * p.k_s2 + cell * p.k_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint w = uint(k_iq2.data[b_idx].qs[iqs >> 3]);
+        uint q = (w >> ((iqs & 7u) << 1)) & 3u;
+        float mag = float(q & 1u) * 1.0576376 + 0.4527800;
+        float sgn = 1.0 - float(q & 2u);
+        return float(k_iq2.data[b_idx].d) * sgn * mag;
     }
 }
 
@@ -110,12 +138,28 @@ float load_v(uint ik3, uint kvh, uint cell, uint d) {
         int qs16 = int(v_q8.data[b_idx].qs[iqs >> 1]);
         int q = bitfieldExtract(qs16, int((iqs & 1u) << 3), 8);
         return float(v_q8.data[b_idx].d) * float(q);
-    } else {
+    } else if (p.v_type == 2u) {
         uint b_idx = ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + (d >> 5);
         uint iqs = d & 31u;
         uint vui = uint(v_q4.data[b_idx].qs[(iqs & 15u) >> 1]);
         vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
         return float(v_q4.data[b_idx].d) * float(int(vui & 0xFu) - 8);
+    } else if (p.v_type == 3u) {
+        return e4m3_to_fp32(uint(v_f8.data[ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + d]));
+    } else if (p.v_type == 4u) {
+        uint b_idx = ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint vui = uint(v_iq4.data[b_idx].qs[(iqs & 15u) >> 1]);
+        vui >>= ((iqs & 1u) << 3) + ((iqs & 16u) >> 2);
+        return float(v_iq4.data[b_idx].d) * kvalues_iq4nl_f[vui & 0xFu];
+    } else {
+        uint b_idx = ik3 * p.v_s3 + kvh * p.v_s2 + cell * p.v_s1 + (d >> 5);
+        uint iqs = d & 31u;
+        uint w = uint(v_iq2.data[b_idx].qs[iqs >> 3]);
+        uint q = (w >> ((iqs & 7u) << 1)) & 3u;
+        float mag = float(q & 1u) * 1.0576376 + 0.4527800;
+        float sgn = 1.0 - float(q & 2u);
+        return float(v_iq2.data[b_idx].d) * sgn * mag;
     }
 }
 
@@ -159,42 +203,64 @@ void main() {
         return;
     }
 
-    // Pass 1: block mean mu
-    float mu = 0.0;
-    if (d < p.HD) {
+    const bool has_hi = (d + 256u) < p.HD;
+    const bool has_lo = d < p.HD;
+
+    // Pass 1: block mean mu + Lux Post-RoPE Convex Hull [kmin, kmax] (zero extra reads!)
+    float mu0 = 0.0, mu1 = 0.0;
+    float kmin0 = 1.0e30, kmax0 = -1.0e30;
+    float kmin1 = 1.0e30, kmax1 = -1.0e30;
+    if (has_lo) {
         for (uint i = 0u; i < 64u; ++i) {
-            mu += load_k(ik3, kvh, c0 + i, d);
+            float kv = load_k(ik3, kvh, c0 + i, d);
+            mu0 += kv;
+            kmin0 = min(kmin0, kv);
+            kmax0 = max(kmax0, kv);
         }
-        mu *= (1.0 / 64.0);
+        mu0 *= (1.0 / 64.0);
+    }
+    if (has_hi) {
+        for (uint i = 0u; i < 64u; ++i) {
+            float kv = load_k(ik3, kvh, c0 + i, d + 256u);
+            mu1 += kv;
+            kmin1 = min(kmin1, kv);
+            kmax1 = max(kmax1, kv);
+        }
+        mu1 *= (1.0 / 64.0);
     }
 
     // Pass 2: furthest-point token from mean as deterministic 2-means split axis
     float best_d2 = -1.0;
     uint best_i = 0u;
     for (uint i = 0u; i < 64u; ++i) {
-        float diff = (d < p.HD) ? (load_k(ik3, kvh, c0 + i, d) - mu) : 0.0;
-        float d2 = wg_sum_f32(diff * diff);
+        float diff0 = has_lo ? (load_k(ik3, kvh, c0 + i, d) - mu0) : 0.0;
+        float diff1 = has_hi ? (load_k(ik3, kvh, c0 + i, d + 256u) - mu1) : 0.0;
+        float d2 = wg_sum_f32(diff0 * diff0 + diff1 * diff1);
         if (d2 > best_d2) {
             best_d2 = d2;
             best_i = i;
         }
     }
-    float axis = (d < p.HD) ? (load_k(ik3, kvh, c0 + best_i, d) - mu) : 0.0;
+    float axis0 = has_lo ? (load_k(ik3, kvh, c0 + best_i, d) - mu0) : 0.0;
+    float axis1 = has_hi ? (load_k(ik3, kvh, c0 + best_i, d + 256u) - mu1) : 0.0;
 
     // Pass 3: partition 64 cells by sign of (K[i] - mu) . axis and compute exact cluster means
-    float k0 = 0.0, k1 = 0.0, v0 = 0.0, v1 = 0.0;
+    float k0_0 = 0.0, k1_0 = 0.0, v0_0 = 0.0, v1_0 = 0.0;
+    float k0_1 = 0.0, k1_1 = 0.0, v0_1 = 0.0, v1_1 = 0.0;
     uint cnt0 = 0u, cnt1 = 0u;
     for (uint i = 0u; i < 64u; ++i) {
-        float kv = (d < p.HD) ? load_k(ik3, kvh, c0 + i, d) : 0.0;
-        float dot = wg_sum_f32((kv - mu) * axis);
-        float vv = (d < p.HD) ? load_v(ik3, kvh, c0 + i, d) : 0.0;
+        float kv0 = has_lo ? load_k(ik3, kvh, c0 + i, d) : 0.0;
+        float kv1 = has_hi ? load_k(ik3, kvh, c0 + i, d + 256u) : 0.0;
+        float dot = wg_sum_f32((kv0 - mu0) * axis0 + (kv1 - mu1) * axis1);
+        float vv0 = has_lo ? load_v(ik3, kvh, c0 + i, d) : 0.0;
+        float vv1 = has_hi ? load_v(ik3, kvh, c0 + i, d + 256u) : 0.0;
         if (dot >= 0.0) {
-            k1 += kv;
-            v1 += vv;
+            k1_0 += kv0; v1_0 += vv0;
+            k1_1 += kv1; v1_1 += vv1;
             cnt1 += 1u;
         } else {
-            k0 += kv;
-            v0 += vv;
+            k0_0 += kv0; v0_0 += vv0;
+            k0_1 += kv1; v0_1 += vv1;
             cnt0 += 1u;
         }
     }
@@ -202,11 +268,22 @@ void main() {
     const uint abase = ((ik3 * p.cap_blks + blk) * p.nek2 + kvh) * 2u;
     const float inv0 = (cnt0 > 0u) ? (1.0 / float(cnt0)) : 0.0;
     const float inv1 = (cnt1 > 0u) ? (1.0 / float(cnt1)) : 0.0;
-    if (d < p.HD) {
-        data_ak[(abase + 0u) * p.HD + d] = float16_t(k0 * inv0);
-        data_av[(abase + 0u) * p.HD + d] = float16_t(v0 * inv0);
-        data_ak[(abase + 1u) * p.HD + d] = float16_t(k1 * inv1);
-        data_av[(abase + 1u) * p.HD + d] = float16_t(v1 * inv1);
+    if (has_lo) {
+        data_ak[(abase + 0u) * p.HD + d] = float16_t(k0_0 * inv0);
+        data_av[(abase + 0u) * p.HD + d] = float16_t(v0_0 * inv0);
+        data_ak[(abase + 1u) * p.HD + d] = float16_t(k1_0 * inv1);
+        data_av[(abase + 1u) * p.HD + d] = float16_t(v1_0 * inv1);
+        data_hull[(abase + 0u) * p.HD + d] = float16_t(0.5 * (kmax0 + kmin0));
+        data_hull[(abase + 1u) * p.HD + d] = float16_t(0.5 * (kmax0 - kmin0));
+    }
+    if (has_hi) {
+        const uint d1 = d + 256u;
+        data_ak[(abase + 0u) * p.HD + d1] = float16_t(k0_1 * inv0);
+        data_av[(abase + 0u) * p.HD + d1] = float16_t(v0_1 * inv0);
+        data_ak[(abase + 1u) * p.HD + d1] = float16_t(k1_1 * inv1);
+        data_av[(abase + 1u) * p.HD + d1] = float16_t(v1_1 * inv1);
+        data_hull[(abase + 0u) * p.HD + d1] = float16_t(0.5 * (kmax1 + kmin1));
+        data_hull[(abase + 1u) * p.HD + d1] = float16_t(0.5 * (kmax1 - kmin1));
     }
     if (d == 0u) {
         data_alw[abase + 0u] = (cnt0 > 0u) ? log(float(cnt0)) : -1.0e20;

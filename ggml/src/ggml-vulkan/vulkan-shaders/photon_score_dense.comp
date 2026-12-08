@@ -17,7 +17,8 @@ layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
 layout (binding = 1) readonly  buffer AK     { float16_t data_ak[]; };
 layout (binding = 2) readonly  buffer ALW    { float     data_alw[]; };
 layout (binding = 3) readonly  buffer BUILT  { uint      data_built[]; };
-layout (binding = 4) writeonly buffer HSCORE { float     data_hscore[]; };
+layout (binding = 4) readonly  buffer HULL   { float16_t data_hull[]; };
+layout (binding = 5) writeonly buffer HSCORE { vec2      data_hscore[]; }; // x=Hopfield atom score, y=Lux Hull UB
 
 layout (push_constant) uniform parameter {
     uint HD;
@@ -35,7 +36,7 @@ layout (push_constant) uniform parameter {
 } p;
 
 const uint N_SG    = 256u / SG_SIZE;
-const uint MAX_DPL = 256u / SG_SIZE;
+const uint MAX_DPL = 512u / SG_SIZE;
 
 void main() {
     const uint h   = gl_WorkGroupID.x;
@@ -50,7 +51,7 @@ void main() {
     const uint ik3      = iq3 / (p.neq3 / p.nek3);
     const uint row_z    = iq3 * p.neq1 + tok;
 
-    // Load scaled query vector for head h into registers (compile-time constant indexing -> zero spills)
+    // Load scaled query vector for head h into registers (HD <= 512)
     const uint q_base = iq3 * p.q_s3 + h * p.q_s2 + tok * p.q_s1;
     float q_reg[MAX_DPL];
     [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
@@ -62,7 +63,8 @@ void main() {
 
     for (uint blk = sg; blk < p.n_blks; blk += N_SG) {
         const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
-        float best = -1.0e20;
+        float best_hop  = -1.0e20;
+        float best_hull = -1.0e20;
         if (data_built[built_idx] != 0u) {
             const uint abase = built_idx * 2u;
             [[unroll]] for (uint a = 0u; a < 2u; ++a) {
@@ -79,11 +81,25 @@ void main() {
                     }
                 }
                 float sc = subgroupAdd(dot) + lw;
-                best = max(best, sc);
+                best_hop = max(best_hop, sc);
             }
+
+            // Lux Post-RoPE Convex Hull Zero-Breaker upper bound: max_{t in blk} (q . k_t) <= q . k_mid + |q| . k_rad
+            const uint mid_off = (abase + 0u) * p.HD;
+            const uint rad_off = (abase + 1u) * p.HD;
+            float hull_dot = 0.0;
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                if (d < p.HD) {
+                    const float qv = q_reg[e];
+                    hull_dot = fma(qv, float(data_hull[mid_off + d]), hull_dot);
+                    hull_dot = fma(abs(qv), float(data_hull[rad_off + d]), hull_dot);
+                }
+            }
+            best_hull = subgroupAdd(hull_dot);
         }
         if (lane == 0u) {
-            data_hscore[out_base + blk] = best;
+            data_hscore[out_base + blk] = vec2(best_hop, best_hull);
         }
     }
 }

@@ -5228,14 +5228,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                (device->subgroup_size == 16 || device->subgroup_size == 32 || device->subgroup_size == 64);
     if (device->photon_supported) {
         ggml_vk_create_pipeline(device, device->pipeline_photon_build_atoms, "photon_build_atoms",
-                                photon_build_atoms_len, photon_build_atoms_data, "main", 7,
+                                photon_build_atoms_len, photon_build_atoms_data, "main", 8,
                                 sizeof(vk_op_photon_build_atoms_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_photon_merge_reduce, "photon_merge_reduce",
                                 photon_merge_reduce_len, photon_merge_reduce_data, "main", 4,
                                 sizeof(vk_op_photon_merge_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
         if (device->subgroup_size == 64) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg64",
-                                    photon_score_dense_sg64_len, photon_score_dense_sg64_data, "main", 5,
+                                    photon_score_dense_sg64_len, photon_score_dense_sg64_data, "main", 6,
                                     sizeof(vk_op_photon_score_dense_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
             ggml_vk_create_pipeline(device, device->pipeline_photon_select_dense, "photon_select_dense_sg64",
                                     photon_select_dense_sg64_len, photon_select_dense_sg64_data, "main", 5,
@@ -5245,7 +5245,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
         } else if (device->subgroup_size == 32) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg32",
-                                    photon_score_dense_sg32_len, photon_score_dense_sg32_data, "main", 5,
+                                    photon_score_dense_sg32_len, photon_score_dense_sg32_data, "main", 6,
                                     sizeof(vk_op_photon_score_dense_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
             ggml_vk_create_pipeline(device, device->pipeline_photon_select_dense, "photon_select_dense_sg32",
                                     photon_select_dense_sg32_len, photon_select_dense_sg32_data, "main", 5,
@@ -5255,7 +5255,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
         } else {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg16",
-                                    photon_score_dense_sg16_len, photon_score_dense_sg16_data, "main", 5,
+                                    photon_score_dense_sg16_len, photon_score_dense_sg16_data, "main", 6,
                                     sizeof(vk_op_photon_score_dense_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
             ggml_vk_create_pipeline(device, device->pipeline_photon_select_dense, "photon_select_dense_sg16",
                                     photon_select_dense_sg16_len, photon_select_dense_sg16_data, "main", 5,
@@ -12282,19 +12282,25 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 
 static uint32_t ggml_vk_photon_kv_type_code(ggml_type t) {
     switch (t) {
-        case GGML_TYPE_F16:  return 0u;
-        case GGML_TYPE_Q8_0: return 1u;
-        case GGML_TYPE_Q4_0: return 2u;
-        default:             return 0xFFFFFFFFu;
+        case GGML_TYPE_F16:     return 0u;
+        case GGML_TYPE_Q8_0:    return 1u;
+        case GGML_TYPE_Q4_0:    return 2u;
+        case GGML_TYPE_F8_E4M3: return 3u;
+        case GGML_TYPE_IQ4_NL:  return 4u;
+        case GGML_TYPE_IQ2_NL:  return 5u;
+        default:                return 0xFFFFFFFFu;
     }
 }
 
 static uint32_t ggml_vk_photon_kv_unit_bytes(ggml_type t) {
     switch (t) {
-        case GGML_TYPE_F16:  return 2u;
-        case GGML_TYPE_Q8_0: return 34u;
-        case GGML_TYPE_Q4_0: return 18u;
-        default:             return 0u;
+        case GGML_TYPE_F16:     return 2u;
+        case GGML_TYPE_Q8_0:    return 34u;
+        case GGML_TYPE_Q4_0:    return 18u;
+        case GGML_TYPE_F8_E4M3: return 1u;
+        case GGML_TYPE_IQ4_NL:  return 18u;
+        case GGML_TYPE_IQ2_NL:  return 10u;
+        default:                return 0u;
     }
 }
 
@@ -12365,16 +12371,19 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
         vk_buffer new_av    = ggml_vk_create_buffer_device(ctx->device, atom_bytes);
         vk_buffer new_alw   = ggml_vk_create_buffer_device(ctx->device, alw_bytes);
         vk_buffer new_built = ggml_vk_create_buffer_device(ctx->device, built_bytes);
+        vk_buffer new_hull  = ggml_vk_create_buffer_device(ctx->device, atom_bytes);
         std::lock_guard<std::mutex> lk(ctx->device->photon_mutex);
         vk_photon_bank & b = ctx->device->photon_banks[key];
         if (b.ak)      ggml_vk_destroy_buffer(b.ak);
         if (b.av)      ggml_vk_destroy_buffer(b.av);
         if (b.alw)     ggml_vk_destroy_buffer(b.alw);
         if (b.d_built) ggml_vk_destroy_buffer(b.d_built);
+        if (b.hull)    ggml_vk_destroy_buffer(b.hull);
         b.ak              = std::move(new_ak);
         b.av              = std::move(new_av);
         b.alw             = std::move(new_alw);
         b.d_built         = std::move(new_built);
+        b.hull            = std::move(new_hull);
         b.cap_blks        = want_cap;
         b.HD              = HD;
         b.nek2            = nek2;
@@ -12403,6 +12412,7 @@ static void ggml_vk_photon_free_buffer(const vk_buffer & dev_buf) {
             if (it->second.av)      ggml_vk_destroy_buffer(it->second.av);
             if (it->second.alw)     ggml_vk_destroy_buffer(it->second.alw);
             if (it->second.d_built) ggml_vk_destroy_buffer(it->second.d_built);
+            if (it->second.hull)    ggml_vk_destroy_buffer(it->second.hull);
             it = dev->photon_banks.erase(it);
         } else {
             ++it;
@@ -12621,7 +12631,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 ggml_get_op_params_f32(dst, 2) == 0.0f &&
                                 mask != nullptr && photon_full_mask != nullptr &&
                                 mask->type == GGML_TYPE_F16 && photon_full_mask->type == GGML_TYPE_F16 &&
-                                HSK == HSV && HSK <= 256 && (HSK % 8) == 0 &&
+                                HSK == HSV && HSK <= 512 && (HSK % 8) == 0 &&
                                 photon_k_type != 0xFFFFFFFFu && photon_v_type != 0xFFFFFFFFu &&
                                 (nbk1 % photon_k_ub == 0 && nbk2 % photon_k_ub == 0 && nbk3 % photon_k_ub == 0) &&
                                 (nbv1 % photon_v_ub == 0 && nbv2 % photon_v_ub == 0 && nbv3 % photon_v_ub == 0) &&
@@ -13246,7 +13256,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_atom_buf, (size_t)photon_atom_buf_sz);
         if (photon_dense) {
             const size_t n_rows = (size_t)neq1 * (size_t)neq3;
-            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_hscore_buf, n_rows * (size_t)neq2 * photon_n_blks * sizeof(float));
+            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_hscore_buf, n_rows * (size_t)neq2 * photon_n_blks * 2ull * sizeof(float));
             ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_opened_buf, n_rows * photon_n_blks * sizeof(uint32_t));
             ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_bscore_buf, n_rows * photon_n_blks * sizeof(float));
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_score_dense, 1);
@@ -13300,7 +13310,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     ggml_vk_subbuffer(ctx, photon_bank->ak, 0),
                                     ggml_vk_subbuffer(ctx, photon_bank->av, 0),
                                     ggml_vk_subbuffer(ctx, photon_bank->alw, 0),
-                                    ggml_vk_subbuffer(ctx, photon_bank->d_built, 0) },
+                                    ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
+                                    ggml_vk_subbuffer(ctx, photon_bank->hull, 0) },
                                   build_pc, { photon_n_blks, (uint32_t)nek2, (uint32_t)nek3 });
         ggml_vk_sync_buffers(ctx, subctx);
 
@@ -13317,6 +13328,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                         ggml_vk_subbuffer(ctx, photon_bank->ak, 0),
                                         ggml_vk_subbuffer(ctx, photon_bank->alw, 0),
                                         ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
+                                        ggml_vk_subbuffer(ctx, photon_bank->hull, 0),
                                         ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0) },
                                       score_pc, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
             ggml_vk_sync_buffers(ctx, subctx);
@@ -26933,6 +26945,7 @@ vk_device_struct::~vk_device_struct() {
             if (kv.second.av)      ggml_vk_destroy_buffer(kv.second.av);
             if (kv.second.alw)     ggml_vk_destroy_buffer(kv.second.alw);
             if (kv.second.d_built) ggml_vk_destroy_buffer(kv.second.d_built);
+            if (kv.second.hull)    ggml_vk_destroy_buffer(kv.second.hull);
         }
         photon_banks.clear();
     }

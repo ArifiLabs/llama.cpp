@@ -49,13 +49,13 @@ layout (push_constant) uniform parameter {
 } p;
 
 const uint N_SG    = 256u / SG_SIZE;
-const uint MAX_DPL = 256u / SG_SIZE;
+const uint MAX_DPL = 512u / SG_SIZE;
 const uint MAX_HPW = 16u / N_SG;
 
-shared uint  s_red_u[32];
-shared float s_ak[2][256];
-shared float s_av[2][256];
-shared float s_alw[2];
+shared uint      s_red_u[32];
+shared float16_t s_ak[2][512];
+shared float16_t s_av[2][512];
+shared float     s_alw[2];
 
 uint wg_sum_u32(uint v) {
     v = subgroupAdd(v);
@@ -141,11 +141,11 @@ void main() {
         }
 
         const uint abase = built_idx * 2u;
-        if (tid < p.HD) {
-            s_ak[0][tid] = float(data_ak[(abase + 0u) * p.HD + tid]);
-            s_ak[1][tid] = float(data_ak[(abase + 1u) * p.HD + tid]);
-            s_av[0][tid] = float(data_av[(abase + 0u) * p.HD + tid]);
-            s_av[1][tid] = float(data_av[(abase + 1u) * p.HD + tid]);
+        for (uint d = tid; d < p.HD; d += 256u) {
+            s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+            s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+            s_av[0][d] = data_av[(abase + 0u) * p.HD + d];
+            s_av[1][d] = data_av[(abase + 1u) * p.HD + d];
         }
         if (tid < 2u) {
             s_alw[tid] = data_alw[abase + tid] + log_adj;
@@ -161,8 +161,8 @@ void main() {
             float v_r[MAX_DPL];
             [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
                 const uint d = lane + e * SG_SIZE;
-                k_r[e] = (d < p.HD) ? s_ak[a][d] : 0.0;
-                v_r[e] = (d < p.HD) ? s_av[a][d] : 0.0;
+                k_r[e] = (d < p.HD) ? float(s_ak[a][d]) : 0.0;
+                v_r[e] = (d < p.HD) ? float(s_av[a][d]) : 0.0;
             }
             [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
                 const uint h_loc = sg + hi * N_SG;

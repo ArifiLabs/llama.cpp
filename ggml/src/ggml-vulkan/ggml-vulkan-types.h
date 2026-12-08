@@ -827,6 +827,7 @@ struct vk_photon_bank {
     vk_buffer av;
     vk_buffer alw;
     vk_buffer d_built;
+    vk_buffer hull;
     uint32_t cap_blks = 0;
     uint32_t HD       = 0;
     uint32_t nek2     = 0;
