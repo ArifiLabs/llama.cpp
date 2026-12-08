@@ -134,11 +134,17 @@ layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifndef MUL_MAT_ID
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+layout (binding = 4) readonly buffer WS {float data_ws[];};
+#endif
 #endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+layout (binding = 5) readonly buffer WS {float data_ws[];};
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -161,6 +167,7 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint weight_scale_mode;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -181,6 +188,7 @@ layout (push_constant) uniform parameter
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
+    uint weight_scale_mode;
 #endif
 } p;
 
@@ -512,6 +520,31 @@ void main() {
     const uint dr = ir * BM + warp_r * WM;
     const uint dc = ic * BN + warp_c * WN;
 
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+    if (p.weight_scale_mode == 1u
+#ifdef MUL_MAT_ID
+        || p.weight_scale_mode == 2u
+#endif
+    ) {
+#ifdef MUL_MAT_ID
+        const float ws_s = (p.weight_scale_mode == 2u) ? data_ws[expert_idx] : data_ws[0];
+#else
+        const float ws_s = data_ws[0];
+#endif
+#ifdef COOPMAT
+        [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; ++j) {
+            [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
+                sums[j][i] *= ACC_TYPE(ws_s);
+            }
+        }
+#else
+        [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
+            sums[i] *= ACC_TYPE(ws_s);
+        }
+#endif
+    }
+#endif
+
 #ifndef MUL_MAT_ID
     uint offsets = batch_idx * p.batch_stride_d;
     if (!stream_k) {
@@ -541,7 +574,13 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    float val = float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                    if (p.weight_scale_mode == 3u) {
+                        val *= data_ws[expert_idx * p.stride_d + dr + cm_row * TM + store_r];
+                    }
+#endif
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(val);
                 }
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -561,17 +600,28 @@ void main() {
             } else {
                 const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
                 const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                const bool per_row_ws = (p.weight_scale_mode == 2u);
+#else
+                const bool per_row_ws = false;
+#endif
 
-                if (is_aligned && is_in_bounds) {
+                if (is_aligned && is_in_bounds && !per_row_ws) {
                     // Full coopMat is within bounds and stride_d is aligned with 16B
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
                 } else if (is_in_bounds) {
-                    // Full coopMat is within bounds, but stride_d is not aligned
+                    // Full coopMat is within bounds, but stride_d is not aligned (or per-row weight scale)
                     coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
 
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
-                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                        float val = float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                        if (per_row_ws) {
+                            val *= data_ws[dr + cm_row * TM + store_r];
+                        }
+#endif
+                        data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(val);
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
@@ -581,7 +631,13 @@ void main() {
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                     [[unroll]] for (uint col = 0; col < TN; col += storestride) {
                         if (dr + cm_row * TM + store_r < p.M && dc + cm_col * TN + col + store_c < p.N) {
-                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                            float val = float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                            if (per_row_ws) {
+                                val *= data_ws[dr + cm_row * TM + store_r];
+                            }
+#endif
+                            data_d[offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(val);
                         }
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -607,10 +663,22 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        float vx = float(sums[sums_idx].x);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                        if (p.weight_scale_mode == 3u) {
+                            vx *= data_ws[expert_idx * p.stride_d + dr_warp + 2 * cr];
+                        }
+#endif
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(vx);
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        float vy = float(sums[sums_idx].y);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                        if (p.weight_scale_mode == 3u) {
+                            vy *= data_ws[expert_idx * p.stride_d + dr_warp + 2 * cr + 1];
+                        }
+#endif
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(vy);
                     }
 #else
                     if (stream_k) {
@@ -624,10 +692,22 @@ void main() {
                         }
                     } else {
                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                            float vx = float(sums[sums_idx].x);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                            if (p.weight_scale_mode == 2u) {
+                                vx *= data_ws[dr_warp + 2 * cr];
+                            }
+#endif
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(vx);
                         }
                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                            float vy = float(sums[sums_idx].y);
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+                            if (p.weight_scale_mode == 2u) {
+                                vy *= data_ws[dr_warp + 2 * cr + 1];
+                            }
+#endif
+                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(vy);
                         }
                     }
 #endif // MUL_MAT_ID
