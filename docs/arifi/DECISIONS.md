@@ -4,7 +4,7 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
 
 1. **Portable `ggml-vulkan` over ROCm/HIP for AMD iGPUs**
    - *Decision:* Standardize 100% on portable `ggml-vulkan` for both Windows (Adrenalin) and Linux (Mesa RADV).
-   - *Why:* Zero proprietary driver lock-in, works out-of-the-box on Windows & Linux laptops/mini-PCs, and our tuned Vulkan kernels **beat** both Strata HIP (`+13.1%` Flash-Next pp2k, `+23.8%` chat) and Project Maya HIP (`+28.8%` GLM decode, `+9.5%` pp2k) while delivering the first Windows AMD Vulkan run of 220B Hy4-Flash and 763B DeepSeek-V4.1-Flash.
+   - *Why:* Zero proprietary driver lock-in, works out-of-the-box on Windows & Linux laptops/mini-PCs, and our tuned Vulkan kernels **beat** both Strata HIP (`+13.1%` Flash-Next 2K prefill, `+23.8%` chat) and Project Maya HIP (`+28.8%` GLM decode, `+9.5%` 2K prefill) while delivering the first Windows AMD Vulkan run of 220B Hy4-Flash and 763B DeepSeek-V4.1-Flash.
 
 2. **Automatic NVMe MoE Pool (`arifi_auto_moe_pool`) — Zero Manual Env Vars**
    - *Decision:* Engage NVMe MoE expert streaming automatically whenever `(model_bytes - lazy_engram_bytes) + 4 GiB reserve > free Vulkan VRAM`.
@@ -16,7 +16,7 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
 
 4. **`Ora 2.6bpw` Over ISTA `GSQ-RCO IQ2_S` for `Inkling-2-Mini`**
    - *Decision:* Ship `oracomputing/Inkling-2-Mini-Ora-GGUF` (`Ora 2.6bpw`) as our recommended Inkling-2-Mini quant.
-   - *Why:* Ora Computing's Dec 2, 2026 evaluation confirmed `Ora 2.6bpw` is `0.5 GB` smaller (`8.4` vs `9.0 GB`), retains higher benchmark accuracy (`97.9%` vs `97.2%`, `+3.9 pp` BFCL single-turn, `+2.05 pp` AIME25), and stays closer to original KL divergence on `94%` of replies — and runs at `36.14` chat / `50.58` ceiling with our 5-op Vulkan fusions.
+   - *Why:* Ora Computing's Dec 2, 2026 evaluation confirmed `Ora 2.6bpw` is `0.5 GB` smaller (`8.4` vs `9.0 GB`), retains higher benchmark accuracy (`97.9%` vs `97.2%`, `+3.9 tok/s prefill` BFCL single-turn, `+2.05 tok/s prefill` AIME25), and stays closer to original KL divergence on `94%` of replies — and runs at `36.14` chat / `50.58` ceiling with our 5-op Vulkan fusions.
 
 5. **`Q8_0` Over `Q4_K_M` for `Hy4-Flash` Native 0-KV `DFly2`**
    - *Decision:* Recommend `AngelSlim/Hy4-Flash-GGUF/hy4-flash_dfly_Q8_0.gguf` (`862 MB`).
@@ -27,7 +27,7 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
    - *Why:* Standard ISTA-DASLab `GSQ-RCO` (`IQ2_XXS`/`IQ2_XS`/`IQ3_S`) and `Ora` quants achieve `97.9%–99.8%` recovery using standard GGUF quant types that stay 100% compatible with upstream `llama.cpp` and our tuned Vulkan kernels.
 
 7. **Radical Benchmark Transparency (Never Mix Prompts)**
-   - *Decision:* Every benchmark table separates **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`pp2k`)** with `temperature=0`, `seed=42`, and `TOKENS_EXACT` checks.
+   - *Decision:* Every benchmark table separates **Real C++20 Coding**, **Short Chat**, **Long Prose**, **Max Ceiling** (`Count 1..300`, 100% acceptance upper bound), and **2k Prefill (`2K prefill`)** with `temperature=0`, `seed=42`, and `TOKENS_EXACT` checks.
 
 
 8. **100% End-to-End `llama-server` Transparency Policy (`v1.2.2-b12985`)**
@@ -57,6 +57,23 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
 14. **11-Bit LDS-Compacted `TOP_K` Radix Select Routing `k >= 256` (`8d5f6a7338`)**
     - *Decision:* Move from 4-pass 8-bit (`5×` reads) to 11+11+10-bit LDS-compacted radix select (`24.8 KiB` LDS, `2×` reads) and route `k >= 256` to radix select.
     - *Why:* Speeds up Qwen4 `TOP_K` `6.95×` (`65.4 -> 9.41 ms`, `62.7 GB/s` wire speed) on X1 and `1.13-2.02×` across `9/9` large `k=2048` shapes on SER7 RADV `wave64` (`534/534` `TOP_K` + `38/38` `TOP_K_MASK` PASS).
+
+15. **Native 2-Bit Gaussian Lloyd-Max KV (`IQ2_NL`) Paired with `IQ4_NL` Keys (`308b2f0954`)**
+    - *Decision:* Ship native `GGML_TYPE_IQ2_NL` (`2.50 b/v`) with automatic Hadamard rotation and fused `dequant_iq4_nl_transpose` instead of uniform 2-bit KV quantization.
+    - *Why:* Cuts KV VRAM `-78.12%` vs `F16` (`K4/V2`) with `1.85x` lower quant error and `3.67x` lower dot error than `q2_0`, holding `5/5 + 7747` recall from `32K` to `472K` and character-for-character F16 parity on 32K SER7 Flint.
+
+16. **PHOTON v2 Convex Hull Sparse Prefill via `mask_opt_buf` (`0004c0e25c`, `cb4cb8b1fd`)**
+    - *Decision:* Compute exact interval-arithmetic KV block bounds in Pass 1 and punch `MASK_OPT_ALL_NEG_INF` into `mask_opt_buf` rather than forking every FlashAttention shader.
+    - *Why:* Delivers `2.04x-2.23x` faster `128K-221K` prefill on X1 and `+64.25%` on SER7 `50K` with zero FlashAttention shader edits and `5/5 + 7747` exact recall.
+
+17. **NVFP4 `weight_scale` Epilogue Fold in `mul_mm` Only; Reject `T=1` `MUL_MAT_ADD` Serialization (`eccb8e21b9`)**
+    - *Decision:* Fold `weight_scale` into `mul_mm.comp` (`T > 1`) and unlock `gather_wide` (`T=9..16`), while rejecting `T=1` `MUL_MAT_ADD` / `MUL_MAT_ID_MUL` fusion on NVFP4.
+    - *Why:* `mul_mm` fold saves `6+ GB` DRAM per prefill (`+11.30%` X1 / `+14.17%` SER7 `512-tok prefill`, `100%` bit-exact SHA-256), whereas `T=1` fusion serialized `shared_expert_down` behind MoE `down_proj` (`-0.61%` to `-1.34%` on `Flint 64-tok decode`) and was cleanly discarded.
+
+18. **Self-Healing `64 MiB` Vulkan Pipeline Cache + Atomic Save + FIFO Async NVMe `.akvc` (`0a418ab25e`, `4ad84aba19`)**
+    - *Decision:* Cap Vulkan pipeline cache at `64 MiB` with bulk I/O, debounced atomic `MoveFileExA`/`rename` saves, and orphan `.tmp` cleanup, and move `.akvc` disk saves onto a FIFO background thread.
+    - *Why:* Eliminates `270 MB + 385 MB .tmp` cache bloat (`-> 3.55 MiB`, `-6.07 s` startup, `6.7x-11.3x` faster cold Turn-1 TTFT) and cuts NVMe end-of-request stalls `14.1x` (`961 -> 68 ms`) with clean `SIGTERM`/`CTRL_BREAK` draining.
+
 
 15. **Strictly Opt-In External Directional Ablation (`--ablate-vector`, `7ed1783ac8`)**
     - *Decision:* Support Project Maya GGUF refusal-direction vectors only when explicitly passed on the CLI, with zero baked vectors and zero overhead when omitted.
