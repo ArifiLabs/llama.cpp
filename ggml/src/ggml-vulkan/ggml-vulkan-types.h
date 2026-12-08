@@ -851,10 +851,15 @@ struct vk_device_struct {
     // compiles straight from here instead of re-walking the whole table.
     std::unordered_map<const vk_pipeline_struct *, std::shared_ptr<CompileTask>> pipeline_tasks;
 
-    // lane-310 P1: on-disk pipeline cache (null when off); dirty = a pipeline was built since the last save
+    // lane-310 P1 / v1.2.4-rc3: on-disk pipeline cache (null when off); dirty = a pipeline was built since the last save
     vk::PipelineCache pipeline_cache;
     std::string pipeline_cache_path;
     std::atomic<bool> pipeline_cache_dirty {false};
+    std::atomic<int64_t> pipeline_cache_last_compile_ns {0};
+    std::atomic<int64_t> pipeline_cache_last_save_ns {0};
+    size_t pipeline_cache_loaded_size = 0;
+    bool   pipeline_cache_reset_old   = false;
+    std::mutex pipeline_cache_save_mutex;
 
     uint32_t debug_cmdbuf_idx {};
 

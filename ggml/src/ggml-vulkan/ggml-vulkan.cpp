@@ -604,9 +604,69 @@ static bool ggml_vk_pipeline_cache_header_ok(const vk_device & device, const std
            memcmp(d.data() + sizeof(h), device->properties.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
 }
 
-static std::vector<char> ggml_vk_read_file(const std::string & path) {
-    std::ifstream f(path, std::ios::binary);
-    return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+static int64_t ggml_vk_steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static size_t ggml_vk_pipeline_cache_max_bytes() {
+    static const size_t cap = []() -> size_t {
+        if (const char * e = getenv("GGML_VK_PIPELINE_CACHE_MAX_MIB")) {
+            char * end = nullptr;
+            const unsigned long long v = std::strtoull(e, &end, 10);
+            if (end != e) {
+                return (size_t) v << 20; // 0 = unlimited
+            }
+        }
+        return (size_t) 64 << 20; // 64 MiB default cap prevents historical multi-build bloat
+    }();
+    return cap;
+}
+
+static std::vector<char> ggml_vk_read_file(const std::string & path, size_t max_bytes = 0, bool * exceeded_cap = nullptr) {
+    if (exceeded_cap) {
+        *exceeded_cap = false;
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return {};
+    }
+    const std::streamoff sz = f.tellg();
+    if (sz <= 0) {
+        return {};
+    }
+    if (max_bytes > 0 && (size_t) sz > max_bytes) {
+        if (exceeded_cap) {
+            *exceeded_cap = true;
+        }
+        return {};
+    }
+    std::vector<char> data((size_t) sz);
+    f.seekg(0, std::ios::beg);
+    if (!f.read(data.data(), sz)) {
+        return {};
+    }
+    return data;
+}
+
+static void ggml_vk_cleanup_stale_cache_tmps(const std::string & dir, const std::string & base_filename) {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const std::string prefix = base_filename + ".tmp";
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            break;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.rfind(prefix, 0) != 0) {
+            continue;
+        }
+        std::error_code tec;
+        const auto mtime = entry.last_write_time(tec);
+        if (!tec && now - mtime > std::chrono::seconds(120)) {
+            std::filesystem::remove(entry.path(), tec);
+        }
+    }
 }
 
 static void ggml_vk_pipeline_cache_init(vk_device & device) {
@@ -631,17 +691,29 @@ static void ggml_vk_pipeline_cache_init(vk_device & device) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     char name[64];
-    snprintf(name, sizeof(name), "/vk-%08x-%08x-", device->properties.vendorID, device->properties.deviceID);
-    std::string path = dir + name;
+    snprintf(name, sizeof(name), "vk-%08x-%08x-", device->properties.vendorID, device->properties.deviceID);
+    std::string base_filename = name;
     for (uint8_t b : device->properties.pipelineCacheUUID) {
         snprintf(name, sizeof(name), "%02x", b);
-        path += name;
+        base_filename += name;
     }
-    path += ".bin";
+    base_filename += ".bin";
+    std::string path = dir + "/" + base_filename;
 
-    std::vector<char> data = ggml_vk_read_file(path);
-    const bool ok = ggml_vk_pipeline_cache_header_ok(device, data);
-    if (!data.empty() && !ok) {
+    ggml_vk_cleanup_stale_cache_tmps(dir, base_filename);
+
+    const size_t max_bytes = ggml_vk_pipeline_cache_max_bytes();
+    bool oversized = false;
+    std::vector<char> data = ggml_vk_read_file(path, max_bytes, &oversized);
+    if (oversized) {
+        std::error_code sec;
+        const uintmax_t actual = std::filesystem::file_size(path, sec);
+        GGML_LOG_INFO("ggml_vulkan: pipeline cache %s is %.1f MiB (> %.1f MiB cap), rotating fresh\n",
+                path.c_str(), (double) actual / (1024.0 * 1024.0), (double) max_bytes / (1024.0 * 1024.0));
+        device->pipeline_cache_reset_old = true;
+    }
+    const bool ok = !oversized && ggml_vk_pipeline_cache_header_ok(device, data);
+    if (!oversized && !data.empty() && !ok) {
         GGML_LOG_WARN("ggml_vulkan: pipeline cache %s rejected (header does not match this device/driver), starting empty\n", path.c_str());
     }
     try {
@@ -654,23 +726,76 @@ static void ggml_vk_pipeline_cache_init(vk_device & device) {
         }
     }
     device->pipeline_cache_path = path;
+    device->pipeline_cache_last_save_ns.store(ggml_vk_steady_ns(), std::memory_order_relaxed);
+    if (ok) {
+        size_t cur_sz = 0;
+        if (vkGetPipelineCacheData(static_cast<VkDevice>(device->device), static_cast<VkPipelineCache>(device->pipeline_cache), &cur_sz, nullptr) == VK_SUCCESS) {
+            device->pipeline_cache_loaded_size = cur_sz;
+        } else {
+            device->pipeline_cache_loaded_size = data.size();
+        }
+    } else {
+        device->pipeline_cache_loaded_size = 0;
+    }
     GGML_LOG_INFO("ggml_vulkan: pipeline cache %s: %zu bytes loaded\n", path.c_str(), ok ? data.size() : (size_t) 0);
 }
 
 // Merge what another process saved meanwhile into a scratch cache (ours is only a merge source, so pipeline builds on
 // other threads stay legal), then replace the file atomically.
-static void ggml_vk_pipeline_cache_save(vk_device & device) {
-    if (!device->pipeline_cache || !device->pipeline_cache_dirty.exchange(false)) {
+// When force == false (graph_compute hot path), skip during active compile bursts and debounce saves so first-turn
+// inference never stalls on disk I/O or driver cache merges; ~vk_device_struct passes force == true on clean exit.
+static void ggml_vk_pipeline_cache_save(vk_device & device, bool force = false) {
+    if (!device->pipeline_cache || !device->pipeline_cache_dirty.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int64_t now_ns = ggml_vk_steady_ns();
+    if (!force) {
+        constexpr int64_t kCompileQuietNs = 15LL * 1000LL * 1000LL * 1000LL;
+        constexpr int64_t kMinSaveGapNs   = 30LL * 1000LL * 1000LL * 1000LL;
+        const int64_t last_compile = device->pipeline_cache_last_compile_ns.load(std::memory_order_relaxed);
+        const int64_t last_save    = device->pipeline_cache_last_save_ns.load(std::memory_order_relaxed);
+        if (now_ns - last_compile < kCompileQuietNs || now_ns - last_save < kMinSaveGapNs) {
+            return;
+        }
+    }
+    std::unique_lock<std::mutex> save_lk(device->pipeline_cache_save_mutex, std::defer_lock);
+    if (force) {
+        save_lk.lock();
+    } else if (!save_lk.try_lock()) {
+        return;
+    }
+    if (!device->pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
     try {
-        std::vector<char> old = ggml_vk_read_file(device->pipeline_cache_path);
-        const bool ok = ggml_vk_pipeline_cache_header_ok(device, old);
-        vk::PipelineCache merged = device->device.createPipelineCache({ {}, ok ? old.size() : 0, ok ? old.data() : nullptr });
-        device->device.mergePipelineCaches(merged, device->pipeline_cache);
-        std::vector<uint8_t> data = device->device.getPipelineCacheData(merged);
-        device->device.destroyPipelineCache(merged);
-        const std::string tmp = device->pipeline_cache_path + ".tmp" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        size_t cur_sz = 0;
+        const bool have_cur_sz = vkGetPipelineCacheData(
+            static_cast<VkDevice>(device->device),
+            static_cast<VkPipelineCache>(device->pipeline_cache),
+            &cur_sz, nullptr) == VK_SUCCESS;
+        // 100% cache hit: driver cache size did not grow since load/last save, so skip merge & disk write completely
+        if (!device->pipeline_cache_reset_old && have_cur_sz && device->pipeline_cache_loaded_size > 0 && cur_sz == device->pipeline_cache_loaded_size) {
+            device->pipeline_cache_last_save_ns.store(now_ns, std::memory_order_relaxed);
+            return;
+        }
+
+        const size_t max_bytes = ggml_vk_pipeline_cache_max_bytes();
+        std::vector<uint8_t> data;
+        bool old_oversized = device->pipeline_cache_reset_old;
+        std::vector<char> old = old_oversized ? std::vector<char>{} : ggml_vk_read_file(device->pipeline_cache_path, max_bytes, &old_oversized);
+        const bool ok = !old_oversized && ggml_vk_pipeline_cache_header_ok(device, old);
+        if (ok) {
+            vk::PipelineCache merged = device->device.createPipelineCache({ {}, old.size(), old.data() });
+            device->device.mergePipelineCaches(merged, device->pipeline_cache);
+            data = device->device.getPipelineCacheData(merged);
+            device->device.destroyPipelineCache(merged);
+        } else {
+            data = device->device.getPipelineCacheData(device->pipeline_cache);
+        }
+        if (data.empty()) {
+            return;
+        }
+        const std::string tmp = device->pipeline_cache_path + ".tmp" + std::to_string(now_ns);
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             f.write((const char *) data.data(), data.size());
@@ -680,11 +805,27 @@ static void ggml_vk_pipeline_cache_save(vk_device & device) {
                 return;
             }
         }
+#ifdef _WIN32
+        if (!MoveFileExA(tmp.c_str(), device->pipeline_cache_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+#else
         std::error_code ec;
         std::filesystem::rename(tmp, device->pipeline_cache_path, ec);
         if (ec) {
             std::filesystem::remove(tmp, ec);
+            return;
         }
+#endif
+        device->pipeline_cache_reset_old = false;
+        if (have_cur_sz) {
+            device->pipeline_cache_loaded_size = cur_sz;
+        } else {
+            device->pipeline_cache_loaded_size = data.size();
+        }
+        device->pipeline_cache_last_save_ns.store(ggml_vk_steady_ns(), std::memory_order_relaxed);
     } catch (const vk::SystemError & e) {
         GGML_LOG_WARN("ggml_vulkan: pipeline cache save failed: %s\n", e.what());
     }
@@ -1256,7 +1397,8 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     try {
         pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
         if (device->pipeline_cache) {
-            device->pipeline_cache_dirty = true;
+            device->pipeline_cache_last_compile_ns.store(ggml_vk_steady_ns(), std::memory_order_relaxed);
+            device->pipeline_cache_dirty.store(true, std::memory_order_release);
         }
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
@@ -14449,6 +14591,37 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                     pipeline = it->second;
                 } else {
                     ctx->device->pipeline_solve_tri_f32[solve_tri_pipeline_state] = pipeline = std::make_shared<vk_pipeline_struct>();
+                    // Register CompileTask directly so new (N, K) shapes compile in O(1) without re-walking ggml_vk_load_shaders
+                    const uint32_t batch_N = ctx->device->properties.limits.maxComputeSharedMemorySize /
+                        ((solve_tri_pipeline_state.N + solve_tri_pipeline_state.K) * sizeof(float));
+                    const uint32_t block_size = std::max(128u, 1u << (uint32_t)ceilf(log2f(float(solve_tri_pipeline_state.K))));
+                    const uint32_t req_sg = get_subgroup_size("solve_tri_f32", ctx->device->architecture);
+                    const std::vector<uint32_t> spec = { 0, solve_tri_pipeline_state.N, solve_tri_pipeline_state.K, batch_N, block_size };
+                    int num_pipelines = 1;
+#if defined(VK_EXT_shader_64bit_indexing)
+                    if (ctx->device->shader_64b_indexing) {
+                        num_pipelines = 2;
+                    }
+#endif
+                    vk_pipeline * ptr = &pipeline;
+                    for (int i = 0; i < num_pipelines; ++i, ptr = &(*ptr)->next) {
+                        vk_pipeline & pl = *ptr;
+                        if (!pl) {
+                            pl = std::make_shared<vk_pipeline_struct>();
+                        }
+                        pl->name = "solve_tri_f32";
+                        pl->parameter_count = 3;
+                        pl->push_constant_size = sizeof(vk_op_binary_push_constants);
+                        pl->wg_denoms = {1, 1, 1};
+                        pl->align = 1;
+                        pl->initialized = true;
+#if defined(VK_EXT_shader_64bit_indexing)
+                        pl->is_64b_indexing = (i == 1);
+#endif
+                        ctx->device->pipeline_tasks.emplace(pl.get(), std::make_shared<CompileTask>(CompileTask{
+                            pl, solve_tri_f32_len, solve_tri_f32_data, "main", 3, {1, 1, 1}, spec, true, false, req_sg
+                        }));
+                    }
                 }
             }
 
@@ -27028,7 +27201,7 @@ vk_device_struct::~vk_device_struct() {
 
     if (pipeline_cache) {
         vk_device self(this, [](vk_device_struct *) {});
-        ggml_vk_pipeline_cache_save(self);
+        ggml_vk_pipeline_cache_save(self, /*force=*/true);
         device.destroyPipelineCache(pipeline_cache);
     }
 
