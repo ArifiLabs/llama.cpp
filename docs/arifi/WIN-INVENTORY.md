@@ -1,11 +1,29 @@
-# ArifiLabs `llama.cpp` — Win Inventory (`v1.2.2-b12985`)
+# ArifiLabs `llama.cpp`: Win Inventory (`v1.2.3`)
 
 > **Purpose:** Single source of truth for every engineering change in ArifiLabs `llama.cpp` above upstream **`ggml-org/llama.cpp`**. Before every future upstream rebase, check each module against upstream commits so merged PRs drop cleanly and **zero wins are ever lost**.
 
 **Baseline:** `ggml-org/llama.cpp` `b12898` (`441d045986`)
-**ArifiLabs Release:** **`v1.2.2-b12985`** (engine `afbad97894`, verified dual-rig on Windows 890M AMDVLK + Linux 780M Mesa RADV `wave64` `8,167/8,167` TBO, `0` resets, `0` env vars)
+**ArifiLabs Release:** **`v1.2.3`** (engine `0426cfe961` / release `f71240e5bd`, verified dual-rig on Windows 890M AMDVLK + Linux 780M Mesa RADV `wave64` + Zen 4 CPU **`16,733/16,733`** TBO, `0` resets, `0` env vars)
 
-## `v1.2.2-b12985` (`afbad97894`, +7 Engine Commits Above `v1.2.1-b12977`) New Modules & Kernel Wins
+## `v1.2.3` (`0426cfe961`, +17 Engine Commits Above `v1.2.2-b12985`) New Modules & Kernel Wins
+- **Universal Restart-Persistent Bit-Exact NVMe SSD Prefix Cache (`0426cfe961` — `--cache-disk-dir`, `--cache-disk-mib`, `--cache-disk-min-tokens`):**
+  - Crash-safe L2 `.akvc` store inside `server_prompt_cache` (`tools/server/server-slot-sched.{h,cpp}`) saving KV + recurrent checkpoints + speculative draft state atomically via `.tmp -> .akvc` rename, isolated by a strict 64-bit model/KV/context fingerprint and supporting `--cache-ram 0`. Delivers **`153.9×` cold-restart TTFT on 128K Qwen4** (`202.3 s -> 1.31 s`) and **`93.1×`** on brand-new questions on X1 890M, plus **`211.1×` TTFT (`95.4 s -> 0.452 s`, `2.12 GB/s` load, bit-exact SHA)** and **`31.4×`** unseen follow-up (`2/2` needles) after `SIGKILL` on SER7 Linux 780M, and **`28.2×` bit-exact** on Flint-v1.1 32K ISWA.
+- **11-Bit LDS-Compacted `TOP_K` Radix Select (`8d5f6a7338`):**
+  - Upgrades `topk_radix_select.comp` to 11+11+10-bit radix with early-exit and Pass-1 LDS compaction (`24.8 KiB <= 32 KiB` LDS, cutting passes from `5×` to `2×` reads) and routes `k >= 256` directly to radix select -> **`6.95×` faster Qwen4 `TOP_K`** (`65.4 -> 9.41 ms`, `62.7 GB/s` wire speed) on X1 890M and **`1.13-2.02×` faster** (`534/534` `TOP_K` + `38/38` `TOP_K_MASK` PASS) on SER7 Linux RADV `wave64`.
+- **CoopMat1 `16×16×16` WMMA `LIGHTNING_INDEXER` Prefill Kernel (`fd7ab8104f`):**
+  - `lightning_indexer_cm1.comp` (`sg32` + `sg64`, `30.3 KiB <= 32 KiB` LDS, `f16`/`q8_0`/`f8_e4m3`) -> **`2.78×` faster at 64K** on X1 890M and **`5.54-7.85×` faster (`3.67 TFLOPS`)** on SER7 RADV `wave64` (`294/294` TBO PASS, eliminates the Linux AMDGPU 2 s ring timeout at `kv=65536 nb=2048`), unlocking `Qwen4` **`128K` `580.1 pp`**, **`234K` `547.3 pp` / `41.4` DFlash2**, **`472K` `480.7 pp`**, and **`944K (~1M)` `357.2 pp` (`+78.9%`)**.
+- **Native Vulkan `F8_E4M3` FP8 KV Cache & Upstream `#33912` `unit_scales` Fix (`75cab0bc4a`, `85d77da97e`):**
+  - Native Vulkan `F8_E4M3` across `SET_ROWS`, `CPY`, `FLASH_ATTN_EXT` (scalar/CM1/CM2/sparse), and `LIGHTNING_INDEXER` (`169/169` Vulkan0+CPU TBO PASS) plus fixes `llama-kv-cache.cpp` `unit_scales` `clear()` zeroing across both CPU and Vulkan (`Qwen4` PPL `7.7066` on 890M / `8.2442` on 780M; `4/4` architectures green).
+- **Vulkan & CPU Kernel Fusion Wave (`20d9ccaede`..`d52645b569`):**
+  - **AMD `mul_mmq_cm1` load-only A + split scale prefetch** (`58d677b4e1`, `#32919` + `IQ3_S` upgrade): fleet-wide `pp2k` records (`Qwen3.5-4B` `863.1 +14.7%`, `Ornith` `812.7`/`838.8`, `Flint` `721.1`/`810.0`, `DeepSeek 763B` `73.95 +12.5%`, SER7 `MiniCPM5` `+8.3%`).
+  - **Parallel `split_k_reduce K_PARTS=8` (#33267) + `IQ4_NL` scalar MMQ (#31764) (`20d9ccaede`):** `+22.1%` Flint 36K decode and Hadamard `IQ4_NL` KV beating F16 PPL by `-1.6%`.
+  - **`Q4_0` KV `dequant_q4_0_transpose` (#30738), exact `op_round` (#33528), Qwen3-Coder empty newline (#33772) (`1b19db73f5`):** `+13.0%` Flint `Q4_0` KV prefill on 890M, `+1.7%` on SER7 780M.
+  - **Fused Recurrent & Bias Shaders:** 9-op `GDN_PROLOGUE` (`a2728d336c`, wave32 + wave64, #33868 part 1), 10-op replay `SSM_CONV_HIST` (`d52645b569`, `3.56×`, `-120` dispatches/step, #33868 part 2), `Inkling-2` `REL_BIAS` (`c7ce615bd6`, `2.05×`, #33726), strided F32 `OUT_PROD` (`44fa7db7fe`, #33538), 4-way Qwen4 PLE RAM hot-row cache (`85d77da97e`, #33976), lossless short-ctx QSA indexer bypass (`a274dcac53`, #33873).
+  - **MIT CPU AVX2+FMA+F16C GQA Split-KV FlashAttention (`80f9010839`) + CPU FA `mask32`/barrier trim (`0864d96837`, #33960):** `+12.2%` server CPU decode on X1 and `+10.1%` `d2048` / `+14.0%` `d4096` decode on SER7 Zen 4 (`6,228/6,228` CPU FA TBO PASS).
+- **Universal Directional Ablation & API Upgrades (`7ed1783ac8`, `84aa5eb212`, `44fa7db7fe`, `a274dcac53`):**
+  - Opt-in `--ablate-vector` / `--ablate-vector-scale` / `--ablate-vector-layer-range` (Project Maya GGUF compatible, `2/8 -> 0/8` refusals on SER7 with `3/3` needles preserved), 64-bit detokenize (#33802), Anthropic named `tool_choice` (#33931), Qwen4 `chat_template_kwargs.reasoning_effort`, JSON schema `oneOf`/`anyOf` (#33927), and DFlash `--spec-draft-feature-source` (#33879).
+
+## `v1.2.2-b12985` (`afbad97894`, +7 Engine Commits Above `v1.2.1-b12977`) Modules & Kernel Wins
 - **Native Opt-In Vulkan PHOTON-Hopfield (`afbad97894` — `#8511` QSA Residual + `#8510` Dense-KV Routing):** Clean-room MIT implementation adding 5 GLSL compute shaders (`wave16`/`32`/`64` safe, zero overhead when OFF):
   - **QSA Residual (`--qsa-photon`, `--qsa-photon-topk N`):** Hopfield-weighted tail recovery for sparse QSA (`Qwen4-35B-A3B`) → **`+11.5%` Q8_0 12.2K pp (`532.9`)** on X1 890M (`3/3` needles, exact D-MTP parity) and **`+13.1%` Q8_0 pp (`387.6`) / `+9.2–12.4%` DFlash2 tg (`35.91–36.96`)** on SER7 780M (`51/51` needles, bit-exact SHA).
   - **Dense-KV Routing (`--photon-open R`):** Block-max key-norm + Hopfield summary selection → **`1.59×` F16 (`16.92`) / `1.47×` Q8_0 (`17.36`)** @ 28K on X1 890M (`Qwen3-4B`, `36/36` needles, `EXACT_MATCH` @ `1.0`, `0%` pp overhead) and **`1.30–1.36×` F16 (`18.15–19.05`)** on SER7 780M (`MiniCPM5-2B`, `36/36` needles, `12/12` zero-contamination multi-slot).

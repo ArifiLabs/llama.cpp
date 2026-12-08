@@ -22,7 +22,7 @@ Everyone says you need an H100, RTX 5090, or proprietary CUDA/ROCm lock-in to ru
 - **Universal Restart-Persistent Bit-Exact NVMe SSD Prefix Cache (`--cache-disk-dir`)** →
   - Survives hard `SIGKILL` restarts across **all 11 architectures** (hybrid GDN+QSA, ISWA, MLA, Mamba, speculative drafts) and all KV quants with atomic crash-safe writes, strict 64-bit model/KV/context fingerprint isolation, and `--cache-ram 0` support.
   - **`Qwen4-35B-A3B` `128K` (`117,344` real tokens):** Cold `202.3 s` → **`1.31 s` (`153.9×` TTFT!)** same prompt & **`2.17 s` (`93.1×` TTFT!)** brand-new question (`1.50 GiB`, `4.92 ms` scan, `5/5` needles + `7747`).
-  - **`Qwen4-35B-A3B` `32K`:** **`50.6×` TTFT** (`62.8 s → 1.24 s`), **100% bit-exact SHA** matching cold & in-RAM slots · **`Flint-v1.1` `32K` ISWA:** **`28.2×` TTFT**, **100% bit-exact** vs in-RAM slot.
+  - **`Qwen4-35B-A3B` `32K`:** **`50.6×` TTFT** (`62.8 s -> 1.24 s`, X1 890M) & **`211.1×` TTFT** (`95.4 s -> 0.452 s`, `2.12 GB/s`, SER7 Linux 780M + **`31.4×`** brand-new unseen follow-up), **100% bit-exact SHA** matching cold & in-RAM slots · **`Flint-v1.1` `32K` ISWA:** **`28.2×` TTFT**, **100% bit-exact** vs in-RAM slot.
 - **Real-World `128K → 256K → 512K → 1M` Breakthroughs on an Integrated GPU (Zero Env Vars)** →
   - **CoopMat1 `16×16×16` WMMA `LIGHTNING_INDEXER` (`2.78×` on X1 890M, `5.54–7.85×` on SER7 Linux RADV `wave64` + eliminates 2 s ring timeout!)** + **11-bit LDS-compacted `TOP_K` radix select (`6.95×` faster `Qwen4 TOP_K` at `62.7 GB/s` wire speed!)** + **PHOTON-512**:
   - **`Qwen4-35B-A3B` `128K`:** **`580.09 t/s` prefill** (`PHOTON-512+K8V4`) & **`51.42 t/s` decode** (`DFlash2`, `85.6%` acc, `2.47×` plain!) — `5/5` + `7747`.
@@ -128,6 +128,27 @@ llama-server -m Qwen3.5-4B-Q5_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 
   -dev Vulkan0 -ngl 999 -fa on -b 2048 -ub 2048 -c 16384
 ```
 
+### 7. Native Vulkan `F8_E4M3` FP8 KV Cache & Opt-In Directional Ablation (`--ablate-vector`)
+```bash
+# Native Vulkan F8_E4M3 KV (1.0 B/elem, 107/107 TBO PASS, Qwen4 PPL 7.7066 on 890M / 8.2442 on 780M)
+llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --lazy-mode on -dev Vulkan0 -ngl 999 -fa on -ctk f8_e4m3 -ctv f8_e4m3 -b 1024 -ub 1024 -c 32768
+
+# Opt-in external directional ablation (Project Maya GGUF compatible, 0 overhead when omitted)
+llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --lazy-mode on --ablate-vector Qwen4-35B-A3B-refusal-direction.gguf \
+  -dev Vulkan0 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 16384
+```
+
+### 8. Linux Mesa RADV `wave64` (Radeon 780M · `0` Env Vars · `211.1×` NVMe Restart · `387.2` pp @ 32K)
+```bash
+# Verified on Beelink SER7 Pro (Radeon 780M, Mesa RADV wave64, 0 resets, 0 manual env vars)
+llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --lazy-mode on --qsa-photon --qsa-photon-topk 512 \
+  --cache-disk-dir ./kv-cache --cache-disk-mib 8192 \
+  -dev Vulkan0 -ngl 999 -fa on -ctk q8_0 -ctv q4_0 -b 1024 -ub 1024 -c 36864
+```
+
 ---
 
 ## Full Verified End-to-End `llama-server` Table (`v1.2.3` · All 11 Families)
@@ -171,7 +192,7 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 - **[Verified Settled Performance (`v1.2.3`)](./docs/arifi/PERFORMANCE.md)** — Complete 11-family dual-rig scoreboard, `32K → 1M` real-text scaling, NVMe prefix cache proof, KV quant PPL & Best Running Presets
 - **[Flint 1.1 NVFP4 Benchmark & Upstream Windows UMA Report](./docs/arifi/FLINT-V11-BENCHMARK.md)** — Full `NVFP4` vs `Q4_K_M` speed, WikiText-2 PPL, C++20 diff, and upstream Windows WDDM root cause
 - **[Win Inventory](./docs/arifi/WIN-INVENTORY.md)** — Full map of every ArifiLabs engine innovation above upstream `llama.cpp`
-- **[Platforms & Portability](./docs/arifi/PLATFORMS.md)** — Windows 890M + Linux 780M `wave64` (`14,832/14,832` TBO) Vulkan parity & OS boundary map
+- **[Platforms & Portability](./docs/arifi/PLATFORMS.md)**: Windows 890M + Linux 780M `wave64` (`16,733/16,733` TBO) Vulkan parity & OS boundary map
 - **[Rebase Playbook](./docs/arifi/REBASE-PLAYBOOK.md)** — Clean upstream sync & zero-quality-loss regression gate
 - **[Engineering Decisions](./docs/arifi/DECISIONS.md)** — Architectural decisions & measured trade-offs
 - **[Native 0-KV DFly2 Guide](./docs/arifi/DFLY2-GUIDE.md)** · **[16–32 GB NVMe Guide](./docs/arifi/COMMUNITY-16-32GB-NVME-GUIDE.md)**

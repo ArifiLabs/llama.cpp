@@ -4,17 +4,18 @@ Most local AI users have **16 GB or 32 GB total system RAM** — not a 96–128 
 
 ---
 
-## What Fits Where (Measured on Radeon 890M iGPU, Vulkan0)
+## What Fits Where (Measured on Radeon 890M & Linux 780M iGPUs, Vulkan0, `v1.2.3`)
 
 | Machine Tier | Recommended Models | Mode | Measured Speed | Why It Works |
 |---|---|---|---|---|
-| **16 GB Total RAM** (8–12 GB VRAM/UMA) | `Inkling-2-Mini Ora-2.6bpw` (~11 GB) | Plain / `DSpark` / `DFlash2` | **`22.2` Plain · `37.7` DSpark · `39.6` DFlash2** (`329` pp) | Banded FA cuts rel-bias `805 MB → 401 KB` (`2,000×`) |
-| **16 GB Total RAM** | `Qwen3.5-4B Q5_K_M` (~3.5 GB) | Plain / MTP `n3` | **`21.1` Plain · `31.4` MTP** | Fits 100% in VRAM with room for long context |
-| **24–32 GB Total RAM** | `Qwen3.8-27B UD-Q4_K_XL` (~17 GB) | Plain / MTP `n3` / `DFlash2` | **`4.69` Plain · `13.41` MTP · `18.80` DFlash2** | Dense 27B at nearly 19 t/s on an iGPU |
-| **24–32 GB Total RAM** | `Ornith-1.5-35B-A3B Q4_K_M` (~20 GB) | Plain / MTP `n3` / `DFlash2` | **`31.98` Plain · `46.71` MTP · `45.94` DFlash2** (`549` pp) | Fast 35B MoE fits completely in 24–32 GB |
+| **16 GB Total RAM** (8-12 GB VRAM/UMA) | `Inkling-2-Mini Ora-2.6bpw` (~8.4-11 GB) | Plain / `DFlash2` / `LoopCD` | **`23.4` Plain · `48.4` IQ3_S · `51.3` Ora (`393` pp2k)** | `0× CONT` + fused `REL_BIAS` + 1D banded FA |
+| **16 GB Total RAM** | `Qwen3.5-4B Q5_K_M` (~3.5 GB) | Plain / Built-in MTP `n3` | **`40.5` MTP3 code · `48.7` ceil (`863.1` pp2k)** | Fits 100% in VRAM; `+14.7%` pp2k in `v1.2.3` |
+| **24-32 GB Total RAM** | `Qwen4-35B-A3B GSQ-RCO IQ3_XXS` (`18.1 GiB` GPU) | `--lazy-mode on` + `PHOTON-512` + `--cache-disk-dir` | **`41.9` code / `80.0` ceil (890M) · `387.2` pp @ 32K & `211.1×` NVMe restart (780M)** | Lazy Engram + 4-way PLE cache fits 35B MoE in ~18 GB GPU |
+| **24-32 GB Total RAM** | `Qwen3.8-27B` (`IQ3_S` / `UD-Q4_K_XL`, ~12-17 GB) | Plain / `DFlash2` / `DSpine-b16` | **`44.0` IQ3_S · `33.9` Q4 DSpine (`154.1` plain pp2k)** | Dense 27B at 34-44 t/s peak on an iGPU |
+| **24-32 GB Total RAM** | `Ornith-1.5-35B-A3B` (`Q4_K_M` / `IQ2_XXS`, ~10-20 GB) | Plain / `MTP3` / `DFlash2` | **`49.1` code · `109.8` ceil (`812.7` Q4 / `838.8` IQ2 pp2k)** | Fast 35B MoE fits completely in 24-32 GB |
 | **32 GB Total RAM** (`24 GB` VRAM cap) | **`GLM-5.3-Flash GSQ-RCO 3.0-bit` (`109.4 GB` 460B MoE!)** | Auto NVMe Pool + `DFly2` (`0-KV`) | **`1.63` Plain · `2.12` DFly2 fixed (`24.2` pp)** | **460B flagship MoE streamed live off NVMe!** |
-| **48–64 GB Total RAM** | `Qwen3.8-Flash-Next IQ3_S` (~33 GB) | Plain / MTP / `DFlash2` / `Looped T=2` | **`12.80` Plain · `26.85` MTP · `35.02` DFlash2** | Fits 100% in VRAM; `9.8×` faster than stock `-cmoe` |
-| **96–128 GB Total RAM** | **`GLM-5.3-Flash` (`Maya IQ2_XXS` / `3.0-bit`)** | Auto NVMe Pool + MTP / `DFly2` | **`10.75` MTP · `12.00` DFly2 Maya · `9.51` DFly2 3.0-bit** | Beats specialized HIP forks on plain & drafted |
+| **48-64 GB Total RAM** | `Qwen3.8-Flash-Next IQ3_S` (~33 GB) | Plain / `MTP` / `DFlash2` / `Looped T=2` | **`31.5` code · `35.4` ceil (`264.1` pp2k)** | Fits 100% in VRAM; beats Strata HIP on Vulkan |
+| **96-128 GB Total RAM** | **`GLM-5.3` 460B · `Hy4` 220B · `DeepSeek-V4.1` 763B** | Auto NVMe Pool + Hyperflare + 0-KV `DFly2` | **`15.4` GLM · `21.3` Hy4 · `15.5-16.1` DeepSeek (`73.95` pp2k)** | Zero manual flags; pair with `--cache-disk-dir` for instant restarts |
 
 ---
 
@@ -22,22 +23,21 @@ Most local AI users have **16 GB or 32 GB total system RAM** — not a 96–128 
 
 `arifi_auto_moe_pool` activates **automatically** whenever a MoE model exceeds free VRAM — no manual layer-splitting guesswork required.
 
-### Exact Command (32 GB UMA / 24 GB GPU Budget)
+### Exact Command (32 GB UMA / Zero Manual Env Vars)
 
-```powershell
-# Cap total GPU/VRAM use to 24 GB (leave ~8 GB for Windows/OS on a 32 GB machine)
-$env:GGML_ARIFI_MOE_POOL_DEVICE_GB = "24"
-
-# Plain (best for open prose when VRAM is tight — keeps max pool slots for experts):
-./build/bin/llama-server `
-  -m GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf `
+```bash
+# Auto NVMe MoE Pool detects free VRAM automatically; add --cache-disk-dir for instant restarts
+llama-server \
+  -m GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf \
+  --cache-disk-dir ./kv-cache \
   -dev Vulkan0 -ngl 999 -np 1 -c 4096 -fa on
 
 # Coding / Structured text (+30% speedup with zero-extra-KV DFly2 IQ3_S):
-./build/bin/llama-server `
-  -m GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf `
-  -md GLM-5.3-Flash-DFly2-B6-IQ3_S.gguf `
-  --spec-draft-n-max 4 --spec-draft-n-min 1 `
+llama-server \
+  -m GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf \
+  -md GLM-5.3-Flash-DFly2-B6-IQ3_S.gguf \
+  --spec-draft-n-max 4 --spec-draft-n-min 1 \
+  --cache-disk-dir ./kv-cache \
   -dev Vulkan0 -ngl 999 -ngld 999 -np 1 --fit off -c 4096 -fa on
 ```
 

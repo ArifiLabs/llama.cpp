@@ -40,4 +40,24 @@ Every decision below is backed by settled A/B measurements on the reference AMD 
 
 10. **Driver-Aware Automatic `!is_radv` Guards over Manual Env Vars (`6315db706b`)**
     - *Decision:* Automatically guard AMDVLK-tuned Wave 2A (`Q5_K`/`Q6_K` INT8-CM1) and Wave 2D (`128×128` F32 `m ∈ (32, 64]`) tiles off on Linux Mesa RADV `wave64`, rather than asking Linux users to export workaround env vars.
-    - *Why:* Delivers `8,167/8,167` SER7 Linux Vulkan0 TBO PASS, `0` AMDGPU resets, and automatic `+11.3%` Inkling / `+8.6%` Nemotron gains across both Windows AMDVLK and Linux Mesa RADV from a single portable binary.
+    - *Why:* Delivers `16,733/16,733` SER7 Linux Vulkan0 + CPU TBO PASS, `0` AMDGPU resets, and automatic gains across both Windows AMDVLK and Linux Mesa RADV from a single portable binary.
+
+11. **Crash-Safe Persistent NVMe Prefix Cache (`.akvc`) with 64-Bit Fingerprint Isolation (`0426cfe961`)**
+    - *Decision:* Persist complete `server_prompt_cache` slots (KV + recurrent checkpoints + speculative state) to `--cache-disk-dir` via atomic `.tmp -> .akvc` rename and strict 64-bit model/KV/context fingerprint keys, supporting `--cache-ram 0`.
+    - *Why:* Eliminates multi-minute cold prefill waits across reboots and `SIGKILL` crashes (`153.9×` TTFT on 128K X1 890M; `211.1×` TTFT at `2.12 GB/s` on 32K SER7 780M, 100% bit-exact SHA) while preventing cross-model or KV-quant corruption.
+
+12. **Native Vulkan `F8_E4M3` KV Cache & `unit_scales clear()` Producer Fix (`75cab0bc4a`)**
+    - *Decision:* Implement full Vulkan `F8_E4M3` support across `SET_ROWS`, `CPY`, `FLASH_ATTN_EXT`, and `LIGHTNING_INDEXER`, and fix upstream `#33912`'s silent `unit_scales` zeroing on KV `clear()`.
+    - *Why:* Closes the gap where `-ctk f8_e4m3 -ctv f8_e4m3` aborted on Vulkan (`169/169` Vulkan0+CPU TBO PASS, `Qwen4` PPL `7.7066` on 890M / `8.2442` on 780M, `4/4` architectures green).
+
+13. **Dual-Subgroup (`sg32` + `sg64`) CoopMat1 `16×16×16` WMMA `LIGHTNING_INDEXER` (`fd7ab8104f`)**
+    - *Decision:* Replace the scalar prefill lightning indexer with a 30.3 KiB LDS cooperative-matrix kernel supporting both AMDVLK `wave32` and Mesa RADV `wave64`.
+    - *Why:* Delivers `2.78×` at 64K on X1 890M and `5.54-7.85×` (`3.67 TFLOPS`) on SER7 RADV `wave64` while eliminating the Linux AMDGPU 2 s compute-ring watchdog timeout at `kv=65536 nb=2048` (`>2.4 s -> 302 ms`).
+
+14. **11-Bit LDS-Compacted `TOP_K` Radix Select Routing `k >= 256` (`8d5f6a7338`)**
+    - *Decision:* Move from 4-pass 8-bit (`5×` reads) to 11+11+10-bit LDS-compacted radix select (`24.8 KiB` LDS, `2×` reads) and route `k >= 256` to radix select.
+    - *Why:* Speeds up Qwen4 `TOP_K` `6.95×` (`65.4 -> 9.41 ms`, `62.7 GB/s` wire speed) on X1 and `1.13-2.02×` across `9/9` large `k=2048` shapes on SER7 RADV `wave64` (`534/534` `TOP_K` + `38/38` `TOP_K_MASK` PASS).
+
+15. **Strictly Opt-In External Directional Ablation (`--ablate-vector`, `7ed1783ac8`)**
+    - *Decision:* Support Project Maya GGUF refusal-direction vectors only when explicitly passed on the CLI, with zero baked vectors and zero overhead when omitted.
+    - *Why:* Gives local researchers reversible, inspectable control (`2/8 -> 0/8` refusals on SER7 with `3/3` needles preserved and `-1.0%` decode delta) without shipping modified weights or touching default outputs.

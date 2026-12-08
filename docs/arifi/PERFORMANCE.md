@@ -54,6 +54,7 @@ Works across **all model architectures** (ISWA, Hybrid GDN+QSA, MLA, Mamba, Spec
 |---|---:|---:|---:|---|---|
 | **`Qwen4-35B-A3B` `128K`** (`117,344` tok, `PHOTON-512+K8V4`) | `202,284 ms` (`580.1 t/s`) | **`1,315 ms` (`153.9×` TTFT!)** | **`2,172 ms` (`93.1×` TTFT!)** | `1.50 GiB` · scan `4.92 ms` · save `0.88–1.32 GB/s` · load `0.80 GB/s` | **`5/5` + `7747` exact** |
 | **`Qwen4-35B-A3B` `32K`** (`30,561` tok, `Q8_0` KV) | `62,783 ms` (`486.8 t/s`) | **`1,240 ms` (`50.6×` TTFT!)** | **`2,495 ms` (`25.2×` TTFT!)** | `660 MiB` (`3` GDN+QSA ckpts) · scan `2.83 ms` · save `1.20 GB/s` | **100% Bit-Exact SHA** (`0687fb17a376423c`) + cross-model isolation |
+| **`Qwen4-35B-A3B` `32K` (SER7 780M Linux)** (`33,598` tok, `PHOTON-512+K8V4`) | `95,417 ms` (`352.1 t/s`) | **`452 ms` (`211.1×` TTFT!)** | **`3,039 ms` (`31.4×` TTFT!)** | `610 MiB` (`3` ckpts) · scan `0.68 ms` · save `0.84-1.12 GB/s` · load **`2.12 GB/s`** | **100% Bit-Exact SHA** (`ae5841d01d80db6b`), `3/3` replay + `2/2` unseen needles |
 | **`Flint-v1.1 NVFP4` `32K`** (`28,485` tok, ISWA `Q8_0` KV) | `68,916 ms` (`413.3 t/s`) | **`2,442 ms` (`28.2×` TTFT!)** | **`3,515 ms` (`19.6×` TTFT!)** | `477 MiB` (`2` ISWA ckpts) · scan `2.66 ms` · save `1.23 GB/s` | **100% Bit-Exact vs in-proc** (`ec9ae76f2c3a7c89`), **`5/5` + `7747`** |
 
 ---
@@ -86,14 +87,17 @@ Works across **all model architectures** (ISWA, Hybrid GDN+QSA, MLA, Mamba, Spec
 
 | Gate / Workload (`Linux Mesa 26.3.1 RADV wave64`) | Result | Measured Performance & Parity |
 |---|---|---|
-| **TBO Correctness (`rc1` + `rc2`)** | **100% PASS** | **`14,832 / 14,832`** `rc1` TBO + **`294/294`** `LIGHTNING_INDEXER` + **`107/107`** `F8_E4M3` (`0` AMDGPU resets) |
-| **`LIGHTNING_INDEXER` `sg64` WMMA (`rc2`)** | **`5.54–7.85×`** | `465 GFLOPS → 3.67 TFLOPS`; eliminated 2 s ring timeout at `kv=65536 nb=2048` (`>2.4 s → 302 ms`) |
-| **`Qwen4-35B-A3B` `32K` & `63.5K` (`rc2`)** | **`3/3` Needles** | **`387.22 pp`** (`+17.0%`, `32K PHOTON-512+K8V4`) · **`332.90 pp`** (`+5.8%`, `63.5K Q8_0`) · **`335.67 pp`** (`32K F8_E4M3`, `-112 MiB`) |
-| **Native Vulkan `F8_E4M3` KV (`rc2`)** | **4/4 Archs PASS** | Qwen4 PPL `8.2442` (`+0.20%`), Inkling-2 PPL `7.0223` (`-0.05%`, `+4.4%` pp), Ornith-1.5 & MiniCPM5 `3/3` needles |
+| **Combined Vulkan0 + CPU TBO Correctness** | **100% PASS** | **`16,733 / 16,733`** unique TBO passes (`9,547` Vulkan0 + `7,186` CPU, incl. `534/534` `TOP_K`, `38/38` `TOP_K_MASK`, `294/294` `LIGHTNING_INDEXER`, `169/169` `F8_E4M3`; `0` AMDGPU resets) |
+| **`LIGHTNING_INDEXER` `sg64` WMMA** | **`5.54-7.85×`** | `465 GFLOPS -> 3.67 TFLOPS`; eliminated Linux AMDGPU 2 s ring timeout at `kv=65536 nb=2048` (`>2.4 s -> 302 ms`) |
+| **`TOP_K` 11-Bit LDS Radix Select** | **`1.13-2.02×`** | `534/534` `TOP_K` + `38/38` `TOP_K_MASK` PASS; `9/9` large `k=2048` shapes faster (`1.60-1.67×` at `32K-131K x 32`) |
+| **Hard-Restart NVMe Prefix Cache (`32K` Qwen4)** | **`211.1×` TTFT** | `95.417 s -> 0.452 s` (`610 MiB`, **`2.12 GB/s`** load, bit-exact SHA `ae5841d01d80db6b`, `3/3` needles) + **`31.4×`** unseen follow-up (`3.039 s`, `2/2` new needles) |
+| **`Qwen4-35B-A3B` `32K` & `63.5K` Prefill** | **`3/3` Needles** | **`387.22 pp`** (`+17.0%`, `32K PHOTON-512+K8V4`) · **`332.90 pp`** (`+5.8%`, `63.5K Q8_0`, held `3.185 s/ubatch`) · **`335.67 pp`** (`32K F8_E4M3`, `-112 MiB`) · DFlash2 code **`+5.7%` (`30.06 t/s`)**, warm pp **`+8.1%` (`356.35 t/s`)** |
+| **Native Vulkan `F8_E4M3` KV & `--ablate-vector`** | **4/4 Archs PASS** | Qwen4 PPL `8.2442` (`+0.20%` vs F16), Inkling-2 PPL `7.0223` (`-0.05%` vs Q8, `+4.4%` pp), Ornith-1.5 & MiniCPM5 `3/3` needles; `--ablate-vector` drops refusals **`2/8 -> 0/8`** (`3/3` needles preserved) |
+| **Fleet & Zen 4 CPU Gains (`-dev Vulkan0` & `-ngl 0`)** | **0 Regressions** | Inkling-2 `pp2048 +8.0%` (`215.4` server pp2k `+5.0%`, `12.77` code `+4.8%`, `30.38` ceil `+3.7%`), Ornith `code +4.8%` (`31.48`), Flint `Q4_0` KV `+1.7%` pp2k, MiniCPM5 Vulkan **`pp2k +8.3%` (`752.3`)**, Zen 4 CPU `d2048 +10.1%` / **`d4096 +14.0%`** |
 
 ---
 
 ## 7. Verification & Reproducibility
-- **Windows 890M Vulkan0 (`0426cfe961`):** `scripts/os-check.py` (`13/13`) PASS · `test-alloc` PASS · `test-chat` PASS · `test-json-schema-to-grammar` PASS · `test-backend-ops -b Vulkan0` (`TOP_K` `534/534`, `TOP_K_MASK` `38/38`, `LIGHTNING_INDEXER` `294/294`, `F8_E4M3` `SET_ROWS`/`CPY`/`FA`, `MUL_MAT_ID` `1312/1312`, `MUL_MAT`, `FLASH_ATTN_EXT`) **13/13 Stage 0 gates PASS** · **`12/12` canonical high-ctx needles PASS** · **`0` resets**.
-- **Linux 780M Mesa RADV `wave64`:** **`14,832 / 14,832` + `294` LI + `107` F8_E4M3 TBO PASS** · **`0` AMDGPU resets**.
+- **Windows 890M Vulkan0 (`f71240e5bd`):** `scripts/os-check.py` (`13/13`) PASS · `test-alloc` PASS · `test-chat` PASS · `test-json-schema-to-grammar` PASS · `test-backend-ops -b Vulkan0` (`TOP_K` `534/534`, `TOP_K_MASK` `38/38`, `LIGHTNING_INDEXER` `294/294`, `F8_E4M3` `SET_ROWS`/`CPY`/`FA`, `MUL_MAT_ID` `1312/1312`, `MUL_MAT`, `FLASH_ATTN_EXT`) **13/13 Stage 0 gates PASS** · **`12/12` canonical high-ctx needles PASS** · **`0` resets**.
+- **Linux 780M Mesa RADV `wave64` + Zen 4 CPU (`f71240e5bd`):** **`16,733 / 16,733` unique Vulkan0 + CPU TBO PASS** · **`0` AMDGPU resets** · **`0` manual env vars**.
 - **Interactive Explorer (890M + 780M):** https://arifilabs.com/llama-cpp/benchmarks/

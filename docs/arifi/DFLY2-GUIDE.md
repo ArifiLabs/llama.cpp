@@ -1,6 +1,8 @@
 # Native `DFly2` Guide for `GLM-5.3-Flash` (`DFlyGlm53DraftModel`)
 
-ArifiLabs `llama.cpp` ships the **first native C++ / `ggml-vulkan` implementation of AngelSlim's `DFly2`** (`AngelSlim/GLM-5.3-Flash-DFly2-B6`) for `GLM-5.3-Flash`.
+ArifiLabs `llama.cpp` ships the **first native C++ / `ggml-vulkan` implementation of AngelSlim's `DFly2`** (`AngelSlim/GLM-5.3-Flash-DFly2-B6`) for `GLM-5.3-Flash`, plus native 0-KV `DFly2` for `Tencent Hy4-Flash 220B` and `DeepSeek-V4.1-Flash 763B`.
+
+> **`v1.2.3` End-to-End `llama-server` Update:** On `v1.2.3`, **GLM-5.3-Flash 460B** hits **`13.66` ceiling / `77.3 pp2k`** with 0-KV `DFly2` (`9.14` code / `15.43` peak `DFlash2`, `9.51` short `DSpine2`), **Hy4-Flash 220B** hits **`13.57` code / `10.85` long / `21.26` peak / `115.0` pp2k**, and **DeepSeek-V4.1-Flash 763B** hits **`8.52` code / `15.51` peak / `73.34` pp2k** (all zero env vars, portable Vulkan). The walkthrough below preserves the original `GLM-5.3-Flash` conversion and launch guide.
 
 ---
 
