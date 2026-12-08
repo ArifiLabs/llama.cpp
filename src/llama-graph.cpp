@@ -4984,7 +4984,7 @@ void llm_graph_context::build_pooling(
         ggml_tensor * cls_norm) const {
     const llm_arch arch = model.arch;
 
-    if (!cparams.embeddings) {
+    if (!cparams.embeddings || (n_outputs == 0 && res->t_embd == nullptr && pooling_type == LLAMA_POOLING_TYPE_NONE)) {
         // a graph without logits still computes t_embd, so that it is never empty
         if (res->t_logits == nullptr && res->t_embd != nullptr) {
             ggml_build_forward_expand(gf, res->t_embd);

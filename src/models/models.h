@@ -3212,7 +3212,14 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
-    bool supports_mtp_chain() const override { return true; }
+    bool supports_mtp_chain() const override {
+        const uint32_t il = hparams.n_layer();
+        if (hparams.n_layer_nextn < 1 || il >= layers.size()) {
+            return false;
+        }
+        // QSA-indexed MTP blocks build ubatch-wide kpool state that graph_mtp does not chain
+        return !(hparams.indexer_kpool > 0 && layers[il].index_k_proj != nullptr);
+    }
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3266,7 +3273,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool k_only = false);
+
+        // QSA: store raw indexer keys and scatter newly completed/regrouped pooled keys
+        void build_qsa_k_store(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                            int   il,
+                            int   il_mem = -1);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(
