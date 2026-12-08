@@ -357,6 +357,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+
+    kpool_stride stride;
 };
 
 namespace {
@@ -609,6 +611,57 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled_3d(
+        ggml_tensor * idxs, const kpool_stride & stride) const {
+    static const bool strided_enabled = []() {
+        const char * s = getenv("GGML_ARIFI_KPOOL_STRIDED");
+        return s == nullptr || *s == '\0' || atoi(s) != 0;
+    }();
+
+    const int64_t n_embd = pooled->ne[0];
+    const int64_t n_pool = idxs->ne[0];
+
+    bool can_view = strided_enabled && stride.valid && n_pool > 0 && n_embd == 128;
+    if (can_view) {
+        switch (pooled->type) {
+            case GGML_TYPE_F32:
+            case GGML_TYPE_F16:
+            case GGML_TYPE_BF16:
+            case GGML_TYPE_F8_E4M3:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_IQ4_NL:
+                break;
+            default:
+                can_view = false;
+                break;
+        }
+    }
+    if (can_view) {
+        const size_t step_bytes = (size_t) stride.step * pooled->nb[1];
+        const size_t base_offs  = (size_t) stride.c0 * pooled->nb[1];
+        const size_t full_offs  = pooled->view_offs + base_offs;
+        const uint64_t span_end = (uint64_t) full_offs + (uint64_t) (n_pool - 1) * step_bytes + ggml_row_size(pooled->type, n_embd);
+        if (full_offs % ggml_type_size(pooled->type) != 0 ||
+            step_bytes % ggml_type_size(pooled->type) != 0 ||
+            span_end > UINT32_MAX - 65536ull) {
+            can_view = false;
+        }
+        if (pooled->type == GGML_TYPE_F8_E4M3 && ((full_offs | step_bytes) & 3) != 0) {
+            can_view = false;
+        }
+        if (can_view) {
+            return ggml_view_3d(ctx, pooled, n_embd, 1, n_pool, pooled->nb[1], step_bytes, base_offs);
+        }
+    }
+
+    ggml_tensor * gathered = ggml_get_rows(ctx, pooled, idxs);
+    return ggml_reshape_3d(ctx, gathered, n_embd, 1, n_pool);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -731,6 +784,58 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    // Detect whether pool_cells[0..n_pool_ub-1] is an exact arithmetic progression c0 + ip*step
+    // whose padded span stays within k_storage bounds (enables zero-copy quantized LIGHTNING_INDEXER reads).
+    // Restricted to decode/verify (n_tokens < 16): prefill (n_tokens >= 16) makes many token-tile passes
+    // over K (preferring contiguous GET_ROWS for L2 density) and preserves init_full() graph allocation reuse.
+    st.stride = {};
+    if (st.n_pool_ub > 0 && ubatch.n_tokens < 16u) {
+        const uint32_t n_pool_padded = kpool_pad(st.n_pool_ub);
+        const int64_t  n_cells_total = (int64_t) kv_size * idx->get_n_stream();
+        std::array<uint8_t, LLAMA_MAX_SEQ> seq_in_ub = {};
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                seq_in_ub[ubatch.seq_id[i][k]] = 1;
+            }
+        }
+
+        bool    ok   = true;
+        bool    has0 = false;
+        bool    has1 = false;
+        int64_t c0   = 0;
+        int64_t step = (int64_t) kpool;
+        int64_t ip_s = 0;
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ && ok; ++s) {
+            if (!seq_in_ub[s]) {
+                continue;
+            }
+            const auto & sq = lay.seqs[s];
+            const int64_t strm_off = (int64_t) sq.strm * kv_size;
+            for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_s) {
+                const uint32_t j   = sq.pools[pi];
+                const int64_t  rep = strm_off + (int64_t) sq.cells[j + kpool - 1].second;
+                if (!has0) {
+                    c0   = rep;
+                    has0 = true;
+                } else if (!has1) {
+                    step = rep - c0;
+                    if (step <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    has1 = true;
+                } else if (rep != c0 + ip_s * step) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok && has0 && c0 >= 0 && step > 0 &&
+            c0 + (int64_t) (n_pool_padded - 1) * step < n_cells_total) {
+            st.stride = { true, c0, step };
+        }
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -741,6 +846,10 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
+}
+
+llama_memory_hybrid_idx_context::kpool_stride llama_memory_hybrid_idx_context::get_kpool_stride() const {
+    return kpool_cur().stride;
 }
 
 void llama_memory_hybrid_idx_context::set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const {

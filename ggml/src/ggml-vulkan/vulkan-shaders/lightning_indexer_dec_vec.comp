@@ -1,0 +1,175 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+// Register-resident 4-lane-per-key lightning indexer decode/verify kernel (n_tokens = 1..15, small n_heads e.g. Qwen4 nh=4).
+// 4 consecutive lanes own one key of HEAD_SIZE=128 (32 elems = 1 quant block per lane), keeping K 100% in registers
+// with zero K LDS staging, zero wasted zero-padded tokens, dead-key mask early-skip, and 1 barrier when n_heads <= 8.
+#define HEAD_SIZE 128u
+#define WG_SIZE   256u
+#define BK        64u
+#define BT_VEC    8u
+#define BH_VEC    8u
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+    uint k_off;
+};
+
+// 8 tokens x 8 heads x 32 f16vec4 (128 fp16) = 16,384 B + 256 B weights = 16,640 B <= 32 KiB
+shared f16vec4 q_sh[BT_VEC][BH_VEC][HEAD_SIZE / 4u];
+shared float   w_sh[BT_VEC][BH_VEC];
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint ik0     = gl_WorkGroupID.x * BK;
+    const uint t0      = gl_WorkGroupID.y * BT_VEC;
+    const uint s       = gl_WorkGroupID.z;
+    const uint k_local = tid >> 2u;
+    const uint b       = tid & 3u;
+    const uint ik      = ik0 + k_local;
+    const uint t_cnt   = min(BT_VEC, n_tokens - t0);
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
+
+    // Check whether this key is visible to at least one token in [t0, t0 + t_cnt).
+    // Uniform across all 4 lanes (b=0..3) of key ik; skips DRAM K loads on dead/padded keys!
+    bool any_live = false;
+    if (ik < n_kv) {
+        for (uint t_off = 0u; t_off < t_cnt; ++t_off) {
+            const uint mask_offset = ik + (t0 + t_off) * m_nb1 + (s % n_masks) * m_nb3;
+            const float mv = float(mask[mask_offset]);
+            if (!(isinf(mv) && mv < 0.0)) {
+                any_live = true;
+                break;
+            }
+        }
+    }
+
+    // Ensure iq4_nl shmem table (if any) is visible before loading K; also overlaps with first Q staging below.
+    if (fa_type_needs_shmem(FaTypeK)) {
+        barrier();
+    }
+
+    vec4 kv[8];
+    if (any_live) {
+        const uint k_offset   = k_off + ik * k_nb2 + s * k_nb3;
+        const uint k_base_e   = k_offset / k_elem_bytes + b * 32u;
+        const uint k_blk_base = k_offset / FaBlockBytesK;
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            const uint c4 = b * 8u + e;
+            if (FaTypeK == GGML_TYPE_F16) {
+                const uint idx = k_base_e + e * 4u;
+                kv[e] = vec4(k_f16[idx], k_f16[idx + 1u], k_f16[idx + 2u], k_f16[idx + 3u]);
+            } else if (FaTypeK == GGML_TYPE_F32) {
+                const uint idx = k_base_e + e * 4u;
+                kv[e] = vec4(k_f32[idx], k_f32[idx + 1u], k_f32[idx + 2u], k_f32[idx + 3u]);
+            } else if (FaTypeK == GGML_TYPE_BF16) {
+                const uint idx = k_base_e + e * 4u;
+                kv[e] = bf16_to_fp32(uvec4(k_bf16[idx], k_bf16[idx + 1u], k_bf16[idx + 2u], k_bf16[idx + 3u]));
+            } else {
+                kv[e] = dequantize4((c4 * 4u) / k_block_elems, (c4 * 4u) % k_block_elems, k_blk_base, BINDING_IDX_K);
+            }
+        }
+    }
+
+    float score[BT_VEC];
+    [[unroll]] for (uint t_off = 0u; t_off < BT_VEC; ++t_off) {
+        score[t_off] = 0.0;
+    }
+
+    for (uint h0 = 0u; h0 < n_heads; h0 += BH_VEC) {
+        const uint h_cnt = min(BH_VEC, n_heads - h0);
+        if (h0 > 0u) {
+            barrier();
+        }
+
+        const uint total_q4 = t_cnt * h_cnt * (HEAD_SIZE / 4u);
+        for (uint i = tid; i < total_q4; i += WG_SIZE) {
+            const uint c4    = i & 31u;
+            const uint th    = i >> 5u;
+            const uint h_off = th % h_cnt;
+            const uint t_off = th / h_cnt;
+            const uint q_base = (h0 + h_off) * q_nb1 + (t0 + t_off) * q_nb2 + s * q_nb3 + c4 * 4u;
+            q_sh[t_off][h_off][c4] = f16vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+        }
+
+        const uint total_w = t_cnt * h_cnt;
+        if (tid < total_w) {
+            const uint h_off = tid % h_cnt;
+            const uint t_off = tid / h_cnt;
+            w_sh[t_off][h_off] = weights[(h0 + h_off) + (t0 + t_off) * w_nb1 + s * w_nb3];
+        }
+
+        barrier();
+
+        if (any_live) {
+            for (uint t_off = 0u; t_off < t_cnt; ++t_off) {
+                for (uint h_off = 0u; h_off < h_cnt; ++h_off) {
+                    float d = 0.0;
+                    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                        d += dot(kv[e], vec4(q_sh[t_off][h_off][b * 8u + e]));
+                    }
+                    d += subgroupShuffleXor(d, 1u);
+                    d += subgroupShuffleXor(d, 2u);
+                    if (b == 0u) {
+                        score[t_off] += max(d, 0.0) * w_sh[t_off][h_off];
+                    }
+                }
+            }
+        }
+    }
+
+    if (b == 0u && ik < n_kv) {
+        for (uint t_off = 0u; t_off < t_cnt; ++t_off) {
+            const uint t = t0 + t_off;
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            const float mv = float(mask[mask_offset]);
+            dst[ik + t * d_nb1 + s * d_nb3] = (isinf(mv) && mv < 0.0) ? mv : (score[t_off] + mv);
+        }
+    }
+}

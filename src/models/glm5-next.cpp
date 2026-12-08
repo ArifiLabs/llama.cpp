@@ -255,6 +255,7 @@ public:
         // The scatter mask shape follows n_kv.
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
+        res &= pool_stride       == mctx->get_kpool_stride();
 
         return res;
     }
@@ -271,6 +272,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    llama_memory_hybrid_idx_context::kpool_stride pool_stride;
     uint32_t n_new = 0;
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -321,7 +323,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
         }
     }
 
-    inp->n_new = n_new;
+    inp->n_new       = n_new;
+    inp->pool_stride = mctx_hyb->get_kpool_stride();
 
     inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -940,8 +943,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
+    ggml_tensor * pooled = kpool_cache.gather_pooled_3d(inp_kpool->pool_cells, inp_kpool->pool_stride);
     cb(pooled, "indexer_pool_k", il);
 
     ggml_tensor * sel_idx = nullptr;

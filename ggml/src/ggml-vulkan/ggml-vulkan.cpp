@@ -5815,6 +5815,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+    if (device->subgroup_shuffle && device->subgroup_size >= 4u && device->fp16 &&
+        device->properties.limits.maxComputeSharedMemorySize >= 32768u) {
+        for (ggml_type k_type : lightning_indexer_k_types) {
+            const std::string name = "lightning_indexer_dec_vec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_dec_vec_f32[k_type], name.c_str(), lightning_indexer_dec_vec_f32_len, lightning_indexer_dec_vec_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        }
+    }
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->coopmat_support && device->coopmat_support_16x16x16_f32acc && device->fp16 &&
         device->subgroup_require_full_support &&
@@ -5825,9 +5832,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool is_sg64 = device->subgroup_size == 64u;
         const size_t cm1_len = is_sg64 ? lightning_indexer_sg64_f32_cm1_len : lightning_indexer_sg32_f32_cm1_len;
         const unsigned char * cm1_data = is_sg64 ? lightning_indexer_sg64_f32_cm1_data : lightning_indexer_sg32_f32_cm1_data;
+        const size_t cm1_dec_len = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_len : lightning_indexer_dec_sg32_f32_cm1_len;
+        const unsigned char * cm1_dec_data = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_data : lightning_indexer_dec_sg32_f32_cm1_data;
         for (ggml_type k_type : lightning_indexer_k_types) {
             const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), cm1_len, cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true, true, device->subgroup_size);
+            const std::string dec_name = "lightning_indexer_cm1_dec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true, true, device->subgroup_size);
         }
     }
 #endif
@@ -14375,9 +14386,18 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 const char * s = getenv("GGML_ARIFI_LI_CM1");
                 return s == nullptr || *s == '\0' || atoi(s) != 0;
             }();
+            const uint32_t n_heads  = (uint32_t)src0->ne[1];
             const uint32_t n_tokens = (uint32_t)src0->ne[2];
-            if (li_cm1_enabled && n_tokens >= 16u && ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type] != nullptr) {
-                return ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type];
+            if (li_cm1_enabled) {
+                if (n_tokens >= 16u && ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type] != nullptr) {
+                    return ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type];
+                }
+                if (n_tokens < 16u && n_heads >= 16u && ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type] != nullptr) {
+                    return ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type];
+                }
+                if (n_tokens < 16u && ctx->device->pipeline_lightning_indexer_dec_vec_f32[src1->type] != nullptr) {
+                    return ctx->device->pipeline_lightning_indexer_dec_vec_f32[src1->type];
+                }
             }
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
@@ -15557,7 +15577,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 (scalar) or 32 (coopmat1) tokens
+    // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec) or 32 (cm1 prefill) tokens
     const bool use_cm1 = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type]);
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 32u : 8u);
@@ -15576,6 +15596,8 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t d_nb1 = dst->nb[1] / sizeof(float);
     const uint32_t d_nb3 = dst->nb[3] / sizeof(float);
 
+    const uint32_t k_off = get_misalign_bytes(ctx, k);
+
     const vk_op_lightning_indexer_push_constants pc = {
         n_kv, n_heads, n_tokens, n_masks,
         q_nb1, q_nb2, q_nb3,
@@ -15583,10 +15605,11 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        k_off,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k, true), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
@@ -26200,11 +26223,27 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
-                // the shader indexes the buffers by element stride, and is dispatched
-                // without allow_misalign
+                // the shader indexes the buffers by element stride; K supports misaligned view_offs via k_off
+                // (required for zero-copy strided quantized k-pool views such as Q4_0/Q8_0/IQ4_NL)
+                const size_t align = device->properties.limits.minStorageBufferOffsetAlignment;
                 for (const ggml_tensor * t : {q, k, w, m, op}) {
-                    if (t->nb[0] != ggml_type_size(t->type) ||
-                        (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                    if (t->nb[0] != ggml_type_size(t->type)) {
+                        return false;
+                    }
+                    if (t == k) {
+                        if (vk_tensor_offset(t) % align != 0 ||
+                            t->view_offs % ggml_type_size(t->type) != 0) {
+                            return false;
+                        }
+                        if (t->type == GGML_TYPE_F8_E4M3 && ((vk_tensor_offset(t) + t->view_offs) & 3) != 0) {
+                            return false;
+                        }
+                        // guard uint32_t k_offset arithmetic inside the shader
+                        const uint64_t max_misalign = (uint64_t) align * ggml_type_size(t->type);
+                        if (max_misalign + (uint64_t) ggml_nbytes(t) > UINT32_MAX) {
+                            return false;
+                        }
+                    } else if ((vk_tensor_offset(t) + t->view_offs) % align != 0) {
                         return false;
                     }
                     // the strides get scaled down from bytes, so the division must be exact

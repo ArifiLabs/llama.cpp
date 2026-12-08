@@ -134,11 +134,28 @@ private:
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
+    // Constant-stride layout of pool_cells[0..n_pool_ub-1] inside k_storage (c0 + ip * step).
+    // When valid, LIGHTNING_INDEXER reads pooled keys directly from quantized k_storage via a
+    // zero-copy strided ggml_view_3d instead of materializing all n_pool keys into F32 via GET_ROWS.
+    struct kpool_stride {
+        bool    valid = false;
+        int64_t c0    = 0;
+        int64_t step  = 0;
+
+        bool operator==(const kpool_stride & o) const {
+            return valid == o.valid && (!valid || (c0 == o.c0 && step == o.step));
+        }
+        bool operator!=(const kpool_stride & o) const {
+            return !(*this == o);
+        }
+    };
+
     class kpool_access {
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * gather_pooled_3d(ggml_tensor * idxs, const kpool_stride & stride) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -192,6 +209,7 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    kpool_stride get_kpool_stride() const;
     void set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const;
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;

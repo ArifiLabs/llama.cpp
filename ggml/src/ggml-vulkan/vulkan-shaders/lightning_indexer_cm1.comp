@@ -59,6 +59,7 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint k_off;
 };
 
 // Shared memory layout (30,336 bytes <= 32 KiB spec minimum; 16-byte aligned rows, bank-conflict padded):
@@ -93,7 +94,7 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
-            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint k_offset = k_off + (ik0 + r) * k_nb2 + s * k_nb3;
             const uint e = k_offset / k_elem_bytes + c4 * 4u;
 
             if (FaTypeK == GGML_TYPE_F16) {
@@ -123,6 +124,7 @@ void main() {
 
     const uint s_base = sg * 256u;
     const uint k_sg_base = (sg * 16u) * LDP;
+    const bool has_t1 = (t0 + 16u < n_tokens);
 
     for (uint h = 0u; h < n_heads; ++h) {
         // Wait for prior head's q_sh reads (and on h==0, k_sh staging) to finish.
@@ -160,12 +162,14 @@ void main() {
         [[unroll]] for (uint c = 0u; c < HEAD_SIZE; c += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matK;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ0;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ1;
             coopMatLoad(matK,  k_sh, k_sg_base + c,        LDP, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(matQ0, q_sh, c,                    LDP, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(matQ1, q_sh, 16u * LDP + c,        LDP, gl_CooperativeMatrixLayoutColumnMajor);
             qk0 = coopMatMulAdd(matK, matQ0, qk0);
-            qk1 = coopMatMulAdd(matK, matQ1, qk1);
+            if (has_t1) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ1;
+                coopMatLoad(matQ1, q_sh, 16u * LDP + c,        LDP, gl_CooperativeMatrixLayoutColumnMajor);
+                qk1 = coopMatMulAdd(matK, matQ1, qk1);
+            }
         }
 
         // Column-major store puts consecutive keys (r = idx & 15) in consecutive lanes
@@ -179,14 +183,16 @@ void main() {
         }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        coopMatStore(qk1, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-        [[unroll]] for (uint e = 0u; e < E_PER_LANE; ++e) {
-            const uint idx = e * SG_SIZE + lane;
-            const uint c   = idx >> 4u;
-            score1[e] += max(s_sh[s_base + idx], 0.0) * w_tile[16u + c];
+        if (has_t1) {
+            coopMatStore(qk1, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            [[unroll]] for (uint e = 0u; e < E_PER_LANE; ++e) {
+                const uint idx = e * SG_SIZE + lane;
+                const uint c   = idx >> 4u;
+                score1[e] += max(s_sh[s_base + idx], 0.0) * w_tile[16u + c];
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
 
     const uint ik_sg = ik0 + sg * 16u;
@@ -198,11 +204,13 @@ void main() {
         if (ik < n_kv) {
             if (t_0 < n_tokens) {
                 const uint mask_offset = ik + t_0 * m_nb1 + (s % n_masks) * m_nb3;
-                dst[ik + t_0 * d_nb1 + s * d_nb3] = score0[e] + float(mask[mask_offset]);
+                const float mv = float(mask[mask_offset]);
+                dst[ik + t_0 * d_nb1 + s * d_nb3] = (isinf(mv) && mv < 0.0) ? mv : (score0[e] + mv);
             }
             if (t_1 < n_tokens) {
                 const uint mask_offset = ik + t_1 * m_nb1 + (s % n_masks) * m_nb3;
-                dst[ik + t_1 * d_nb1 + s * d_nb3] = score1[e] + float(mask[mask_offset]);
+                const float mv = float(mask[mask_offset]);
+                dst[ik + t_1 * d_nb1 + s * d_nb3] = (isinf(mv) && mv < 0.0) ? mv : (score1[e] + mv);
             }
         }
     }

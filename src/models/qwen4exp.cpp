@@ -1420,6 +1420,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= pool_stride       == mctx->get_kpool_stride();
 
         return res;
     }
@@ -1439,6 +1440,7 @@ public:
     const uint32_t kpool;
     const uint32_t top_k;
     const bool     by_order;
+    llama_memory_hybrid_idx_context::kpool_stride pool_stride;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -1459,9 +1461,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, top_k_eff, hparams.indexer_kpool_by_order);
 
-    inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->n_kv   = mctx_idx->get_n_kv();
-    inp->n_new  = mctx_hyb->get_n_kpool_new();
+    inp->k_idxs      = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    inp->n_kv        = mctx_idx->get_n_kv();
+    inp->n_new       = mctx_hyb->get_n_kpool_new();
+    inp->pool_stride = mctx_hyb->get_kpool_stride();
     // When every live k-pool fits inside top_k_eff, top-k selection retains all causal cells;
     // omit the unused pool_* selection leaves so no orphan leaves exist in the graph.
     if (want_prefix) {
@@ -1559,8 +1562,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     const int64_t n_pool = inp_kpool->pool_cells->ne[0];
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled = kpool_cache.gather_pooled_3d(inp_kpool->pool_cells, inp_kpool->pool_stride);
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
