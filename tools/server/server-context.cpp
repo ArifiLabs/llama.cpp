@@ -2503,12 +2503,19 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        // persist long prefixes atomically to NVMe before sending response so hard kills never lose state
-        if (prompt_cache && prompt_cache->disk_enabled() && slot.task->params.cache_prompt) {
+        // In sync mode (LLAMA_ARIFI_CACHE_DISK_SYNC=1), persist before HTTP 200 so hard kills never lose state.
+        // In default async mode, deliver the HTTP response immediately, then snapshot on the loop thread and
+        // stream the .akvc file in the background worker (graceful shutdown drains the queue before exit).
+        const bool persist_disk = prompt_cache && prompt_cache->disk_enabled() && slot.task->params.cache_prompt;
+        if (persist_disk && prompt_cache->disk_sync_mode) {
             slot.prompt_save_disk(*prompt_cache);
         }
 
         queue_results.send(std::move(res));
+
+        if (persist_disk && !prompt_cache->disk_sync_mode) {
+            slot.prompt_save_disk(*prompt_cache);
+        }
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {

@@ -1699,13 +1699,20 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-            // one full-width ubatch too: backends build wide-batch kernels on first use, so without this the
-            // user's first prompt pays for building them. LLAMA_ARIFI_WARMUP_WIDE=0 restores narrow-only warmup.
+            // Warm wide prefill (n=ubatch), single-token decode (n=1), and speculative verify batches at startup so
+            // Vulkan pipelines (mul_mat_vec num_cols=1, FA split-K/MMQ, decode lightning_indexer, top_k_indices)
+            // never stall the user's first turn with shader compilation.
+            // LLAMA_ARIFI_WARMUP_WIDE=0 / LLAMA_ARIFI_WARMUP_N1=0 disable individually.
             static const bool wide_on = [] {
                 const char * s = std::getenv("LLAMA_ARIFI_WARMUP_WIDE");
                 return !(s && s[0] == '0');
             }();
-            const size_t n_wide = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) llama_n_batch(lctx), (size_t) llama_n_ctx(lctx) });
+            static const bool n1_on = [] {
+                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_N1");
+                return !(s && s[0] == '0');
+            }();
+            const size_t n_ctx  = (size_t) llama_n_ctx(lctx);
+            const size_t n_wide = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) llama_n_batch(lctx), n_ctx });
             if (wide_on && !llama_model_has_encoder(model) && n_wide > tmp.size()) {
                 llama_memory_clear(llama_get_memory(lctx), true);
                 std::vector<llama_token> wide(n_wide, tmp[0]);
@@ -1713,6 +1720,37 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                 std::vector<float> wide_zeros;
                 common_batch_set_zero_state(wide_batch, model, wide_zeros);
                 llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, wide_batch.get());
+            }
+            if (n1_on && !llama_model_has_encoder(model) && n_ctx >= 2) {
+                // Keep wide KV populated if room remains so n=1 warms split-K/MMQ attention too
+                if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) >= n_ctx) {
+                    llama_memory_clear(llama_get_memory(lctx), true);
+                }
+                std::vector<llama_token> one(1, tmp[0]);
+                common_batch one_batch = common_batch_get_one(lctx, one);
+                std::vector<float> one_zeros;
+                common_batch_set_zero_state(one_batch, model, one_zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, one_batch.get());
+
+                // When speculative decoding is configured, also warm the target verify batch width (e.g. 4 or 8)
+                const bool has_spec = !params.speculative.types.empty() &&
+                                      (params.speculative.types.size() > 1 ||
+                                       params.speculative.types[0] != COMMON_SPECULATIVE_TYPE_NONE);
+                if (has_spec) {
+                    const size_t n_spec = std::min<size_t>(
+                        std::max<size_t>(4, (size_t) std::max<int32_t>(1, params.speculative.draft.n_max) + 1),
+                        std::min<size_t>(16, n_wide));
+                    if (n_spec > 1 && n_spec != tmp.size() && n_spec != n_wide && n_spec <= n_ctx) {
+                        if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) + n_spec > n_ctx) {
+                            llama_memory_clear(llama_get_memory(lctx), true);
+                        }
+                        std::vector<llama_token> spec(n_spec, tmp[0]);
+                        common_batch spec_batch = common_batch_get_one(lctx, spec);
+                        std::vector<float> spec_zeros;
+                        common_batch_set_zero_state(spec_batch, model, spec_zeros);
+                        llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, spec_batch.get());
+                    }
+                }
             }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
