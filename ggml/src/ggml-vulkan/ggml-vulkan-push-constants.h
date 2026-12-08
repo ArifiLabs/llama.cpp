@@ -1172,6 +1172,42 @@ struct vk_op_photon_select_dense_push_constants {
 };
 static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
 
+struct vk_op_photon_prefill_score_push_constants {
+    uint32_t HD;
+    uint32_t n_blks;
+    uint32_t cap_blks;
+    uint32_t neq1;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t q_s1;
+    uint32_t q_s2;
+    uint32_t q_s3;
+    uint32_t Br;
+    uint32_t n_qtiles;
+    float    scale;
+};
+static_assert(sizeof(vk_op_photon_prefill_score_push_constants) <= 128, "photon_prefill_score pc > 128B");
+
+struct vk_op_photon_prefill_prune_push_constants {
+    uint32_t n_blks;
+    uint32_t cap_blks;
+    uint32_t n_qtiles;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t Bc;
+    uint32_t mo_dwords;
+    uint32_t mo_s1;
+    uint32_t mo_s3;
+    uint32_t sink_blks;
+    uint32_t local_win_blks;
+    float    open_ratio;
+};
+static_assert(sizeof(vk_op_photon_prefill_prune_push_constants) <= 128, "photon_prefill_prune pc > 128B");
+
 struct vk_op_photon_atom_attn_push_constants {
     uint32_t HD;
     uint32_t n_blks;

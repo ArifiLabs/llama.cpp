@@ -183,7 +183,8 @@ void main() {
 
     const uint c0 = blk * 64u;
     const uint fm_s = (ik3 % p.fm_ne3) * p.fm_s3;
-    for (int tok = int(p.n_tok) - 1; tok >= 0; --tok) {
+    const int tok_step = (p.n_tok > 32u) ? int(p.n_tok / 16u) : 1;
+    for (int tok = int(p.n_tok) - 1; tok >= 0; tok -= tok_step) {
         uint bad = 0u;
         if (d < 64u) {
             uint m_idx = fm_s + uint(tok) * p.fm_s1 + c0 + d;

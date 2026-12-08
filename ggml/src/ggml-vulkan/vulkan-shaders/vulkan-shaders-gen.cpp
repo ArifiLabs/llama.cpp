@@ -1167,9 +1167,11 @@ void process_shaders() {
     string_to_spv("photon_build_atoms",  "photon_build_atoms.comp",  {});
     string_to_spv("photon_merge_reduce", "photon_merge_reduce.comp", {});
     for (const std::string sg : {"16", "32", "64"}) {
-        string_to_spv("photon_score_dense_sg"  + sg, "photon_score_dense.comp",  {{"SG_SIZE", sg + "u"}});
-        string_to_spv("photon_select_dense_sg" + sg, "photon_select_dense.comp", {{"SG_SIZE", sg + "u"}});
-        string_to_spv("photon_atom_attn_sg"    + sg, "photon_atom_attn.comp",    {{"SG_SIZE", sg + "u"}});
+        string_to_spv("photon_score_dense_sg"    + sg, "photon_score_dense.comp",    {{"SG_SIZE", sg + "u"}});
+        string_to_spv("photon_select_dense_sg"   + sg, "photon_select_dense.comp",   {{"SG_SIZE", sg + "u"}});
+        string_to_spv("photon_atom_attn_sg"      + sg, "photon_atom_attn.comp",      {{"SG_SIZE", sg + "u"}});
+        string_to_spv("photon_prefill_score_sg"  + sg, "photon_prefill_score.comp",  {{"SG_SIZE", sg + "u"}});
+        string_to_spv("photon_prefill_prune_sg"  + sg, "photon_prefill_prune.comp",  {{"SG_SIZE", sg + "u"}});
     }
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});

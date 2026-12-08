@@ -5243,6 +5243,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn, "photon_atom_attn_sg64",
                                     photon_atom_attn_sg64_len, photon_atom_attn_sg64_data, "main", 9,
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_score, "photon_prefill_score_sg64",
+                                    photon_prefill_score_sg64_len, photon_prefill_score_sg64_data, "main", 6,
+                                    sizeof(vk_op_photon_prefill_score_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_prune, "photon_prefill_prune_sg64",
+                                    photon_prefill_prune_sg64_len, photon_prefill_prune_sg64_data, "main", 5,
+                                    sizeof(vk_op_photon_prefill_prune_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
         } else if (device->subgroup_size == 32) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg32",
                                     photon_score_dense_sg32_len, photon_score_dense_sg32_data, "main", 6,
@@ -5253,6 +5259,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn, "photon_atom_attn_sg32",
                                     photon_atom_attn_sg32_len, photon_atom_attn_sg32_data, "main", 9,
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_score, "photon_prefill_score_sg32",
+                                    photon_prefill_score_sg32_len, photon_prefill_score_sg32_data, "main", 6,
+                                    sizeof(vk_op_photon_prefill_score_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_prune, "photon_prefill_prune_sg32",
+                                    photon_prefill_prune_sg32_len, photon_prefill_prune_sg32_data, "main", 5,
+                                    sizeof(vk_op_photon_prefill_prune_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
         } else {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg16",
                                     photon_score_dense_sg16_len, photon_score_dense_sg16_data, "main", 6,
@@ -5263,6 +5275,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn, "photon_atom_attn_sg16",
                                     photon_atom_attn_sg16_len, photon_atom_attn_sg16_data, "main", 9,
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_score, "photon_prefill_score_sg16",
+                                    photon_prefill_score_sg16_len, photon_prefill_score_sg16_data, "main", 6,
+                                    sizeof(vk_op_photon_prefill_score_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_prefill_prune, "photon_prefill_prune_sg16",
+                                    photon_prefill_prune_sg16_len, photon_prefill_prune_sg16_data, "main", 5,
+                                    sizeof(vk_op_photon_prefill_prune_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
         }
     }
 
@@ -12645,6 +12663,33 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool photon_qsa_pre   = photon_base_ok && photon_mode_req == 1 && fa_n_kv_max_hint > 0 && KV > (uint32_t)fa_n_kv_max_hint && photon_param > 0.0f;
     const bool photon_dense_pre = photon_base_ok && photon_mode_req == 2 && fa_n_kv_max_hint == 0 && KV >= 1024 && photon_param >= 0.0f && photon_param <= 1.0f;
 
+    // arifi v1.2.4-rc2: PHOTON v2 Convex Hull sparse prefill (SuperBox interval UB over mask_opt_buf)
+    // Shares --photon-open <frac> on dense long-context prefill (KV >= 4096, neq1 >= 32), works with ALL 6 KV types
+    // including dequantized prefill (IQ4_NL/IQ2_NL/Q4_0/Q8_0/F8_E4M3/F16). Kill-switch: GGML_ARIFI_PHOTON_PREFILL=0.
+    static const bool photon_prefill_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_PREFILL");
+        return !(s && s[0] == '0');
+    }();
+    const bool photon_prefill_ok = photon_prefill_env &&
+                                   photon_mode_req == 2 &&
+                                   ctx->device->photon_supported &&
+                                   fa_n_kv_max_hint == 0 &&
+                                   !kv_rows && !bias_indexed &&
+                                   q->type == GGML_TYPE_F32 &&
+                                   ggml_get_op_params_f32(dst, 1) == 0.0f &&
+                                   ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                                   mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                                   HSK == HSV && HSK <= 512 && (HSK % 8) == 0 &&
+                                   photon_k_type != 0xFFFFFFFFu && photon_v_type != 0xFFFFFFFFu &&
+                                   (nbk1 % photon_k_ub == 0 && nbk2 % photon_k_ub == 0 && nbk3 % photon_k_ub == 0) &&
+                                   (nbv1 % photon_v_ub == 0 && nbv2 % photon_v_ub == 0 && nbv3 % photon_v_ub == 0) &&
+                                   (nbq1 % 4 == 0 && nbq2 % 4 == 0 && nbq3 % 4 == 0) &&
+                                   nek2 == nev2 && nek3 == nev3 &&
+                                   qk_ratio >= 1 && qk_ratio <= 16 && qk_ratio * nek2 == neq2 && neq2 <= 128 &&
+                                   neq1 >= 32 && KV >= 4096 && k->buffer != nullptr &&
+                                   nem0 == KV && nem1 >= neq1 && nem2 == 1 && nem3 == neq3 &&
+                                   photon_param > 0.0f && photon_param < 0.999f;
+
     // N=32 avoids the cm1 prefill block_rows doubling
     // lane-304 D1048 form B (HQ140 05:36): GGML_ARIFI_FA_VERIFY_SCALAR=1 = a batch of 1-8 query tokens (a verify window) runs the
     // scalar path, whose rows c204 / c207 read bit-equal at every width (coopmat1 rows move by an f16 step with masked-cell content, c207).
@@ -13243,28 +13288,42 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
-    // arifi v1.2.2-rc4: prepare PHOTON-Hopfield persistent atom bank & scratch buffers before dispatches
+    // arifi v1.2.2-rc4 + v1.2.4-rc2: prepare PHOTON-Hopfield persistent atom/hull bank & scratch buffers
+    const bool photon_dense_prefill = photon_prefill_ok && !photon_active && !use_sparse &&
+                                      use_mask_opt && !xe_fa_opt && gqa_ratio == 1 &&
+                                      Bc >= 16u && (64u % Bc == 0);
+    const uint32_t photon_pf_qtiles = photon_dense_prefill ? CEIL_DIV((uint32_t)neq1, Br) : 0u;
     vk_photon_bank * photon_bank = nullptr;
     uint32_t photon_atom_splits = 0;
     uint64_t photon_atom_buf_sz = 0;
-    vk_subbuffer photon_fm_buf = photon_active ? ggml_vk_tensor_subbuffer(ctx, photon_full_mask) : q_buf;
-    if (photon_active) {
-        photon_atom_splits = std::min<uint32_t>(16u, std::max<uint32_t>(1u, CEIL_DIV(photon_n_blks, 16u)));
-        photon_atom_buf_sz = (HSV * (uint64_t)ne1 * sizeof(float) + (uint64_t)ne1 * sizeof(float) * 2ull) *
-                             photon_atom_splits * (uint64_t)ne2 * (uint64_t)ne3;
+    vk_subbuffer photon_fm_buf = (photon_active || photon_dense_prefill) ? ggml_vk_tensor_subbuffer(ctx, photon_full_mask) : q_buf;
+    if (photon_active || photon_dense_prefill) {
         photon_bank = ggml_vk_photon_get_bank(ctx, subctx, k_buf, k, HSK, photon_n_blks, (uint32_t)nek2, (uint32_t)nek3);
-        ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_atom_buf, (size_t)photon_atom_buf_sz);
-        if (photon_dense) {
-            const size_t n_rows = (size_t)neq1 * (size_t)neq3;
-            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_hscore_buf, n_rows * (size_t)neq2 * photon_n_blks * 2ull * sizeof(float));
-            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_opened_buf, n_rows * photon_n_blks * sizeof(uint32_t));
-            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_bscore_buf, n_rows * photon_n_blks * sizeof(float));
-            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_score_dense, 1);
-            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_select_dense, 1);
+        if (photon_active) {
+            photon_atom_splits = std::min<uint32_t>(16u, std::max<uint32_t>(1u, CEIL_DIV(photon_n_blks, 16u)));
+            photon_atom_buf_sz = (HSV * (uint64_t)ne1 * sizeof(float) + (uint64_t)ne1 * sizeof(float) * 2ull) *
+                                 photon_atom_splits * (uint64_t)ne2 * (uint64_t)ne3;
+            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_atom_buf, (size_t)photon_atom_buf_sz);
+            if (photon_dense) {
+                const size_t n_rows = (size_t)neq1 * (size_t)neq3;
+                ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_hscore_buf, n_rows * (size_t)neq2 * photon_n_blks * 2ull * sizeof(float));
+                ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_opened_buf, n_rows * photon_n_blks * sizeof(uint32_t));
+                ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_bscore_buf, n_rows * photon_n_blks * sizeof(float));
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_score_dense, 1);
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_select_dense, 1);
+            }
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_atom_attn, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_merge_reduce, 1);
+        } else {
+            // Prefill sparse mask_opt pruning buffers (sized by query tiles = CEIL_DIV(neq1, Br))
+            const size_t n_rows_pf = (size_t)photon_pf_qtiles * (size_t)neq3;
+            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_hscore_buf, n_rows_pf * (size_t)neq2 * photon_n_blks * 2ull * sizeof(float));
+            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_opened_buf, n_rows_pf * photon_n_blks * sizeof(uint32_t));
+            ggml_vk_photon_ensure_buf(ctx, subctx, ctx->photon_bscore_buf, n_rows_pf * photon_n_blks * sizeof(float));
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_prefill_score, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_prefill_prune, 1);
         }
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_build_atoms, 1);
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_atom_attn, 1);
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_merge_reduce, 1);
 
         // Flush pending KV invalidations on d_built asynchronously on the command buffer
         bool did_clear = false;
@@ -13426,6 +13485,44 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { mask_buf, mask_opt_buf }, opt_pc,
                                   { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+
+        if (photon_dense_prefill) {
+            const vk_op_photon_prefill_score_push_constants pf_score_pc = {
+                HSK, photon_n_blks, photon_bank->cap_blks,
+                (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
+                (uint32_t)nek2, (uint32_t)nek3,
+                (uint32_t)(nbq1 / sizeof(float)), (uint32_t)(nbq2 / sizeof(float)), (uint32_t)(nbq3 / sizeof(float)),
+                Br, photon_pf_qtiles, scale,
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_prefill_score,
+                                      { q_buf,
+                                        ggml_vk_subbuffer(ctx, photon_bank->ak, 0),
+                                        ggml_vk_subbuffer(ctx, photon_bank->alw, 0),
+                                        ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
+                                        ggml_vk_subbuffer(ctx, photon_bank->hull, 0),
+                                        ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0) },
+                                      pf_score_pc, { (uint32_t)neq2, photon_pf_qtiles, (uint32_t)neq3 });
+            ggml_vk_sync_buffers(ctx, subctx);
+
+            const uint32_t mo_s1 = mask_opt_num_dwords;
+            const uint32_t mo_s3 = mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2;
+            const vk_op_photon_prefill_prune_push_constants pf_prune_pc = {
+                photon_n_blks, photon_bank->cap_blks, photon_pf_qtiles,
+                (uint32_t)neq2, (uint32_t)neq3, (uint32_t)nek2, (uint32_t)nek3,
+                Bc, mask_opt_num_dwords, mo_s1, mo_s3,
+                4u,  // 256-token attention sink window
+                32u, // 2048-token local causal window + current ubatch
+                photon_param,
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_prefill_prune,
+                                      { ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
+                                        ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0),
+                                        ggml_vk_subbuffer(ctx, ctx->photon_opened_buf, 0),
+                                        ggml_vk_subbuffer(ctx, ctx->photon_bscore_buf, 0),
+                                        mask_opt_buf },
+                                      pf_prune_pc, { photon_pf_qtiles, 1u, (uint32_t)neq3 });
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
     }
 
     if (use_sparse && !photon_dense && !mask_is_i32_idx)
