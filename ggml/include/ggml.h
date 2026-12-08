@@ -281,6 +281,7 @@ extern "C" {
         // The ceiling is 256, not 108: block R (ArifiLabs runtime-only types) is
         // reserved at 200..255 and would otherwise force COUNT to move twice.
         // 44..255 is a sparse range by design; every hole is fail-closed above.
+        GGML_TYPE_IQ2_NL  = 200, // runtime-only 2-bit symmetric Gaussian Lloyd-Max KV (10 B / 32)
         GGML_TYPE_COUNT   = 256,
     };
 

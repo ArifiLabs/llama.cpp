@@ -286,6 +286,50 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_IQ2_NL)
+void quantize(uint dst_idx, uint src_idx)
+{
+    float sum_x2 = 0.0f;
+    [[unroll]] for (int j = 0; j < QUANT_K_IQ2_NL; ++j) {
+        const float v = float(data_s[src_idx + j]);
+        sum_x2 += v * v;
+    }
+
+    float d = sqrt(sum_x2 * (1.0f / float(QUANT_K_IQ2_NL)));
+    if (d > 0.0f) {
+        [[unroll]] for (int it = 0; it < 2; ++it) {
+            const float thresh = 0.9815988f * d;
+            float sum_xm = 0.0f;
+            float sum_m2 = 0.0f;
+            [[unroll]] for (int j = 0; j < QUANT_K_IQ2_NL; ++j) {
+                const float ax = abs(float(data_s[src_idx + j]));
+                const bool hi = ax > thresh;
+                const float m = hi ? 1.5104176f : 0.4527800f;
+                sum_xm += ax * m;
+                sum_m2 += hi ? 2.2813613f : 0.20500973f;
+            }
+            d = sum_xm / sum_m2;
+        }
+    }
+
+    data_q[dst_idx].d = float16_t(d);
+    const float d_q = unpackHalf2x16(packHalf2x16(vec2(d, 0.0f))).x;
+    const float thresh = 0.9815988f * d_q;
+
+    [[unroll]] for (int j = 0; j < QUANT_K_IQ2_NL / 4; ++j) {
+        const float v0 = float(data_s[src_idx + 4*j + 0]);
+        const float v1 = float(data_s[src_idx + 4*j + 1]);
+        const float v2 = float(data_s[src_idx + 4*j + 2]);
+        const float v3 = float(data_s[src_idx + 4*j + 3]);
+        const uint q0 = (v0 < 0.0f ? 2u : 0u) | (abs(v0) > thresh ? 1u : 0u);
+        const uint q1 = (v1 < 0.0f ? 2u : 0u) | (abs(v1) > thresh ? 1u : 0u);
+        const uint q2 = (v2 < 0.0f ? 2u : 0u) | (abs(v2) > thresh ? 1u : 0u);
+        const uint q3 = (v3 < 0.0f ? 2u : 0u) | (abs(v3) > thresh ? 1u : 0u);
+        data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+    }
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 void quantize(uint dst_idx, uint src_idx)
 {

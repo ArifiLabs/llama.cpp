@@ -1385,3 +1385,42 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+void quantize_row_iq2_nl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_IQ2_NL == 0);
+    quantize_row_iq2_nl_ref(x, (block_iq2_nl *) y, k);
+}
+
+void ggml_vec_dot_iq2_nl_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    static const float kvalues_iq2nl[4] = {
+         0.4527800f,  1.5104176f,
+        -0.4527800f, -1.5104176f,
+    };
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+    assert(n % QK_IQ2_NL == 0);
+
+    const int nb = n / QK_IQ2_NL;
+    const block_iq2_nl * GGML_RESTRICT x = (const block_iq2_nl *) vx;
+    const float * GGML_RESTRICT y = (const float *) vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const float * yb = y + i * QK_IQ2_NL;
+        float bsum = 0.0f;
+        for (int j = 0; j < QK_IQ2_NL / 4; ++j) {
+            const uint8_t b = qs[j];
+            bsum += kvalues_iq2nl[ b       & 3u] * yb[4*j + 0];
+            bsum += kvalues_iq2nl[(b >> 2) & 3u] * yb[4*j + 1];
+            bsum += kvalues_iq2nl[(b >> 4) & 3u] * yb[4*j + 2];
+            bsum += kvalues_iq2nl[(b >> 6) & 3u] * yb[4*j + 3];
+        }
+        sumf += d * bsum;
+    }
+    *s = sumf;
+}

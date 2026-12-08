@@ -2908,13 +2908,17 @@ struct test_set_rows : public test_case {
 
     double max_nmse_err() override {
         if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
-            type_dst == GGML_TYPE_IQ4_NL ||
+            type_dst == GGML_TYPE_IQ4_NL || type_dst == GGML_TYPE_IQ2_NL ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-1,1], so it'll be
             // roughly (2.0 / 2^bits)^2, divided by the mean square value of the reference,
             // which is roughly 0.25 times the number of elements.
             double err_estimate = 1.0f/8.0f;
+            if (type_dst == GGML_TYPE_IQ2_NL) {
+                // 2-bit Lloyd-Max step size is 1.0576*sigma (4.2x wider than 4-bit); allow ~2 boundary ties
+                err_estimate *= 6.0f;
+            }
             if (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0) {
                 err_estimate *= 4.0f;
             }
@@ -2935,6 +2939,10 @@ struct test_set_rows : public test_case {
                 return err_estimate / (0.25f*32.0f);
             }
             err_estimate /= 0.25f*float(ne[0] * r * ne[2]*nr23[0] * ne[3]*nr23[1]);
+            if (type_dst == GGML_TYPE_IQ2_NL) {
+                // Iterative 2-pass Lloyd-Max can take an adjacent fixed point on a 1-ULP threshold tie in 1 of ~2000 blocks
+                err_estimate = std::max(err_estimate, 2e-4);
+            }
             return err_estimate;
         }
         return 1e-7;
@@ -3541,6 +3549,7 @@ struct test_cpy : public test_case {
             return 0.0;
         }
         if (type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 || type_dst == GGML_TYPE_IQ4_NL ||
+            type_dst == GGML_TYPE_IQ2_NL ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
             // estimate what the max nmse error would be if one quantized value is
             // off by one. The test values are distributed in [-150,150], so it'll be
@@ -3550,6 +3559,10 @@ struct test_cpy : public test_case {
             if (type_dst == GGML_TYPE_IQ4_NL) {
                 // iq4_nl values are a bit more spread out
                 err_estimate *= 2.0f;
+            }
+            if (type_dst == GGML_TYPE_IQ2_NL) {
+                // 2-bit Lloyd-Max step size is 1.0576*sigma; allow single-element boundary tie
+                err_estimate *= 6.0f;
             }
             if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
                 err_estimate /= 2.0f;
@@ -13119,6 +13132,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // many rows of a wide table, as a per-layer embedding lookup does
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 100000, 32768, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ2_NL, 256, 5, 4, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ2_NL, 256, 5, 4, 7, 1, true, true));
     // past the fused dequant GEMM's column limit the reordered weight goes through the conversion kernels
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
@@ -13160,6 +13175,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_IQ2_NL, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_IQ2_NL, GGML_TYPE_I64, { 256, 11, 1, 7 }, { 2, 3, }, 7, true));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_IQ2_NL, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_IQ2_NL, GGML_TYPE_I64, { 256, 11, 1, 7 }, { 2, 3, }, 7, true));
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -13887,6 +13906,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cont(GGML_TYPE_I32, {33, 17, 5, 19}, false, {1, 2, 3, 0}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {33, 17, 5, 1}, {17, 33, 5, 1}, {0, 0, 0, 0}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {8, 52, 39, 1}, {8, 39, 52, 1}, {0, 0, 0, 0}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_IQ2_NL, {128, 8, 2, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_IQ2_NL, GGML_TYPE_F32, {128, 8, 2, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_IQ2_NL, GGML_TYPE_IQ2_NL, {128, 8, 2, 1}));
 
     auto add_test_bin_bcast = [&](ggml_type type, std::array<int64_t, 4> ne, std::array<int, 4> nr, bool perm1 = false, bool src_overlap = false) {
         for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
@@ -15850,6 +15872,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // iq2_nl 2-bit symmetric Gaussian Lloyd-Max KV cases (K4/V2, K8/V2, K2/V2, decode & prefill, HSK=128/256/512)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 256,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 256,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0,   GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 256,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ2_NL, GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 256,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 256, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 256,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 256, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0,   GGML_TYPE_IQ2_NL));
+
     // q8_0 KV cases: decode and prompt batches, KV pad, permuted KV, feature flags, and long context
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},   113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1024,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
@@ -16546,7 +16577,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 16, 32, 64 }) {
                 for (auto [ns, nm] : { std::pair{1, 1}, std::pair{4, 4}, std::pair{4, 1} }) {
-                    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
+                    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL}) {
                         test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, ns, nm, type_K));
                     }
                 }
@@ -17312,7 +17343,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int bs : { 1, 512, 2048 }) {
             for (int nh : { 4, 16, 32, 64 }) {
                 for (int ns : { 1, 4 }) {
-                    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
+                    for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL}) {
                         test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, ns, ns, type_K));
                     }
                 }

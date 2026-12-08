@@ -2761,6 +2761,28 @@ void dequantize_row_iq4_nl(const block_iq4_nl * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+void dequantize_row_iq2_nl(const block_iq2_nl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const float kvalues_iq2nl[4] = {
+         0.4527800f,  1.5104176f,
+        -0.4527800f, -1.5104176f,
+    };
+    assert(k % QK_IQ2_NL == 0);
+    const int64_t nb = k / QK_IQ2_NL;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        for (int j = 0; j < QK_IQ2_NL / 4; ++j) {
+            const uint8_t b = qs[j];
+            y[4*j + 0] = d * kvalues_iq2nl[ b       & 3u];
+            y[4*j + 1] = d * kvalues_iq2nl[(b >> 2) & 3u];
+            y[4*j + 2] = d * kvalues_iq2nl[(b >> 4) & 3u];
+            y[4*j + 3] = d * kvalues_iq2nl[(b >> 6) & 3u];
+        }
+        y += QK_IQ2_NL;
+    }
+}
+
 void dequantize_row_iq4_xs(const block_iq4_xs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -5202,6 +5224,61 @@ void quantize_row_iq4_nl_ref(const float * GGML_RESTRICT x, block_iq4_nl * GGML_
     }
 }
 
+void quantize_row_iq2_nl_ref(const float * GGML_RESTRICT x, block_iq2_nl * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_IQ2_NL == 0);
+    const int64_t nb = k / QK_IQ2_NL;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_IQ2_NL;
+        float sum_x2 = 0.0f;
+        for (int j = 0; j < QK_IQ2_NL; ++j) {
+            sum_x2 += xb[j] * xb[j];
+        }
+        float d = sqrtf(sum_x2 * (1.0f / (float) QK_IQ2_NL));
+        if (d > 0.0f) {
+            for (int it = 0; it < 2; ++it) {
+                const float thresh = 0.9815988f * d;
+                float sum_xm = 0.0f;
+                float sum_m2 = 0.0f;
+                for (int j = 0; j < QK_IQ2_NL; ++j) {
+                    const float ax = fabsf(xb[j]);
+                    const bool hi = ax > thresh;
+                    const float m = hi ? 1.5104176f : 0.4527800f;
+                    sum_xm += ax * m;
+                    sum_m2 += hi ? 2.2813613f : 0.20500973f;
+                }
+                d = sum_xm / sum_m2;
+            }
+        }
+        const ggml_half d_f16 = GGML_FP32_TO_FP16(d);
+        y[i].d = d_f16;
+        const float thresh = 0.9815988f * GGML_FP16_TO_FP32(d_f16);
+        for (int j = 0; j < QK_IQ2_NL / 4; ++j) {
+            const float v0 = xb[4*j + 0];
+            const float v1 = xb[4*j + 1];
+            const float v2 = xb[4*j + 2];
+            const float v3 = xb[4*j + 3];
+            const uint8_t q0 = (uint8_t) ((v0 < 0.0f ? 2u : 0u) | (fabsf(v0) > thresh ? 1u : 0u));
+            const uint8_t q1 = (uint8_t) ((v1 < 0.0f ? 2u : 0u) | (fabsf(v1) > thresh ? 1u : 0u));
+            const uint8_t q2 = (uint8_t) ((v2 < 0.0f ? 2u : 0u) | (fabsf(v2) > thresh ? 1u : 0u));
+            const uint8_t q3 = (uint8_t) ((v3 < 0.0f ? 2u : 0u) | (fabsf(v3) > thresh ? 1u : 0u));
+            y[i].qs[j] = (uint8_t) (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
+        }
+    }
+}
+
+size_t quantize_iq2_nl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    GGML_ASSERT(n_per_row % QK_IQ2_NL == 0);
+    const size_t row_size = (size_t) (n_per_row / QK_IQ2_NL) * sizeof(block_iq2_nl);
+    char * qrow = (char *) dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        quantize_row_iq2_nl_ref(src + row * n_per_row, (block_iq2_nl *) qrow, n_per_row);
+        qrow += row_size;
+    }
+    return (size_t) nrows * row_size;
+}
+
 size_t quantize_iq4_xs(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     GGML_ASSERT(n_per_row%QK_K == 0);
     int64_t nblock = n_per_row/QK_K;
@@ -5805,6 +5882,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_NL:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_nl, data, nb);
+            } break;
+        case GGML_TYPE_IQ2_NL:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq2_nl, data, nb);
             } break;
 
         case GGML_TYPE_I8:

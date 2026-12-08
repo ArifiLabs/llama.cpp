@@ -1,0 +1,68 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_iq2_nl data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+#ifdef DEQUANT_TRANSPOSE
+layout (binding = 2) readonly buffer R {int data_rows[];};
+#endif
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
+
+    const uint tid = gl_LocalInvocationID.x % 64;
+    const uint il  = tid / 32;
+    const uint ir  = tid % 32;
+    const uint ib = 32 * i + ir;
+    if (ib >= p.nel / 32) {
+        return;
+    }
+
+    const uint q_idx = 4 * il;
+    const uint e_idx = 16 * il;
+
+    uint a_idx = ib;
+#ifdef DEQUANT_TRANSPOSE
+    // read [HS, NH, KV, NS], write [HS, KV, NH, NS]
+    const uint HS = p.M, NH = p.K, KVn = p.stride_a;
+    const uint e0 = ib * 32;
+    const uint blk_base = (e0 % HS)
+                        + ((e0 / (HS * NH)) % KVn) * HS
+                        + ((e0 / HS) % NH) * (HS * KVn)
+                        + (e0 / (HS * NH * KVn)) * (HS * KVn * NH);
+#else
+    const uint blk_base = 1024 * i + 32 * ir;
+#endif
+    const uint b_idx = blk_base + e_idx;
+
+#ifdef DEQUANT_TRANSPOSE
+    if (p.stride_b != 0) {
+        const uint blocks_per_row = HS * NH / 32;
+        const uint row = uint(data_rows[ib / blocks_per_row]);
+        if (row >= p.stride_b) {
+            [[unroll]] for (uint l = 0; l < 16; ++l) {
+                data_b[b_idx + l] = D_TYPE(0.0);
+            }
+            return;
+        }
+        a_idx = row * blocks_per_row + ib % blocks_per_row;
+    }
+#endif
+
+    const float d = float(data_a[a_idx].d);
+
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint b = uint(data_a[a_idx].qs[q_idx + l]);
+        const uvec4 q = (uvec4(b) >> uvec4(0u, 2u, 4u, 6u)) & 3u;
+        const vec4 mag = vec4(q & 1u) * 1.0576376f + 0.4527800f;
+        const vec4 sgn = vec4(1.0f) - vec4(q & 2u);
+        const vec4 v = d * (sgn * mag);
+        data_b[b_idx + 4 * l + 0] = D_TYPE(v.x);
+        data_b[b_idx + 4 * l + 1] = D_TYPE(v.y);
+        data_b[b_idx + 4 * l + 2] = D_TYPE(v.z);
+        data_b[b_idx + 4 * l + 3] = D_TYPE(v.w);
+    }
+}

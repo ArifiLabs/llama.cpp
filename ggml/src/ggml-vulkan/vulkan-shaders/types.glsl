@@ -908,6 +908,29 @@ struct block_iq4_nl_packed16
 #define A_TYPE_PACKED16 block_iq4_nl_packed16
 #endif
 
+#define QUANT_K_IQ2_NL 32
+#define QUANT_R_IQ2_NL 1
+
+struct block_iq2_nl
+{
+    float16_t d;
+    uint8_t qs[QUANT_K_IQ2_NL/4];
+};
+
+struct block_iq2_nl_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_IQ2_NL/4/2];
+};
+
+#if defined(DATA_A_IQ2_NL)
+#define QUANT_K QUANT_K_IQ2_NL
+#define QUANT_R QUANT_R_IQ2_NL
+#define QUANT_AUXF 1
+#define A_TYPE block_iq2_nl
+#define A_TYPE_PACKED16 block_iq2_nl_packed16
+#endif
+
 #define QUANT_K_MXFP4 32
 #define QUANT_R_MXFP4 2
 

@@ -556,6 +556,23 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_IQ2_NL)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]) >> ((iqs & 3u) << 1u);
+    const uvec2 q = uvec2(b & 3u, (b >> 2u) & 3u);
+    const vec2 mag = vec2(q & 1u) * 1.0576376f + 0.4527800f;
+    const vec2 sgn = vec2(1.0f) - vec2(q & 2u);
+    return sgn * mag;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
+    const uvec4 q = (uvec4(b) >> uvec4(0u, 2u, 4u, 6u)) & 3u;
+    const vec4 mag = vec4(q & 1u) * 1.0576376f + 0.4527800f;
+    const vec4 sgn = vec4(1.0f) - vec4(q & 2u);
+    return sgn * mag;
+}
+#endif
+
 #if defined(DATA_A_F8_E4M3)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return FLOAT_TYPE(e4m3_to_fp32(data_a[a_offset + ib + iqs]));
@@ -597,7 +614,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ2_NL)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }

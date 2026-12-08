@@ -806,7 +806,7 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_row
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
-static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
+static constexpr std::array<ggml_type, 11> lightning_indexer_k_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
@@ -817,6 +817,7 @@ static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
     GGML_TYPE_Q4_1,
     GGML_TYPE_Q4_0,
     GGML_TYPE_IQ4_NL,
+    GGML_TYPE_IQ2_NL,
 };
 
 class vk_memory_logger;

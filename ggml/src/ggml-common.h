@@ -451,6 +451,15 @@ typedef struct {
 } block_iq4_nl;
 static_assert(sizeof(block_iq4_nl) == sizeof(ggml_half) + QK4_NL/2, "wrong iq4_nl block size/padding");
 
+// 2-bit symmetric Gaussian Lloyd-Max KV cache quant (Max 1960 / TurboQuant):
+// 4 levels {+0.4527800, +1.5104176, -0.4527800, -1.5104176} packed 4 elems/byte.
+#define QK_IQ2_NL 32
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_IQ2_NL/4];
+} block_iq2_nl;
+static_assert(sizeof(block_iq2_nl) == sizeof(ggml_half) + QK_IQ2_NL/4, "wrong iq2_nl block size/padding");
+
 typedef struct {
     ggml_half d;
     uint16_t scales_h;

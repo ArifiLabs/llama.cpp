@@ -634,6 +634,7 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled_3d(
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ2_NL:
                 break;
             default:
                 can_view = false;
