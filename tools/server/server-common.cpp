@@ -1715,7 +1715,8 @@ json oaicompat_chat_params_parse(
     session_params.echo = json_value(body, "echo", false);
     common_chat_session session_primary(opt.tmpls.get(), vocab, inputs, session_params);
 
-    bool reasoning_auto_active = false;
+    bool reasoning_auto_active  = false;
+    bool reasoning_auto_handled = false;
     if (want_reasoning_auto && (!session_primary.thinking_end_tags().empty() || caps.value("supports_enable_thinking", false))) {
         try {
             common_chat_templates_inputs inputs_nt = inputs;
@@ -1760,19 +1761,31 @@ json oaicompat_chat_params_parse(
                 p_probe = ends_with_st ? (p_think + et) : (p_think + st + et);
             }
             if (!p_probe.empty() && p_probe != p_think) {
-                out_session        = std::move(session_nt);
-                *out_session_think = std::move(session_primary);
-                llama_params["prompt"]                        = p_probe;
-                llama_params["__reasoning_auto_mode"]         = (int) auto_mode;
-                llama_params["__reasoning_auto_has_tools"]    = has_tools;
-                llama_params["__reasoning_auto_think_prompt"] = p_think;
-                reasoning_auto_active = true;
+                // In --reasoning-auto tools mode, post-tool confirmation turns (last message role == "tool")
+                // produce natural prose with higher lexical entropy that would otherwise falsely escalate ~49%
+                // of confirmations and pay GDN checkpoint overhead. Emit the prefix-preserving empty-think
+                // prompt directly (100% Turn-1 KV cache reuse, 0 ms checkpoint, immediate speculative decode)
+                // while keeping tool-call parsing active in session_nt. (--reasoning-auto all still probes.)
+                const bool post_tool_fast =
+                    auto_mode == COMMON_REASONING_AUTO_TOOLS &&
+                    !inputs.messages.empty() &&
+                    inputs.messages.back().role == "tool";
+                out_session            = std::move(session_nt);
+                llama_params["prompt"] = p_probe;
+                reasoning_auto_handled = true;
+                if (!post_tool_fast) {
+                    *out_session_think = std::move(session_primary);
+                    llama_params["__reasoning_auto_mode"]         = (int) auto_mode;
+                    llama_params["__reasoning_auto_has_tools"]    = has_tools;
+                    llama_params["__reasoning_auto_think_prompt"] = p_think;
+                    reasoning_auto_active = true;
+                }
             }
         } catch (const std::exception &) {
             // Template rejected enable_thinking=false; fall back cleanly to standard thinking
         }
     }
-    if (!reasoning_auto_active) {
+    if (!reasoning_auto_handled) {
         out_session = std::move(session_primary);
         llama_params["prompt"] = out_session.prompt().str();
     }
