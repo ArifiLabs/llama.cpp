@@ -4000,6 +4000,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
     add_opt(common_arg(
+        {"--reasoning-auto"}, "MODE",
+        "confidence-gated adaptive thinking in llama-server: 'off' (default), 'tools' (tool-calling requests),\n"
+        "or 'all' (all thinking requests). Probes empty thinking first and rewinds to full thinking when uncertain.",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "none" || value == "0") {
+                params.reasoning_auto = COMMON_REASONING_AUTO_OFF;
+            } else if (value == "tools") {
+                params.reasoning_auto = COMMON_REASONING_AUTO_TOOLS;
+            } else if (value == "all" || value == "on" || value == "1") {
+                params.reasoning_auto = COMMON_REASONING_AUTO_ALL;
+            } else {
+                throw std::invalid_argument("invalid value for --reasoning-auto (expected: off, tools, all)");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_AUTO"));
+    add_opt(common_arg(
+        {"--reasoning-auto-logprob"}, "F",
+        "minimum token log-probability required to stay in zero-think under --reasoning-auto (default: -0.35)",
+        [](common_params & params, const std::string & value) {
+            params.reasoning_auto_logprob = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_AUTO_LOGPROB"));
+    add_opt(common_arg(
+        {"--reasoning-auto-entropy"}, "F",
+        "maximum full-vocab Shannon entropy (nats) allowed to stay in zero-think under --reasoning-auto (default: 0.85)",
+        [](common_params & params, const std::string & value) {
+            params.reasoning_auto_entropy = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_AUTO_ENTROPY"));
+    add_opt(common_arg(
+        {"--reasoning-auto-tokens"}, "N",
+        "maximum speculative probe tokens inspected before committing zero-think under --reasoning-auto (default: 4, range: 1..16)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 16) {
+                throw std::invalid_argument("invalid value for --reasoning-auto-tokens (expected: 1..16)");
+            }
+            params.reasoning_auto_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_AUTO_TOKENS"));
+    add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},
         "preserve reasoning trace in the full history, not just the last assistant message (default: enabled)\n"

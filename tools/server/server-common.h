@@ -394,6 +394,10 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    common_reasoning_auto_mode reasoning_auto = COMMON_REASONING_AUTO_OFF;
+    float   reasoning_auto_logprob = -0.35f;
+    float   reasoning_auto_entropy =  0.85f;
+    int32_t reasoning_auto_tokens  =  4;
 };
 
 // used by /completions endpoint
@@ -405,7 +409,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    common_chat_session * out_session_think = nullptr);
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

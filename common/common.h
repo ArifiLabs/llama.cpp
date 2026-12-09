@@ -478,6 +478,13 @@ enum common_reasoning_format {
     // see: https://github.com/ggml-org/llama.cpp/pull/15408
 };
 
+// ArifiLabs v1.2.5: universal confidence-gated adaptive thinking mode in llama-server
+enum common_reasoning_auto_mode {
+    COMMON_REASONING_AUTO_OFF   = 0,
+    COMMON_REASONING_AUTO_TOOLS = 1,
+    COMMON_REASONING_AUTO_ALL   = 2,
+};
+
 
 struct lr_opt {
     float    lr0          = 1e-5; // learning rate at first epoch
@@ -728,6 +735,10 @@ struct common_params {
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
+    common_reasoning_auto_mode reasoning_auto = COMMON_REASONING_AUTO_OFF;
+    float   reasoning_auto_logprob = -0.35f; // min token log-prob to stay in zero-think
+    float   reasoning_auto_entropy =  0.85f; // max full-vocab Shannon entropy (nats) to stay in zero-think
+    int32_t reasoning_auto_tokens  =  4;     // max speculative zero-think probe tokens before committing
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 

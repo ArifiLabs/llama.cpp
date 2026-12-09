@@ -231,7 +231,7 @@ struct server_response_reader {
 
     // if front = true, the task will be posted to the front of the queue (high priority)
     void post_task(server_task && task, bool front = false);
-    void post_tasks(std::vector<server_task> && tasks, const common_chat_session & session = {}, bool front = false);
+    void post_tasks(std::vector<server_task> && tasks, const common_chat_session & session = {}, bool front = false, const common_chat_session * session_think = nullptr);
     bool has_next() const;
 
     // return nullptr if should_stop() is true before receiving a result

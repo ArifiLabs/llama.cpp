@@ -1491,7 +1491,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    common_chat_session * out_session_think)
 {
     json llama_params;
 
@@ -1686,14 +1687,97 @@ json oaicompat_chat_params_parse(
 
     inputs.force_pure_content = opt.force_pure_content;
 
+    // ArifiLabs v1.2.5: --reasoning-auto [off|tools|all] confidence-gated adaptive thinking
+    common_reasoning_auto_mode auto_mode = opt.reasoning_auto;
+    if (body.contains("reasoning_auto") && body.at("reasoning_auto").is_string()) {
+        const std::string v = body.at("reasoning_auto").get<std::string>();
+        if (v == "off" || v == "none" || v == "0") {
+            auto_mode = COMMON_REASONING_AUTO_OFF;
+        } else if (v == "tools") {
+            auto_mode = COMMON_REASONING_AUTO_TOOLS;
+        } else if (v == "all" || v == "on" || v == "1") {
+            auto_mode = COMMON_REASONING_AUTO_ALL;
+        }
+    }
+    const bool explicit_req_thinking = chat_template_kwargs_object.contains("enable_thinking") || body.contains("reasoning_effort");
+    const bool want_reasoning_auto =
+        out_session_think != nullptr &&
+        auto_mode != COMMON_REASONING_AUTO_OFF &&
+        (auto_mode == COMMON_REASONING_AUTO_ALL || (auto_mode == COMMON_REASONING_AUTO_TOOLS && has_tools)) &&
+        inputs.enable_thinking &&
+        !explicit_req_thinking &&
+        inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE &&
+        json_value(body, "n", 1) == 1 &&
+        opt.use_jinja;
+
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    common_chat_session session_primary(opt.tmpls.get(), vocab, inputs, session_params);
 
-    llama_params["prompt"] = out_session.prompt().str();
+    bool reasoning_auto_active = false;
+    if (want_reasoning_auto && (!session_primary.thinking_end_tags().empty() || caps.value("supports_enable_thinking", false))) {
+        try {
+            common_chat_templates_inputs inputs_nt = inputs;
+            inputs_nt.enable_thinking = false;
+            inputs_nt.chat_template_kwargs["enable_thinking"] = "false";
+            inputs_nt.chat_template_kwargs.erase("reasoning_effort");
+            common_chat_session session_nt(opt.tmpls.get(), vocab, inputs_nt, session_params);
+            const std::string p_think   = session_primary.prompt().str();
+            const std::string p_nothink = session_nt.prompt().str();
+            std::string p_probe;
+            if (!p_nothink.empty() && p_nothink != p_think) {
+                // Preserve 100% of the shared system/history prefix (critical for models like Qwen4 whose template
+                // changes a line in the system prompt under enable_thinking=false, which would otherwise invalidate
+                // the entire prompt KV cache on every turn). When session_nt's generation prompt extends session_primary's
+                // generation prompt (e.g. "<think>" -> "<think></think>"), append only that exact template close suffix
+                // to p_think so fork_pos lands at the very end of the prompt with 0 wasted prompt re-prefill.
+                const std::string & gp_think = session_primary.generation_prompt();
+                const std::string & gp_nt    = session_nt.generation_prompt();
+                p_probe = p_nothink;
+                if (!gp_think.empty() && gp_nt.size() > gp_think.size() &&
+                    gp_nt.compare(0, gp_think.size(), gp_think) == 0) {
+                    p_probe = p_think + gp_nt.substr(gp_think.size());
+                } else if (!session_primary.thinking_end_tags().empty()) {
+                    const std::string & end_tag = session_primary.thinking_end_tags().front();
+                    if (p_think.size() >= gp_think.size() && !end_tag.empty() &&
+                        p_think.find(end_tag, p_think.size() - gp_think.size()) == std::string::npos) {
+                        size_t lcp = 0;
+                        const size_t lim = std::min(p_think.size(), p_nothink.size());
+                        while (lcp < lim && p_think[lcp] == p_nothink[lcp]) { ++lcp; }
+                        if (lcp + 64 < p_think.size()) {
+                            p_probe = p_think + end_tag;
+                        }
+                    }
+                }
+            } else if (!p_think.empty() && !session_primary.thinking_start_tag().empty() && !session_primary.thinking_end_tags().empty()) {
+                // Fallback for thinking models whose Jinja template has no enable_thinking branch (e.g. Flint-v1.1):
+                // construct an empty think block directly from the template's auto-detected start/end tags.
+                const std::string & st = session_primary.thinking_start_tag();
+                const std::string & et = session_primary.thinking_end_tags().front();
+                const bool ends_with_st = p_think.size() >= st.size() &&
+                    p_think.compare(p_think.size() - st.size(), st.size(), st) == 0;
+                p_probe = ends_with_st ? (p_think + et) : (p_think + st + et);
+            }
+            if (!p_probe.empty() && p_probe != p_think) {
+                out_session        = std::move(session_nt);
+                *out_session_think = std::move(session_primary);
+                llama_params["prompt"]                        = p_probe;
+                llama_params["__reasoning_auto_mode"]         = (int) auto_mode;
+                llama_params["__reasoning_auto_has_tools"]    = has_tools;
+                llama_params["__reasoning_auto_think_prompt"] = p_think;
+                reasoning_auto_active = true;
+            }
+        } catch (const std::exception &) {
+            // Template rejected enable_thinking=false; fall back cleanly to standard thinking
+        }
+    }
+    if (!reasoning_auto_active) {
+        out_session = std::move(session_primary);
+        llama_params["prompt"] = out_session.prompt().str();
+    }
 
-    // Reasoning budget: pass parameters through to sampling layer
+    // Reasoning budget: pass parameters through to sampling layer (use think session tags when reasoning-auto is active)
     {
         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
                                json_value(body, "thinking_budget_tokens", -1));
@@ -1701,10 +1785,11 @@ json oaicompat_chat_params_parse(
             reasoning_budget = opt.reasoning_budget;
         }
 
-        if (!out_session.thinking_end_tags().empty()) {
+        const common_chat_session & budget_sess = reasoning_auto_active ? *out_session_think : out_session;
+        if (!budget_sess.thinking_end_tags().empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
-            llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
-            llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
+            llama_params["reasoning_budget_start_tag"] = budget_sess.thinking_start_tag();
+            llama_params["reasoning_budget_end_tags"] = budget_sess.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }

@@ -25,6 +25,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -32,6 +33,7 @@
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <regex>
 #include <utility>
 #include <fstream>
 
@@ -311,6 +313,22 @@ struct server_slot {
     bool same_pieces_done = false; // lane-304 D1331: LLAMA_ARIFI_PROMPT_SAME_PIECES rewound this task once
     std::mt19937 spec_synth_rng;
 
+    // ArifiLabs v1.2.5: --reasoning-auto runtime state (zero-think probe + rewind/escalate)
+    enum ra_state_t {
+        RA_NONE      = 0,
+        RA_PROBING   = 1,
+        RA_FAST      = 2,
+        RA_ESCALATED = 3,
+    };
+    ra_state_t ra_state = RA_NONE;
+    bool  ra_ckpt_saved        = false;
+    bool  ra_seen_tool_trigger = false;
+    float ra_min_lp            = 0.0f;
+    float ra_max_ent           = 0.0f;
+    std::string ra_probe_text;
+    std::vector<completion_token_output> ra_probe_buf;
+    common_prompt_checkpoint ra_ckpt;
+
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -447,6 +465,15 @@ struct server_slot {
 
         spec_is_replay = false;
         same_pieces_done = false;
+
+        ra_state             = RA_NONE;
+        ra_ckpt_saved        = false;
+        ra_seen_tool_trigger = false;
+        ra_min_lp            = 0.0f;
+        ra_max_ent           = 0.0f;
+        ra_probe_text.clear();
+        ra_probe_buf.clear();
+        ra_ckpt.clear();
 
         last_nl_pos    = 0;
         generated      = {};
@@ -603,7 +630,7 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        if (!can_speculate() || ra_state == RA_PROBING) {
             return 0;
         }
 
@@ -1830,7 +1857,11 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* reasoning_auto        */ params_base.reasoning_auto,
+                /* reasoning_auto_lp     */ params_base.reasoning_auto_logprob,
+                /* reasoning_auto_ent    */ params_base.reasoning_auto_entropy,
+                /* reasoning_auto_tokens */ params_base.reasoning_auto_tokens
             };
 
             {
@@ -2121,7 +2152,18 @@ private:
                 return false;
             }
 
-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+            // ArifiLabs v1.2.5: activate --reasoning-auto probe when request carries a valid fork plan
+            const bool ra_active = (task.ra_plan && task.ra_plan->fork_pos >= 0 && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO);
+            slot.ra_state             = ra_active ? server_slot::RA_PROBING : server_slot::RA_NONE;
+            slot.ra_ckpt_saved        = false;
+            slot.ra_seen_tool_trigger = false;
+            slot.ra_min_lp            = 0.0f;
+            slot.ra_max_ent           = 0.0f;
+            slot.ra_probe_text.clear();
+            slot.ra_probe_buf.clear();
+            slot.ra_ckpt.clear();
+
+            const bool need_pre_sample_logits = (task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs) || ra_active;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
@@ -2429,10 +2471,11 @@ private:
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
-        res->verbose           = slot.task->params.verbose;
-        res->res_type          = slot.task->params.res_type;
-        res->oaicompat_model   = slot.task->params.oaicompat_model;
-        res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+        res->verbose                  = slot.task->params.verbose;
+        res->res_type                 = slot.task->params.res_type;
+        res->oaicompat_model          = slot.task->params.oaicompat_model;
+        res->oaicompat_cmpl_id        = slot.task->params.oaicompat_cmpl_id;
+        res->reasoning_auto_escalated = (slot.ra_state == server_slot::RA_ESCALATED);
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -2494,12 +2537,13 @@ private:
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
-        res->verbose           = slot.task->params.verbose;
-        res->stream            = slot.task->params.stream;
-        res->include_usage     = slot.task->params.include_usage;
-        res->res_type          = slot.task->params.res_type;
-        res->oaicompat_model   = slot.task->params.oaicompat_model;
-        res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+        res->verbose                  = slot.task->params.verbose;
+        res->stream                   = slot.task->params.stream;
+        res->include_usage            = slot.task->params.include_usage;
+        res->res_type                 = slot.task->params.res_type;
+        res->oaicompat_model          = slot.task->params.oaicompat_model;
+        res->oaicompat_cmpl_id        = slot.task->params.oaicompat_cmpl_id;
+        res->reasoning_auto_escalated = (slot.ra_state == server_slot::RA_ESCALATED);
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -4196,6 +4240,11 @@ private:
                                     n_past = std::min(n_past, n_decision_first);
                                 }
 
+                                // ArifiLabs v1.2.5: --reasoning-auto stops cache reuse at fork_pos so KV/GDN can be cleanly rewound
+                                if (slot.ra_state == server_slot::RA_PROBING && slot.task->ra_plan) {
+                                    n_past = std::min(n_past, slot.task->ra_plan->fork_pos);
+                                }
+
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
@@ -4555,6 +4604,31 @@ private:
                             }
                         }
                     }
+                    // ArifiLabs v1.2.5: capture lightweight recurrent checkpoint at exact fork_pos right before feeding the non-think suffix
+                    if (slot.ra_state == server_slot::RA_PROBING && !slot.ra_ckpt_saved && slot.task->ra_plan &&
+                        slot.prompt.n_tokens() == slot.task->ra_plan->fork_pos) {
+                        const auto ra_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                        const auto ra_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                        slot.ra_ckpt.clear();
+                        slot.ra_ckpt.update_pos(slot.prompt.n_tokens(), ra_pos_min, ra_pos_max);
+                        const bool need_ckpt_tgt =
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+                        const bool need_ckpt_dft =
+                            ctx_dft != nullptr && (
+                                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
+                        if (need_ckpt_tgt && ra_pos_min >= 0) {
+                            slot.ra_ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if (need_ckpt_dft && ra_pos_min >= 0) {
+                            slot.ra_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        slot.ra_ckpt_saved = true;
+                        SLT_DBG(slot, "[reasoning-auto] fork checkpoint at n_tokens=%d pos=[%d, %d] ckpt_bytes=%zu\n",
+                                slot.prompt.n_tokens(), (int) ra_pos_min, (int) ra_pos_max, slot.ra_ckpt.size());
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4606,6 +4680,12 @@ private:
                             batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
                         }
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        // ArifiLabs v1.2.5: split batch right at fork_pos so the fork checkpoint is taken after decoding [0..fork_pos-1]
+                        if (slot.ra_state == server_slot::RA_PROBING && !slot.ra_ckpt_saved && slot.task->ra_plan &&
+                            slot.prompt.n_tokens() == slot.task->ra_plan->fork_pos) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -4972,7 +5052,7 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if (slot.can_speculate()) {
+                if (slot.can_speculate() && slot.ra_state != server_slot::RA_PROBING) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
@@ -5016,6 +5096,169 @@ private:
 
             if (slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+            }
+
+            // ArifiLabs v1.2.5: --reasoning-auto speculative zero-think confidence/entropy probe
+            if (slot.ra_state == server_slot::RA_PROBING && slot.task->ra_plan) {
+                const auto & plan = *slot.task->ra_plan;
+                const float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+                const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+                float sampled_lp = -100.0f;
+                float entropy    =  100.0f;
+                if (logits != nullptr && n_vocab > 0) {
+                    float max_l = -1e30f;
+                    for (int32_t v = 0; v < n_vocab; ++v) {
+                        const float x = logits[v];
+                        if (x > max_l && std::isfinite(x)) {
+                            max_l = x;
+                        }
+                    }
+                    double sum_e = 0.0;
+                    double sum_ed = 0.0;
+                    for (int32_t v = 0; v < n_vocab; ++v) {
+                        const float x = logits[v];
+                        if (!std::isfinite(x)) {
+                            continue;
+                        }
+                        const double d = (double) x - (double) max_l;
+                        if (d > -30.0) {
+                            const double e = std::exp(d);
+                            sum_e  += e;
+                            sum_ed += e * d;
+                        }
+                    }
+                    if (sum_e > 0.0) {
+                        const double log_sum_e = std::log(sum_e);
+                        const double lse = (double) max_l + log_sum_e;
+                        if (id >= 0 && id < n_vocab && std::isfinite(logits[id])) {
+                            sampled_lp = (float) ((double) logits[id] - lse);
+                        }
+                        entropy = (float) std::max(0.0, log_sum_e - sum_ed / sum_e);
+                    }
+                }
+
+                if (slot.ra_probe_buf.empty()) {
+                    slot.ra_min_lp  = sampled_lp;
+                    slot.ra_max_ent = entropy;
+                } else {
+                    slot.ra_min_lp  = std::min(slot.ra_min_lp, sampled_lp);
+                    slot.ra_max_ent = std::max(slot.ra_max_ent, entropy);
+                }
+
+                slot.ra_probe_text += result.text_to_send;
+                slot.ra_probe_buf.push_back(result);
+
+                if (plan.has_tools && !slot.ra_seen_tool_trigger) {
+                    for (const auto & trig : plan.triggers) {
+                        if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN && trig.token == id) {
+                            slot.ra_seen_tool_trigger = true;
+                            break;
+                        }
+                        if (trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD && !trig.value.empty() &&
+                            slot.ra_probe_text.find(trig.value) != std::string::npos) {
+                            slot.ra_seen_tool_trigger = true;
+                            break;
+                        }
+                        if ((trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN || trig.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) &&
+                            !trig.value.empty()) {
+                            try {
+                                std::regex re(trig.value);
+                                if (std::regex_search(slot.ra_probe_text, re)) {
+                                    slot.ra_seen_tool_trigger = true;
+                                    break;
+                                }
+                            } catch (const std::exception &) {
+                            }
+                        }
+                    }
+                }
+
+                const bool confident = (sampled_lp >= plan.logprob_thresh) && (entropy <= plan.entropy_thresh);
+                const bool is_eog    = llama_vocab_is_eog(vocab, id);
+                const int32_t n_probed = (int32_t) slot.ra_probe_buf.size();
+                const int32_t target_probe = (plan.has_tools && slot.ra_seen_tool_trigger)
+                    ? std::min<int32_t>(3, plan.max_probe_tokens)
+                    : plan.max_probe_tokens;
+
+                if (!confident) {
+                    SLT_INF(slot, "[reasoning-auto] ESCALATE at tok=%d (mode=%d tools=%d trig=%d) lp=%.3f (thr=%.2f) H=%.3f (thr=%.2f) piece='%s'\n",
+                            n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger,
+                            sampled_lp, plan.logprob_thresh, entropy, plan.entropy_thresh, result.text_to_send.c_str());
+
+                    if (!slot.ra_ckpt.data_tgt.empty()) {
+                        GGML_ASSERT(slot.ra_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
+                    if (slot.ctx_dft && !slot.ra_ckpt.data_dft.empty()) {
+                        GGML_ASSERT(slot.ra_ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
+                    if (slot.ra_ckpt.pos_max >= 0) {
+                        slot.mem.seq_rm(slot.id, slot.ra_ckpt.pos_max + 1, -1);
+                    } else {
+                        slot.mem.seq_rm(slot.id, -1, -1);
+                    }
+                    if (slot.can_speculate()) {
+                        common_speculative_end(spec.get(), slot.id);
+                    }
+
+                    slot.prompt.tokens.keep_first(plan.fork_pos);
+                    slot.ra_probe_buf.clear();
+                    slot.ra_probe_text.clear();
+                    slot.ra_ckpt.clear();
+                    slot.ra_ckpt_saved = false;
+
+                    // Swap slot.task to the prepared full-think task (keeps id, index, tokens, sampling)
+                    auto esc_task = std::make_unique<server_task>(slot.task->type);
+                    esc_task->id      = slot.task->id;
+                    esc_task->index   = slot.task->index;
+                    esc_task->id_slot = slot.task->id_slot;
+                    esc_task->params  = plan.think_params;
+                    esc_task->tokens  = plan.think_tokens.clone();
+                    slot.smpl.reset(common_sampler_init(model_tgt, esc_task->params.sampling));
+                    slot.task = std::move(esc_task);
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
+
+                    slot.ra_state       = server_slot::RA_ESCALATED;
+                    slot.state          = SLOT_STATE_PROCESSING_PROMPT;
+                    slot.stats.n_gen    = 0;
+                    slot.sampled        = LLAMA_TOKEN_NULL;
+                    slot.has_next_token = false;
+                    return;
+                }
+
+                const bool commit_fast = is_eog || !slot.has_budget() || n_probed >= target_probe;
+                if (!commit_fast) {
+                    slot.sampled        = id;
+                    slot.has_next_token = true;
+                    return;
+                }
+
+                SLT_INF(slot, "[reasoning-auto] FAST at tok=%d (mode=%d tools=%d trig=%d) min_lp=%.3f (thr=%.2f) max_H=%.3f (thr=%.2f) text='%s'\n",
+                        n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger,
+                        slot.ra_min_lp, plan.logprob_thresh, slot.ra_max_ent, plan.entropy_thresh, slot.ra_probe_text.c_str());
+
+                slot.ra_state = server_slot::RA_FAST;
+                slot.ra_ckpt.clear();
+                auto buffered = std::move(slot.ra_probe_buf);
+                slot.ra_probe_buf.clear();
+                slot.ra_probe_text.clear();
+
+                for (size_t bi = 0; bi < buffered.size(); ++bi) {
+                    slot.stats.n_gen = (int32_t) (bi + 1);
+                    if (!process_token(buffered[bi], slot)) {
+                        slot.print_timings();
+                        send_final_response(slot);
+                        slot.release();
+                        return;
+                    }
+                }
+
+                if (slot.can_speculate()) {
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+
+                slot.print_timings_tg();
+                return;
             }
 
             if (!process_token(result, slot)) {
@@ -5439,7 +5682,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const common_chat_session * chat_session_think) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -5508,6 +5752,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
 
+            // ArifiLabs v1.2.5: attach --reasoning-auto escalation plan if oaicompat produced dual sessions
+            if (chat_session_think != nullptr && chat_session_think->has_template() &&
+                data.contains("__reasoning_auto_think_prompt") && inputs.size() == 1 &&
+                task.params.n_cmpl == 1 && !task.tokens.has_mtmd && files.empty()) {
+                const json & tp_json = data.at("__reasoning_auto_think_prompt");
+                auto think_inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, tp_json, true, true, ctx_server.init_opt);
+                if (think_inputs.size() == 1 && !think_inputs[0].empty() && !task.tokens.empty()) {
+                    const int32_t lcp = (int32_t) task.tokens.get_common_prefix(think_inputs[0]);
+                    const int32_t min_len = (int32_t) std::min(task.tokens.size(), think_inputs[0].size());
+                    if (lcp > 0 && min_len > 0) {
+                        auto plan = std::make_shared<server_task::reasoning_auto_plan>();
+                        plan->fork_pos         = std::max<int32_t>(0, std::min(lcp, min_len) - 1);
+                        plan->mode             = (common_reasoning_auto_mode) json_value(data, "__reasoning_auto_mode", 0);
+                        plan->has_tools        = json_value(data, "__reasoning_auto_has_tools", false);
+                        plan->logprob_thresh   = meta->chat_params.reasoning_auto_logprob;
+                        plan->entropy_thresh   = meta->chat_params.reasoning_auto_entropy;
+                        plan->max_probe_tokens = meta->chat_params.reasoning_auto_tokens;
+                        plan->triggers         = chat_session.triggers();
+                        plan->think_tokens     = std::move(think_inputs[0]);
+
+                        server_task think_tmp(type);
+                        think_tmp.tokens = plan->think_tokens.clone();
+                        think_tmp.params = server_schema::eval_llama_cmpl_schema(
+                                ctx_server.vocab,
+                                params,
+                                meta->logit_bias_eog,
+                                data);
+                        think_tmp.apply_chat_session(*chat_session_think);
+                        think_tmp.params.res_type          = res_type;
+                        think_tmp.params.oaicompat_cmpl_id = completion_id;
+                        think_tmp.params.oaicompat_model   = meta->model_name;
+                        plan->think_params = std::move(think_tmp.params);
+
+                        task.ra_plan = std::move(plan);
+                    }
+                }
+            }
+
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
                 int n_children = task.params.n_cmpl - 1;
@@ -5519,7 +5801,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             tasks.push_back(std::move(task));
         }
 
-        rd.post_tasks(std::move(tasks), chat_session);
+        rd.post_tasks(std::move(tasks), chat_session, false, chat_session_think);
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -6154,19 +6436,22 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
         common_chat_session session;
+        common_chat_session session_think;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &session_think);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            session_think.has_template() ? &session_think : nullptr);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -6217,19 +6502,22 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
+        common_chat_session session_think;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &session_think);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            session_think.has_template() ? &session_think : nullptr);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -6516,19 +6804,22 @@ void server_routes::init_routes() {
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
+        common_chat_session session_think;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &session_think);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            session_think.has_template() ? &session_think : nullptr);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {

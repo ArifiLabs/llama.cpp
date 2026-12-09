@@ -443,6 +443,7 @@ class common_chat_session {
     const common_peg_arena & parser()   const { return parser_params.parser; }
 
     const std::string &              grammar()            const { return grammar_text; }
+    const std::vector<common_grammar_trigger> & triggers() const { return grammar_triggers; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
     const std::string &              thinking_start_tag() const { return thinking_start; }
     const std::vector<std::string> & thinking_end_tags()  const { return thinking_ends; }

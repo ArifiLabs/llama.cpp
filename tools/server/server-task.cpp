@@ -150,8 +150,9 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
-task_result_state::task_result_state(common_chat_session session)
+task_result_state::task_result_state(common_chat_session session, std::optional<common_chat_session> session_think)
     : chat_session(std::move(session))
+    , chat_session_think(std::move(session_think))
     , chat_msg(chat_session.msg())
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
@@ -1003,6 +1004,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     if (is_begin) {
         return; // begin marker only flushes headers, skip parsing
     }
+    state.maybe_swap_think_session(reasoning_auto_escalated);
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)

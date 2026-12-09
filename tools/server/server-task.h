@@ -137,6 +137,8 @@ struct task_result_state {
     // tracking diffs for partial tool calls
     std::vector<common_chat_msg_diff> diffs;
     common_chat_session chat_session; // owns all parsing for this generation
+    std::optional<common_chat_session> chat_session_think; // ArifiLabs v1.2.5: --reasoning-auto escalation parser
+    bool reasoning_auto_swapped = false;
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
@@ -153,7 +155,16 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
-    task_result_state(common_chat_session session = {});
+    task_result_state(common_chat_session session = {}, std::optional<common_chat_session> session_think = std::nullopt);
+
+    void maybe_swap_think_session(bool escalated) {
+        if (escalated && !reasoning_auto_swapped && chat_session_think.has_value()) {
+            chat_session = std::move(*chat_session_think);
+            chat_session_think.reset();
+            chat_msg = chat_session.msg();
+            reasoning_auto_swapped = true;
+        }
+    }
 
     // parse partial tool calls and update the internal state
     common_chat_msg update_chat_msg(
@@ -249,6 +260,20 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
+
+    // ArifiLabs v1.2.5: --reasoning-auto escalation plan (fork point + full-think tokens & params)
+    struct reasoning_auto_plan {
+        int32_t fork_pos = -1;
+        common_reasoning_auto_mode mode = COMMON_REASONING_AUTO_OFF;
+        bool has_tools = false;
+        float logprob_thresh = -0.35f;
+        float entropy_thresh =  0.85f;
+        int32_t max_probe_tokens = 4;
+        std::vector<common_grammar_trigger> triggers;
+        server_tokens think_tokens;
+        task_params   think_params;
+    };
+    std::shared_ptr<reasoning_auto_plan> ra_plan;
 
     server_task() = default;
 
@@ -442,6 +467,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
+    bool reasoning_auto_escalated = false;
 
     // for OpenAI Responses API
     std::string oai_resp_id;
@@ -456,6 +482,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
+        state.maybe_swap_think_session(reasoning_auto_escalated);
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
 
         oai_resp_id = state.oai_resp_id;
@@ -508,6 +535,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string        oaicompat_cmpl_id;
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
+    bool reasoning_auto_escalated = false;
 
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
