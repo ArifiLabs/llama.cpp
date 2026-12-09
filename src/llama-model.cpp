@@ -4023,19 +4023,27 @@ struct cold_wake_pool {
         }
         // Bounce pread() through per-worker cached RAM so VFS copy_to_user never targets
         // VM_PFNMAP Vulkan BO mappings directly, then stream aligned bursts with memcpy.
+        // Opt-in GGML_ARIFI_COLD_WAKE_DIRECT_PREAD=1 lets Linux A/B direct pread into staging/mapped memory.
+        static const bool direct_pread = [] {
+            const char * e = getenv("GGML_ARIFI_COLD_WAKE_DIRECT_PREAD");
+            return e && e[0] != '\0' && atoi(e) != 0;
+        }();
         auto & bounce = worker_bounce[tid];
-        const size_t chunk_max = bounce.size();
+        const size_t chunk_max = direct_pread ? (16ull << 20) : bounce.size();
         size_t done = 0;
         while (done < nbytes) {
             const size_t want = std::min<size_t>(nbytes - done, chunk_max);
-            const ssize_t got = pread(fd, bounce.data(), want, (off_t) (file_off + done));
+            void * target = direct_pread ? (void *) (dst + done) : (void *) bounce.data();
+            const ssize_t got = pread(fd, target, want, (off_t) (file_off + done));
             if (got <= 0) {
                 if (got < 0 && errno == EINTR) {
                     continue;
                 }
                 return false;
             }
-            memcpy(dst + done, bounce.data(), (size_t) got);
+            if (!direct_pread) {
+                memcpy(dst + done, bounce.data(), (size_t) got);
+            }
             done += (size_t) got;
         }
         return true;
@@ -4074,6 +4082,9 @@ struct cold_wake_pool {
                 init_ok = false;
                 return;
             }
+#ifdef POSIX_FADV_SEQUENTIAL
+            (void) posix_fadvise(fds[i], 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
         }
         worker_bounce.resize(n_threads);
         for (auto & b : worker_bounce) {
@@ -4272,7 +4283,14 @@ bool llama_model::cold_experts_wake(size_t * reloaded_bytes) {
         return true;
     }
 
-    cold_wake_pool pool(pimpl->cold_file_paths, 8);
+    size_t wake_threads = 8;
+    if (const char * e = getenv("GGML_ARIFI_COLD_WAKE_THREADS"); e && e[0] != '\0') {
+        const int v = atoi(e);
+        if (v >= 1 && v <= 32) {
+            wake_threads = (size_t) v;
+        }
+    }
+    cold_wake_pool pool(pimpl->cold_file_paths, wake_threads);
     if (!pool.init_ok) {
         LLAMA_LOG_ERROR("%s: failed to open GGUF files for cold-expert wake\n", __func__);
         return false;
