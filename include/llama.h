@@ -393,6 +393,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool cold_experts_reclaim; // separate GPU-offloaded MoE routed experts for fast idle sleep/wake reclaim
 
         // Optional looped recurrent-core adapter (e.g. Loop4-HC v3.0, Looped-Qwen3.8-Flash-Next .safetensors)
         const char * loop_adapter_path; // NULL or empty disables
@@ -645,6 +646,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+
+    // Hot Core / Cold Routed Experts idle sleep/wake reclaim (MoE models on Vulkan)
+    LLAMA_API bool llama_model_has_cold_experts  (const struct llama_model * model);
+    LLAMA_API bool llama_model_cold_experts_sleep(      struct llama_model * model, size_t * freed_bytes);
+    LLAMA_API bool llama_model_cold_experts_wake (      struct llama_model * model, size_t * reloaded_bytes);
 
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);

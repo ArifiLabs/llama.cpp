@@ -28,8 +28,11 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cfloat>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -42,7 +45,21 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+# ifndef NOMINMAX
+#  define NOMINMAX 1
+# endif
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN 1
+# endif
+# include <windows.h>
+#else
+# include <fcntl.h>
+# include <unistd.h>
+#endif
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -1464,6 +1481,13 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+struct llama_cold_slice {
+    size_t   buf_offset;
+    size_t   nbytes;
+    uint32_t file_idx;
+    size_t   file_offset;
+};
+
 struct llama_model::impl {
     impl() = default;
     ~impl() = default;
@@ -1505,6 +1529,24 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // Hot Core / Cold Routed Experts idle sleep/wake reclaim state (Track 2)
+    using cold_fill_fn_t        = bool (*)(void * dst, size_t buf_offset, size_t len, void * user_data);
+    using vk_buf_reclaim_fn_t   = bool (*)(ggml_backend_buffer_t buffer);
+    using vk_buf_sleep_fn_t     = bool (*)(ggml_backend_buffer_t buffer, size_t * freed_bytes);
+    using vk_buf_wake_fn_t      = bool (*)(ggml_backend_buffer_t buffer, cold_fill_fn_t fill_cb, void * user_data, size_t * reloaded_bytes);
+
+    struct cold_buf_entry {
+        ggml_backend_buffer_t buf = nullptr;
+        size_t size = 0;
+        std::vector<llama_cold_slice> slices;
+    };
+
+    std::vector<std::string>    cold_file_paths;
+    std::vector<cold_buf_entry> cold_bufs;
+    vk_buf_sleep_fn_t           cold_sleep_fn = nullptr;
+    vk_buf_wake_fn_t            cold_wake_fn  = nullptr;
+    bool                        cold_sleeping = false;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -2120,7 +2162,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if ((ml.use_mmap || is_lazy_mapped) && !ctx_key.cold_exps && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2170,6 +2212,66 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
             bufs.emplace_back(buf);
+
+            // Track 2: convert dedicated GPU routed-expert sub-buffers to cold-reclaimable buffers
+            // BEFORE ml.load_all_data() populates them (so Linux userptr imports hold the initial weights directly).
+            if (ctx_key.cold_exps && !ml.no_alloc && !ml.files.empty()) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto make_fn  = reg ? (llama_model::impl::vk_buf_reclaim_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_make_reclaimable") : nullptr;
+                auto sleep_fn = reg ? (llama_model::impl::vk_buf_sleep_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_sleep")            : nullptr;
+                auto wake_fn  = reg ? (llama_model::impl::vk_buf_wake_fn_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_wake")             : nullptr;
+                if (make_fn && sleep_fn && wake_fn) {
+                    if (pimpl->cold_file_paths.empty()) {
+                        pimpl->cold_file_paths.reserve(ml.files.size());
+                        for (const auto & f : ml.files) {
+                            pimpl->cold_file_paths.push_back(f->path_name);
+                        }
+                    }
+                    pimpl->cold_sleep_fn = sleep_fn;
+                    pimpl->cold_wake_fn  = wake_fn;
+
+                    std::map<ggml_backend_buffer_t, std::vector<llama_cold_slice>> by_buf;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                        if (!t->buffer || !t->data) {
+                            continue;
+                        }
+                        const auto * w = ml.get_weight(ggml_get_name(t));
+                        if (!w) {
+                            continue;
+                        }
+                        const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(t->buffer);
+                        const uintptr_t addr = (uintptr_t) t->data;
+                        if (addr < base) {
+                            continue;
+                        }
+                        by_buf[t->buffer].push_back({
+                            /* .buf_offset  = */ (size_t) (addr - base),
+                            /* .nbytes      = */ ggml_nbytes(t),
+                            /* .file_idx    = */ w->idx,
+                            /* .file_offset = */ w->offs,
+                        });
+                    }
+
+                    size_t cold_total_bytes = 0;
+                    size_t cold_buf_count   = 0;
+                    for (auto & [sub_buf, slices] : by_buf) {
+                        if (!make_fn(sub_buf)) {
+                            continue;
+                        }
+                        std::sort(slices.begin(), slices.end(), [](const auto & a, const auto & b) {
+                            return a.buf_offset < b.buf_offset;
+                        });
+                        const size_t bsz = ggml_backend_buffer_get_size(sub_buf);
+                        pimpl->cold_bufs.push_back({ sub_buf, bsz, std::move(slices) });
+                        cold_total_bytes += bsz;
+                        cold_buf_count++;
+                    }
+                    if (cold_buf_count > 0) {
+                        LLAMA_LOG_INFO("%s: cold-reclaimable MoE experts = %8.2f MiB across %zu buffer(s) (Hot Core stays resident on sleep)\n",
+                            __func__, cold_total_bytes / 1024.0 / 1024.0, cold_buf_count);
+                    }
+                }
+            }
         }
 
         std::vector<ggml_backend_buffer_t> buf_ptrs;
@@ -3797,6 +3899,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.cold_experts_reclaim        =*/ false,
         /*.loop_adapter_path           =*/ nullptr,
         /*.loop_passes                 =*/ 0,
         /*.loop_cd_omega               =*/ 0.0f,
@@ -3831,6 +3934,334 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+namespace {
+
+struct cold_read_job {
+    uint8_t * dst;
+    uint32_t  file_idx;
+    size_t    file_offset;
+    size_t    nbytes;
+};
+
+struct cold_wake_pool {
+    const std::vector<std::string> * paths = nullptr;
+    size_t n_threads = 0;
+    bool   init_ok   = true;
+
+#ifdef _WIN32
+    // One independent HANDLE per worker per file so ReadFile(OVERLAPPED) never serializes on file locks
+    std::vector<std::vector<HANDLE>> worker_handles;
+#else
+    std::vector<int> fds;
+#endif
+
+    std::vector<std::thread> workers;
+    std::mutex               mu;
+    std::condition_variable  cv_work;
+    std::condition_variable  cv_done;
+    const std::vector<cold_read_job> * cur_jobs = nullptr;
+    std::atomic<size_t>      next_job{0};
+    std::atomic<bool>        batch_ok{true};
+    size_t                   active_workers = 0;
+    uint64_t                 generation     = 0;
+    bool                     stop           = false;
+
+    bool read_at(size_t tid, uint32_t file_idx, size_t file_off, uint8_t * dst, size_t nbytes) const {
+#ifdef _WIN32
+        HANDLE h = worker_handles[tid][file_idx];
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        size_t done = 0;
+        while (done < nbytes) {
+            const DWORD want = (DWORD) std::min<size_t>(nbytes - done, 16ull << 20);
+            OVERLAPPED ov = {};
+            const uint64_t pos = (uint64_t) (file_off + done);
+            ov.Offset     = (DWORD) (pos & 0xFFFFFFFFull);
+            ov.OffsetHigh = (DWORD) (pos >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h, dst + done, want, &got, &ov) || got == 0) {
+                return false;
+            }
+            done += got;
+        }
+        return true;
+#else
+        (void) tid;
+        const int fd = fds[file_idx];
+        if (fd < 0) {
+            return false;
+        }
+        size_t done = 0;
+        while (done < nbytes) {
+            const ssize_t got = pread(fd, dst + done, nbytes - done, (off_t) (file_off + done));
+            if (got <= 0) {
+                if (got < 0 && errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            done += (size_t) got;
+        }
+        return true;
+#endif
+    }
+
+    explicit cold_wake_pool(const std::vector<std::string> & file_paths, size_t threads = 8) : paths(&file_paths) {
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        n_threads = std::min<size_t>(threads, std::max<size_t>(1, hw));
+
+#ifdef _WIN32
+        worker_handles.resize(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) {
+            worker_handles[t].resize(file_paths.size(), INVALID_HANDLE_VALUE);
+            for (size_t i = 0; i < file_paths.size(); ++i) {
+                const std::string & p = file_paths[i];
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+                HANDLE h = INVALID_HANDLE_VALUE;
+                if (wlen > 0) {
+                    std::wstring wp((size_t) wlen, L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wp.data(), wlen);
+                    h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                }
+                if (h == INVALID_HANDLE_VALUE) {
+                    init_ok = false;
+                    return;
+                }
+                worker_handles[t][i] = h;
+            }
+        }
+#else
+        fds.resize(file_paths.size(), -1);
+        for (size_t i = 0; i < file_paths.size(); ++i) {
+            fds[i] = open(file_paths[i].c_str(), O_RDONLY);
+            if (fds[i] < 0) {
+                init_ok = false;
+                return;
+            }
+        }
+#endif
+
+        workers.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) {
+            workers.emplace_back([this, t]() {
+                uint64_t seen_gen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || generation != seen_gen; });
+                        if (stop) {
+                            return;
+                        }
+                        seen_gen = generation;
+                    }
+
+                    const auto & jobs = *cur_jobs;
+                    for (;;) {
+                        const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= jobs.size()) {
+                            break;
+                        }
+                        if (!batch_ok.load(std::memory_order_relaxed)) {
+                            continue;
+                        }
+                        const auto & j = jobs[idx];
+                        if (!read_at(t, j.file_idx, j.file_offset, j.dst, j.nbytes)) {
+                            batch_ok.store(false, std::memory_order_relaxed);
+                        }
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active_workers == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~cold_wake_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & th : workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+#ifdef _WIN32
+        for (auto & vec : worker_handles) {
+            for (HANDLE h : vec) {
+                if (h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                }
+            }
+        }
+#else
+        for (int fd : fds) {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+#endif
+    }
+
+    bool run_jobs(const std::vector<cold_read_job> & jobs) {
+        if (!init_ok) {
+            return false;
+        }
+        if (jobs.empty()) {
+            return true;
+        }
+        if (jobs.size() == 1 || n_threads <= 1) {
+            for (const auto & j : jobs) {
+                if (!read_at(0, j.file_idx, j.file_offset, j.dst, j.nbytes)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_jobs       = &jobs;
+            next_job.store(0, std::memory_order_relaxed);
+            batch_ok.store(true, std::memory_order_relaxed);
+            active_workers = n_threads;
+            generation++;
+        }
+        cv_work.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            cur_jobs = nullptr;
+        }
+        return batch_ok.load(std::memory_order_relaxed);
+    }
+};
+
+struct cold_fill_ctx {
+    const std::vector<llama_cold_slice> * slices;
+    cold_wake_pool * pool;
+};
+
+static bool llama_cold_fill_callback(void * dst, size_t buf_offset, size_t len, void * user_data) {
+    auto * ctx = static_cast<cold_fill_ctx *>(user_data);
+    const auto & slices = *ctx->slices;
+    const size_t req_begin = buf_offset;
+    const size_t req_end   = buf_offset + len;
+
+    // binary search for first slice whose end > req_begin
+    auto it = std::lower_bound(slices.begin(), slices.end(), req_begin,
+        [](const llama_cold_slice & s, size_t pos) {
+            return s.buf_offset + s.nbytes <= pos;
+        });
+
+    std::vector<cold_read_job> jobs;
+    const size_t max_job = 4ull << 20; // 4 MiB sub-jobs keep 8 NVMe readers saturated
+    for (; it != slices.end() && it->buf_offset < req_end; ++it) {
+        const size_t lo = std::max(it->buf_offset, req_begin);
+        const size_t hi = std::min(it->buf_offset + it->nbytes, req_end);
+        if (hi <= lo) {
+            continue;
+        }
+        size_t pos = lo;
+        while (pos < hi) {
+            const size_t step = std::min<size_t>(max_job, hi - pos);
+            jobs.push_back({
+                /* .dst         = */ (uint8_t *) dst + (pos - req_begin),
+                /* .file_idx    = */ it->file_idx,
+                /* .file_offset = */ it->file_offset + (pos - it->buf_offset),
+                /* .nbytes      = */ step,
+            });
+            pos += step;
+        }
+    }
+    return ctx->pool->run_jobs(jobs);
+}
+
+} // anonymous namespace
+
+bool llama_model::has_cold_experts() const {
+    return pimpl != nullptr && !pimpl->cold_bufs.empty();
+}
+
+bool llama_model::cold_experts_sleep(size_t * freed_bytes) {
+    if (freed_bytes) {
+        *freed_bytes = 0;
+    }
+    if (!pimpl || pimpl->cold_bufs.empty() || !pimpl->cold_sleep_fn) {
+        return false;
+    }
+    if (pimpl->cold_sleeping) {
+        return true;
+    }
+
+    size_t total_freed = 0;
+    for (auto & entry : pimpl->cold_bufs) {
+        size_t b = 0;
+        if (!pimpl->cold_sleep_fn(entry.buf, &b)) {
+            LLAMA_LOG_ERROR("%s: failed to sleep cold expert buffer (%zu MiB)\n", __func__, entry.size >> 20);
+            return false;
+        }
+        total_freed += b;
+    }
+    pimpl->cold_sleeping = true;
+    if (freed_bytes) {
+        *freed_bytes = total_freed;
+    }
+    return true;
+}
+
+bool llama_model::cold_experts_wake(size_t * reloaded_bytes) {
+    if (reloaded_bytes) {
+        *reloaded_bytes = 0;
+    }
+    if (!pimpl || pimpl->cold_bufs.empty() || !pimpl->cold_wake_fn) {
+        return false;
+    }
+    if (!pimpl->cold_sleeping) {
+        return true;
+    }
+
+    cold_wake_pool pool(pimpl->cold_file_paths, 8);
+    if (!pool.init_ok) {
+        LLAMA_LOG_ERROR("%s: failed to open GGUF files for cold-expert wake\n", __func__);
+        return false;
+    }
+
+    size_t total_reloaded = 0;
+    for (auto & entry : pimpl->cold_bufs) {
+        cold_fill_ctx fill_ctx { &entry.slices, &pool };
+        size_t b = 0;
+        if (!pimpl->cold_wake_fn(entry.buf, llama_cold_fill_callback, &fill_ctx, &b)) {
+            LLAMA_LOG_ERROR("%s: failed to wake cold expert buffer (%zu MiB)\n", __func__, entry.size >> 20);
+            return false;
+        }
+        total_reloaded += b;
+    }
+    pimpl->cold_sleeping = false;
+    if (reloaded_bytes) {
+        *reloaded_bytes = total_reloaded;
+    }
+    return true;
+}
+
+bool llama_model_has_cold_experts(const llama_model * model) {
+    return model != nullptr && model->has_cold_experts();
+}
+
+bool llama_model_cold_experts_sleep(llama_model * model, size_t * freed_bytes) {
+    return model != nullptr && model->cold_experts_sleep(freed_bytes);
+}
+
+bool llama_model_cold_experts_wake(llama_model * model, size_t * reloaded_bytes) {
+    return model != nullptr && model->cold_experts_wake(reloaded_bytes);
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {

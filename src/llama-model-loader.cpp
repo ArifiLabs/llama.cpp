@@ -1358,11 +1358,12 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    // set below, before buft_for_tensor() runs
+    // set below, before buft_for_tensor() / ctx_for_buft() runs
     bool is_lazy = false;
+    bool is_cold_exp = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_cold_exp };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1710,6 +1711,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (buft == nullptr) {
         return nullptr;
     }
+
+    is_cold_exp = cold_experts_reclaim && !is_lazy && !no_alloc && !moe_disk_enabled() &&
+                  !ggml_backend_buft_is_host(buft) &&
+                  t_meta.ne[2] > 1 &&
+                  strstr(t_meta.name, "_exps.weight") != nullptr;
 
     ggml_context * ctx = ctx_for_buft(buft);
 

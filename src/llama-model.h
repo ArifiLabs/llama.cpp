@@ -1134,6 +1134,11 @@ struct llama_model {
     // d2t as float target ids (exact below 2^24), read back from the device once
     const std::vector<float> & d2t_host() const;
 
+    // Track 2: Hot Core / Cold Routed Experts idle sleep/wake reclaim
+    bool has_cold_experts() const;
+    bool cold_experts_sleep(size_t * freed_bytes);
+    bool cold_experts_wake (size_t * reloaded_bytes);
+
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 

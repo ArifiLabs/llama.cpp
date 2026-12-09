@@ -4125,6 +4125,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--sleep-cold-experts"},
+        "on idle sleep, reclaim only MoE routed experts while keeping Hot Core + KV + prompt cache resident (default: auto when --sleep-idle-seconds > 0)",
+        [](common_params & params) {
+            params.sleep_cold_experts = 1;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-sleep-cold-experts"},
+        "disable Hot Core / Cold Experts idle sleep (always unload full model on sleep)",
+        [](common_params & params) {
+            params.sleep_cold_experts = 0;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--simple-io"},
         "use basic IO for better compatibility in subprocesses and limited consoles",
         [](common_params & params) {

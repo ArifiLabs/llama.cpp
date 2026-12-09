@@ -1124,9 +1124,8 @@ public:
     }
 
     ~server_context_impl() {
-        if (!sleeping) {
-            // destroy() is already called when entering sleeping state
-            // we don't call it again here to avoid double free
+        if (!sleeping || sleeping_cold_only) {
+            // destroy() is already called on full sleep; cold-expert sleep keeps Hot Core alive
             destroy();
         }
     }
@@ -1201,6 +1200,7 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool sleeping_cold_only = false;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -1225,11 +1225,41 @@ private:
         if (new_state) {
             if (callback_state) {
                 callback_state(SERVER_STATE_SLEEPING, {});
-                // note: for sleeping == false, event is emitted by load_model()
+                // note: for sleeping == false, event is emitted by load_model() or cold-expert wake
+            }
+            if (model_tgt != nullptr && llama_model_has_cold_experts(model_tgt)) {
+                const int64_t t0 = ggml_time_us();
+                size_t freed_bytes = 0;
+                if (llama_model_cold_experts_sleep(model_tgt, &freed_bytes)) {
+                    const double ms = (ggml_time_us() - t0) / 1000.0;
+                    SRV_INF("server entered cold-experts sleep: freed %.1f MiB in %.1f ms (Hot Core + KV + prompt cache resident)\n",
+                            freed_bytes / 1024.0 / 1024.0, ms);
+                    sleeping_cold_only = true;
+                    sleeping = true;
+                    return;
+                }
+                SRV_WRN("%s", "cold-experts sleep failed, falling back to full model unload\n");
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            sleeping_cold_only = false;
             destroy();
         } else {
+            if (sleeping_cold_only) {
+                const int64_t t0 = ggml_time_us();
+                size_t reloaded_bytes = 0;
+                if (!llama_model_cold_experts_wake(model_tgt, &reloaded_bytes)) {
+                    GGML_ABORT("failed to wake cold experts after sleeping");
+                }
+                const double ms = (ggml_time_us() - t0) / 1000.0;
+                SRV_INF("server exited cold-experts sleep: reloaded %.1f MiB in %.1f ms\n",
+                        reloaded_bytes / 1024.0 / 1024.0, ms);
+                sleeping_cold_only = false;
+                sleeping = false;
+                if (callback_state) {
+                    callback_state(SERVER_STATE_READY, {});
+                }
+                return;
+            }
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
                 GGML_ABORT("failed to reload model after sleeping");

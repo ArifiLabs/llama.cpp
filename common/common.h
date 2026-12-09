@@ -741,6 +741,7 @@ struct common_params {
     int32_t reasoning_auto_tokens  =  4;     // max speculative zero-think probe tokens before committing
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    int sleep_cold_experts = -1;   // -1 = auto (enabled when sleep_idle_seconds > 0 on MoE), 1 = force on, 0 = force off
 
     std::vector<std::string> api_keys;
 

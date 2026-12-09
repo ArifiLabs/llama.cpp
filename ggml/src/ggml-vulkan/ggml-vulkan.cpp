@@ -11,6 +11,8 @@
 #  define WIN32_LEAN_AND_MEAN 1
 # endif
 # include <windows.h>
+#elif defined(__linux__)
+# include <unistd.h>
 #endif
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
@@ -20686,10 +20688,333 @@ static void ggml_vk_download_wait(uint64_t ticket) {
 
 void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+    if (!ctx || !ctx->dev_buffer) {
+        return;
+    }
 
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
+}
+
+bool ggml_backend_vk_buffer_make_reclaimable(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer)) {
+        return false;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (!buf_ctx || !buf_ctx->dev_buffer || !buf_ctx->dev_buffer->device) {
+        return false;
+    }
+    const size_t size = buffer->size;
+    if (size == 0) {
+        return false;
+    }
+
+    vk_device dev = buf_ctx->dev_buffer->device;
+
+#ifdef __linux__
+    // Linux UMA + VK_EXT_external_memory_host: back the cold buffer with a 2 MiB-aligned
+    // anonymous mapping (NO mlock) so sleep uses lazy madvise(MADV_FREE) (< 0.5 ms) and
+    // wake uses mincore() to selectively reload only OS-evicted pages (0 ms when un-evicted).
+    if (dev->uma && dev->external_memory_host) {
+        const size_t huge   = 2ull << 20;
+        const size_t page   = (size_t) sysconf(_SC_PAGESIZE);
+        const size_t align  = std::max<size_t>(dev->min_imported_host_pointer_alignment, page);
+        const size_t mapped = (size + align - 1) / align * align;
+
+        uint8_t * raw = (uint8_t *) mmap(nullptr, mapped + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != (uint8_t *) MAP_FAILED) {
+            uint8_t * p = (uint8_t *) (((uintptr_t) raw + huge - 1) & ~(uintptr_t) (huge - 1));
+            if (p > raw) {
+                munmap(raw, (size_t) (p - raw));
+            }
+            if (raw + mapped + huge > p + mapped) {
+                munmap(p + mapped, (size_t) ((raw + mapped + huge) - (p + mapped)));
+            }
+            madvise(p, mapped, 14 /* MADV_HUGEPAGE */);
+
+            vk_buffer imp = ggml_vk_buffer_from_host_ptr(dev, p, mapped);
+            if (imp) {
+                imp->owned_map      = p;
+                imp->owned_map_size = mapped;
+                ggml_vk_destroy_buffer(buf_ctx->dev_buffer);
+                buf_ctx->dev_buffer       = std::move(imp);
+                buf_ctx->cold_reclaimable = true;
+                buf_ctx->cold_size        = size;
+                return true;
+            }
+            munmap(p, mapped);
+        }
+    }
+#endif
+
+    // Cross-platform fallback (Windows AMDVLK/WDDM, discrete GPUs, or non-userptr drivers):
+    // keep the optimal device placement chain; sleep frees the VkBuffer/VkDeviceMemory back
+    // to the OS while tensor offsets (relative to constant vk_ptr_base) remain intact, and
+    // wake re-allocates and streams weights back in parallel.
+    buf_ctx->cold_reclaimable = true;
+    buf_ctx->cold_size        = size;
+    return true;
+}
+
+bool ggml_backend_vk_buffer_sleep(ggml_backend_buffer_t buffer, size_t * freed_bytes) {
+    if (freed_bytes) {
+        *freed_bytes = 0;
+    }
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer)) {
+        return false;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (!buf_ctx || !buf_ctx->cold_reclaimable) {
+        return false;
+    }
+    if (!buf_ctx->dev_buffer) {
+        return true; // already sleeping
+    }
+
+    vk_device dev = buf_ctx->dev_buffer->device;
+    if (!dev) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+        dev->device.waitIdle();
+    }
+
+#ifdef __linux__
+    if (buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
+# ifdef MADV_FREE
+        const int madv_free_flag = MADV_FREE;
+# else
+        const int madv_free_flag = 8;
+# endif
+        if (madvise(buf_ctx->dev_buffer->owned_map, buf_ctx->dev_buffer->owned_map_size, madv_free_flag) == 0) {
+            if (freed_bytes) {
+                *freed_bytes = buf_ctx->dev_buffer->owned_map_size;
+            }
+            return true;
+        }
+    }
+#endif
+
+    const size_t sz = buf_ctx->dev_buffer->size;
+    ggml_vk_photon_free_buffer(buf_ctx->dev_buffer);
+    ggml_vk_destroy_buffer(buf_ctx->dev_buffer);
+    if (freed_bytes) {
+        *freed_bytes = sz;
+    }
+    return true;
+}
+
+bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill_fn fill_cb, void * user_data, size_t * reloaded_bytes) {
+    if (reloaded_bytes) {
+        *reloaded_bytes = 0;
+    }
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer) || !fill_cb) {
+        return false;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (!buf_ctx || !buf_ctx->cold_reclaimable || buf_ctx->cold_size == 0) {
+        return false;
+    }
+
+    vk_device dev = buf_ctx->device.lock();
+    if (!dev) {
+        return false;
+    }
+
+#ifdef __linux__
+    if (buf_ctx->dev_buffer && buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
+        uint8_t * base   = (uint8_t *) buf_ctx->dev_buffer->owned_map;
+        const size_t map_sz = buf_ctx->dev_buffer->owned_map_size;
+        const size_t page   = (size_t) sysconf(_SC_PAGESIZE);
+        const size_t n_pages = (map_sz + page - 1) / page;
+        std::vector<unsigned char> vec(n_pages, 0);
+
+        size_t total_reloaded = 0;
+        if (mincore(base, map_sz, vec.data()) == 0) {
+            const size_t max_gap_pages = std::max<size_t>(1, (64ull << 10) / page);
+            size_t i = 0;
+            while (i < n_pages) {
+                if (vec[i] & 1u) {
+                    ++i;
+                    continue;
+                }
+                size_t start_p = i;
+                size_t end_p   = i + 1;
+                while (end_p < n_pages) {
+                    if (!(vec[end_p] & 1u)) {
+                        ++end_p;
+                        continue;
+                    }
+                    // bridge tiny resident gaps (<= 64 KiB) to avoid fragmented disk I/O
+                    size_t look = end_p;
+                    while (look < n_pages && (look - end_p) <= max_gap_pages && (vec[look] & 1u)) {
+                        ++look;
+                    }
+                    if (look < n_pages && !(vec[look] & 1u)) {
+                        end_p = look + 1;
+                    } else {
+                        break;
+                    }
+                }
+                const size_t off = start_p * page;
+                if (off < buf_ctx->cold_size) {
+                    const size_t end_b = std::min<size_t>(end_p * page, buf_ctx->cold_size);
+                    const size_t len   = end_b - off;
+                    if (!fill_cb(base + off, off, len, user_data)) {
+                        return false;
+                    }
+                    total_reloaded += len;
+                }
+                i = end_p;
+            }
+        } else {
+            if (!fill_cb(base, 0, buf_ctx->cold_size, user_data)) {
+                return false;
+            }
+            total_reloaded = buf_ctx->cold_size;
+        }
+        madvise(base, map_sz, 14 /* MADV_HUGEPAGE */);
+        if (reloaded_bytes) {
+            *reloaded_bytes = total_reloaded;
+        }
+        return true;
+    }
+#endif
+
+    if (buf_ctx->dev_buffer) {
+        return true; // already awake
+    }
+
+    const size_t cold_size = buf_ctx->cold_size;
+    vk_buffer new_buf;
+    try {
+        new_buf = ggml_vk_create_buffer_device(dev, cold_size, /* bulk */ true);
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_ERROR("ggml_vulkan: cold-expert wake allocation of %zu bytes failed (%s)\n", cold_size, e.what());
+        return false;
+    }
+    if (!new_buf) {
+        return false;
+    }
+
+    // Fast direct path when the re-allocated buffer is host-visible and coherent (e.g. Linux RADV DL|HV|HC or ReBAR)
+    if (new_buf->ptr != nullptr &&
+        (new_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
+        (new_buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+        if (!fill_cb(new_buf->ptr, 0, cold_size, user_data)) {
+            ggml_vk_destroy_buffer(new_buf);
+            return false;
+        }
+        buf_ctx->dev_buffer = std::move(new_buf);
+        if (reloaded_bytes) {
+            *reloaded_bytes = cold_size;
+        }
+        return true;
+    }
+
+    // Pipelined double-buffered staging upload for non-host-visible DEVICE_LOCAL buffers (e.g. Windows UMA carve / dGPU VRAM).
+    // Overlaps 8-thread NVMe reads into staging[slot] with transfer-queue vkCmdCopyBuffer from staging[slot ^ 1].
+    const size_t chunk_max  = 32ull << 20;
+    const size_t staging_sz = std::min<size_t>(cold_size, chunk_max);
+    const auto HV_HC = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+
+    vk_buffer staging[2];
+    vk::Fence fences[2] = {};
+    bool in_flight[2]   = { false, false };
+    vk_context subctxs[2];
+
+    bool ok = true;
+    try {
+        staging[0] = ggml_vk_create_buffer_check(dev, staging_sz, HV_HC, HV_HC);
+        fences[0]  = dev->device.createFence({});
+        if (cold_size > staging_sz) {
+            staging[1] = ggml_vk_create_buffer_check(dev, staging_sz, HV_HC, HV_HC);
+            fences[1]  = dev->device.createFence({});
+        }
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_ERROR("ggml_vulkan: cold-expert wake staging alloc failed (%s)\n", e.what());
+        ok = false;
+    }
+
+    int slot = 0;
+    int submitted_since_cleanup = 0;
+    for (size_t off = 0; ok && off < cold_size; off += staging_sz) {
+        const size_t chunk = std::min<size_t>(staging_sz, cold_size - off);
+        if (in_flight[slot]) {
+            VK_CHECK(dev->device.waitForFences({ fences[slot] }, true, UINT64_MAX), "cold_wake waitForFences", dev);
+            dev->device.resetFences({ fences[slot] });
+            subctxs[slot].reset();
+            in_flight[slot] = false;
+        }
+
+        if (!fill_cb(staging[slot]->ptr, off, chunk, user_data)) {
+            ok = false;
+            break;
+        }
+
+        {
+            std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+            vk_context subctx = ggml_vk_create_temporary_context(dev->transfer_queue->cmd_pool);
+            ggml_vk_ctx_begin(dev, subctx);
+            vk::BufferCopy region{ 0, off, chunk };
+            subctx->s->buffer->buf.copyBuffer(staging[slot]->buffer, new_buf->buffer, { region });
+            ggml_vk_ctx_end(subctx);
+            ggml_vk_submit(subctx, fences[slot]);
+            subctxs[slot] = std::move(subctx);
+            in_flight[slot] = true;
+            submitted_since_cleanup++;
+        }
+
+        if (staging[1]) {
+            slot ^= 1;
+        }
+
+        if (submitted_since_cleanup >= 16) {
+            for (int k = 0; k < 2; ++k) {
+                if (in_flight[k]) {
+                    VK_CHECK(dev->device.waitForFences({ fences[k] }, true, UINT64_MAX), "cold_wake drain waitForFences", dev);
+                    dev->device.resetFences({ fences[k] });
+                    subctxs[k].reset();
+                    in_flight[k] = false;
+                }
+            }
+            std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+            ggml_vk_queue_command_pools_cleanup(dev);
+            submitted_since_cleanup = 0;
+        }
+    }
+
+    for (int k = 0; k < 2; ++k) {
+        if (in_flight[k]) {
+            VK_CHECK(dev->device.waitForFences({ fences[k] }, true, UINT64_MAX), "cold_wake final waitForFences", dev);
+            subctxs[k].reset();
+            in_flight[k] = false;
+        }
+        if (fences[k]) {
+            dev->device.destroyFence(fences[k]);
+        }
+    }
+    {
+        std::lock_guard<std::recursive_mutex> guard(dev->mutex);
+        ggml_vk_queue_command_pools_cleanup(dev);
+        dev->device.waitIdle();
+    }
+    ggml_vk_destroy_buffer(staging[0]);
+    ggml_vk_destroy_buffer(staging[1]);
+
+    if (!ok) {
+        ggml_vk_destroy_buffer(new_buf);
+        return false;
+    }
+
+    buf_ctx->dev_buffer = std::move(new_buf);
+    if (reloaded_bytes) {
+        *reloaded_bytes = cold_size;
+    }
+    return true;
 }
 
 const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -27170,6 +27495,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_vk_photon_invalidate") == 0) {
         return (void *) ggml_backend_vk_photon_invalidate;
+    }
+    if (strcmp(name, "ggml_backend_vk_buffer_make_reclaimable") == 0) {
+        return (void *) ggml_backend_vk_buffer_make_reclaimable;
+    }
+    if (strcmp(name, "ggml_backend_vk_buffer_sleep") == 0) {
+        return (void *) ggml_backend_vk_buffer_sleep;
+    }
+    if (strcmp(name, "ggml_backend_vk_buffer_wake") == 0) {
+        return (void *) ggml_backend_vk_buffer_wake;
     }
     return nullptr;
 }

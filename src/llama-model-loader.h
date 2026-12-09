@@ -71,16 +71,20 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy and cold-reclaimable tensors need dedicated contexts
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool cold_exps = false;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.cold_exps != rhs.cold_exps) {
+                return lhs.cold_exps < rhs.cold_exps;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }
@@ -112,6 +116,7 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    bool cold_experts_reclaim = false;
 
     // MTP/NextN layer count and metadata contributed by an extra --shard MTP sidecar GGUF
     uint32_t extra_nextn_layers = 0;

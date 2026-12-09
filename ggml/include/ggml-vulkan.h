@@ -24,6 +24,14 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
 
+// Cold-reclaimable Vulkan weight buffers (Track 2: Hot Core / Cold MoE Experts idle reclaim).
+// fill_cb writes the bytes for [buf_offset, buf_offset + len) of the buffer into dst.
+typedef bool (*ggml_vk_cold_fill_fn)(void * dst, size_t buf_offset, size_t len, void * user_data);
+
+GGML_BACKEND_API bool ggml_backend_vk_buffer_make_reclaimable(ggml_backend_buffer_t buffer);
+GGML_BACKEND_API bool ggml_backend_vk_buffer_sleep(ggml_backend_buffer_t buffer, size_t * freed_bytes);
+GGML_BACKEND_API bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill_fn fill_cb, void * user_data, size_t * reloaded_bytes);
+
 #ifdef  __cplusplus
 }
 #endif
