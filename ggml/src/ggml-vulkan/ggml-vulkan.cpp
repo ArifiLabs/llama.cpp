@@ -4894,6 +4894,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         {GGML_TYPE_Q4_1,    "mul_mat_vec_q4_1_cs_q8_1_f32",    mul_mat_vec_q4_1_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q4_1_cs_q8_1_f32_subgroup_no_shmem_data},
                         {GGML_TYPE_Q5_0,    "mul_mat_vec_q5_0_cs_q8_1_f32",    mul_mat_vec_q5_0_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q5_0_cs_q8_1_f32_subgroup_no_shmem_data},
                         {GGML_TYPE_Q5_1,    "mul_mat_vec_q5_1_cs_q8_1_f32",    mul_mat_vec_q5_1_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q5_1_cs_q8_1_f32_subgroup_no_shmem_data},
+                        {GGML_TYPE_Q8_0,    "mul_mat_vec_q8_0_cs_q8_1_f32",    mul_mat_vec_q8_0_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q8_0_cs_q8_1_f32_subgroup_no_shmem_data},
                         {GGML_TYPE_Q2_K,    "mul_mat_vec_q2_k_cs_q8_1_f32",    mul_mat_vec_q2_k_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q2_k_cs_q8_1_f32_subgroup_no_shmem_data},
                         {GGML_TYPE_Q3_K,    "mul_mat_vec_q3_k_cs_q8_1_f32",    mul_mat_vec_q3_k_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q3_k_cs_q8_1_f32_subgroup_no_shmem_data},
                         {GGML_TYPE_Q4_K,    "mul_mat_vec_q4_k_cs_q8_1_f32",    mul_mat_vec_q4_k_cs_q8_1_f32_subgroup_no_shmem_len,    mul_mat_vec_q4_k_cs_q8_1_f32_subgroup_no_shmem_data},
@@ -4938,10 +4939,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             create_cs(ce, 0, 2u, 4u);
                             create_cs(ce, 1, 2u, 4u);
                         }
-                        // v1.2.5: RDNA3/3.5/4 wide widths n=5..8 for k >= 4096 (kc=1: 4096..8192, kc=2: >8192).
-                        // Short-K (k < 4096, kc=0) keeps rows=4 (only 2 K-iters, lower WG count wins on LM-head).
-                        // For k >= 4096, column-splitting eliminates the 4-row VGPR spill (+21% to +116% across all 12 quants).
+                        // v1.2.5: RDNA3/3.5/4 wide widths n=5..8 for k >= 4096 (kc=1: 4096..8192, kc=2: >8192), plus
+                        // Q8_0 n=8 short-K (kc=0: 1024 <= k < 4096, 512 <= m <= 32768) c=2 r=2 (-18%..-22% on DFlash2).
                         if (i >= 4 && is_rdna3_or_4 && !(ce.type == GGML_TYPE_Q4_K && i == 4)) {
+                            static const int q80_cs_mode = [] {
+                                const char * e = getenv("GGML_ARIFI_Q80_CS");
+                                return (e && e[0]) ? atoi(e) : 1; // 1=default (c=2, r=2 at n=8 kc=0), 0=off
+                            }();
+                            if (ce.type == GGML_TYPE_Q8_0) {
+                                if (q80_cs_mode != 0 && i == 7) {
+                                    create_cs(ce, 0, 2u, 2u);
+                                }
+                                continue;
+                            }
                             const bool is_legacy4 = (ce.type == GGML_TYPE_Q4_0 || ce.type == GGML_TYPE_Q4_1 ||
                                                      ce.type == GGML_TYPE_Q5_0 || ce.type == GGML_TYPE_Q5_1);
                             uint32_t cs_c = 4u, cs_r = 2u;
@@ -4966,6 +4976,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             create_cs(ce, 1, cs_c, cs_r);
                             create_cs(ce, 2, cs_c, cs_r);
                         }
+                    }
+                }
+                // arifi v1.2.5: Q8_0 short-K (k <= 256) q8_1 DP4A sub-warp rows (100% wave64 util on PLE k=256, bit-exact with q8_1 MMVQ).
+                static const bool q80_q81_sub_en = [] {
+                    const char * e = getenv("GGML_ARIFI_Q80_Q81_SUB");
+                    return !(e && e[0] == '0' && e[1] == '\0');
+                }();
+                if (q80_q81_sub_en && i >= 3 && device->subgroup_shuffle && cs_sg_ok && w == DMMV_WG_SIZE_SUBGROUP && reduc == SHADER_REDUCTION_MODE_SUBGROUP) {
+                    const uint32_t n_tot = i + 1;
+                    const uint32_t nr = 2u;
+                    if (32u < subgroup_size_int && (subgroup_size_int % 32u) == 0u) {
+                        const uint32_t sr32 = subgroup_size_int / 32u;
+                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_0_q8_1_sub32[i], "mul_mat_vec_q8_0_q8_1_f32_sub32",
+                            mul_mat_vec_q8_0_q8_1_f32_sub_len, mul_mat_vec_q8_0_q8_1_f32_sub_data, "main",
+                            mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr32 * nr, 1, 1},
+                            {wg_size_subgroup_int, nr, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
+                            1, true, use_subgroups, subgroup_size_int);
+                    }
+                    if (16u < subgroup_size_int && (subgroup_size_int % 16u) == 0u) {
+                        const uint32_t sr16 = subgroup_size_int / 16u;
+                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_0_q8_1_sub16[i], "mul_mat_vec_q8_0_q8_1_f32_sub16",
+                            mul_mat_vec_q8_0_q8_1_f32_sub_len, mul_mat_vec_q8_0_q8_1_f32_sub_data, "main",
+                            mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr16 * nr, 1, 1},
+                            {wg_size_subgroup_int, nr, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, sr16},
+                            1, true, use_subgroups, subgroup_size_int);
                     }
                 }
             }
@@ -8568,14 +8603,30 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         }
+        // arifi v1.2.5: Q8_0 short-K (k <= 256) q8_1 DP4A sub-warp rows (100% wave64 util on PLE k=256, n >= 4, bit-exact).
+        if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP && a_type == GGML_TYPE_Q8_0 && k <= 256u && num_cols >= 4u) {
+            if (k <= 128u && ctx->device->pipeline_mul_mat_vec_q8_0_q8_1_sub16[num_cols - 1]) {
+                return ctx->device->pipeline_mul_mat_vec_q8_0_q8_1_sub16[num_cols - 1];
+            }
+            if (ctx->device->pipeline_mul_mat_vec_q8_0_q8_1_sub32[num_cols - 1]) {
+                return ctx->device->pipeline_mul_mat_vec_q8_0_q8_1_sub32[num_cols - 1];
+            }
+        }
         // arifi lane-310 + v1.2.5: cross-subgroup column-split twin (opt-out: GGML_ARIFI_CSPLIT=0).
         // Row 80: Q4_K n=4 only on measured winning m >= 6144 and k <= 8192.
+        // Q8_0 n=8 short-K (kc=0): 1024 <= k < 4096 and 512 <= m <= 32768 (eliminates n=8 spill on DFlash2).
         if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP &&
             !(a_type == GGML_TYPE_Q4_K && num_cols == 4 && m < 6144)) {
             const int kc = (k > 8192u) ? 2 : (k >= 4096u ? 1 : 0);
-            vk_pipeline cs = ctx->device->pipeline_mul_mat_vec_cs_q8_1[a_type][kc][num_cols - 1];
-            if (cs) {
-                return cs;
+            const bool allow_kc0 = (kc != 0) ||
+                (num_cols <= 4) ||
+                (a_type == GGML_TYPE_Q4_K && num_cols == 5) ||
+                (a_type == GGML_TYPE_Q8_0 && num_cols == 8 && k >= 1024u && m >= 512u && m <= 32768u);
+            if (allow_kc0) {
+                vk_pipeline cs = ctx->device->pipeline_mul_mat_vec_cs_q8_1[a_type][kc][num_cols - 1];
+                if (cs) {
+                    return cs;
+                }
             }
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];

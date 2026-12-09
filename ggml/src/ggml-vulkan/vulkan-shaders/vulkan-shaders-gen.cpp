@@ -1001,12 +1001,16 @@ void process_shaders() {
                 }
             }
             // arifi lane-304 / lane-310 + v1.2.5: cross-subgroup column-split MMVQ variants (eliminates RDNA3/3.5 n=5..8 VGPR spill).
-            if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" ||
+            if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" ||
                 tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" ||
                 tname == "mxfp4" || tname == "nvfp4" ||
                 tname == "iq2_xxs" || tname == "iq2_xs" || tname == "iq2_s" ||
                 tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "iq4_xs") {
                 string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));
+            }
+            // arifi v1.2.5: Q8_0 short-K (k <= 256) q8_1 DP4A sub-warp rows (100% wave64 util on PLE k=256, bit-exact with q8_1 MMVQ).
+            if (tname == "q8_0") {
+                string_to_spv("mul_mat_vec_q8_0_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
             }
         }
         // lane-304 F2: `precise` Q4_K/Q5_K MMVQ dot as its own SPIR-V (GGML_ARIFI_MMV_EXACT); a spec-constant branch moved default codegen (lane-300 cell 25).
