@@ -1056,9 +1056,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q4_k_sub32_f32;
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    // arifi lane-304 / lane-310 (rows 80, 81, 86): Q4_K / Q5_K q8_1 MMVQ cross-subgroup column split
-    // [0] = Q4_K, [1] = Q5_K; [0] = k <= 8192, [1] = k > 8192; null = fall through to per-thread pipeline.
-    vk_pipeline pipeline_mul_mat_vec_cs_q8_1[2][2][mul_mat_vec_max_cols];
+    // arifi lane-304 / lane-310 / v1.2.5: cross-subgroup column-split q8_1 MMVQ
+    // [a_type][0 = k < 4096, 1 = 4096 <= k <= 8192, 2 = k > 8192][num_cols - 1]; null = fall through.
+    vk_pipeline pipeline_mul_mat_vec_cs_q8_1[GGML_TYPE_COUNT][3][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // arifi v1.1.0: MUL_MAT_ID expert-gather twins of the q8_1 id pipelines above
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
