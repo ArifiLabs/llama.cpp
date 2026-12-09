@@ -5491,6 +5491,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const std::string suffix = "_" + std::to_string(block_size);
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f32[i], "rms_norm_mul_rope_f32_f32" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f32), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f16[i], "rms_norm_mul_rope_f32_f16" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f16), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_rope_f32_f32[i], "rms_norm_rope_f32_f32" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f32), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_rope_f32_f16[i], "rms_norm_rope_f32_f16" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f16), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
         }
     }
 #undef RMS_SHADER
@@ -16992,6 +16994,10 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
         dst  = cgraph->nodes[node_idx + 1];
         src1 = src0;
+    } else if (ctx->fused_rms_norm_mode == RMS_NORM_ROPE ||
+               ctx->fused_rms_norm_mode == RMS_NORM_ROPE_VIEW_SET_ROWS) {
+        dst  = rms;
+        src1 = src0;
     } else if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         dst = mul;
@@ -17008,18 +17014,25 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     }
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
-        ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
+        ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS ||
+        ctx->fused_rms_norm_mode == RMS_NORM_ROPE ||
+        ctx->fused_rms_norm_mode == RMS_NORM_ROPE_VIEW_SET_ROWS) {
         static constexpr uint32_t max_tensors = 7;
         const ggml_tensor *tensors[max_tensors] {};
 
-        ggml_tensor *rms = cgraph->nodes[node_idx + 0];
-        ggml_tensor *mul = cgraph->nodes[node_idx + 1];
-        ggml_tensor *rope = cgraph->nodes[node_idx + 2];
+        const bool has_mul = (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
+                              ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS);
+        const bool do_set_rows = (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS ||
+                                  ctx->fused_rms_norm_mode == RMS_NORM_ROPE_VIEW_SET_ROWS);
 
-        ggml_tensor *other_src = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        ggml_tensor *rms  = cgraph->nodes[node_idx + 0];
+        ggml_tensor *mul  = has_mul ? cgraph->nodes[node_idx + 1] : nullptr;
+        ggml_tensor *rope = cgraph->nodes[node_idx + (has_mul ? 2 : 1)];
 
-        bool do_set_rows = ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
-        GGML_ASSERT(ctx->num_additional_fused_ops == (do_set_rows ? 4 : 2));
+        ggml_tensor *other_src = has_mul ? (mul->src[0] == rms ? mul->src[1] : mul->src[0]) : nullptr;
+
+        const int expected_extra = (has_mul ? 2 : 1) + (do_set_rows ? 2 : 0);
+        GGML_ASSERT(ctx->num_additional_fused_ops == expected_extra);
 
         tensors[0] = rms->src[0];
         tensors[1] = other_src;
@@ -17035,7 +17048,9 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         pc.bin = bin;
         pc.rope = ggml_vk_make_rope_constants(rope, rope->src[0], tensors[4] != nullptr, false, set_rows_stride);
 
-        const auto & pipelines = tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32;
+        const auto & pipelines = has_mul
+            ? (tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32)
+            : (tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_rope_f32_f16     : ctx->device->pipeline_rms_norm_rope_f32_f32);
         vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(pipelines, src0->ne[0]);
 
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -22746,6 +22761,34 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+bool ggml_vk_can_fuse_rms_norm_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                    int node_idx) {
+    const ggml_tensor * rms  = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * rope = cgraph->nodes[node_idx + 1];
+
+    if (rms->src[0]->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (rope->src[0] != rms) {
+        return false;
+    }
+    if (!ggml_is_contiguous(rms) || !ggml_is_contiguous(rope)) {
+        return false;
+    }
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    if (mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+    if (rms->ne[0] > 1024) {
+        return false;
+    }
+    if (sizeof(vk_op_rms_norm_mul_rope_push_constants) > ctx->device->properties.limits.maxPushConstantsSize) {
+        return false;
+    }
+    return true;
+}
+
 uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
 
     const ggml_tensor *first_node = cgraph->nodes[node_idx];
@@ -24431,10 +24474,35 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = 2;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ROPE;
                 fusion_string = "RMS_NORM_MUL_ROPE";
-                // rope is approximately elementwise - whole rows are done by a single workgroup and it's row-wise
-                op_srcs_fused_elementwise[0] = false;
+                // Each workgroup reads its entire row of src0 into shared memory and hits barrier()
+                // before writing the rotated row to dst, so exact in-place aliasing on contiguous same-shape src0 is safe.
+                const bool exact_row_inplace = ggml_is_contiguous(cgraph->nodes[i]->src[0]) &&
+                                               ggml_are_same_shape(cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
+                op_srcs_fused_elementwise[0] = exact_row_inplace;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_rope_view_set_rows_pattern, { i + 3 }) &&
+                       ggml_check_edges(cgraph, i, rms_norm_rope_view_set_rows_edges) &&
+                       ggml_node_get_use_count(cgraph, i) == 1 &&
+                       ggml_vk_can_fuse_rms_norm_rope(ctx, cgraph, i) &&
+                       ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i + 1)) {
+                ctx->num_additional_fused_ops = 3;
+                ctx->fused_rms_norm_mode = RMS_NORM_ROPE_VIEW_SET_ROWS;
+                fusion_string = "RMS_NORM_ROPE_VIEW_SET_ROWS";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
+                op_srcs_fused_elementwise[2] = false;
+                op_srcs_fused_elementwise[3] = false;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_rope_pattern, { i + 1 }) &&
+                       ggml_node_get_use_count(cgraph, i) == 1 &&
+                       ggml_vk_can_fuse_rms_norm_rope(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_rms_norm_mode = RMS_NORM_ROPE;
+                fusion_string = "RMS_NORM_ROPE";
+                const bool exact_row_inplace = ggml_is_contiguous(cgraph->nodes[i]->src[0]) &&
+                                               ggml_are_same_shape(cgraph->nodes[i]->src[0], cgraph->nodes[i + 1]);
+                op_srcs_fused_elementwise[0] = exact_row_inplace;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_rms_norm_mul_pattern, { i + 3, i + 5 }) &&
                        ggml_check_edges(cgraph, i, hc_post_gate_rms_norm_mul_edges) &&
                        ggml_vk_can_fuse_hc_post_rms_norm(ctx, cgraph, i, true)) {
@@ -25366,6 +25434,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
             continue;
         }
+        if (keep_pattern(rms_norm_rope_view_set_rows_pattern)) {
+            continue;
+        }
+        if (keep_pattern(rms_norm_rope_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_view_set_rows_pattern)) {
             continue;
         }
@@ -25507,6 +25581,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                match_pattern(rms_norm_rope_view_set_rows_pattern, j) ||
+                match_pattern(rms_norm_rope_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_rms_norm_mul_pattern, j) ||
