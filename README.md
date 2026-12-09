@@ -9,15 +9,21 @@
   <img src="https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x64-10b981" alt="Windows + Linux" />
   <img src="https://img.shields.io/badge/Benchmarks-64%20Configs%20%7C%2076%2F76%20Wins-22c55e" alt="64 Configs | 76/76 Wins" />
   <img src="https://img.shields.io/badge/Policy-100%25%20End--to--End%20llama--server-f97316" alt="100% End-to-End llama-server" />
+  <a href="https://arifilabs.com/llama-cpp/"><img src="https://img.shields.io/badge/Interactive%20Hub-arifilabs.com%2Fllama--cpp-ff7a00" alt="Interactive Model Lab" /></a>
+  <a href="https://huggingface.co/ArifiLabs"><img src="https://img.shields.io/badge/Hugging%20Face-ArifiLabs-f59e0b" alt="Hugging Face ArifiLabs" /></a>
+</p>
+
+<p align="center">
+  <img src="./docs/arifi/assets/v124-how-it-works.png" alt="How ArifiLabs llama.cpp v1.2.4 Works: 4 Visual Upgrades (1M Sparse Decode, 2-Bit KV, PHOTON v2 Prefill, Fused 4-Bit & Self-Healing Cache)" width="100%" />
 </p>
 
 ---
 
 ## The 10-Second Version (`v1.2.4`)
 
-Everyone says you need an H100, RTX 5090, or proprietary CUDA/ROCm lock-in to run frontier local AI, especially at `128K` to `1M` context.
+**Meet Brother Llama (our Vulkan-first local AI engine built on `llama.cpp`):** Run **4B to 763B frontier models and up to 1,000,000 tokens of real context** right on a mini-PC or laptop's built-in GPU across Windows and Linux, with **no discrete GPU required, zero CUDA/ROCm lock-in, and zero manual env vars**.
 
-**We build 100% portable `ggml-vulkan` for all Windows & Linux GPUs, dual-rig verified on mini-PC AMD integrated GPUs** (Windows 11 AMD Radeon 890M on Ryzen AI 9 HX 470 & Linux Mesa RADV `wave64` AMD Radeon 780M) running **11 frontier model families from 4B to 763B** from **2K chat to 1,000,000-token real-text context**, with **Native 2-Bit `IQ2_NL` KV (`-78.1%` VRAM)**, **PHOTON v2 Convex Hull Sparse Prefill (`2.23x` faster `221K` prefill)**, **NVFP4/FP8 `weight_scale` epilogue fusion (`+11.3%` X1 / `+14.2%` SER7)**, **Async NVMe SSD Prefix Caching (`214.6x` SER7 restart TTFT)**, **Self-Healing Pipeline Cache (`6.7x-11.3x` faster cold Turn-1)**, and **without a discrete GPU, zero CUDA/ROCm lock-in, and zero manual env vars**.
+> Explore interactive `2K -> 1M` curves, 6 live animated architecture demos, and all 27 capabilities on **[arifilabs.com/llama-cpp](https://arifilabs.com/llama-cpp/)** (or inspect raw receipts at **[arifilabs.com/llama-cpp/benchmarks](https://arifilabs.com/llama-cpp/benchmarks/)**).
 
 - **1M-Context Native Sparse Attention Unleashed (`2.31x` Faster Decode, `-2.02 GiB` Less VRAM)**
   - Fast decode `LIGHTNING_INDEXER` (WMMA `K@Q^T` + 4-lane vec: up to `9.14x` microbench speedup) + direct-indexed `I32` sparse `TOP_K_MASK -> FLASH_ATTN_EXT` (`-2.02 GiB` / `-47.0%` 1M compute buffer VRAM).
@@ -28,7 +34,7 @@ Everyone says you need an H100, RTX 5090, or proprietary CUDA/ROCm lock-in to ru
   - **PHOTON v2 Convex Hull Sparse Prefill (`--photon-open 0.15`):** Exact interval-arithmetic KV block bounds punched directly into `mask_opt_buf` (zero FA shader edits, unlocks `HSK=256/512`):
     - **`Flint-v1.1-NVFP4` `221K` (X1 890M):** **`111.6 -> 249.2 tok/s` prefill (`2.23x`, `33.0 min -> 14.8 min`, `-18m 12s` saved!)**, `13.0 tok/s` decode, **`5/5 + 7747` exact**.
     - **`Flint-v1.1-NVFP4` `128K` (X1 890M):** **`190.3 -> 388.5 tok/s` prefill (`2.04x`, `-4m 54s`)**, **`19.3 tok/s` decode (`+30.9%` vs F16)**, **`5/5 + 7747` exact**.
-    - **`Ornith-1.5-35B` `64K` (`590.2 tok/s`, `+55.8%`)** & **`Qwen3.5-4B` `64K` (`683.9 tok/s` pp, `18.8 tok/s` tg `+27%`)**, both **`5/5 + 7747` exact**.
+    - **`Ornith-1.5-35B` `64K` (`590.2 tok/s` prefill, `+55.8%`)** & **`Qwen3.5-4B` `64K` (`683.9 tok/s` prefill, `18.8 tok/s` decode `+27%`)**, both **`5/5 + 7747` exact**.
     - **SER7 Linux RADV `780M` `50K` `Flint-v1.1-NVFP4`:** **`281.6 -> 462.6 tok/s` prefill (`+64.25%` stacked with NVFP4 fold, `-69.4 s`)**, **`5/5 + 7747` exact**, `418.8 MiB` KV (`-78.12%`).
 - **NVFP4 / `F8_E4M3` Epilogue Weight-Scale Fold + Self-Healing Vulkan Cache + Async NVMe Prefix Cache**
   - **NVFP4/F8 `weight_scale` fold in `mul_mm.comp` + `gather_wide`:** Eliminates `6+ GB` DRAM round-trip per 512-token prefill -> **`+11.30%` `512-tok prefill` (`705.2 tok/s`) / `+6.08%` `2K prefill` (`675.7` grand)** on X1 `Flint-v1.1-NVFP4`, **`+14.17%` `512-tok prefill` (`407.8 tok/s`) / `+12.69%` `2K prefill` (`396.2 tok/s`)** on SER7 Linux RADV, **`+4.81%` `2K prefill`** on `Inkling-2-Mini-NVFP4` (`100%` bit-exact greedy SHA-256 on both rigs).
@@ -37,7 +43,7 @@ Everyone says you need an H100, RTX 5090, or proprietary CUDA/ROCm lock-in to ru
   - **Qwen4 QSA Speculative Polish + 13 Upstream Fixes (`b13004..b13085`):** Fixes QSA `--spec-chain` crash (`3/3` bit-exact SHA, `5/5 + 7747` on 4K QSA at `39.68 tok/s`), adds `kv_only` QSA fast-path & dead MTP row crop (`+1.81%` D-MTP ceil), plus 13 cherry-picked upstream `ggml-org/llama.cpp` fixes.
 
 <p align="center">
-  <img src="./docs/arifi/assets/arifi-llama-x-card.png" alt="ArifiLabs llama.cpp Visual Scorecard — End-to-End llama-server on Radeon 890M & 780M iGPUs" width="100%" />
+  <img src="./docs/arifi/assets/arifi-llama-x-card.png" alt="ArifiLabs llama.cpp Visual Scorecard: End-to-End llama-server on Radeon 890M and 780M iGPUs" width="100%" />
 </p>
 
 ---
@@ -65,9 +71,9 @@ Everyone says you need an H100, RTX 5090, or proprietary CUDA/ROCm lock-in to ru
 
 ## Copy-Paste Launch Recipes (`v1.2.4` · Zero Manual Env Vars)
 
-### 1. Qwen4-35B-A3B `2K → 256K` Speed King + Instant Hard-Restart NVMe Prefix Cache
+### 1. Qwen4-35B-A3B `2K -> 256K` Speed King + Instant Hard-Restart NVMe Prefix Cache
 ```bash
-# 51.4 t/s @ 128K · 41.4 t/s & 480 pp @ 234K · 153.9x TTFT across server restarts (5/5 + 7747 exact)
+# 51.4 tok/s decode @ 128K · 41.4 tok/s decode & 480 tok/s prefill @ 234K · 153.9x TTFT across server restarts (5/5 + 7747 exact)
 llama-server -m Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf \
   -md dflash2-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 \
   --lazy-mode on --qsa-photon --qsa-photon-topk 512 \
@@ -77,7 +83,7 @@ llama-server -m Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf \
 
 ### 2. Qwen4-35B-A3B `512K` to `1M` Real-Text Context on a Mini-PC iGPU (Native `top_k=2048` + `IQ2_NL`)
 ```bash
-# 472K: 22.35 t/s tg (1.75x, 5/5 + 7747) | 1M (-c 1048576): 20.19 t/s tg (2.31x), 395.8 pp, -2.02 GiB VRAM
+# 472K: 22.35 tok/s decode (1.75x, 5/5 + 7747) | 1M (-c 1048576): 20.19 tok/s decode (2.31x), 395.8 tok/s prefill, -2.02 GiB VRAM
 llama-server -m Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf \
   --lazy-mode on --cache-disk-dir ./kv-cache --cache-disk-mib 32768 \
   -dev Vulkan0 -ngl 999 -fa on -ctk iq4_nl -ctv iq2_nl -b 2048 -ub 1024 -c 524288
@@ -93,21 +99,21 @@ llama-server -m DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf \
 
 ### 4. Flint-v1.1 39.8B Native `NVFP4` (`221K` `2.23x` PHOTON v2 Hull + `-78.1%` `IQ4_NL/IQ2_NL` KV + `+11.3%/+14.2%` Epilogue Fold)
 ```bash
-# 221K prefill 33.0m -> 14.8m (249.2 pp, 5/5 + 7747); SER7 50K 462.6 pp (+64.3%); -78.1% KV vs F16
+# 221K prefill 33.0m -> 14.8m (249.2 tok/s prefill, 5/5 + 7747); SER7 50K 462.6 tok/s prefill (+64.3%); -78.1% KV vs F16
 llama-server -m Flint-v1.1-NVFP4.gguf \
   --cache-disk-dir ./kv-cache --photon-open 0.15 \
   -dev Vulkan0 -ngl 999 -np 1 -c 65536 \
   -fa on -ctk iq4_nl -ctv iq2_nl -b 1024 -ub 1024
 ```
 
-### 5. Inkling-2-Mini 26B (`48.35` IQ3_S ceil · `393.0` 2K prefill · `246K` `5/5+7747`) & Qwen3.8-27B (`44.02` DSpine)
+### 5. Inkling-2-Mini 26B (`48.35` IQ3_S peak · `393.0` 2K prefill · `246K` `5/5+7747`) & Qwen3.8-27B (`44.02` DSpine)
 ```bash
-# Inkling-2-Mini GSQ-RCO IQ3_S + DFlash2 Q8_0 (48.35 ceil / 36.61 code / 385.9 pp2k)
+# Inkling-2-Mini GSQ-RCO IQ3_S + DFlash2 Q8_0 (48.35 peak / 36.61 code / 385.9 tok/s 2K prefill)
 llama-server -m Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
   -md IncoAI-DFlash2-b12843-Q8_0.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 -c 16384
 
-# Qwen3.8-27B Dense + Native Vulkan DSpine-b16 (44.02 ceil / 154.1 plain pp2k)
+# Qwen3.8-27B Dense + Native Vulkan DSpine-b16 (44.02 peak / 154.1 tok/s plain 2K prefill)
 llama-server -m Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
   -md Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf --spec-type draft-dflash2 --spec-draft-n-max 15 \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 -c 16384
@@ -115,12 +121,12 @@ llama-server -m Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf \
 
 ### 6. Ornith-1.5-35B (`812.7`/`838.8` 2K prefill · `504.8` @ 32K), Nemotron-3.5 (`1,383.8` 2K prefill) & Qwen3.5-4B (`863.1` 2K prefill)
 ```bash
-# Ornith-1.5-35B + DFlash2 Q4_K_M (109.8 ceil / 812.7 Q4 pp2k / 504.8 @ 32K)
+# Ornith-1.5-35B + DFlash2 Q4_K_M (109.8 peak / 812.7 Q4 tok/s 2K prefill / 504.8 @ 32K)
 llama-server -m Ornith-1.5-35B-Q4_K_M.gguf \
   -md Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf --spec-type draft-dflash2 --spec-draft-n-max 15 \
   -dev Vulkan0 -ngl 999 -ngld 999 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 -c 32768
 
-# Qwen3.5-4B Q5_K_M + built-in MTP n3 (863.1 plain pp2k / 40.50 code / 48.69 ceil)
+# Qwen3.5-4B Q5_K_M + built-in MTP n3 (863.1 plain tok/s 2K prefill / 40.50 code / 48.69 peak)
 llama-server -m Qwen3.5-4B-Q5_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 3 \
   -dev Vulkan0 -ngl 999 -fa on -b 2048 -ub 2048 -c 16384
 ```
@@ -137,7 +143,7 @@ llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   -dev Vulkan0 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 16384
 ```
 
-### 8. Linux Mesa RADV `wave64` (Radeon 780M · `0` Env Vars · `214.6x` Async NVMe Restart · `462.6` pp @ 50K Flint)
+### 8. Linux Mesa RADV `wave64` (Radeon 780M · `0` Env Vars · `214.6x` Async NVMe Restart · `462.6 tok/s` prefill @ 50K Flint)
 ```bash
 # Verified on Beelink SER7 Pro (Radeon 780M, Mesa RADV wave64, 0 resets, 0 manual env vars)
 llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
@@ -149,7 +155,7 @@ llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
 
 ## Full Verified End-to-End `llama-server` Table (`v1.2.4` · All 11 Families)
 
-> **Radical Transparency Rule:** Every number below is **100% end-to-end `llama-server`** measured on quiet, settled rigs with **`0` env vars**, `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`) — never synthetic `llama-bench` cherry-picking and never blended prompts. Primary Windows rig: **Minisforum AI X1 Pro-470** (**AMD Radeon 890M**, 96 GB DDR5-5600, Samsung 9100 PRO NVMe, Windows AMDVLK). Primary Linux rig: **Beelink SER7 Pro** (**AMD Radeon 780M**, 48 GB DDR5, CachyOS Mesa `26.3.1` RADV `wave64`).
+> **Radical Transparency Rule:** Every number below is **100% end-to-end `llama-server`** measured in **`tok/s`** on quiet, settled rigs with **`0` env vars**, `temperature=0`, `seed=42`, and exact output verification (`TOKENS_EXACT`), never synthetic `llama-bench` cherry-picking and never blended prompts. Primary Windows rig: **Minisforum AI X1 Pro-470** (**AMD Radeon 890M**, 96 GB DDR5-5600, Samsung 9100 PRO NVMe, Windows AMDVLK). Primary Linux rig: **Beelink SER7 Pro** (**AMD Radeon 780M**, 48 GB DDR5, CachyOS Mesa `26.3.1` RADV `wave64`).
 
 | Model Family & Quant | Best Mode / Drafter | Real Coding | Short Chat | Long Prose | Max Ceiling | 2k Prefill (`2K prefill`) | Dual-Rig & High-Context Notes |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -186,12 +192,12 @@ cmake --build build --target llama-server llama-cli llama-bench llama-quantize -
 
 ## Engineering Docs & Guides
 - **[Verified Settled Performance (`v1.2.4`)](./docs/arifi/PERFORMANCE.md)**: Complete 11-family dual-rig scoreboard, `32K` to `1M` real-text scaling, PHOTON v2 Convex Hull prefill, `IQ2_NL` KV PPL, NVFP4 fold & Async NVMe prefix cache proof
-- **[Flint 1.1 NVFP4 Benchmark & Upstream Windows UMA Report](./docs/arifi/FLINT-V11-BENCHMARK.md)** — Full `NVFP4` vs `Q4_K_M` speed, WikiText-2 PPL, C++20 diff, and upstream Windows WDDM root cause
-- **[Win Inventory](./docs/arifi/WIN-INVENTORY.md)** — Full map of every ArifiLabs engine innovation above upstream `llama.cpp`
+- **[Flint 1.1 NVFP4 Benchmark & Upstream Windows UMA Report](./docs/arifi/FLINT-V11-BENCHMARK.md)**: Full `NVFP4` vs `Q4_K_M` speed, WikiText-2 PPL, C++20 diff, and upstream Windows WDDM root cause
+- **[Win Inventory](./docs/arifi/WIN-INVENTORY.md)**: Full map of every ArifiLabs engine innovation above upstream `llama.cpp`
 - **[Platforms & Portability](./docs/arifi/PLATFORMS.md)**: Windows 890M + Linux 780M `wave64` (`16,733/16,733` TBO) Vulkan parity & OS boundary map
-- **[Rebase Playbook](./docs/arifi/REBASE-PLAYBOOK.md)** — Clean upstream sync & zero-quality-loss regression gate
-- **[Engineering Decisions](./docs/arifi/DECISIONS.md)** — Architectural decisions & measured trade-offs
-- **[Native 0-KV DFly2 Guide](./docs/arifi/DFLY2-GUIDE.md)** · **[16–32 GB NVMe Guide](./docs/arifi/COMMUNITY-16-32GB-NVME-GUIDE.md)**
+- **[Rebase Playbook](./docs/arifi/REBASE-PLAYBOOK.md)**: Clean upstream sync & zero-quality-loss regression gate
+- **[Engineering Decisions](./docs/arifi/DECISIONS.md)**: Architectural decisions & measured trade-offs
+- **[Native 0-KV DFly2 Guide](./docs/arifi/DFLY2-GUIDE.md)** · **[16 to 32 GB NVMe Guide](./docs/arifi/COMMUNITY-16-32GB-NVME-GUIDE.md)**
 
 ---
 
