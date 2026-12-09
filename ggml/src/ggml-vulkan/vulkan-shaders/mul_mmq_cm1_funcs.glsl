@@ -539,10 +539,7 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
     const uint sub = ihalf * 2 + (loadr >> 1);
     const uint byte_group = loadr & 1u;
 
-    blk.qs = pack32(u8vec4(data_a[ib_k].qs[sub * 8 + byte_group * 4],
-                            data_a[ib_k].qs[sub * 8 + byte_group * 4 + 1],
-                            data_a[ib_k].qs[sub * 8 + byte_group * 4 + 2],
-                            data_a[ib_k].qs[sub * 8 + byte_group * 4 + 3]));
+    blk.qs = data_a_packed32[ib_k].qs[sub * 2 + byte_group];
 
     return blk;
 }
