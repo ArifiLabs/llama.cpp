@@ -5208,7 +5208,7 @@ private:
                 const bool is_eog    = llama_vocab_is_eog(vocab, id);
                 const int32_t n_probed = (int32_t) slot.ra_probe_buf.size();
                 const int32_t target_probe = (plan.has_tools && slot.ra_seen_tool_trigger)
-                    ? std::min<int32_t>(3, plan.max_probe_tokens)
+                    ? std::min<int32_t>(2, plan.max_probe_tokens)
                     : plan.max_probe_tokens;
 
                 if (!confident) {
@@ -5800,6 +5800,90 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         plan->entropy_thresh   = meta->chat_params.reasoning_auto_entropy;
                         plan->max_probe_tokens = meta->chat_params.reasoning_auto_tokens;
                         plan->triggers         = chat_session.triggers();
+                        if (plan->has_tools && plan->triggers.empty() && !chat_session.parser().empty()) {
+                            // PEG-native chat parsers (e.g. qwen3-coder/Qwen4, DeepSeek, Gemma 4) compile
+                            // triggers directly into common_peg_arena trigger_rule nodes rather than
+                            // grammar_triggers. Extract those leading token/word triggers generically.
+                            const auto & arena = chat_session.parser();
+                            std::function<void(common_peg_parser_id, int)> collect_peg = [&](common_peg_parser_id pid, int depth) {
+                                if (depth > 8 || pid == COMMON_PEG_INVALID_PARSER_ID || (size_t) pid >= arena.size()) {
+                                    return;
+                                }
+                                std::visit([&](const auto & node) {
+                                    using T = std::decay_t<decltype(node)>;
+                                    if constexpr (std::is_same_v<T, common_peg_token_parser>) {
+                                        if (node.token != LLAMA_TOKEN_NULL) {
+                                            plan->triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, node.piece, node.token });
+                                        } else if (!node.piece.empty()) {
+                                            plan->triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, node.piece, LLAMA_TOKEN_NULL });
+                                        }
+                                    } else if constexpr (std::is_same_v<T, common_peg_literal_parser>) {
+                                        if (!node.literal.empty() && node.literal.find_first_not_of(" \t\r\n") != std::string::npos) {
+                                            plan->triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, node.literal, LLAMA_TOKEN_NULL });
+                                        }
+                                    } else if constexpr (std::is_same_v<T, common_peg_choice_parser>) {
+                                        for (auto ch : node.children) {
+                                            collect_peg(ch, depth + 1);
+                                        }
+                                    } else if constexpr (std::is_same_v<T, common_peg_sequence_parser>) {
+                                        std::string joined;
+                                        for (auto ch : node.children) {
+                                            const auto & v = arena.get(ch);
+                                            if (std::holds_alternative<common_peg_epsilon_parser>(v) ||
+                                                std::holds_alternative<common_peg_space_parser>(v)) {
+                                                if (joined.empty()) {
+                                                    continue;
+                                                }
+                                                break;
+                                            }
+                                            if (const auto * lit = std::get_if<common_peg_literal_parser>(&v)) {
+                                                joined += lit->literal;
+                                                continue;
+                                            }
+                                            if (joined.empty()) {
+                                                collect_peg(ch, depth + 1);
+                                            }
+                                            break;
+                                        }
+                                        if (!joined.empty() && joined.find_first_not_of(" \t\r\n") != std::string::npos) {
+                                            plan->triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD, joined, LLAMA_TOKEN_NULL });
+                                        }
+                                    } else if constexpr (std::is_same_v<T, common_peg_tag_parser> ||
+                                                         std::is_same_v<T, common_peg_atomic_parser> ||
+                                                         std::is_same_v<T, common_peg_rule_parser> ||
+                                                         std::is_same_v<T, common_peg_repetition_parser>) {
+                                        collect_peg(node.child, depth + 1);
+                                    } else if constexpr (std::is_same_v<T, common_peg_ref_parser>) {
+                                        if (arena.has_rule(node.name)) {
+                                            collect_peg(arena.get_rule(node.name), depth + 1);
+                                        }
+                                    }
+                                }, arena.get(pid));
+                            };
+                            for (size_t pid = 0; pid < arena.size(); ++pid) {
+                                if (const auto * rule = std::get_if<common_peg_rule_parser>(&arena.get((common_peg_parser_id) pid))) {
+                                    if (rule->trigger) {
+                                        const auto sid = (rule->start != COMMON_PEG_INVALID_PARSER_ID) ? rule->start : rule->child;
+                                        collect_peg(sid, 0);
+                                    }
+                                }
+                            }
+                            // Deduplicate extracted triggers
+                            std::vector<common_grammar_trigger> uniq;
+                            for (auto & tr : plan->triggers) {
+                                bool dup = false;
+                                for (const auto & u : uniq) {
+                                    if (u.type == tr.type && u.token == tr.token && u.value == tr.value) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    uniq.push_back(std::move(tr));
+                                }
+                            }
+                            plan->triggers = std::move(uniq);
+                        }
                         plan->think_tokens     = std::move(think_inputs[0]);
 
                         server_task think_tmp(type);
