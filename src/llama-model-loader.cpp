@@ -511,6 +511,35 @@ namespace GGUFMeta {
                 GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
 
             if (n != arr_info.length) {
+                if (extra_nextn_layers > 0 && arr_info.length + extra_nextn_layers == n) {
+                    if (extra_mtp_meta) {
+                        const int skid = gguf_find_key(extra_mtp_meta.get(), key.c_str());
+                        if (skid >= 0 && gguf_get_kv_type(extra_mtp_meta.get(), skid) == GGUF_TYPE_ARRAY) {
+                            struct GGUFMeta::ArrayInfo s_info =
+                                GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(extra_mtp_meta.get(), skid);
+                            if (s_info.length == n && s_info.gt == arr_info.gt) {
+                                if constexpr (!std::is_same<T, std::string>::value) {
+                                    if (s_info.gt == GGUF_TYPE_BOOL) {
+                                        const int8_t * values = (const int8_t *) s_info.data;
+                                        std::transform(values, values + n, result.begin(), [](int8_t x) {
+                                            return static_cast<T>(x != 0);
+                                        });
+                                    } else {
+                                        std::copy((const T *) s_info.data, (const T *) s_info.data + n, result.begin());
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    bool ok = get_arr(key, result, required);
+                    if (ok && arr_info.length > 0) {
+                        for (uint32_t i = (uint32_t) arr_info.length; i < n; ++i) {
+                            result[i] = result[arr_info.length - 1];
+                        }
+                    }
+                    return ok;
+                }
                 throw std::runtime_error(format("key %s has wrong array length; expected %u, got %u", key.c_str(), n, (uint32_t) arr_info.length));
             }
 
@@ -681,6 +710,50 @@ llama_model_loader::llama_model_loader(
         auto is_ple_only = [](const gguf_context * ctx) {
             return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), "per_layer_token_embd.weight") == 0;
         };
+        auto is_shared_head_tensor = [](const char * tname) {
+            return std::strcmp(tname, "token_embd.weight") == 0 ||
+                   std::strcmp(tname, "output.weight") == 0 ||
+                   std::strcmp(tname, "output_norm.weight") == 0 ||
+                   std::strncmp(tname, "output_hc_", 10) == 0;
+        };
+        auto detect_mtp_sidecar = [&](const gguf_context * c, uint32_t & out_nextn, uint32_t & out_blk_cnt) -> bool {
+            out_nextn = 0;
+            out_blk_cnt = 0;
+            const int k_nx = gguf_find_key(c, llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str());
+            const int k_bc = gguf_find_key(c, llm_kv(LLM_KV_BLOCK_COUNT).c_str());
+            if (k_nx < 0 || k_bc < 0) {
+                return false;
+            }
+            const uint32_t nx = gguf_get_val_u32(c, k_nx);
+            const uint32_t bc = gguf_get_val_u32(c, k_bc);
+            if (nx == 0 || bc <= nx) {
+                return false;
+            }
+            const int n_trunk = (int)(bc - nx);
+            const int64_t nt = gguf_get_n_tensors(c);
+            if (nt <= 0) {
+                return false;
+            }
+            bool saw_nextn_tensor = false;
+            for (int64_t ti = 0; ti < nt; ++ti) {
+                const char * tname = gguf_get_tensor_name(c, ti);
+                int il = -1;
+                if (sscanf(tname, "blk.%d.", &il) == 1) {
+                    if (il < n_trunk) {
+                        return false;
+                    }
+                    saw_nextn_tensor = true;
+                } else if (!is_shared_head_tensor(tname)) {
+                    return false;
+                }
+            }
+            if (!saw_nextn_tensor) {
+                return false;
+            }
+            out_nextn = nx;
+            out_blk_cnt = bc;
+            return true;
+        };
         bool skip_shard_order_validation = false;
         for (size_t idx = n_backbone; idx < paths.size(); idx++) {
             struct gguf_init_params probe_params = {
@@ -717,6 +790,7 @@ llama_model_loader::llama_model_loader(
             }
 
             bool allow_override_tensor = false;
+            bool is_mtp_shard = false;
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                 if (kid < 0) {
@@ -736,12 +810,20 @@ llama_model_loader::llama_model_loader(
                 }
                 n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
             } else {
-                // an external PLE table replaces the one in the model, if any
-                allow_override_tensor = is_ple_only(ctx_gguf.get());
+                // an external PLE table or MTP sidecar replaces matching tensors in the base model
+                uint32_t sidecar_nextn = 0;
+                uint32_t sidecar_blk_cnt = 0;
+                is_mtp_shard = detect_mtp_sidecar(ctx_gguf.get(), sidecar_nextn, sidecar_blk_cnt);
+                if (is_mtp_shard) {
+                    extra_nextn_layers = std::max(extra_nextn_layers, sidecar_nextn);
+                    extra_block_count  = std::max(extra_block_count,  sidecar_blk_cnt);
+                }
+                allow_override_tensor = is_ple_only(ctx_gguf.get()) || is_mtp_shard;
                 const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
-                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fname_split,
+                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s%s\n", __func__, fname_split,
+                    is_mtp_shard ? " (MTP sidecar overlay)" : "",
                     numbered ? " (declared split numbering ignored)" : "");
             }
 
@@ -757,6 +839,10 @@ llama_model_loader::llama_model_loader(
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
+                    if (is_mtp_shard && is_shared_head_tensor(cur->name)) {
+                        // Reuse the target model's own token_embd/output weights (saves ~1 GiB VRAM)
+                        continue;
+                    }
                     // only override tensors of the model, not of another extra shard
                     if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -769,6 +855,9 @@ llama_model_loader::llama_model_loader(
                 n_elements += ggml_nelements(cur);
                 n_bytes    += ggml_nbytes(cur);
                 weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
+            }
+            if (is_mtp_shard && !extra_mtp_meta) {
+                extra_mtp_meta = std::move(ctx_gguf);
             }
         }
 

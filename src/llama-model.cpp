@@ -1674,6 +1674,14 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_BLOCK_COUNT,             hparams.n_layer_all);
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
+    if (ml.extra_nextn_layers > 0 && hparams.n_layer_nextn == 0 &&
+        hparams.n_layer_all + ml.extra_nextn_layers == ml.extra_block_count &&
+        hparams.n_layer_all + ml.extra_nextn_layers <= LLAMA_MAX_LAYERS) {
+        hparams.n_layer_all  += ml.extra_nextn_layers;
+        hparams.n_layer_nextn = ml.extra_nextn_layers;
+        LLAMA_LOG_INFO("%s: enabled +%u MTP nextn layer(s) from extra --shard sidecar (n_layer_all=%u)\n",
+                __func__, ml.extra_nextn_layers, hparams.n_layer_all);
+    }
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);

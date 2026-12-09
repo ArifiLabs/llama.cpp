@@ -113,6 +113,11 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
 
+    // MTP/NextN layer count and metadata contributed by an extra --shard MTP sidecar GGUF
+    uint32_t extra_nextn_layers = 0;
+    uint32_t extra_block_count  = 0;
+    gguf_context_ptr extra_mtp_meta;
+
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {
