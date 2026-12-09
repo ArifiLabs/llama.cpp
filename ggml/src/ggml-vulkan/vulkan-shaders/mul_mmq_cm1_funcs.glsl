@@ -301,6 +301,55 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
     a_scale_store(ks, row, float(sc.d) * float(1u + 2u * scale));
 }
 
+#elif defined(DATA_A_IQ3_XXS)
+
+// ArifiLabs v1.2.5: IQ3_XXS INT8-CM1 (1 KiB LDS iq3xxs_grid[256] + bitCount parity + 3-op SWAR signs, Q8_1 B)
+#define A_IB_LO_MASK 7u
+struct block_a_prefetch {
+    uint16_t qs;
+    uint32_t signs;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 4u + loadr];
+    blk.signs = uint(data_a_packed16[ib_k].qs[32u + ib32 * 2u]) |
+               (uint(data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u]) << 16u);
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
+    const uint qs = uint(blk.qs);
+    const uint s7 = bitfieldExtract(blk.signs, int(loadr * 7u), 7);
+    const uint s8 = s7 | ((bitCount(s7) & 1u) << 7u);
+    const uint g0 = iq3xxs_grid[ qs        & 0xFFu];
+    const uint g1 = iq3xxs_grid[(qs >> 8u) & 0xFFu];
+    const uint m0 = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g0 ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+}
+
+struct block_a_scale {
+    float16_t d;
+    uint16_t hi_sign;
+};
+
+block_a_scale block_a_scale_load(uint ib) {
+    block_a_scale sc;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    sc.d       = data_a_packed16[ib_k].d;
+    sc.hi_sign = data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u];
+    return sc;
+}
+
+void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
+    a_scale_store(ks, row, float(sc.d) * (0.25f + 0.5f * float(uint(sc.hi_sign) >> 12u)));
+}
+
 #elif defined(DATA_A_MXFP4)
 
 // 17-byte blocks: block_a_load packs u8 loads (a 32-bit word window was not a consistent win).
