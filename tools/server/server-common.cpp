@@ -14,8 +14,10 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -1765,11 +1767,132 @@ json oaicompat_chat_params_parse(
                 // produce natural prose with higher lexical entropy that would otherwise falsely escalate ~49%
                 // of confirmations and pay GDN checkpoint overhead. Emit the prefix-preserving empty-think
                 // prompt directly (100% Turn-1 KV cache reuse, 0 ms checkpoint, immediate speculative decode)
-                // while keeping tool-call parsing active in session_nt. (--reasoning-auto all still probes.)
-                const bool post_tool_fast =
+                // while keeping tool-call parsing active in session_nt.
+                // Universal error-recovery exception: if any trailing role == "tool" payload signals an error
+                // or failed execution (structured JSON error/isError/failed/status/exit_code or plain-text
+                // error/traceback), keep the probe active so the model can escalate to <think> and retry.
+                auto tool_result_looks_like_error = [](const std::string & raw) -> bool {
+                    size_t a = 0;
+                    while (a < raw.size() && std::isspace((unsigned char) raw[a])) { ++a; }
+                    size_t b = raw.size();
+                    while (b > a && std::isspace((unsigned char) raw[b - 1])) { --b; }
+                    if (a >= b) {
+                        return false;
+                    }
+                    const std::string trimmed = raw.substr(a, b - a);
+                    auto to_lower_ascii = [](const std::string & s) {
+                        std::string out;
+                        out.reserve(s.size());
+                        for (unsigned char c : s) {
+                            out.push_back((char) std::tolower(c));
+                        }
+                        return out;
+                    };
+                    if (trimmed.front() == '{') {
+                        try {
+                            const json parsed = json::parse(trimmed);
+                            if (parsed.is_object()) {
+                                auto is_nonempty_err_val = [&](const json & v) -> bool {
+                                    if (v.is_null()) {
+                                        return false;
+                                    }
+                                    if (v.is_boolean()) {
+                                        return v.get<bool>();
+                                    }
+                                    if (v.is_number()) {
+                                        return v.get<double>() != 0.0;
+                                    }
+                                    if (v.is_string()) {
+                                        const std::string ls = to_lower_ascii(v.get<std::string>());
+                                        return !ls.empty() && ls != "none" && ls != "null" && ls != "ok" && ls != "false" && ls != "0";
+                                    }
+                                    if (v.is_array() || v.is_object()) {
+                                        return !v.empty();
+                                    }
+                                    return true;
+                                };
+                                std::function<bool(const json &, int)> obj_has_error = [&](const json & obj, int depth) -> bool {
+                                    for (const auto & item : obj.items()) {
+                                        const std::string lk = to_lower_ascii(item.key());
+                                        const json & v = item.value();
+                                        if (lk == "iserror" || lk == "is_error") {
+                                            if (v.is_boolean() && v.get<bool>()) {
+                                                return true;
+                                            }
+                                        } else if (lk == "ok" || lk == "success" || lk == "succeeded") {
+                                            if (v.is_boolean() && !v.get<bool>()) {
+                                                return true;
+                                            }
+                                        } else if (lk == "failed") {
+                                            if ((v.is_boolean() && v.get<bool>()) ||
+                                                ((v.is_array() || v.is_object()) && !v.empty())) {
+                                                return true;
+                                            }
+                                        } else if (lk == "error" || lk == "errors" || lk == "error_code" ||
+                                                   lk == "error_message" || lk == "exception" || lk == "failure") {
+                                            if (is_nonempty_err_val(v)) {
+                                                return true;
+                                            }
+                                        } else if (lk == "status" || lk == "response_type" || lk == "outcome") {
+                                            if (v.is_string()) {
+                                                const std::string ls = to_lower_ascii(v.get<std::string>());
+                                                if (ls == "error" || ls == "failed" || ls == "failure" ||
+                                                    ls == "exception" || ls == "denied" || ls == "timeout" ||
+                                                    ls == "invalid" || ls == "not_found" || ls == "unsupported") {
+                                                    return true;
+                                                }
+                                            }
+                                        } else if (lk == "exit_code" || lk == "returncode" || lk == "return_code") {
+                                            if (v.is_number_integer() && v.get<int64_t>() != 0) {
+                                                return true;
+                                            }
+                                        } else if (depth < 2 && v.is_object() &&
+                                                   (lk == "data" || lk == "response" || lk == "result")) {
+                                            if (obj_has_error(v, depth + 1)) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    return false;
+                                };
+                                return obj_has_error(parsed, 0);
+                            }
+                        } catch (const std::exception &) {
+                            // Fall through to plain-text marker scan if malformed JSON
+                        }
+                    }
+                    const std::string head = to_lower_ascii(trimmed.substr(0, std::min<size_t>(trimmed.size(), 512)));
+                    static const char * const k_err_markers[] = {
+                        "error:", "exception:", "traceback (most recent call last)",
+                        "command failed", "permission denied", "not supported",
+                        "does not support", "failed to ", "invalid argument",
+                        "unknown tool", "tool not found", "no such file",
+                        "syntaxerror", "typeerror", "valueerror", "runtimeerror",
+                    };
+                    for (const char * marker : k_err_markers) {
+                        if (head.find(marker) != std::string::npos) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                bool post_tool_fast =
                     auto_mode == COMMON_REASONING_AUTO_TOOLS &&
                     !inputs.messages.empty() &&
                     inputs.messages.back().role == "tool";
+                if (post_tool_fast) {
+                    for (size_t mi = inputs.messages.size(); mi > 0; --mi) {
+                        const auto & msg = inputs.messages[mi - 1];
+                        if (msg.role != "tool") {
+                            break;
+                        }
+                        if (tool_result_looks_like_error(msg.render_content())) {
+                            post_tool_fast = false;
+                            break;
+                        }
+                    }
+                }
                 out_session            = std::move(session_nt);
                 llama_params["prompt"] = p_probe;
                 reasoning_auto_handled = true;
