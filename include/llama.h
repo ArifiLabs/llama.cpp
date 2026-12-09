@@ -807,6 +807,19 @@ extern "C" {
     // NOTE: loaded adapters that are not manually freed will be freed when the associated model is deleted
     LLAMA_API void llama_adapter_lora_free(struct llama_adapter_lora * adapter);
 
+    // Merge a loaded LoRA adapter directly into the model's in-memory weights at the given scale
+    // (0% runtime LoRA dispatch overhead; un-mergeable tensors stay in the adapter for runtime use).
+    // dst_type controls precision of merged quantized weights:
+    //   GGML_TYPE_COUNT = keep each tensor's original type in-place (0 extra VRAM)
+    //   GGML_TYPE_Q8_0  = upgrade <8-bit quantized weights to Q8_0 (preserves small RL LoRA deltas)
+    //   GGML_TYPE_F16   = upgrade quantized weights to F16 (near-exact FP16 LoRA fidelity)
+    // Returns the number of merged weight tensors (>= 0), or -1 on error.
+    LLAMA_API int32_t llama_adapter_lora_merge(
+            struct llama_model * model,
+            struct llama_adapter_lora * adapter,
+            float scale,
+            enum ggml_type dst_type);
+
     // Get the invocation tokens if the current lora is an alora
     LLAMA_API uint64_t            llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter);
     LLAMA_API const llama_token * llama_adapter_get_alora_invocation_tokens  (const struct llama_adapter_lora * adapter);

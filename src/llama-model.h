@@ -1139,6 +1139,9 @@ struct llama_model {
     bool cold_experts_sleep(size_t * freed_bytes);
     bool cold_experts_wake (size_t * reloaded_bytes);
 
+    // Take ownership of an auxiliary weight context/buffer (e.g. precision-upgraded merged LoRA weights)
+    void add_extra_weight_buffer(ggml_context_ptr ctx, ggml_backend_buffer_ptr buf);
+
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 

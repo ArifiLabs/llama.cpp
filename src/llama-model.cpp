@@ -4191,6 +4191,12 @@ bool llama_model::has_cold_experts() const {
     return pimpl != nullptr && !pimpl->cold_bufs.empty();
 }
 
+void llama_model::add_extra_weight_buffer(ggml_context_ptr ctx, ggml_backend_buffer_ptr buf) {
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+}
+
 bool llama_model::cold_experts_sleep(size_t * freed_bytes) {
     if (freed_bytes) {
         *freed_bytes = 0;

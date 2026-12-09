@@ -586,6 +586,8 @@ struct common_params {
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
+    bool lora_merge              = false; // merge loaded LoRA adapters into base model weights at load time for 0% runtime LoRA dispatch overhead
+    ggml_type lora_merge_type    = GGML_TYPE_Q8_0; // target precision for merged quantized weights: GGML_TYPE_Q8_0 (default), GGML_TYPE_F16, or GGML_TYPE_COUNT (in-place)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale

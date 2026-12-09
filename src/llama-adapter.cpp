@@ -6,12 +6,14 @@
 
 #include <map>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 // vec
 
@@ -664,6 +666,311 @@ void llama_adapter_lora_free(llama_adapter_lora * adapter) {
     }
 
     delete adapter;
+}
+
+namespace {
+
+static bool llama_lora_type_can_requant_no_imatrix(ggml_type type) {
+    if (ggml_quantize_requires_imatrix(type)) {
+        return false;
+    }
+    if (type != GGML_TYPE_F32 && ggml_get_type_traits(type)->to_float == nullptr) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool llama_lora_tensor_to_f32(const ggml_tensor * t, std::vector<float> & out) {
+    const int64_t nelem = ggml_nelements(t);
+    out.resize((size_t) nelem);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out.data(), 0, (size_t) nelem * sizeof(float));
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    if (!traits || !traits->to_float) {
+        return false;
+    }
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    const int64_t K = t->ne[0];
+    const int64_t M = nelem / K;
+    const size_t row_bytes = ggml_row_size(t->type, K);
+    for (int64_t m = 0; m < M; ++m) {
+        traits->to_float(raw.data() + (size_t) m * row_bytes, out.data() + (size_t) m * K, K);
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+int32_t llama_adapter_lora_merge(llama_model * model, llama_adapter_lora * adapter, float scale, enum ggml_type dst_type) {
+    if (!model || !adapter) {
+        return -1;
+    }
+    if (scale == 0.0f || adapter->ab_map.empty()) {
+        return 0;
+    }
+    if (!adapter->alora_invocation_tokens.empty()) {
+        LLAMA_LOG_WARN("%s: skipping merge for aLoRA adapter (conditional invocation tokens must stay dynamic)\n", __func__);
+        return 0;
+    }
+    if (dst_type != GGML_TYPE_COUNT && dst_type != GGML_TYPE_Q8_0 && dst_type != GGML_TYPE_F16) {
+        LLAMA_LOG_ERROR("%s: unsupported dst_type %s (supported: inplace/COUNT, q8_0, f16)\n", __func__, ggml_type_name(dst_type));
+        return -1;
+    }
+
+    const int64_t t0 = ggml_time_us();
+    const size_t total_pairs = adapter->ab_map.size();
+    const size_t n_threads = std::min<size_t>(16, std::max<size_t>(1, std::thread::hardware_concurrency()));
+
+    struct merge_item {
+        std::string name;
+        llama_adapter_lora_weight lw;
+        ggml_tensor * w;
+        ggml_tensor * w_new; // nullptr when merging in-place
+        ggml_type target_type;
+    };
+
+    std::vector<merge_item> items;
+    items.reserve(total_pairs);
+    size_t skipped_mmap = 0;
+    size_t skipped_type = 0;
+    size_t skipped_other = 0;
+
+    // Pass 1: classify each adapter tensor and pick target precision
+    std::map<ggml_backend_buffer_type_t, std::vector<size_t>> upgrade_by_buft;
+    for (const auto & [name, lw] : adapter->ab_map) {
+        if (!lw.a || !lw.b) {
+            skipped_other++;
+            continue;
+        }
+        if (name.size() >= 17 && name.compare(name.size() - 17, 17, "token_embd.weight") == 0) {
+            skipped_other++;
+            continue;
+        }
+        if (model->hdmd.weight_blocks.count(name) || model->hdmd.inverse_blocks.count(name)) {
+            skipped_other++;
+            continue;
+        }
+        if (model->has_cold_experts() && name.find("_exps.weight") != std::string::npos) {
+            skipped_other++;
+            continue;
+        }
+
+        ggml_tensor * w = const_cast<ggml_tensor *>(model->get_tensor(name.c_str()));
+        if (!w || !w->buffer || ggml_n_dims(w) > 2 || w->ne[2] != 1 || w->ne[3] != 1) {
+            skipped_other++;
+            continue;
+        }
+        if (ggml_needs_scale(w->type)) {
+            skipped_type++;
+            continue;
+        }
+        if (w->type != GGML_TYPE_F32 && ggml_get_type_traits(w->type)->to_float == nullptr) {
+            skipped_type++;
+            continue;
+        }
+
+        const int64_t K = w->ne[0];
+        const int64_t M = w->ne[1];
+        const int64_t R = lw.a->ne[1];
+        if (lw.a->ne[0] != K || lw.b->ne[0] != R || lw.b->ne[1] != M || R <= 0) {
+            skipped_other++;
+            continue;
+        }
+
+        ggml_type target_type = w->type;
+        if (dst_type == GGML_TYPE_F16 &&
+            w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) {
+            target_type = GGML_TYPE_F16;
+        } else if (dst_type == GGML_TYPE_Q8_0 &&
+                   ggml_is_quantized(w->type) && w->type != GGML_TYPE_Q8_0) {
+            target_type = GGML_TYPE_Q8_0;
+        }
+
+        const bool is_upgrade = (target_type != w->type);
+        if (!is_upgrade) {
+            if (strcmp(ggml_backend_buffer_name(w->buffer), "CPU_Mapped") == 0) {
+                skipped_mmap++;
+                continue;
+            }
+            if (w->extra != nullptr) {
+                skipped_other++;
+                continue;
+            }
+            if (!llama_lora_type_can_requant_no_imatrix(target_type)) {
+                skipped_type++;
+                continue;
+            }
+        }
+
+        const size_t idx = items.size();
+        items.push_back({ name, lw, w, nullptr, target_type });
+        if (is_upgrade) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
+            if (strcmp(ggml_backend_buffer_name(w->buffer), "CPU_Mapped") == 0) {
+                buft = ggml_backend_cpu_buffer_type();
+            }
+            upgrade_by_buft[buft].push_back(idx);
+        }
+    }
+
+    // Pass 2: allocate auxiliary weight buffers for precision-upgraded tensors (owned by llama_model)
+    size_t upgraded_bytes = 0;
+    size_t n_upgraded     = 0;
+    for (auto & [buft, idxs] : upgrade_by_buft) {
+        ggml_init_params gparams = {
+            /*.mem_size   =*/ idxs.size() * ggml_tensor_overhead() + 4096,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_new(ggml_init(gparams));
+        if (!ctx_new) {
+            LLAMA_LOG_ERROR("%s: failed to create ggml context for upgraded LoRA weights\n", __func__);
+            return -1;
+        }
+        for (size_t idx : idxs) {
+            auto & it = items[idx];
+            it.w_new = ggml_new_tensor_2d(ctx_new.get(), it.target_type, it.w->ne[0], it.w->ne[1]);
+            ggml_set_name(it.w_new, it.w->name);
+        }
+        ggml_backend_buffer_ptr buf_new(ggml_backend_alloc_ctx_tensors_from_buft(ctx_new.get(), buft));
+        if (!buf_new) {
+            LLAMA_LOG_ERROR("%s: failed to allocate %s buffer for upgraded LoRA weights\n", __func__, ggml_backend_buft_name(buft));
+            return -1;
+        }
+        ggml_backend_buffer_set_usage(buf_new.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        upgraded_bytes += ggml_backend_buffer_get_size(buf_new.get());
+        n_upgraded     += idxs.size();
+        model->add_extra_weight_buffer(std::move(ctx_new), std::move(buf_new));
+    }
+
+    // Pass 3: parallel row-streaming dequant -> add (scale * B @ A) -> requant -> upload
+    std::vector<std::string> merged_names;
+    merged_names.reserve(items.size());
+    std::vector<float>   a_f32;
+    std::vector<float>   b_f32;
+    std::vector<uint8_t> raw_w;
+    std::vector<uint8_t> out_w;
+
+    for (auto & it : items) {
+        ggml_tensor * w = it.w;
+        const int64_t K = w->ne[0];
+        const int64_t M = w->ne[1];
+        const int64_t R = it.lw.a->ne[1];
+
+        if (!llama_lora_tensor_to_f32(it.lw.a, a_f32) || !llama_lora_tensor_to_f32(it.lw.b, b_f32)) {
+            skipped_type++;
+            continue;
+        }
+
+        const float eff_scale    = it.lw.get_scale(adapter->alpha, scale);
+        const size_t src_nbytes  = ggml_nbytes(w);
+        const size_t src_row_sz  = ggml_row_size(w->type, K);
+        const size_t dst_row_sz  = ggml_row_size(it.target_type, K);
+        const size_t dst_nbytes  = (size_t) M * dst_row_sz;
+        raw_w.resize(src_nbytes);
+        out_w.resize(dst_nbytes);
+        ggml_backend_tensor_get(w, raw_w.data(), 0, src_nbytes);
+
+        ggml_quantize_init(it.target_type);
+        const auto to_float    = ggml_get_type_traits(w->type)->to_float;
+        const ggml_type src_tp = w->type;
+        const ggml_type dst_tp = it.target_type;
+
+        auto worker = [&](int64_t m0, int64_t m1) {
+            std::vector<float> row_f32((size_t) K);
+            for (int64_t m = m0; m < m1; ++m) {
+                const uint8_t * src_row = raw_w.data() + (size_t) m * src_row_sz;
+                if (src_tp == GGML_TYPE_F32) {
+                    memcpy(row_f32.data(), src_row, (size_t) K * sizeof(float));
+                } else {
+                    to_float(src_row, row_f32.data(), K);
+                }
+
+                const float * b_row = b_f32.data() + (size_t) m * R;
+                for (int64_t r = 0; r < R; ++r) {
+                    const float s = eff_scale * b_row[r];
+                    const float * a_row = a_f32.data() + (size_t) r * K;
+                    for (int64_t k = 0; k < K; ++k) {
+                        row_f32[(size_t) k] += s * a_row[k];
+                    }
+                }
+
+                ggml_quantize_chunk(dst_tp, row_f32.data(), out_w.data() + (size_t) m * dst_row_sz, 0, 1, K, nullptr);
+            }
+        };
+
+        const size_t use_threads = (M >= 64) ? std::min<size_t>(n_threads, (size_t) (M / 16)) : 1;
+        if (use_threads <= 1) {
+            worker(0, M);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(use_threads);
+            const int64_t chunk = (M + (int64_t) use_threads - 1) / (int64_t) use_threads;
+            for (size_t ti = 0; ti < use_threads; ++ti) {
+                const int64_t m0 = (int64_t) ti * chunk;
+                const int64_t m1 = std::min<int64_t>(M, m0 + chunk);
+                if (m0 < m1) {
+                    ths.emplace_back(worker, m0, m1);
+                }
+            }
+            for (auto & th : ths) {
+                th.join();
+            }
+        }
+
+        if (it.w_new != nullptr) {
+            ggml_backend_tensor_set(it.w_new, out_w.data(), 0, dst_nbytes);
+            w->type   = it.w_new->type;
+            w->nb[0]  = it.w_new->nb[0];
+            w->nb[1]  = it.w_new->nb[1];
+            w->nb[2]  = it.w_new->nb[2];
+            w->nb[3]  = it.w_new->nb[3];
+            w->buffer = it.w_new->buffer;
+            w->data   = it.w_new->data;
+            w->extra  = it.w_new->extra;
+        } else {
+            ggml_backend_tensor_set(w, out_w.data(), 0, dst_nbytes);
+        }
+        merged_names.push_back(it.name);
+    }
+
+    for (const auto & name : merged_names) {
+        adapter->ab_map.erase(name);
+    }
+    if (adapter->ab_map.empty()) {
+        adapter->bufs.clear();
+        adapter->ctxs.clear();
+    }
+
+    const double ms = (ggml_time_us() - t0) / 1000.0;
+    const char * mode_name = (dst_type == GGML_TYPE_F16) ? "f16" : (dst_type == GGML_TYPE_Q8_0) ? "q8_0" : "inplace";
+    LLAMA_LOG_INFO("%s: merged %zu/%zu LoRA tensors (mode=%s, upgraded=%zu [%.1f MiB], scale=%.3f) in %.1f ms (remaining runtime=%zu, skipped: mmap=%zu type=%zu other=%zu)\n",
+        __func__, merged_names.size(), total_pairs, mode_name, n_upgraded, upgraded_bytes / 1024.0 / 1024.0,
+        scale, ms, adapter->ab_map.size(), skipped_mmap, skipped_type, skipped_other);
+
+    return (int32_t) merged_names.size();
 }
 
 uint64_t llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter) {

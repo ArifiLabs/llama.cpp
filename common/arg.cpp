@@ -3103,15 +3103,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
+                const size_t colon = item.rfind(':');
+                if (colon == std::string::npos || colon == 0 || colon + 1 >= item.size()) {
                     throw std::invalid_argument("lora-scaled format: FNAME:SCALE");
                 }
-                params.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
+                params.lora_adapters.push_back({ item.substr(0, colon), std::stof(item.substr(colon + 1)), "", "", nullptr });
             }
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
+    add_opt(common_arg(
+        {"--lora-merge"},
+        "merge LoRA adapters into base model weights at load time for 0% runtime LoRA dispatch overhead (cannot be toggled dynamically at runtime; use --lora-merge-type q8_0|f16|inplace)",
+        [](common_params & params) {
+            params.lora_merge = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lora-merge-type"}, "TYPE",
+        "target precision when merging LoRA into quantized weights: q8_0 (default, preserves small RL deltas), f16 (lossless FP16), inplace (0 extra VRAM)",
+        [](common_params & params, const std::string & value) {
+            params.lora_merge = true;
+            if (value == "q8_0") {
+                params.lora_merge_type = GGML_TYPE_Q8_0;
+            } else if (value == "f16") {
+                params.lora_merge_type = GGML_TYPE_F16;
+            } else if (value == "inplace" || value == "same") {
+                params.lora_merge_type = GGML_TYPE_COUNT;
+            } else {
+                throw std::invalid_argument("invalid value for --lora-merge-type: expected q8_0, f16, or inplace");
+            }
+        }
+    ));
     add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",

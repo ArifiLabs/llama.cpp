@@ -1478,6 +1478,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         la.task_name = buf;
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
+        if (params.lora_merge && !params.lora_init_without_apply && la.scale != 0.0f) {
+            if (llama_adapter_lora_merge(model, la.ptr, la.scale, params.lora_merge_type) < 0) {
+                COM_ERR("failed to merge lora adapter '%s'\n", la.path.c_str());
+                return;
+            }
+        }
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
     }
 
