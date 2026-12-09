@@ -7,6 +7,11 @@
 #define NEEDS_IQ1S_GRID_GPU
 #define KVALUES_IQ4NL_I8
 #define B_TYPE block_q8_1_x4
+// ArifiLabs v1.2.5: in NVFP4 MoE MUL_MAT_ID (short-K / 1-row gate+up), inline 1-VGPR UE4M3 decode
+// eliminates the 1,024 B ue4m3_fp32_lut[256] LDS table and its 256-entry init loop (+5.9%..+12.9% MoE).
+#if defined(DATA_A_NVFP4) && defined(MUL_MAT_ID)
+#define NVFP4_INLINE_UE4M3
+#endif
 
 #include "mul_mat_vec_base.glsl"
 

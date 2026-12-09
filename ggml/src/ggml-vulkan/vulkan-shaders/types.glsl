@@ -1047,19 +1047,16 @@ shared int8_t kvalues_mxfp4[16];
 #if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
 // Cover all scale bytes accepted by ggml_validate_row_data.
 // ue4m3_to_fp32_build() masks the exponent and mantissa, but checks the full byte for 0 and 0x7F.
+#if !defined(NVFP4_INLINE_UE4M3)
 shared float ue4m3_fp32_lut[256];
+#endif
 
+// ArifiLabs v1.2.5: 1-VGPR branchless IEEE-754 UE4M3 -> FP32 decode (256/256 bit-identical).
 float ue4m3_to_fp32_build(uint u) {
-    if (u == 0u || u == 127u) {
-        return 0.0;
-    }
-    const uint exp = (u >> 3) & 15u;
-    const uint man = u & 7u;
-    if (exp == 0u) {
-        return float(man) * (1.0 / 512.0);
-    }
-    const uint bits = (exp + 120u) << 23 | (man << 20);
-    return uintBitsToFloat(bits);
+    const uint u7 = u & 0x7Fu;
+    const bool sub = (u7 < 8u);
+    const float f = uintBitsToFloat((u7 << 20u) + (sub ? 0x3C800000u : 0x3C000000u)) - (sub ? (1.0f / 64.0f) : 0.0f);
+    return (u == 127u) ? 0.0f : f;
 }
 #endif
 
@@ -1071,7 +1068,7 @@ void init_iq_shmem(uvec3 wgsize)
     for (uint i = gl_LocalInvocationIndex.x; i < kvalues_mxfp4.length(); i += wgsize.x) {
         kvalues_mxfp4[i] = kvalues_mxfp4_const[i];
     }
-#if defined(DATA_A_NVFP4)
+#if defined(DATA_A_NVFP4) && !defined(NVFP4_INLINE_UE4M3)
     for (uint i = gl_LocalInvocationIndex.x; i < 256u; i += wgsize.x) {
         ue4m3_fp32_lut[i] = ue4m3_to_fp32_build(i);
     }
@@ -1225,6 +1222,8 @@ floate4m3_t ue4m3_from_bits(uint8_t x) {
 float ue4m3_to_fp32(uint8_t x) {
 #if defined(USE_OCP_FP4)
     return float(ue4m3_from_bits(x));
+#elif defined(NVFP4_INLINE_UE4M3)
+    return ue4m3_to_fp32_build(uint(x));
 #else
     return ue4m3_fp32_lut[uint(x)];
 #endif
