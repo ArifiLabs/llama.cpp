@@ -2757,6 +2757,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_IMAGE_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--vision-prune-ratio"}, "F",
+        "PePITE training-free position-preserving vision token pruning ratio in [0.0, 0.85] (default: 0.0 = off)",
+        [](common_params & params, const std::string & value) {
+            params.vision_prune_ratio = std::clamp(std::stof(value), 0.0f, 0.85f);
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_VISION_PRUNE_RATIO"));
+    add_opt(common_arg(
         {"--mtmd-batch-max-tokens"}, "N",
         string_format("maximum number of image tokens per batch when encoding images (default: %d)", params.mtmd_batch_max_tokens),
         [](common_params & params, int value) {

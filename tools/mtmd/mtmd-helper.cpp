@@ -107,6 +107,83 @@ private:
     bool enabled_;
 };
 
+// PéPITE training-free O(N*D) position-preserving vision token pruning:
+// Mean pairwise cosine similarity of unit-normalized vision embeddings u_i equals exact dot(u_i, mean(u)).
+// Keeping the K lowest-redundancy tokens preserves salient spatial patches while retaining exact M-RoPE/1D coordinates.
+size_t mtmd_helper_pepite_select(const float * embd,
+                                 size_t n_tokens,
+                                 int32_t n_embd,
+                                 float prune_ratio,
+                                 int32_t * out_keep_indices) {
+    if (!embd || !out_keep_indices || n_tokens == 0 || n_embd <= 0) {
+        return 0;
+    }
+    const float ratio = std::clamp(prune_ratio, 0.0f, 0.85f);
+    if (ratio <= 0.0f || n_tokens <= 16) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            out_keep_indices[i] = (int32_t) i;
+        }
+        return n_tokens;
+    }
+
+    const size_t min_keep = std::min<size_t>(n_tokens, 16);
+    const size_t n_keep = std::clamp<size_t>(
+            (size_t) std::llround((double) n_tokens * (1.0 - (double) ratio)),
+            min_keep, n_tokens);
+    if (n_keep >= n_tokens) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            out_keep_indices[i] = (int32_t) i;
+        }
+        return n_tokens;
+    }
+
+    const size_t D = (size_t) n_embd;
+    std::vector<double> mean_u(D, 0.0);
+    std::vector<float>  inv_norms(n_tokens, 0.0f);
+
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const float * row = embd + i * D;
+        double norm2 = 0.0;
+        for (size_t d = 0; d < D; ++d) {
+            const double v = (double) row[d];
+            norm2 += v * v;
+        }
+        const float inv = (float) (1.0 / std::sqrt(norm2 + 1e-12));
+        inv_norms[i] = inv;
+        const double inv_d = (double) inv;
+        for (size_t d = 0; d < D; ++d) {
+            mean_u[d] += (double) row[d] * inv_d;
+        }
+    }
+    const double inv_n = 1.0 / (double) n_tokens;
+    std::vector<float> mean_uf(D);
+    for (size_t d = 0; d < D; ++d) {
+        mean_uf[d] = (float) (mean_u[d] * inv_n);
+    }
+
+    std::vector<std::pair<float, int32_t>> scored(n_tokens);
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const float * row = embd + i * D;
+        double dot = 0.0;
+        for (size_t d = 0; d < D; ++d) {
+            dot += (double) row[d] * (double) mean_uf[d];
+        }
+        // Lower score = less redundant (more unique visual information) -> kept
+        scored[i] = { (float) (dot * (double) inv_norms[i]), (int32_t) i };
+    }
+
+    std::nth_element(scored.begin(), scored.begin() + (ptrdiff_t) n_keep, scored.end(),
+            [](const auto & a, const auto & b) {
+                return a.first != b.first ? a.first < b.first : a.second < b.second;
+            });
+
+    for (size_t k = 0; k < n_keep; ++k) {
+        out_keep_indices[k] = scored[k].second;
+    }
+    std::sort(out_keep_indices, out_keep_indices + n_keep);
+    return n_keep;
+}
+
 // Helper function for decoding an image whose embeddings have already been calculated
 int32_t mtmd_helper_decode_image_chunk(
         mtmd_context * ctx,
@@ -131,10 +208,37 @@ int32_t mtmd_helper_decode_image_chunk(
     int n_mmproj_embd = llama_model_n_embd_inp(model);
     int n_pos_per_embd = mtmd_decode_use_mrope(ctx) ? 4 : 1;
 
-    int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    const int32_t n_tokens_orig = (int32_t) mtmd_input_chunk_get_n_tokens(chunk);
+    int32_t n_tokens = n_tokens_orig;
+    const float prune_ratio = (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE) ? mtmd_get_vision_prune_ratio(ctx) : 0.0f;
+
+    std::vector<int32_t> keep_idx;
+    std::vector<float>   pruned_embd;
+    const float * decode_embd_ptr = encoded_embd;
+    bool pruned = false;
+
+    if (prune_ratio > 0.0f && n_tokens_orig > 16) {
+        keep_idx.resize((size_t) n_tokens_orig);
+        const size_t n_keep = mtmd_helper_pepite_select(
+                encoded_embd, (size_t) n_tokens_orig, n_mmproj_embd, prune_ratio, keep_idx.data());
+        if (n_keep > 0 && (int32_t) n_keep < n_tokens_orig) {
+            keep_idx.resize(n_keep);
+            pruned_embd.resize(n_keep * (size_t) n_mmproj_embd);
+            for (size_t k = 0; k < n_keep; ++k) {
+                const float * src = encoded_embd + (size_t) keep_idx[k] * (size_t) n_mmproj_embd;
+                std::copy(src, src + n_mmproj_embd, pruned_embd.data() + k * (size_t) n_mmproj_embd);
+            }
+            decode_embd_ptr = pruned_embd.data();
+            n_tokens = (int32_t) n_keep;
+            pruned = true;
+            LOG_INF("PePITE vision pruning: kept %d/%d tokens (%.1f%% pruned, spatial positions preserved)\n",
+                    n_tokens, n_tokens_orig, 100.0 * (double) (n_tokens_orig - n_tokens) / (double) n_tokens_orig);
+        }
+    }
+
     int32_t i_batch = 0;
     int32_t n_img_batches = (n_tokens + n_batch - 1) / n_batch;
-    decode_embd_batch batch_embd(encoded_embd, n_tokens, n_pos_per_embd, n_mmproj_embd);
+    decode_embd_batch batch_embd(decode_embd_ptr, n_tokens, n_pos_per_embd, n_mmproj_embd);
 
     if (mtmd_decode_use_mrope(ctx)) {
         if (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
@@ -143,17 +247,32 @@ int32_t mtmd_helper_decode_image_chunk(
                 LOG_ERR("failed to decode chunk: image tokens are null\n");
                 return -1;
             }
-            const auto n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
-            std::vector<mtmd_decoder_pos> rel_pos(n_tokens);
-            mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos.data());
-            batch_embd.set_position_mrope_2d(rel_pos, seq_id);
+            const auto n_img_orig = mtmd_image_tokens_get_n_tokens(image_tokens);
+            std::vector<mtmd_decoder_pos> rel_pos_orig(n_img_orig);
+            mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos_orig.data());
+            if (pruned) {
+                std::vector<mtmd_decoder_pos> rel_pos_kept((size_t) n_tokens);
+                for (int32_t k = 0; k < n_tokens; ++k) {
+                    rel_pos_kept[(size_t) k] = rel_pos_orig[(size_t) keep_idx[(size_t) k]];
+                }
+                batch_embd.set_position_mrope_2d(rel_pos_kept, seq_id);
+            } else {
+                batch_embd.set_position_mrope_2d(rel_pos_orig, seq_id);
+            }
         } else if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
             batch_embd.set_position_mrope_1d(n_past, seq_id);
         } else {
             GGML_ABORT("invalid chunk type for M-RoPE");
         }
     } else {
-        batch_embd.set_position_normal(n_past, seq_id);
+        if (pruned) {
+            batch_embd.seq_id = seq_id;
+            for (int32_t k = 0; k < n_tokens; ++k) {
+                batch_embd.pos[(size_t) k] = n_past + keep_idx[(size_t) k];
+            }
+        } else {
+            batch_embd.set_position_normal(n_past, seq_id);
+        }
     }
 
     const bool use_non_causal = mtmd_decode_use_non_causal(ctx, chunk);

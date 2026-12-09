@@ -606,6 +606,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* vision_prune_ratio */ 0.0f,
     };
     return params;
 }
@@ -891,6 +892,7 @@ struct mtmd_context {
 
     // batching
     int32_t batch_max_tokens;
+    float   vision_prune_ratio = 0.0f;
 
     // TODO @ngxson : add timings
 
@@ -898,13 +900,14 @@ struct mtmd_context {
                    const llama_model * text_model,
                    const mtmd_context_params & ctx_params,
                    bool no_alloc = false) :
-        print_timings   (ctx_params.print_timings),
-        n_threads       (ctx_params.n_threads),
-        media_marker    (ctx_params.media_marker),
-        n_embd_text     (text_model ? llama_model_n_embd_inp(text_model) : -1),
-        vocab           (text_model ? llama_model_get_vocab(text_model) : nullptr),
-        text_model      (text_model),
-        batch_max_tokens(ctx_params.batch_max_tokens)
+        print_timings     (ctx_params.print_timings),
+        n_threads         (ctx_params.n_threads),
+        media_marker      (ctx_params.media_marker),
+        n_embd_text       (text_model ? llama_model_n_embd_inp(text_model) : -1),
+        vocab             (text_model ? llama_model_get_vocab(text_model) : nullptr),
+        text_model        (text_model),
+        batch_max_tokens  (ctx_params.batch_max_tokens),
+        vision_prune_ratio(std::clamp(ctx_params.vision_prune_ratio, 0.0f, 0.85f))
     {
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
@@ -4705,6 +4708,10 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
 
 bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
     return ctx->pos_type == MTMD_POS_TYPE_MROPE;
+}
+
+float mtmd_get_vision_prune_ratio(const mtmd_context * ctx) {
+    return ctx ? ctx->vision_prune_ratio : 0.0f;
 }
 
 bool mtmd_support_vision(const mtmd_context * ctx) {

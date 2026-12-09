@@ -209,6 +209,15 @@ MTMD_API int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx,
                                                 mtmd_helper_post_decode_callback callback,
                                                 void * user_data);
 
+// PéPITE training-free O(N*D) vision token selection preserving original spatial indices.
+// Writes sorted kept token indices into out_keep_indices (caller allocates >= n_tokens entries)
+// and returns the number of kept tokens K <= n_tokens.
+MTMD_API size_t mtmd_helper_pepite_select(const float * embd,
+                                          size_t n_tokens,
+                                          int32_t n_embd,
+                                          float prune_ratio,
+                                          int32_t * out_keep_indices);
+
 //
 // video input helpers (requires ffmpeg/ffprobe installed on the system, or a mtmd_helper_video_decoder)
 // the notion of video only exists at the helper level, it is not visible to the core mtmd library

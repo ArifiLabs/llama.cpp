@@ -1020,7 +1020,22 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     const size_t n_embd   = batch.n_embd;
     const llama_pos pos_0 = slot.prompt.tokens.pos_next();
 
-    for (size_t i = 0; i < n_tokens; i++) {
+    const float prune_ratio = (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE)
+            ? mtmd_get_vision_prune_ratio(slot.mctx) : 0.0f;
+    std::vector<int32_t> keep_idx;
+    if (prune_ratio > 0.0f && n_tokens > 16) {
+        keep_idx.resize(n_tokens);
+        const size_t n_keep = mtmd_helper_pepite_select(embd, n_tokens, (int32_t) n_embd, prune_ratio, keep_idx.data());
+        if (n_keep > 0 && n_keep < n_tokens) {
+            keep_idx.resize(n_keep);
+        } else {
+            keep_idx.clear();
+        }
+    }
+
+    const size_t n_iter = keep_idx.empty() ? n_tokens : keep_idx.size();
+    for (size_t k = 0; k < n_iter; k++) {
+        const size_t i = keep_idx.empty() ? k : (size_t) keep_idx[k];
         const llama_pos p = pos_0 + (llama_pos) i;
         llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
         if (is_mrope && image) {
@@ -1281,9 +1296,10 @@ private:
             mparams.n_threads        = params_base.cpuparams.n_threads;
             mparams.flash_attn_type  = params_base.flash_attn_type;
             mparams.warmup           = params_base.warmup;
-            mparams.image_min_tokens = params_base.image_min_tokens;
-            mparams.image_max_tokens = params_base.image_max_tokens;
-            mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+            mparams.image_min_tokens   = params_base.image_min_tokens;
+            mparams.image_max_tokens   = params_base.image_max_tokens;
+            mparams.batch_max_tokens   = params_base.mtmd_batch_max_tokens;
+            mparams.vision_prune_ratio = params_base.vision_prune_ratio;
             mparams.media_marker     = get_media_marker();
             // progress callback
             mparams.progress_callback           = load_progress_callback;

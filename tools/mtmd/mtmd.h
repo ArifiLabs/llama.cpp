@@ -133,6 +133,9 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // PéPITE training-free position-preserving vision token pruning ratio in [0.0, 0.85] (0.0 = off)
+    float vision_prune_ratio;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -153,6 +156,9 @@ MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_in
 
 // whether the current model use M-RoPE for llama_decode
 MTMD_API bool mtmd_decode_use_mrope(const mtmd_context * ctx);
+
+// configured PéPITE vision token pruning ratio in [0.0, 0.85] (0.0 = disabled)
+MTMD_API float mtmd_get_vision_prune_ratio(const mtmd_context * ctx);
 
 // whether the current model supports vision input
 MTMD_API bool mtmd_support_vision(const mtmd_context * ctx);

@@ -165,8 +165,9 @@ struct mtmd_cli_context {
         mparams.n_threads        = params.cpuparams.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
-        mparams.image_min_tokens = params.image_min_tokens;
-        mparams.image_max_tokens = params.image_max_tokens;
+        mparams.image_min_tokens   = params.image_min_tokens;
+        mparams.image_max_tokens   = params.image_max_tokens;
+        mparams.vision_prune_ratio = params.vision_prune_ratio;
         {
             // non-causal models need the whole image in one ubatch
             const int n_ubatch = llama_n_ubatch(lctx);
