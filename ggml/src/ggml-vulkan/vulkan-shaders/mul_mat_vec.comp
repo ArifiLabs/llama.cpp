@@ -68,7 +68,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 {
 #if K_PER_ITER == 8
     // Loop rows outside and columns inside, so each A block is dequantized once for all columns.
-    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    const uint col = i*ROW_BS + K_PER_ITER*tid;
     const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
     const uint iybs = col - col%QUANT_K; // y block start index
     uint ibi = first_row*p.ncols;
