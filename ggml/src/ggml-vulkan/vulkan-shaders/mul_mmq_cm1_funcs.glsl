@@ -350,6 +350,154 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
     a_scale_store(ks, row, float(sc.d) * (0.25f + 0.5f * float(uint(sc.hi_sign) >> 12u)));
 }
 
+#elif defined(DATA_A_IQ2_XXS)
+
+// ArifiLabs v1.2.5: IQ2_XXS INT8-CM1 (2 KiB LDS iq2xxs_grid[256] uvec2 + bitCount parity + 3-op SWAR signs, Q8_1 B)
+#define A_IB_LO_MASK 7u
+struct block_a_prefetch {
+    uint16_t qs;
+    uint16_t signs_lo;
+    uint16_t signs_hi;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    blk.qs       = data_a_packed16[ib_k].qs[ib32 * 4u + (loadr >> 1u)];
+    blk.signs_lo = data_a_packed16[ib_k].qs[ib32 * 4u + 2u];
+    blk.signs_hi = data_a_packed16[ib_k].qs[ib32 * 4u + 3u];
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
+    const uint q_idx = (uint(blk.qs) >> ((loadr & 1u) * 8u)) & 0xFFu;
+    const uint signs = uint(blk.signs_lo) | (uint(blk.signs_hi) << 16u);
+    const uint s7    = bitfieldExtract(signs, int(loadr * 7u), 7);
+    const uint s8    = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+    const uvec2 g    = iq2xxs_grid[q_idx];
+    const uint m0    = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1    = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g.x ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g.y ^ (m1 * 0xFFu)) + m1;
+}
+
+struct block_a_scale {
+    float16_t d;
+    uint16_t hi_sign;
+};
+
+block_a_scale block_a_scale_load(uint ib) {
+    block_a_scale sc;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    sc.d       = data_a_packed16[ib_k].d;
+    sc.hi_sign = data_a_packed16[ib_k].qs[ib32 * 4u + 3u];
+    return sc;
+}
+
+void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
+    a_scale_store(ks, row, float(sc.d) * (0.125f + 0.25f * float(uint(sc.hi_sign) >> 12u)));
+}
+
+#elif defined(DATA_A_IQ2_XS)
+
+// ArifiLabs v1.2.5: IQ2_XS INT8-CM1 (4 KiB LDS iq2xs_grid[512] uvec2 + bitCount parity + 3-op SWAR signs, KSCALES=2, Q8_1 B)
+#define A_IB_LO_MASK 7u
+struct block_a_prefetch {
+    uint16_t qs;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    blk.qs = data_a_packed16[ib_k].qs[ib32 * 4u + loadr];
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
+    const uint qs = uint(blk.qs);
+    const uint s7 = qs >> 9u;
+    const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+    const uvec2 g = iq2xs_grid[qs & 511u];
+    const uint m0 = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g.x ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g.y ^ (m1 * 0xFFu)) + m1;
+}
+
+struct block_a_scale {
+    float16_t d;
+    uint16_t scales;
+};
+
+block_a_scale block_a_scale_load(uint ib) {
+    block_a_scale sc;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    sc.d      = data_a_packed16[ib_k].d;
+    sc.scales = data_a_packed16[ib_k].scales[ib32 >> 1u];
+    return sc;
+}
+
+void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
+    const uint sc_byte = (uint(sc.scales) >> ((ib_lo & 1u) * 8u)) & 0xFFu;
+    const float d = float(sc.d);
+    a_scale_store(ks, row, d * (0.125f + 0.25f * float(sc_byte & 0xFu)), d * (0.125f + 0.25f * float(sc_byte >> 4u)));
+}
+
+#elif defined(DATA_A_IQ2_S)
+
+// ArifiLabs v1.2.5: IQ2_S INT8-CM1 (8 KiB LDS iq2s_grid[1024] uvec2 + 3-op SWAR signs, KSCALES=2, Q8_1 B)
+#define A_IB_LO_MASK 7u
+struct block_a_prefetch {
+    uint16_t qs;
+    uint16_t signs;
+    uint16_t qh;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 2u + (loadr >> 1u)];
+    blk.signs = data_a_packed16[ib_k].qs[16u + ib32 * 2u + (loadr >> 1u)];
+    blk.qh    = data_a_packed16[ib_k].qh[ib32 >> 1u];
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
+    const uint q8  = (uint(blk.qs) >> ((loadr & 1u) * 8u)) & 0xFFu;
+    const uint qh2 = (uint(blk.qh) >> ((ib_lo & 1u) * 8u + loadr * 2u)) & 3u;
+    const uint s8  = (uint(blk.signs) >> ((loadr & 1u) * 8u)) & 0xFFu;
+    const uvec2 g  = iq2s_grid[q8 | (qh2 << 8u)];
+    const uint m0  = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1  = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g.x ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g.y ^ (m1 * 0xFFu)) + m1;
+}
+
+struct block_a_scale {
+    float16_t d;
+    uint16_t scales;
+};
+
+block_a_scale block_a_scale_load(uint ib) {
+    block_a_scale sc;
+    const uint ib_k = ib / 8u;
+    const uint ib32 = ib % 8u;
+    sc.d      = data_a_packed16[ib_k].d;
+    sc.scales = data_a_packed16[ib_k].scales[ib32 >> 1u];
+    return sc;
+}
+
+void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
+    const uint sc_byte = (uint(sc.scales) >> ((ib_lo & 1u) * 8u)) & 0xFFu;
+    const float d = float(sc.d);
+    a_scale_store(ks, row, d * (0.125f + 0.25f * float(sc_byte & 0xFu)), d * (0.125f + 0.25f * float(sc_byte >> 4u)));
+}
+
 #elif defined(DATA_A_MXFP4)
 
 // 17-byte blocks: block_a_load packs u8 loads (a 32-bit word window was not a consistent win).

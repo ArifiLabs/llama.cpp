@@ -2695,7 +2695,7 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     bool has_dm   = false;    // d+m as vec2 + b-side sum
     bool has_kvalues = false;
     switch (src0_type) {
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_Q3_K: case GGML_TYPE_Q6_K:
             break;
         case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_1:
@@ -2727,9 +2727,15 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
         total += 16u * (uint32_t)sizeof(int8_t);         // cm1_kvalues[16]
     }
     if (src0_type == GGML_TYPE_IQ3_S) {
-        total += 512u * (uint32_t)sizeof(uint32_t);      // iq3s_grid[512]
+        total += 512u * (uint32_t)sizeof(uint32_t);         // iq3s_grid[512]
     } else if (src0_type == GGML_TYPE_IQ3_XXS) {
-        total += 256u * (uint32_t)sizeof(uint32_t);      // iq3xxs_grid[256]
+        total += 256u * (uint32_t)sizeof(uint32_t);         // iq3xxs_grid[256]
+    } else if (src0_type == GGML_TYPE_IQ2_XXS) {
+        total += 256u * (uint32_t)(2u * sizeof(uint32_t));  // iq2xxs_grid[256] (uvec2)
+    } else if (src0_type == GGML_TYPE_IQ2_XS) {
+        total += 512u * (uint32_t)(2u * sizeof(uint32_t));  // iq2xs_grid[512] (uvec2)
+    } else if (src0_type == GGML_TYPE_IQ2_S) {
+        total += 1024u * (uint32_t)(2u * sizeof(uint32_t)); // iq2s_grid[1024] (uvec2)
     }
     if (src0_type == GGML_TYPE_NVFP4 && !device->ocp_fp4) {
         total += 256u * (uint32_t)sizeof(float);         // ue4m3_fp32_lut[256]
@@ -3966,9 +3972,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   matmul_q5_1_q8_1_cm1_len,   matmul_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   matmul_q8_0_q8_1_cm1_len,   matmul_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            // arifi v1.1.6-rc2 + v1.2.5: IQ3_S & IQ3_XXS INT8-CM1 (Q8_1 B)
-            cm1_create_mmq({GGML_TYPE_IQ3_S,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq3_s_q8_1",  matmul_iq3_s_q8_1_cm1_len,  matmul_iq3_s_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create_mmq({GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,  "matmul_iq3_xxs_q8_1", matmul_iq3_xxs_q8_1_cm1_len, matmul_iq3_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            // arifi v1.1.6-rc2 + v1.2.5: IQ2_XXS / IQ2_XS / IQ2_S / IQ3_S / IQ3_XXS INT8-CM1 (Q8_1 B)
+            cm1_create_mmq({GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq2_xxs_q8_1", matmul_iq2_xxs_q8_1_cm1_len, matmul_iq2_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ2_XS,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_iq2_xs_q8_1",  matmul_iq2_xs_q8_1_cm1_len,  matmul_iq2_xs_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ2_S,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_iq2_s_q8_1",   matmul_iq2_s_q8_1_cm1_len,   matmul_iq2_s_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ3_S,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq3_s_q8_1",   matmul_iq3_s_q8_1_cm1_len,   matmul_iq3_s_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq3_xxs_q8_1", matmul_iq3_xxs_q8_1_cm1_len, matmul_iq3_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", matmul_iq4_nl_q8_1_cm1_len, matmul_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3); }
             // arifi v1.1.6: always create IQ4_XS INT8-CM1 on RDNA3 so hybrid verify routing (n=9..47, ne10 < 2*ne01)
             // eliminates the 854 -> 1915 GFLOPS narrow-N FP16-WMMA cliff on GSQ-RCO/IQ4_XS speculative verification;
@@ -4065,8 +4074,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q8_0_q8_1",   matmul_id_subgroup_q8_0_q8_1_cm1_len,   matmul_id_subgroup_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ3_S,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq3_s_q8_1",  matmul_id_subgroup_iq3_s_q8_1_cm1_len,  matmul_id_subgroup_iq3_s_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,  "matmul_id_subgroup_iq3_xxs_q8_1", matmul_id_subgroup_iq3_xxs_q8_1_cm1_len, matmul_id_subgroup_iq3_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq2_xxs_q8_1", matmul_id_subgroup_iq2_xxs_q8_1_cm1_len, matmul_id_subgroup_iq2_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ2_XS,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_iq2_xs_q8_1",  matmul_id_subgroup_iq2_xs_q8_1_cm1_len,  matmul_id_subgroup_iq2_xs_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ2_S,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_iq2_s_q8_1",   matmul_id_subgroup_iq2_s_q8_1_cm1_len,   matmul_id_subgroup_iq2_s_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ3_S,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq3_s_q8_1",   matmul_id_subgroup_iq3_s_q8_1_cm1_len,   matmul_id_subgroup_iq3_s_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            cm1_create_mmq({GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq3_xxs_q8_1", matmul_id_subgroup_iq3_xxs_q8_1_cm1_len, matmul_id_subgroup_iq3_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);

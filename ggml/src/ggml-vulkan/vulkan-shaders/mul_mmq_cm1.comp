@@ -19,7 +19,7 @@
 
 #include "types.glsl"
 
-#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4)
+#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define KSCALES 2
 #else
 #define KSCALES 1
@@ -131,7 +131,7 @@ shared float buf_b_s[BN * BK_STEP];
 shared int8_t cm1_kvalues[16];
 #endif
 
-#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_NVFP4)
+#if defined(DATA_A_QUANT_K) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_NVFP4)
 #define LOAD_VEC_A 8
 #else
 #define LOAD_VEC_A (4 * QUANT_R)
@@ -186,7 +186,7 @@ void main() {
     }
 #endif
     barrier();
-#elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+#elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 
@@ -198,7 +198,7 @@ void main() {
 #else
     // L2-friendly workgroup scheduling
     const uint blocks_n = (p.N + BN - 1) / BN;
-#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
     const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
 #else
     const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;
