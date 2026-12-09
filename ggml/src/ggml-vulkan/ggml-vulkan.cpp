@@ -20775,10 +20775,18 @@ bool ggml_backend_vk_buffer_make_reclaimable(ggml_backend_buffer_t buffer) {
     vk_device dev = buf_ctx->dev_buffer->device;
 
 #ifdef __linux__
-    // Linux UMA + VK_EXT_external_memory_host: back the cold buffer with a 2 MiB-aligned
-    // anonymous mapping (NO mlock) so sleep uses lazy madvise(MADV_FREE) (< 0.5 ms) and
-    // wake uses mincore() to selectively reload only OS-evicted pages (0 ms when un-evicted).
-    if (dev->uma && dev->external_memory_host) {
+    // Opt-in only (GGML_ARIFI_COLD_EXPERTS_USERPTR=1): on Linux RADV/amdgpu, importing multi-GiB
+    // unlocked anonymous mmap userptr BOs with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT puts them
+    // in RADV's global BO list, forcing amdgpu_cs_parser_bos/hmm_range_fault kernel overhead on
+    // every vkQueueSubmit (7-11x decode collapse, --load-mode auto boot stall, and LazyFree pages
+    // left exposed during active inference). Default Linux to the cross-platform destroy/recreate
+    // + 8-thread parallel pread path below (native boot/decode speed, real GTT + MemAvailable
+    // reclaim, ~2s wake, zero LazyFree hazard).
+    static const bool allow_linux_userptr = []() {
+        const char * env = getenv("GGML_ARIFI_COLD_EXPERTS_USERPTR");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    if (allow_linux_userptr && dev->uma && dev->external_memory_host) {
         const size_t huge   = 2ull << 20;
         const size_t page   = (size_t) sysconf(_SC_PAGESIZE);
         const size_t align  = std::max<size_t>(dev->min_imported_host_pointer_alignment, page);
@@ -20802,6 +20810,7 @@ bool ggml_backend_vk_buffer_make_reclaimable(ggml_backend_buffer_t buffer) {
                 ggml_vk_destroy_buffer(buf_ctx->dev_buffer);
                 buf_ctx->dev_buffer       = std::move(imp);
                 buf_ctx->cold_reclaimable = true;
+                buf_ctx->cold_userptr     = true;
                 buf_ctx->cold_size        = size;
                 return true;
             }
@@ -20810,11 +20819,12 @@ bool ggml_backend_vk_buffer_make_reclaimable(ggml_backend_buffer_t buffer) {
     }
 #endif
 
-    // Cross-platform fallback (Windows AMDVLK/WDDM, discrete GPUs, or non-userptr drivers):
-    // keep the optimal device placement chain; sleep frees the VkBuffer/VkDeviceMemory back
-    // to the OS while tensor offsets (relative to constant vk_ptr_base) remain intact, and
-    // wake re-allocates and streams weights back in parallel.
+    // Cross-platform default (Linux RADV/amdgpu, Windows AMDVLK/WDDM, discrete GPUs):
+    // keep the optimal native Vulkan buffer; sleep frees the VkBuffer/VkDeviceMemory back
+    // to the OS (real GTT/VRAM + MemAvailable reclaim) while tensor offsets relative to
+    // constant vk_ptr_base stay intact, and wake re-allocates and reloads in parallel.
     buf_ctx->cold_reclaimable = true;
+    buf_ctx->cold_userptr     = false;
     buf_ctx->cold_size        = size;
     return true;
 }
@@ -20845,7 +20855,7 @@ bool ggml_backend_vk_buffer_sleep(ggml_backend_buffer_t buffer, size_t * freed_b
     }
 
 #ifdef __linux__
-    if (buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
+    if (buf_ctx->cold_userptr && buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
 # ifdef MADV_FREE
         const int madv_free_flag = MADV_FREE;
 # else
@@ -20887,7 +20897,7 @@ bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill
     }
 
 #ifdef __linux__
-    if (buf_ctx->dev_buffer && buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
+    if (buf_ctx->cold_userptr && buf_ctx->dev_buffer && buf_ctx->dev_buffer->owned_map != nullptr && buf_ctx->dev_buffer->owned_map_size > 0) {
         uint8_t * base   = (uint8_t *) buf_ctx->dev_buffer->owned_map;
         const size_t map_sz = buf_ctx->dev_buffer->owned_map_size;
         const size_t page   = (size_t) sysconf(_SC_PAGESIZE);

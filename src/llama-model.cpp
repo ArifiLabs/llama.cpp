@@ -3982,6 +3982,7 @@ struct cold_wake_pool {
     std::vector<std::vector<HANDLE>> worker_handles;
 #else
     std::vector<int> fds;
+    std::vector<std::vector<uint8_t>> worker_bounce;
 #endif
 
     std::vector<std::thread> workers;
@@ -3995,7 +3996,7 @@ struct cold_wake_pool {
     uint64_t                 generation     = 0;
     bool                     stop           = false;
 
-    bool read_at(size_t tid, uint32_t file_idx, size_t file_off, uint8_t * dst, size_t nbytes) const {
+    bool read_at(size_t tid, uint32_t file_idx, size_t file_off, uint8_t * dst, size_t nbytes) {
 #ifdef _WIN32
         HANDLE h = worker_handles[tid][file_idx];
         if (h == INVALID_HANDLE_VALUE) {
@@ -4016,20 +4017,25 @@ struct cold_wake_pool {
         }
         return true;
 #else
-        (void) tid;
         const int fd = fds[file_idx];
         if (fd < 0) {
             return false;
         }
+        // Bounce pread() through per-worker cached RAM so VFS copy_to_user never targets
+        // VM_PFNMAP Vulkan BO mappings directly, then stream aligned bursts with memcpy.
+        auto & bounce = worker_bounce[tid];
+        const size_t chunk_max = bounce.size();
         size_t done = 0;
         while (done < nbytes) {
-            const ssize_t got = pread(fd, dst + done, nbytes - done, (off_t) (file_off + done));
+            const size_t want = std::min<size_t>(nbytes - done, chunk_max);
+            const ssize_t got = pread(fd, bounce.data(), want, (off_t) (file_off + done));
             if (got <= 0) {
                 if (got < 0 && errno == EINTR) {
                     continue;
                 }
                 return false;
             }
+            memcpy(dst + done, bounce.data(), (size_t) got);
             done += (size_t) got;
         }
         return true;
@@ -4068,6 +4074,10 @@ struct cold_wake_pool {
                 init_ok = false;
                 return;
             }
+        }
+        worker_bounce.resize(n_threads);
+        for (auto & b : worker_bounce) {
+            b.resize(2ull << 20);
         }
 #endif
 
