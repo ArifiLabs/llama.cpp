@@ -24426,7 +24426,7 @@ static void ggml_vk_ssm_conv_hist_prepass(ggml_backend_vk_context * ctx, ggml_cg
         const int64_t n_conv = win->ne[1];
         const int64_t n_t    = x->ne[1];
         const int64_t S      = cat->ne[2];
-        if (n_conv != 3 || w->ne[0] != 4 || w->ne[1] != C || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+        if (n_conv != 3 || w->ne[0] != 4 || w->ne[1] != C || n_t < 1 || cat->ne[3] != 1 ||
             hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != 3 || cols->ne[1] != S ||
             x->ne[0] != C || x->ne[2] != S || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
             continue;
