@@ -1970,15 +1970,15 @@ static void pool_form() {
         return a > scratch_bytes ? a - scratch_bytes : 0;
     };
     size_t budget0 = budget_for(reserve);
-    // Small device budgets (8-24 GiB): the default 4 GiB reserve, sized for a 72 GiB pool, can leave fewer slots than
-    // one token routes and turn the pool off. Then scale it to the budget (post-pool device use measured ~0.8 GiB at
-    // -c 8192 on GLM-5.3 Flash, lane-308 D30). An explicit GGML_ARIFI_MOE_POOL_RESERVE_MIB is never overridden.
+    // Small/medium device budgets (< 16 GiB avail): smoothly scale the default 4 GiB reserve (sized for a 72 GiB
+    // pool) with available headroom so pool budget is strictly monotonic in `avail` (d(budget)/d(avail) >= 0.75,
+    // floor 1 GiB, unchanged above 16 GiB avail). Fixes the CAP=6 vs CAP=8 cliff where CAP=6 dropped reserve to
+    // 1 GiB (~41 slots) while CAP=8 kept the full 4 GiB reserve (~25-31 slots). Explicit GGML_ARIFI_MOE_POOL_RESERVE_MIB
+    // is never overridden, and s.min_reserve (D420 runtime compute fit) still applies below.
     if (!reserve_set) {
-        size_t per_layer = 0;
-        for (auto & c : cands) { per_layer += c.expert_bytes; }
-        const size_t n_used = (size_t) std::max<int64_t>(1, model.hparams.n_expert_used_max());
-        if (budget0 / std::max<size_t>(1, per_layer) < n_used) {
-            reserve = std::max<size_t>(size_t(1) << 30, avail / 8);
+        const size_t scaled_reserve = std::min(reserve, std::max<size_t>(size_t(1) << 30, avail / 4));
+        if (scaled_reserve < reserve) {
+            reserve = scaled_reserve;
             budget0 = budget_for(reserve);
             LLAMA_LOG_WARN("[moe-pool] small budget: reserve scaled to %.2f GiB (avail %.2f GiB)\n",
                     reserve / 1073741824.0, avail / 1073741824.0);
