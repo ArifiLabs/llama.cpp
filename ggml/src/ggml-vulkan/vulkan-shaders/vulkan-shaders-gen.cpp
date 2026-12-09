@@ -246,7 +246,7 @@ bool is_moe_gather_type(const std::string& type_name) {
 // arifi v1.1.0 + v1.1.4: types with a MUL_MAT_ID expert-gather q8_1 DP4A mat-vec (L2-coalesced 1-dispatch MoE verify).
 bool is_moe_gather_q8_1_type(const std::string& type_name) {
     return type_name == "q4_0" || type_name == "q8_0" || type_name == "mxfp4" || type_name == "nvfp4" ||
-           type_name == "q4_k" || type_name == "q5_k" || type_name == "q6_k" ||
+           type_name == "q2_k" || type_name == "q3_k" || type_name == "q4_k" || type_name == "q5_k" || type_name == "q6_k" ||
            type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq3_xxs" ||
            type_name == "iq3_s" || type_name == "iq4_xs" || type_name == "iq4_nl";
 }
@@ -990,7 +990,7 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idp_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
             // arifi v1.1.6-rc3 + v1.2.2: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID, gather & packed (100% wave64 util on k=512).
-            if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
+            if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
                 std::map<std::string, std::string> mmvq_id_sub = merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}});
                 string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", mmvq_id_sub);
                 if (is_moe_gather_q8_1_type(tname)) {
