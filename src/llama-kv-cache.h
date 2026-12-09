@@ -155,6 +155,14 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    void set_kv_size_max(uint32_t kv_size_max) override;
+    bool grow_if_needed(uint32_t min_extra) override;
+    bool consume_needs_reserve() override;
+
+    uint32_t get_kv_size_max() const { return kv_size_max; }
+    uint32_t compute_grow_target(uint32_t min_extra) const;
+    bool     grow(uint32_t new_size);
+
     //
     // llama_kv_cache specific API
     //
@@ -298,6 +306,13 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    ggml_type   m_type_k = GGML_TYPE_F16;
+    ggml_type   m_type_v = GGML_TYPE_F16;
+    bool        m_offload = true;
+    std::string m_name_tag;
+    uint32_t    kv_size_max = 0;
+    bool        needs_reserve = false;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;

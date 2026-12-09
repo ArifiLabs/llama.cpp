@@ -1792,6 +1792,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--kv-grow"},
+        {"--no-kv-grow"},
+        "dynamically grow KV cache on demand starting from 8192 cells up to -c (saves idle/short-context VRAM)",
+        [](common_params & params, bool value) {
+            if (value) {
+                if (params.kv_size_init == 0) {
+                    params.kv_size_init = 8192;
+                }
+            } else {
+                params.kv_size_init = 0;
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_GROW").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
+        {"--kv-init"}, "N",
+        "initial KV cache size (cells per sequence) when growing dynamically up to -c (default: 0 = allocate full -c upfront)",
+        [](common_params & params, int value) {
+            params.kv_size_init = value > 0 ? (uint32_t) value : 0u;
+        }
+    ).set_env("LLAMA_ARG_KV_INIT").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
         {"--qsa-photon"},
         {"--no-qsa-photon"},
         "enable native Vulkan PHOTON-Hopfield Zero-Drop QSA residual for unselected 64-token blocks (default: disabled)",

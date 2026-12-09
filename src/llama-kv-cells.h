@@ -120,6 +120,26 @@ public:
         reset();
     }
 
+    // Grow cell capacity from current size to new_n while preserving all live cells and sequence metadata.
+    void grow(uint32_t new_n) {
+        const uint32_t old_n = pos.size();
+        if (new_n <= old_n) {
+            return;
+        }
+
+        pos.resize(new_n, -1);
+        ext.resize(new_n);
+        shift.resize(new_n, 0);
+        seq.resize(new_n);
+
+        const size_t new_words = (new_n + 63) / 64;
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {
+                seq_bits[s].resize(new_words, 0);
+            }
+        }
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

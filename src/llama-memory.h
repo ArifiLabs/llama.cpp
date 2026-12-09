@@ -29,6 +29,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // initial KV cache cells per sequence for dynamic growth (0 = allocate full n_ctx_seq upfront)
+    uint32_t kv_size_init = 0;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -156,6 +159,11 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // dynamic KV cache growth (opt-in via kv_size_init > 0)
+    virtual void set_kv_size_max(uint32_t kv_size_max) { GGML_UNUSED(kv_size_max); }
+    virtual bool grow_if_needed(uint32_t min_extra) { GGML_UNUSED(min_extra); return false; }
+    virtual bool consume_needs_reserve() { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

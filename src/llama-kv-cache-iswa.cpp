@@ -47,7 +47,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share) : unified(unified), swa_full(swa_full),
+        n_swa_cap(GGML_PAD(hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch, 256)) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -262,6 +263,37 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
     kv_swa ->state_read(io, seq_id, flags);
+}
+
+void llama_kv_cache_iswa::set_kv_size_max(uint32_t kv_size_max) {
+    kv_base->set_kv_size_max(kv_size_max);
+    kv_swa ->set_kv_size_max(swa_full ? kv_size_max : std::min(kv_size_max, n_swa_cap));
+}
+
+bool llama_kv_cache_iswa::grow_if_needed(uint32_t min_extra) {
+    bool grew = false;
+    if (swa_full) {
+        const uint32_t target = std::max(kv_base->compute_grow_target(min_extra), kv_swa->compute_grow_target(min_extra));
+        if (target > 0) {
+            const bool g0 = kv_base->grow(target);
+            const bool g1 = kv_swa ->grow(target);
+            grew = g0 || g1;
+        }
+    } else {
+        if (kv_base->grow_if_needed(min_extra)) {
+            grew = true;
+        }
+        if (kv_swa->grow_if_needed(min_extra)) {
+            grew = true;
+        }
+    }
+    return grew;
+}
+
+bool llama_kv_cache_iswa::consume_needs_reserve() {
+    const bool r0 = kv_base->consume_needs_reserve();
+    const bool r1 = kv_swa ->consume_needs_reserve();
+    return r0 || r1;
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

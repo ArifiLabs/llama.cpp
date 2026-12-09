@@ -389,6 +389,7 @@ llama_context::llama_context(
     cparams.qsa_photon_alpha  = params.qsa_photon_alpha > 0.0f ? params.qsa_photon_alpha : 1.0f;
     cparams.qsa_photon_topk   = params.qsa_photon_topk;
     cparams.photon_open       = params.photon_open;
+    cparams.kv_size_init      = params.kv_size_init;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -509,6 +510,9 @@ llama_context::llama_context(
     if (cparams.photon_open >= 0.0f) {
         LLAMA_LOG_INFO("%s: photon_open           = %.3f\n", __func__, cparams.photon_open);
     }
+    if (cparams.kv_size_init > 0) {
+        LLAMA_LOG_INFO("%s: kv_size_init          = %u\n", __func__, cparams.kv_size_init);
+    }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
@@ -607,8 +611,9 @@ llama_context::llama_context(
             /*.type_v    =*/ params.type_v,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.mem_other    =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc     =*/ model.no_alloc(),
+            /*.kv_size_init =*/ params.kv_size_init,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -2543,6 +2548,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     bool did_optimize = false;
+    bool did_grow     = false;
+
+    // If memory grew asynchronously (e.g. during state_read), re-reserve scheduler before graph build.
+    if (memory->consume_needs_reserve()) {
+        sched_need_reserve = true;
+        sched_reserve();
+    }
 
     // handle any pending shifts/copies
     memory_update(false);
@@ -2573,6 +2585,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         if (memory_update(true)) {
                             LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__, balloc->get_n_tokens());
 
+                            continue;
+                        }
+                    }
+
+                    if (!did_grow) {
+                        did_grow = true;
+                        synchronize();
+                        if (memory->grow_if_needed((uint32_t) balloc->get_n_tokens())) {
+                            memory->consume_needs_reserve();
+                            sched_need_reserve = true;
+                            sched_reserve();
+                            LLAMA_LOG_DEBUG("%s: retrying batch size %d after dynamic KV growth\n", __func__, balloc->get_n_tokens());
                             continue;
                         }
                     }
@@ -4992,6 +5016,7 @@ llama_context_params llama_context_default_params() {
         /*.qsa_photon_alpha            =*/ 1.0f,
         /*.qsa_photon_topk             =*/ 0,
         /*.photon_open                 =*/ -1.0f,
+        /*.kv_size_init                =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

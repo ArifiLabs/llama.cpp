@@ -467,6 +467,7 @@ extern "C" {
         float   qsa_photon_alpha; // log-weight multiplier alpha for QSA Hopfield residual (default: 1.0)
         int32_t qsa_photon_topk;  // clamp QSA raw top-k selection budget (0 = model default)
         float   photon_open;      // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio in [0.0, 1.0] (< 0 = disabled)
+        uint32_t kv_size_init;    // initial KV cache allocation per sequence when growing dynamically (0 = disabled, allocate full n_ctx)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

@@ -212,6 +212,18 @@ llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
     return mem_attn.get();
 }
 
+void llama_memory_hybrid::set_kv_size_max(uint32_t kv_size_max) {
+    mem_attn->set_kv_size_max(kv_size_max);
+}
+
+bool llama_memory_hybrid::grow_if_needed(uint32_t min_extra) {
+    return mem_attn->grow_if_needed(min_extra);
+}
+
+bool llama_memory_hybrid::consume_needs_reserve() {
+    return mem_attn->consume_needs_reserve();
+}
+
 llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
 }

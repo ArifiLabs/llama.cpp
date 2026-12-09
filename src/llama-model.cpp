@@ -3674,6 +3674,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    uint32_t kv_init_h = cparams.n_ctx_seq;
+                    if (params.kv_size_init > 0 && params.mem_other == nullptr && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
+                        const uint32_t min_init = std::max<uint32_t>(256u, cparams.n_ubatch);
+                        kv_init_h = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(std::max<uint32_t>(params.kv_size_init, min_init), 256u));
+                        if (kv_init_h < cparams.n_ctx_seq) {
+                            LLAMA_LOG_INFO("%s: dynamic KV growth enabled: initial = %u cells, max = %u cells\n", __func__, kv_init_h, cparams.n_ctx_seq);
+                        }
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
@@ -3683,7 +3692,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
                             /* attn_swa_full     */ params.swa_full,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_init_h,
                             /* attn_n_ubatch     */ cparams.n_ubatch,
                             /* recurrent_type_r  */ GGML_TYPE_F32,
                             /* recurrent_type_s  */ GGML_TYPE_F32,
@@ -3702,7 +3711,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_init_h,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3723,7 +3732,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
+                            /* attn_kv_size      */ kv_init_h,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3736,6 +3745,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
+                    }
+                    if (res && kv_init_h < cparams.n_ctx_seq) {
+                        res->set_kv_size_max(cparams.n_ctx_seq);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3762,77 +3774,92 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
-                        GGML_ASSERT(hparams.is_swa_any());
+                        uint32_t kv_init = cparams.n_ctx_seq;
+                        if (params.kv_size_init > 0 && params.mem_other == nullptr && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
+                            const uint32_t min_init = std::max<uint32_t>(256u, cparams.n_ubatch);
+                            kv_init = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(std::max<uint32_t>(params.kv_size_init, min_init), 256u));
+                            if (kv_init < cparams.n_ctx_seq) {
+                                LLAMA_LOG_INFO("%s: dynamic KV growth enabled: initial = %u cells, max = %u cells\n", __func__, kv_init, cparams.n_ctx_seq);
+                            }
+                        }
 
-                        if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-                            llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
+                        if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                            GGML_ASSERT(hparams.is_swa_any());
 
-                            share = [&](int32_t il) {
-                                const llama_model * model_other = llama_get_model(cparams.ctx_other);
+                            if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                                llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
 
-                                if (hparams.is_swa(il)) {
-                                    return llama_model_n_layer(model_other) - 2;
+                                share = [&](int32_t il) {
+                                    const llama_model * model_other = llama_get_model(cparams.ctx_other);
+
+                                    if (hparams.is_swa(il)) {
+                                        return llama_model_n_layer(model_other) - 2;
+                                    }
+
+                                    return llama_model_n_layer(model_other) - 1;
+                                };
+
+                                res = new llama_kv_cache_iswa(
+                                        *this,
+                                        params.no_alloc,
+                                        params.type_k,
+                                        params.type_v,
+                                        !cparams.flash_attn,
+                                        cparams.offload_kqv,
+                                        params.swa_full,
+                                        cparams.kv_unified,
+                                        cparams.n_ctx_seq,
+                                        cparams.n_seq_max,
+                                        cparams.n_ubatch,
+                                        mem_other,
+                                        filter,
+                                        reuse,
+                                        share);
+                            } else {
+                                res = new llama_kv_cache_iswa(
+                                        *this,
+                                        params.no_alloc,
+                                        params.type_k,
+                                        params.type_v,
+                                        !cparams.flash_attn,
+                                        cparams.offload_kqv,
+                                        params.swa_full,
+                                        cparams.kv_unified,
+                                        kv_init,
+                                        cparams.n_seq_max,
+                                        cparams.n_ubatch,
+                                        nullptr,
+                                        filter,
+                                        reuse,
+                                        share);
+                                if (res && kv_init < cparams.n_ctx_seq) {
+                                    res->set_kv_size_max(cparams.n_ctx_seq);
                                 }
-
-                                return llama_model_n_layer(model_other) - 1;
-                            };
-
-                            res = new llama_kv_cache_iswa(
-                                    *this,
-                                    params.no_alloc,
-                                    params.type_k,
-                                    params.type_v,
-                                    !cparams.flash_attn,
-                                    cparams.offload_kqv,
-                                    params.swa_full,
-                                    cparams.kv_unified,
-                                    cparams.n_ctx_seq,
-                                    cparams.n_seq_max,
-                                    cparams.n_ubatch,
-                                    mem_other,
-                                    filter,
-                                    reuse,
-                                    share);
+                            }
                         } else {
-                            res = new llama_kv_cache_iswa(
+                            GGML_ASSERT(!hparams.is_swa_any());
+
+                            res = new llama_kv_cache(
                                     *this,
                                     params.no_alloc,
+                                    hparams,
                                     params.type_k,
                                     params.type_v,
                                     !cparams.flash_attn,
                                     cparams.offload_kqv,
-                                    params.swa_full,
                                     cparams.kv_unified,
-                                    cparams.n_ctx_seq,
+                                    kv_init,
                                     cparams.n_seq_max,
-                                    cparams.n_ubatch,
+                                    hparams.n_swa,
+                                    hparams.swa_type,
                                     nullptr,
                                     filter,
-                                    reuse,
-                                    share);
+                                    nullptr,
+                                    nullptr);
+                            if (res && kv_init < cparams.n_ctx_seq) {
+                                res->set_kv_size_max(cparams.n_ctx_seq);
+                            }
                         }
-                    } else {
-                        GGML_ASSERT(!hparams.is_swa_any());
-
-                        res = new llama_kv_cache(
-                                *this,
-                                params.no_alloc,
-                                hparams,
-                                params.type_k,
-                                params.type_v,
-                                !cparams.flash_attn,
-                                cparams.offload_kqv,
-                                cparams.kv_unified,
-                                cparams.n_ctx_seq,
-                                cparams.n_seq_max,
-                                hparams.n_swa,
-                                hparams.swa_type,
-                                nullptr,
-                                filter,
-                                nullptr,
-                                nullptr);
-                    }
                 }
             }
     }

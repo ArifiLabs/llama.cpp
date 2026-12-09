@@ -277,6 +277,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
+            if (mem_idx->get_size() < get_mem_attn()->get_size()) {
+                mem_idx->grow(get_mem_attn()->get_size());
+            }
             mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
@@ -308,6 +311,37 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
     }
+}
+
+void llama_memory_hybrid_idx::set_kv_size_max(uint32_t kv_size_max) {
+    llama_memory_hybrid::set_kv_size_max(kv_size_max);
+    if (mem_idx) {
+        mem_idx->set_kv_size_max(kv_size_max);
+    }
+}
+
+bool llama_memory_hybrid_idx::grow_if_needed(uint32_t min_extra) {
+    auto * attn = get_mem_attn();
+    const uint32_t target = attn->compute_grow_target(min_extra);
+    if (target == 0) {
+        return false;
+    }
+    if (!attn->grow(target)) {
+        return false;
+    }
+    if (mem_idx && mem_idx->get_size() < target) {
+        if (!mem_idx->grow(target)) {
+            LLAMA_LOG_ERROR("%s: indexer cache failed to grow to match attention cache (%u cells)\n", __func__, target);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::consume_needs_reserve() {
+    const bool r0 = llama_memory_hybrid::consume_needs_reserve();
+    const bool r1 = mem_idx ? mem_idx->consume_needs_reserve() : false;
+    return r0 || r1;
 }
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
