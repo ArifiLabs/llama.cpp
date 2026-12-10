@@ -480,7 +480,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         cb(inject, "hc_inject", il);
     }
 
-    return { mixed, inject };
+    return { mixed, inject, xn };
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
@@ -803,7 +803,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
     const auto * la = model.loop_adapter.get();
-    if (!la || !la->active() || cparams.loop_passes_override == 1) {
+    const bool hc_cascade_active = (la && la->hc_cascade && cparams.loop_passes_override != 1);
+    if (!la || !la->active() || la->hc_cascade || cparams.loop_passes_override == 1) {
         for (int il = 0; il < n_layer; ++il) {
             if (!use_next_layer_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
                 res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -862,11 +863,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     il);
             cur = ffn_mix.cur;
 
-            cur = build_layer_ffn(cur, il);
+            cur = build_layer_ffn(cur, il, 0, hc_cascade_active ? ffn_mix.xn : nullptr);
             cb(cur, "ffn_out", il);
 
             cur = build_ablate_write(cur, il);
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+
+            if (hc_cascade_active) {
+                res_hc = build_hc_cascade_hop2(res_hc, il);
+            }
 
             res_hc = build_cvec(res_hc, il, /*apply_ablate=*/false);
             cb(res_hc, "l_last", il);
@@ -2070,7 +2075,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, const int pass) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(
+        ggml_tensor * cur, const int il, const int pass, ggml_tensor * hc_norm_flat) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -2083,10 +2089,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     ggml_tensor * router_logits = nullptr;
-    if (cparams.loop_passes_override != 1 && model.loop_adapter && model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_MOE_GATE) != nullptr) {
-        router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
-        router_logits = add_loop_lora(router_logits, cur, pass, il, LLAMA_LOOP_TARGET_MOE_GATE);
-        cb(router_logits, "ffn_moe_logits", il);
+    if (cparams.loop_passes_override != 1 && model.loop_adapter) {
+        if (model.loop_adapter->hc_cascade && hc_norm_flat != nullptr &&
+            (size_t) il < model.loop_adapter->cascade_routers.size() &&
+            model.loop_adapter->cascade_routers[(size_t) il].valid()) {
+            const auto & cr = model.loop_adapter->cascade_routers[(size_t) il];
+            ggml_tensor * base_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+            ggml_tensor * rr = ggml_mul_mat(ctx0, cr.down_proj, hc_norm_flat);
+            rr = ggml_silu(ctx0, rr);
+            rr = ggml_mul_mat(ctx0, cr.up_proj, rr);
+            if (model.loop_adapter->router_max_logit_delta > 0.0f) {
+                const float M = model.loop_adapter->router_max_logit_delta;
+                rr = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, rr, 1.0f / M)), M);
+            }
+            router_logits = ggml_add(ctx0, base_logits, rr);
+            cb(router_logits, "ffn_moe_logits", il);
+        } else if (model.loop_adapter->lora(pass, il, LLAMA_LOOP_TARGET_MOE_GATE) != nullptr) {
+            router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
+            router_logits = add_loop_lora(router_logits, cur, pass, il, LLAMA_LOOP_TARGET_MOE_GATE);
+            cb(router_logits, "ffn_moe_logits", il);
+        }
     }
 
     ggml_tensor * moe_out =
@@ -2142,6 +2164,88 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     return cur;
+}
+
+// HC-Cascade v4.0 StatelessTwoHopMoECascade: second routed top-k pass over the SAME frozen 256 experts,
+// gated by u_t = sigmoid(w_u^T RMSNorm(h_post1) + b_u) and injected strictly into orthogonal target lanes (2, 3).
+ggml_tensor * llama_model_qwen4exp::graph::build_hc_cascade_hop2(ggml_tensor * res_hc, const int il) {
+    const auto * la = model.loop_adapter.get();
+    if (!la || !la->hc_cascade || (size_t) il >= la->cascade_hop2s.size() || !la->cascade_hop2s[(size_t) il].valid()) {
+        return res_hc;
+    }
+    if (model.layers[il].ffn_gate_inp == nullptr) {
+        return res_hc;
+    }
+    const auto & h2 = la->cascade_hop2s[(size_t) il];
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+    const int64_t nt     = res_hc->ne[2];
+    const int64_t n_tl   = (int64_t) la->hop2_target_lanes.size();
+
+    // 1. Unweighted per-stream RMSNorm + per-token uncertainty gate u_t -> [1, nt]
+    ggml_tensor * h_unit4     = ggml_rms_norm(ctx0, res_hc, la->rms_eps);
+    ggml_tensor * h_unit_flat = ggml_reshape_2d(ctx0, h_unit4, hc_dim, nt);
+    ggml_tensor * u_t         = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, h2.u_gate_w, h_unit_flat), h2.u_gate_b));
+
+    // 2. Hop-2 query: mean normalized stream + 8192 -> 64 -> 2048 adapter
+    ggml_tensor * q_base  = hc_stream_mean(ctx0, h_unit4);
+    ggml_tensor * q_delta = ggml_mul_mat(ctx0, h2.query_up, ggml_silu(ctx0, ggml_mul_mat(ctx0, h2.query_down, h_unit_flat)));
+    ggml_tensor * q_hop2  = ggml_add(ctx0, q_base, q_delta);
+
+    // 3. Second sequential top-k dispatch through the SAME frozen routed experts (no shared expert)
+    ggml_tensor * base_logits2 = build_lora_mm(model.layers[il].ffn_gate_inp, q_hop2);
+    ggml_tensor * r_delta2     = ggml_mul_mat(ctx0, h2.router_delta_up, ggml_silu(ctx0, ggml_mul_mat(ctx0, h2.router_delta_down, q_hop2)));
+    if (la->router_max_logit_delta > 0.0f) {
+        const float M = la->router_max_logit_delta;
+        r_delta2 = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, r_delta2, 1.0f / M)), M);
+    }
+    ggml_tensor * router_logits2 = ggml_add(ctx0, base_logits2, r_delta2);
+    ggml_tensor * exp_out2 = build_moe_ffn(q_hop2,
+            model.layers[il].ffn_gate_inp,
+            model.layers[il].ffn_up_exps,
+            model.layers[il].ffn_gate_exps,
+            model.layers[il].ffn_down_exps,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, true,
+            hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            router_logits2, model.layers[il].ffn_gate_up_exps);
+
+    // 4. Orthogonal injection strictly into target_lanes (default lanes 2, 3), leaving lanes 0, 1 untouched
+    ggml_tensor * exp_unit   = ggml_rms_norm(ctx0, exp_out2, la->rms_eps);
+    ggml_tensor * proj       = ggml_silu(ctx0, ggml_mul_mat(ctx0, h2.out_down, exp_unit));
+    ggml_tensor * lane_delta = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, h2.out_up, proj), n_embd, n_tl, nt);
+    ggml_tensor * u_t_3d     = ggml_reshape_3d(ctx0, u_t, 1, 1, nt);
+    ggml_tensor * scaled     = ggml_mul(ctx0, ggml_mul(ctx0, lane_delta, h2.g_hop2_tanh), u_t_3d);
+
+    ggml_tensor * out_hc = nullptr;
+    if (hc == 4 && n_tl == 2 && la->hop2_target_lanes[0] == 2 && la->hop2_target_lanes[1] == 3) {
+        ggml_tensor * l01     = ggml_cont(ctx0, ggml_view_3d(ctx0, res_hc, n_embd, 2, nt, res_hc->nb[1], res_hc->nb[2], 0));
+        ggml_tensor * l23     = ggml_view_3d(ctx0, res_hc, n_embd, 2, nt, res_hc->nb[1], res_hc->nb[2], 2 * res_hc->nb[1]);
+        ggml_tensor * l23_new = ggml_add(ctx0, l23, scaled);
+        out_hc = ggml_concat(ctx0, l01, l23_new, 1);
+    } else {
+        for (int64_t s = 0; s < hc; ++s) {
+            ggml_tensor * sl = ggml_view_3d(ctx0, res_hc, n_embd, 1, nt, res_hc->nb[1], res_hc->nb[2], (size_t) s * res_hc->nb[1]);
+            int match = -1;
+            for (int64_t k = 0; k < n_tl; ++k) {
+                if (la->hop2_target_lanes[(size_t) k] == (int) s) {
+                    match = (int) k;
+                    break;
+                }
+            }
+            if (match >= 0) {
+                ggml_tensor * sc_s = ggml_view_3d(ctx0, scaled, n_embd, 1, nt, scaled->nb[1], scaled->nb[2], (size_t) match * scaled->nb[1]);
+                sl = ggml_add(ctx0, sl, sc_s);
+            } else {
+                sl = ggml_cont(ctx0, sl);
+            }
+            out_hc = (s == 0) ? sl : ggml_concat(ctx0, out_hc, sl, 1);
+        }
+    }
+    cb(out_hc, "hc_cascade_hop2", il);
+    return out_hc;
 }
 
 // PLE n-gram hash embedding: each token gathers ple_n_heads rows of a shared table.

@@ -3235,6 +3235,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct hc_mix {
             ggml_tensor * cur;     // the mixed [n_embd, T] stream
             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
+            ggml_tensor * xn;      // [hc * n_embd, T] normalized 4-stream HC state (for HC-Cascade v4.0 router refine)
         };
 
         hc_mix build_hc_mix(
@@ -3304,7 +3305,12 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
                             int   il,
-                            int   pass = 0);
+                            int   pass = 0,
+                    ggml_tensor * hc_norm_flat = nullptr);
+
+        ggml_tensor * build_hc_cascade_hop2(
+                    ggml_tensor * res_hc,
+                            int   il);
 
         ggml_tensor * add_loop_lora(
                     ggml_tensor * y,

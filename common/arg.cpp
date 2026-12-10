@@ -3212,14 +3212,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--loop-adapter"}, "FNAME",
-        "load a looped recurrent-core adapter (.safetensors or dir, e.g. Loop4-HC v3.0 or Looped-Qwen3.8-Flash-Next)",
+        "load a looped or cascade adapter (.safetensors or dir, e.g. HC-Cascade v4.0, Adaptive-Looped-Qwen4, Loop4-HC v3.0, Looped-Qwen3.8-Flash-Next)",
         [](common_params & params, const std::string & value) {
             params.loop_adapter_path = value;
         }
     ));
     add_opt(common_arg(
         {"--loop-passes"}, "N",
-        "number of recurrent core passes when --loop-adapter is set (0 = auto [3 for Loop4-HC v3, 2 otherwise], 1 = off, 2..8 = looped)",
+        "number of recurrent core passes when --loop-adapter is set (0 = auto [think-only for HC-Cascade v4.0, 3 for Loop4-HC v3, 2 otherwise], 1 = off, 2..8 = looped / uniform cascade)",
         [](common_params & params, int value) {
             params.loop_passes = value;
         }

@@ -415,7 +415,8 @@ llama_context::llama_context(
     }
     cparams.loop_passes_override = 0;
 
-    if (cparams.loop_think_only && model.loop_adapter && model.loop_adapter->active()) {
+    const bool hc_cascade_phase_gated = model.loop_adapter && model.loop_adapter->hc_cascade && !model.loop_adapter->hc_cascade_uniform;
+    if ((cparams.loop_think_only || hc_cascade_phase_gated) && model.loop_adapter && model.loop_adapter->active()) {
         auto resolve_tag = [&](const std::initializer_list<const char *> & tags) -> llama_token {
             for (const char * t : tags) {
                 auto toks = model.vocab.tokenize(t, false, true);
@@ -428,10 +429,11 @@ llama_context::llama_context(
         loop_think_start_id = resolve_tag({ "<think>", "<|thought|>", "<thought>" });
         loop_think_end_id   = resolve_tag({ "</think>", "<|/thought|>", "</thought>" });
         if (loop_think_start_id != LLAMA_TOKEN_NULL && loop_think_end_id != LLAMA_TOKEN_NULL) {
-            LLAMA_LOG_INFO("%s: loop_think_only       = true (think_start=%d, think_end=%d)\n",
-                    __func__, loop_think_start_id, loop_think_end_id);
+            LLAMA_LOG_INFO("%s: %s = true (think_start=%d, think_end=%d)\n",
+                    __func__, hc_cascade_phase_gated ? "hc_cascade_phase_gate" : "loop_think_only      ",
+                    loop_think_start_id, loop_think_end_id);
         } else {
-            LLAMA_LOG_WARN("%s: loop_think_only requested but <think>/</think> tokens were not found in vocab; staying in full T-pass mode\n",
+            LLAMA_LOG_WARN("%s: think phase-gating requested but <think>/</think> tokens were not found in vocab; staying active\n",
                     __func__);
             cparams.loop_think_only = false;
         }
@@ -2470,10 +2472,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
-    // --loop-think-only: run full T passes during prompt prefill & <think>...</think>; drop to 1 pass for the final answer.
-    // Position-stamped tracking makes transitions rollback-proof (e.g. rejected DFlash2 drafts or KV rollback)
-    // and skipped_pos guarantees we never read unwritten pass 1..T-1 KV/GDN slots in multi-turn continuations.
-    if (cparams.loop_think_only && model.loop_adapter && model.loop_adapter->active() &&
+    // Dual-plan phase gating:
+    // - HC-Cascade v4.0 (default): strict 0 ms stock T=1 on prefill, non-thinking chat, and post-</think> answer/tool bodies;
+    //   engages cascade strictly inside <think>...</think>. Zero extra KV/GDN layers => safely re-engages on multi-turn <think>!
+    // - Serial looped adapters (--loop-think-only): full T passes during prefill & <think>, 1-pass for final answer.
+    const bool is_hcc_phase = model.loop_adapter && model.loop_adapter->hc_cascade && !model.loop_adapter->hc_cascade_uniform;
+    if ((cparams.loop_think_only || is_hcc_phase) && model.loop_adapter && model.loop_adapter->active() &&
             loop_think_start_id != LLAMA_TOKEN_NULL && loop_think_end_id != LLAMA_TOKEN_NULL) {
         std::unordered_map<llama_seq_id, llama_pos> batch_min_pos;
         for (const auto & tok : batch_inp.tokens) {
@@ -2487,6 +2491,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         bool any_full_pass = false;
         const bool is_multi_token_verify = (batch_inp.tokens.size() > 1 && batch_inp.tokens.size() <= 16);
+        int32_t n_batch_outputs = 0;
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.output) {
+                ++n_batch_outputs;
+            }
+        }
         for (const auto & [sid, min_pos] : batch_min_pos) {
             auto & st = loop_think_states[sid];
             if (min_pos == 0) {
@@ -2511,6 +2521,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         for (const auto & [sid, min_pos] : batch_min_pos) {
             const auto & st = loop_think_states[sid];
+            if (is_hcc_phase) {
+                // HC-Cascade v4.0: prefill (min_pos==0, >16 tok, or multi-token prompt with <=1 output) ALWAYS runs stock T=1.
+                const bool is_prefill = (min_pos == 0) || (batch_inp.tokens.size() > 16) ||
+                        (batch_inp.tokens.size() > 1 && n_batch_outputs <= 1);
+                if (is_prefill) {
+                    continue;
+                }
+                const bool in_think = (st.start_pos >= 0) && (st.end_pos < st.start_pos);
+                const bool verify_closes_think = is_multi_token_verify && (st.start_pos >= 0) &&
+                        (st.end_pos >= min_pos) && (st.end_pos >= st.start_pos);
+                if (in_think || verify_closes_think) {
+                    any_full_pass = true;
+                }
+                continue;
+            }
             // If 1-pass already ran earlier in this live prefix, stay 1-pass so pass 1..T-1 unwritten KV/GDN cells are never read.
             if (st.skipped_pos >= 0 && min_pos > st.skipped_pos) {
                 continue;
@@ -2527,7 +2552,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         const int32_t prev_override = cparams.loop_passes_override;
         cparams.loop_passes_override = any_full_pass ? 0 : 1;
-        if (cparams.loop_passes_override == 1) {
+        if (!is_hcc_phase && cparams.loop_passes_override == 1) {
             for (const auto & [sid, min_pos] : batch_min_pos) {
                 auto & st = loop_think_states[sid];
                 if (st.skipped_pos < 0 || min_pos < st.skipped_pos) {
@@ -2536,14 +2561,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
         if (prev_override != cparams.loop_passes_override) {
-            LLAMA_LOG_INFO("%s: loop_think_only transition -> %s\n",
-                    __func__, cparams.loop_passes_override == 1 ? "1-pass (answer)" : "T-pass (think)");
+            LLAMA_LOG_INFO("%s: %s transition -> %s\n",
+                    __func__, is_hcc_phase ? "hc_cascade" : "loop_think_only",
+                    cparams.loop_passes_override == 1 ? (is_hcc_phase ? "stock (0ms bypass)" : "1-pass (answer)")
+                                                      : (is_hcc_phase ? "cascade (<think>)"  : "T-pass (think)"));
         }
     }
 
     // --loop-prompt-split (T_prompt=1 -> T_gen=T): bypass loop bridges on prompt prefill batches while still
     // populating isolated per-pass caches from anchor (emitting pass-0 m0), then apply full T-pass bridges on decode.
-    const bool ps_active = cparams.loop_prompt_split && model.loop_adapter && model.loop_adapter->active();
+    const bool ps_active = cparams.loop_prompt_split && model.loop_adapter && model.loop_adapter->active() && !model.loop_adapter->hc_cascade;
     std::unordered_map<llama_seq_id, int32_t>   ps_seq_cnt;
     std::unordered_map<llama_seq_id, llama_pos> ps_seq_min_pos;
     if (ps_active) {

@@ -1369,6 +1369,192 @@ static std::unique_ptr<llama_loop_adapter> load_loop4hc_v3_qwen4(
     return la;
 }
 
+static std::unique_ptr<llama_loop_adapter> load_hc_cascade_v4(
+        const llama_model & model,
+        const std::string & st_path,
+        const JsonVal     * jroot,
+        int                 num_passes) {
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error("loop_adapter: hc-cascade-v4.0 requires a qwen4exp model");
+    }
+
+    auto la = std::make_unique<llama_loop_adapter>();
+    la->hc_cascade             = true;
+    la->num_passes             = 1; // 1.00x KV cache and 1.00x GDN state!
+    la->core_start             = 0;
+    la->core_end               = 0;
+    la->coda_lora_layers       = 0;
+    la->n_layers               = model.hparams.n_layer();
+    la->n_embd                 = model.hparams.n_embd;
+    la->hc                     = model.hparams.dsv4_hc_mult;
+    la->hc_dim                 = la->n_embd * la->hc;
+    la->mode                   = "hc-cascade-v4.0";
+    la->ckpt_path              = st_path;
+    la->router_refine_start    = 12;
+    la->router_refine_end      = (int) la->n_layers;
+    la->hop2_start             = 12;
+    la->hop2_end               = 28;
+    la->router_max_logit_delta = 2.0f;
+    la->rms_eps                = 1e-6f;
+    la->hop2_target_lanes      = { 2, 3 };
+
+    const int64_t n_expert = model.hparams.n_expert;
+    if (n_expert <= 0 || la->hc != 4) {
+        throw std::runtime_error("loop_adapter: hc-cascade-v4.0 requires 4-stream MoE qwen4exp model");
+    }
+
+    if (jroot && jroot->type == JsonVal::kObj) {
+        auto get_int = [&](const char * k, int & dst) {
+            auto it = jroot->obj.find(k);
+            if (it != jroot->obj.end() && it->second.type == JsonVal::kNum) {
+                dst = (int) std::llround(it->second.num);
+            }
+        };
+        auto get_flt = [&](const char * k, float & dst) {
+            auto it = jroot->obj.find(k);
+            if (it != jroot->obj.end() && it->second.type == JsonVal::kNum) {
+                dst = (float) it->second.num;
+            }
+        };
+        get_int("router_refine_start", la->router_refine_start);
+        get_int("router_refine_end",   la->router_refine_end);
+        get_int("hop2_start",          la->hop2_start);
+        get_int("hop2_end",            la->hop2_end);
+        get_flt("router_max_logit_delta", la->router_max_logit_delta);
+        get_flt("rms_eps",             la->rms_eps);
+        auto it_lanes = jroot->obj.find("hop2_target_lanes");
+        if (it_lanes != jroot->obj.end() && it_lanes->second.type == JsonVal::kArr && !it_lanes->second.arr.empty()) {
+            la->hop2_target_lanes.clear();
+            for (const auto & v : it_lanes->second.arr) {
+                if (v.type == JsonVal::kNum) {
+                    const int lane = (int) std::llround(v.num);
+                    if (lane < 0 || lane >= (int) la->hc) {
+                        throw std::runtime_error("loop_adapter: invalid hop2_target_lanes entry");
+                    }
+                    la->hop2_target_lanes.push_back(lane);
+                }
+            }
+        }
+    }
+
+    // Default: phase-gated (<think>-only, 0 ms overhead on prefill & non-thinking output).
+    // --loop-passes >= 2 or LLAMA_CASCADE_UNIFORM=1 forces always-on uniform cascade (for PPL/ablation).
+    const char * uni_env = std::getenv("LLAMA_CASCADE_UNIFORM");
+    la->hc_cascade_uniform = (num_passes >= 2) ||
+        (uni_env && (std::strcmp(uni_env, "1") == 0 || std::strcmp(uni_env, "true") == 0));
+
+    float coda_scale = 1.0f;
+    if (const char * cs_env = std::getenv("LLAMA_CASCADE_CODA_SCALE"); cs_env && cs_env[0] != '\0') {
+        coda_scale = std::strtof(cs_env, nullptr);
+    }
+
+    std::map<std::string, HostTensor> tensors;
+    load_safetensors_cpu(st_path, tensors);
+
+    // Default F16 for linear projections (~36.7 MiB, matching BF16 checkpoint with 11-bit mantissa & 2x iGPU bandwidth);
+    // F32 if GGML_ARIFI_LOOP_ADAPTER_F32=1, Q8_0 if GGML_ARIFI_LOOP_ADAPTER_Q8=1.
+    const char * q8_env  = std::getenv("GGML_ARIFI_LOOP_ADAPTER_Q8");
+    const char * f32_env = std::getenv("GGML_ARIFI_LOOP_ADAPTER_F32");
+    const ggml_type mat_type = (q8_env  && std::atoi(q8_env)  != 0) ? GGML_TYPE_Q8_0 :
+                               (f32_env && std::atoi(f32_env) != 0) ? GGML_TYPE_F32  : GGML_TYPE_F16;
+
+    const size_t max_tensors = (size_t) (la->n_layers * 12 + 64);
+    BuftAllocator alloc(model, max_tensors, mat_type);
+
+    la->cascade_routers.resize((size_t) la->n_layers);
+    la->cascade_hop2s.resize((size_t) la->n_layers);
+
+    int n_routers = 0;
+    int n_hop2    = 0;
+    const int64_t n_tl = (int64_t) la->hop2_target_lanes.size();
+
+    for (int il = 0; il < (int) la->n_layers; ++il) {
+        const std::string rpfx = "router_refiners." + std::to_string(il) + ".";
+        auto it_rd = tensors.find(rpfx + "down_proj.weight");
+        auto it_ru = tensors.find(rpfx + "up_proj.weight");
+        if (it_rd != tensors.end() && it_ru != tensors.end()) {
+            const auto & td = it_rd->second;
+            const auto & tu = it_ru->second;
+            if (td.shape.size() != 2 || tu.shape.size() != 2 ||
+                td.shape[1] != la->hc_dim || tu.shape[0] != n_expert || td.shape[0] != tu.shape[1]) {
+                throw std::runtime_error("loop_adapter: hc-cascade router_refiners shape mismatch at layer " + std::to_string(il));
+            }
+            const int64_t rank = td.shape[0];
+            std::vector<float> up_v = tu.data;
+            if (coda_scale != 1.0f && il >= la->hop2_end) {
+                for (float & v : up_v) {
+                    v *= coda_scale;
+                }
+            }
+            auto & cr = la->cascade_routers[(size_t) il];
+            cr.down_proj = alloc.add_2d(il, la->hc_dim, rank,     "hcc.rr." + std::to_string(il) + ".down", td.data, true);
+            cr.up_proj   = alloc.add_2d(il, rank,       n_expert, "hcc.rr." + std::to_string(il) + ".up",   std::move(up_v), true);
+            ++n_routers;
+        }
+
+        const std::string hpfx = "hop2_cascades." + std::to_string(il) + ".";
+        auto it_uw = tensors.find(hpfx + "u_gate_w");
+        if (it_uw != tensors.end()) {
+            auto req = [&](const std::string & sfx) -> const HostTensor & {
+                auto it = tensors.find(hpfx + sfx);
+                if (it == tensors.end()) {
+                    throw std::runtime_error("loop_adapter: missing hc-cascade tensor '" + hpfx + sfx + "'");
+                }
+                return it->second;
+            };
+            const auto & t_uw  = it_uw->second;
+            const auto & t_ub  = req("u_gate_b");
+            const auto & t_qd  = req("query_down");
+            const auto & t_qu  = req("query_up");
+            const auto & t_rdd = req("router_delta_down");
+            const auto & t_rdu = req("router_delta_up");
+            const auto & t_od  = req("out_down");
+            const auto & t_ou  = req("out_up");
+            const auto & t_g   = req("g_hop2");
+
+            if (t_uw.data.size() != (size_t) la->hc_dim || t_ub.data.size() != 1u ||
+                t_qd.shape.size() != 2 || t_qu.shape.size() != 2 ||
+                t_qd.shape[1] != la->hc_dim || t_qu.shape[0] != la->n_embd || t_qd.shape[0] != t_qu.shape[1] ||
+                t_rdd.shape.size() != 2 || t_rdu.shape.size() != 2 ||
+                t_rdd.shape[1] != la->n_embd || t_rdu.shape[0] != n_expert || t_rdd.shape[0] != t_rdu.shape[1] ||
+                t_od.shape.size() != 2 || t_ou.shape.size() != 2 ||
+                t_od.shape[1] != la->n_embd || t_ou.shape[0] != n_tl * la->n_embd || t_od.shape[0] != t_ou.shape[1] ||
+                t_g.shape.size() != 2 || t_g.shape[0] != n_tl || t_g.shape[1] != la->n_embd) {
+                throw std::runtime_error("loop_adapter: hc-cascade hop2 shape mismatch at layer " + std::to_string(il));
+            }
+
+            std::vector<float> g_tanh(t_g.data.size());
+            for (size_t k = 0; k < t_g.data.size(); ++k) {
+                g_tanh[k] = std::tanh(t_g.data[k]);
+            }
+
+            const std::string tag = "hcc.h2." + std::to_string(il) + ".";
+            auto & h2 = la->cascade_hop2s[(size_t) il];
+            h2.u_gate_w          = alloc.add_2d(il, la->hc_dim, 1,                  tag + "uw",   t_uw.data, false);
+            h2.u_gate_b          = alloc.add_2d(il, 1,          1,                  tag + "ub",   t_ub.data, false);
+            h2.query_down        = alloc.add_2d(il, la->hc_dim, t_qd.shape[0],      tag + "qd",   t_qd.data, true);
+            h2.query_up          = alloc.add_2d(il, t_qu.shape[1], la->n_embd,      tag + "qu",   t_qu.data, true);
+            h2.router_delta_down = alloc.add_2d(il, la->n_embd, t_rdd.shape[0],     tag + "rdd",  t_rdd.data, true);
+            h2.router_delta_up   = alloc.add_2d(il, t_rdu.shape[1], n_expert,       tag + "rdu",  t_rdu.data, true);
+            h2.out_down          = alloc.add_2d(il, la->n_embd, t_od.shape[0],      tag + "od",   t_od.data, true);
+            h2.out_up            = alloc.add_2d(il, t_ou.shape[1], n_tl * la->n_embd, tag + "ou", t_ou.data, true);
+            h2.g_hop2_tanh       = alloc.add_2d(il, la->n_embd, n_tl,               tag + "gt",   std::move(g_tanh), false);
+            ++n_hop2;
+        }
+    }
+
+    if (n_routers == 0 && n_hop2 == 0) {
+        throw std::runtime_error("loop_adapter: no hc-cascade tensors found in " + st_path);
+    }
+
+    alloc.finalize(*la);
+    LLAMA_LOG_INFO("%s: loaded HC-Cascade v4.0 '%s' (routers=%d hop2=%d lanes=%zu max_delta=%.2f coda_scale=%.2f phase=%s extra_mem_layers=0)\n",
+            __func__, st_path.c_str(), n_routers, n_hop2, la->hop2_target_lanes.size(),
+            la->router_max_logit_delta, coda_scale,
+            la->hc_cascade_uniform ? "uniform" : "think-only");
+    return la;
+}
+
 std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
         const llama_model & model,
         const char        * safetensors_path,
@@ -1410,17 +1596,30 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
             cand_st   = p;
             cand_json = p.substr(0, dot) + ".json";
         } else {
+            const std::vector<std::string> hcc_cands = {
+                p + "/hc_cascade_v40_qwen4_35b_bf16.safetensors",
+                p + "/hc_cascade_v40_qwen4_35b_fp32.safetensors",
+            };
+            for (const auto & hc_c : hcc_cands) {
+                if (file_exists(hc_c)) {
+                    cand_st   = hc_c;
+                    cand_json = file_exists(p + "/config.json") ? (p + "/config.json") : (hc_c.substr(0, hc_c.size() - 12) + ".json");
+                    break;
+                }
+            }
             const std::vector<std::string> v3_cands = {
                 p + "/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",
                 p + "/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors",
                 p + "/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",
                 p + "/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors",
             };
-            for (const auto & vc : v3_cands) {
-                if (file_exists(vc)) {
-                    cand_st   = vc;
-                    cand_json = vc.substr(0, vc.size() - 12) + ".json";
-                    break;
+            if (cand_st.empty()) {
+                for (const auto & vc : v3_cands) {
+                    if (file_exists(vc)) {
+                        cand_st   = vc;
+                        cand_json = vc.substr(0, vc.size() - 12) + ".json";
+                        break;
+                    }
                 }
             }
             if (cand_st.empty() && file_exists(p + "/loop_sidecar.safetensors")) {
@@ -1444,11 +1643,18 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
                 }
                 auto it_ver = jroot.obj.find("version");
                 if (it_ver != jroot.obj.end() && it_ver->second.type == JsonVal::kStr &&
+                    it_ver->second.str.compare(0, 10, "hc-cascade") == 0) {
+                    return load_hc_cascade_v4(model, cand_st, &jroot, num_passes);
+                }
+                if (it_ver != jroot.obj.end() && it_ver->second.type == JsonVal::kStr &&
                     it_ver->second.str.compare(0, 11, "loop4-hc-v3") == 0) {
                     return load_loop4hc_v3_qwen4(model, cand_st, &jroot, nullptr, num_passes, cd_omega);
                 }
             }
         } else if (!cand_st.empty() && cand_st != p && cand_st != resolved_st_path && file_exists(cand_st)) {
+            if (cand_st.find("hc_cascade") != std::string::npos) {
+                return load_hc_cascade_v4(model, cand_st, nullptr, num_passes);
+            }
             // Directory matched a Loop4-HC v3.0 .safetensors file without a sibling .json
             return load_loop4hc_v3_qwen4(model, cand_st, nullptr, nullptr, num_passes, cd_omega);
         }

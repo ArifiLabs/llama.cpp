@@ -77,7 +77,33 @@ struct llama_loop_cross_pass_mixer {
     std::vector<ggml_tensor *> g_state_eff; // [extra_passes] -> [n_embd, hc] F32 (tanh pre-folded)
 };
 
-// Backend-agnostic looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next).
+struct llama_hc_cascade_router_refine {
+    ggml_tensor * down_proj = nullptr; // [hc_dim, rank]
+    ggml_tensor * up_proj   = nullptr; // [rank, n_expert]
+
+    bool valid() const { return down_proj != nullptr && up_proj != nullptr; }
+};
+
+struct llama_hc_cascade_hop2 {
+    ggml_tensor * u_gate_w          = nullptr; // [hc_dim, 1] F32
+    ggml_tensor * u_gate_b          = nullptr; // [1, 1] F32
+    ggml_tensor * query_down        = nullptr; // [hc_dim, query_rank]
+    ggml_tensor * query_up          = nullptr; // [query_rank, n_embd]
+    ggml_tensor * router_delta_down = nullptr; // [n_embd, router_rank]
+    ggml_tensor * router_delta_up   = nullptr; // [router_rank, n_expert]
+    ggml_tensor * out_down          = nullptr; // [n_embd, out_rank]
+    ggml_tensor * out_up            = nullptr; // [out_rank, num_target_lanes * n_embd]
+    ggml_tensor * g_hop2_tanh       = nullptr; // [n_embd, num_target_lanes] F32 (tanh pre-folded)
+
+    bool valid() const {
+        return u_gate_w != nullptr && u_gate_b != nullptr &&
+               query_down != nullptr && query_up != nullptr &&
+               router_delta_down != nullptr && router_delta_up != nullptr &&
+               out_down != nullptr && out_up != nullptr && g_hop2_tanh != nullptr;
+    }
+};
+
+// Backend-agnostic looped recurrent-core adapter (e.g. Loop4-HC v3.0, Adaptive-Looped-Qwen4, HC-Cascade v4.0, Looped-Qwen3.8-Flash-Next).
 // Loads FP32/BF16/F16 .safetensors + optional sibling .json into ggml backend buffers on the model's devices.
 struct llama_loop_adapter {
     int   num_passes       = 1;     // T (2..8 when active)
@@ -91,6 +117,14 @@ struct llama_loop_adapter {
     bool  delta_rms_match  = false; // Open-Channel v4 / Adaptive-Looped v3: per-stream RMS-match delta to target stream + tanh gates
     bool  s_hat_rms_match  = false; // Adaptive-Looped v3: s_hat = rms_match(ns, anchor) instead of ns * rms(anchor)
     bool  depth_attnres    = false; // Loop4-HC v3.0: Depth-AttnRes WorkspaceEntry + post-layer CrossPassMixers
+    bool  hc_cascade       = false; // HC-Cascade v4.0: 1.00x KV/GDN 4-stream router refiner + stateless 2-hop MoE cascade
+    bool  hc_cascade_uniform = false; // HC-Cascade v4.0: true = always-on uniform cascade, false = <think>-only phase-gated (default)
+    int   router_refine_start = 12;
+    int   router_refine_end   = 40;
+    int   hop2_start          = 12;
+    int   hop2_end            = 28;
+    float router_max_logit_delta = 2.0f;
+    std::vector<int> hop2_target_lanes;
     int   query_dim        = 0;     // Loop4-HC v3.0 Depth-AttnRes query projection dim (e.g. 64)
     float rms_eps          = 1e-6f; // RMSNorm epsilon for loop bridges
     int64_t n_layers       = 48;
@@ -110,6 +144,9 @@ struct llama_loop_adapter {
     std::vector<llama_loop_lora_pair> core_loras;
     // Coda LoRAs: [(layer - core_end)] * COUNT + target
     std::vector<llama_loop_lora_pair> coda_loras;
+    // HC-Cascade v4.0 per-layer modules (indexed by physical layer il in [0, n_layers))
+    std::vector<llama_hc_cascade_router_refine> cascade_routers;
+    std::vector<llama_hc_cascade_hop2>          cascade_hop2s;
 
     // Backing ggml contexts & allocated backend buffers
     std::vector<ggml_context *> ctxs;
@@ -117,10 +154,10 @@ struct llama_loop_adapter {
 
     ~llama_loop_adapter();
 
-    bool active() const { return num_passes >= 2 && core_end > core_start; }
+    bool active() const { return hc_cascade || (num_passes >= 2 && core_end > core_start); }
     int core_len() const { return core_end - core_start; }
-    int extra_passes() const { return active() ? (num_passes - 1) : 0; }
-    uint32_t extra_layers() const { return active() ? (uint32_t) (extra_passes() * core_len()) : 0u; }
+    int extra_passes() const { return (!hc_cascade && active()) ? (num_passes - 1) : 0; }
+    uint32_t extra_layers() const { return (!hc_cascade && active()) ? (uint32_t) (extra_passes() * core_len()) : 0u; }
 
     // Map virtual memory layer index (>= n_layer_all) back to its physical core layer [core_start, core_end).
     uint32_t mem_to_phys(uint32_t il_mem, uint32_t n_layer_all) const {
