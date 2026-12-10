@@ -270,6 +270,7 @@ struct server_task {
         float entropy_thresh =  0.85f;
         int32_t max_probe_tokens = 4;
         std::vector<common_grammar_trigger> triggers;
+        std::vector<llama_token> trigger_first_tokens;
         server_tokens think_tokens;
         task_params   think_params;
     };

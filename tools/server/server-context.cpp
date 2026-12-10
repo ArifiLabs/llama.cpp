@@ -323,8 +323,10 @@ struct server_slot {
     ra_state_t ra_state = RA_NONE;
     bool  ra_ckpt_saved        = false;
     bool  ra_seen_tool_trigger = false;
+    bool  ra_seen_non_ws       = false;
     float ra_min_lp            = 0.0f;
     float ra_max_ent           = 0.0f;
+    float ra_tok1_trig_lp      = -100.0f;
     std::string ra_probe_text;
     std::vector<completion_token_output> ra_probe_buf;
     common_prompt_checkpoint ra_ckpt;
@@ -469,8 +471,10 @@ struct server_slot {
         ra_state             = RA_NONE;
         ra_ckpt_saved        = false;
         ra_seen_tool_trigger = false;
+        ra_seen_non_ws       = false;
         ra_min_lp            = 0.0f;
         ra_max_ent           = 0.0f;
+        ra_tok1_trig_lp      = -100.0f;
         ra_probe_text.clear();
         ra_probe_buf.clear();
         ra_ckpt.clear();
@@ -2187,8 +2191,10 @@ private:
             slot.ra_state             = ra_active ? server_slot::RA_PROBING : server_slot::RA_NONE;
             slot.ra_ckpt_saved        = false;
             slot.ra_seen_tool_trigger = false;
+            slot.ra_seen_non_ws       = false;
             slot.ra_min_lp            = 0.0f;
             slot.ra_max_ent           = 0.0f;
+            slot.ra_tok1_trig_lp      = -100.0f;
             slot.ra_probe_text.clear();
             slot.ra_probe_buf.clear();
             slot.ra_ckpt.clear();
@@ -5184,6 +5190,7 @@ private:
                             sum_ed += e * d;
                         }
                     }
+                    const bool piece_has_non_ws = result.text_to_send.find_first_not_of(" \t\r\n") != std::string::npos;
                     if (sum_e > 0.0) {
                         const double log_sum_e = std::log(sum_e);
                         const double lse = (double) max_l + log_sum_e;
@@ -5191,6 +5198,18 @@ private:
                             sampled_lp = (float) ((double) logits[id] - lse);
                         }
                         entropy = (float) std::max(0.0, log_sum_e - sum_ed / sum_e);
+                        if (!slot.ra_seen_non_ws && !plan.trigger_first_tokens.empty()) {
+                            float best_trig_lp = -100.0f;
+                            for (llama_token tt : plan.trigger_first_tokens) {
+                                if (tt >= 0 && tt < n_vocab && std::isfinite(logits[tt])) {
+                                    best_trig_lp = std::max(best_trig_lp, (float) ((double) logits[tt] - lse));
+                                }
+                            }
+                            slot.ra_tok1_trig_lp = best_trig_lp;
+                        }
+                    }
+                    if (piece_has_non_ws) {
+                        slot.ra_seen_non_ws = true;
                     }
                 }
 
@@ -5230,16 +5249,34 @@ private:
                     }
                 }
 
-                const bool confident = (sampled_lp >= plan.logprob_thresh) && (entropy <= plan.entropy_thresh);
+                // In --reasoning-auto tools mode (SER7 Item A), distinguish tool calls (trig=1) and
+                // hesitant tool/prose splits (trig=0, tok1_trig_lp >= -5.0, P(tool) >= ~0.67%) from
+                // decisive non-tool conversational prose (trig=0, tok1_trig_lp < -5.0). When the model
+                // decisively chose prose over calling any tool, do not escalate on normal lexical/style
+                // entropy (e.g. conversational openers or [mood:...] directives) and commit FAST
+                // immediately so speculative decoding engages on token 1. --reasoning-auto all keeps
+                // the full strict gate on prose so math/logic riddles still escalate.
+                const bool tools_decisive_prose =
+                    plan.mode == COMMON_REASONING_AUTO_TOOLS &&
+                    plan.has_tools &&
+                    !slot.ra_seen_tool_trigger &&
+                    slot.ra_seen_non_ws &&
+                    !plan.trigger_first_tokens.empty() &&
+                    slot.ra_tok1_trig_lp < -5.0f;
+
+                const bool confident = tools_decisive_prose ||
+                    ((sampled_lp >= plan.logprob_thresh) && (entropy <= plan.entropy_thresh));
                 const bool is_eog    = llama_vocab_is_eog(vocab, id);
                 const int32_t n_probed = (int32_t) slot.ra_probe_buf.size();
-                const int32_t target_probe = (plan.has_tools && slot.ra_seen_tool_trigger)
-                    ? std::min<int32_t>(2, plan.max_probe_tokens)
-                    : plan.max_probe_tokens;
+                const int32_t target_probe = tools_decisive_prose
+                    ? n_probed
+                    : ((plan.has_tools && slot.ra_seen_tool_trigger)
+                        ? std::min<int32_t>(2, plan.max_probe_tokens)
+                        : plan.max_probe_tokens);
 
                 if (!confident) {
-                    SLT_INF(slot, "[reasoning-auto] ESCALATE at tok=%d (mode=%d tools=%d trig=%d) lp=%.3f (thr=%.2f) H=%.3f (thr=%.2f) piece='%s'\n",
-                            n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger,
+                    SLT_INF(slot, "[reasoning-auto] ESCALATE at tok=%d (mode=%d tools=%d trig=%d trig_lp=%.2f) lp=%.3f (thr=%.2f) H=%.3f (thr=%.2f) piece='%s'\n",
+                            n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger, slot.ra_tok1_trig_lp,
                             sampled_lp, plan.logprob_thresh, entropy, plan.entropy_thresh, result.text_to_send.c_str());
 
                     if (!slot.ra_ckpt.data_tgt.empty()) {
@@ -5289,8 +5326,8 @@ private:
                     return;
                 }
 
-                SLT_INF(slot, "[reasoning-auto] FAST at tok=%d (mode=%d tools=%d trig=%d) min_lp=%.3f (thr=%.2f) max_H=%.3f (thr=%.2f) text='%s'\n",
-                        n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger,
+                SLT_INF(slot, "[reasoning-auto] FAST at tok=%d (mode=%d tools=%d trig=%d trig_lp=%.2f) min_lp=%.3f (thr=%.2f) max_H=%.3f (thr=%.2f) text='%s'\n",
+                        n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger, slot.ra_tok1_trig_lp,
                         slot.ra_min_lp, plan.logprob_thresh, slot.ra_max_ent, plan.entropy_thresh, slot.ra_probe_text.c_str());
 
                 slot.ra_state = server_slot::RA_FAST;
@@ -5909,6 +5946,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                                 }
                             }
                             plan->triggers = std::move(uniq);
+                        }
+                        if (plan->has_tools && !plan->triggers.empty()) {
+                            auto add_trig_tok = [&](llama_token t) {
+                                if (t != LLAMA_TOKEN_NULL &&
+                                    std::find(plan->trigger_first_tokens.begin(), plan->trigger_first_tokens.end(), t) == plan->trigger_first_tokens.end()) {
+                                    plan->trigger_first_tokens.push_back(t);
+                                }
+                            };
+                            for (const auto & tr : plan->triggers) {
+                                if (tr.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN) {
+                                    add_trig_tok(tr.token);
+                                } else if (tr.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD && !tr.value.empty()) {
+                                    auto toks = common_tokenize(ctx_server.vocab, tr.value, /*add_special=*/false, /*parse_special=*/true);
+                                    if (!toks.empty()) {
+                                        add_trig_tok(toks.front());
+                                    }
+                                }
+                            }
                         }
                         plan->think_tokens     = std::move(think_inputs[0]);
 
