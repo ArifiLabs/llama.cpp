@@ -2748,9 +2748,7 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     } else if (src0_type == GGML_TYPE_IQ2_S) {
         total += 1024u * (uint32_t)(2u * sizeof(uint32_t)); // iq2s_grid[1024] (uvec2)
     }
-    if (src0_type == GGML_TYPE_NVFP4 && !device->ocp_fp4) {
-        total += 256u * (uint32_t)sizeof(float);         // ue4m3_fp32_lut[256]
-    }
+    // mul_mmq_cm1.comp uses NVFP4_INLINE_UE4M3 (no ue4m3_fp32_lut[256] LDS).
     if (mul_mat_id) {
         total += BN * 2u * (uint32_t)sizeof(uint16_t);   // row_ids[BN] (u16vec2)
     }

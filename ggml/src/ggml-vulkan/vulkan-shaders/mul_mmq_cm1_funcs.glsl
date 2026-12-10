@@ -267,33 +267,53 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_IQ3_S)
 
+// ArifiLabs v1.2.5: A_PREFETCH_PAIR remaps loadr=0..3 across (ks0, ks0+1) so each lane loads
+// 4 contiguous uint16s (qs0, qs1, qh, signs) with zero redundant qh/signs loads (-33% loads & pre_a VGPRs)
+// and bank-conflict-free 4-word contiguous LDS stores.
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_PAIR
 struct block_a_prefetch {
-    uint16_t qs;
+    uint16_t qs0;
+    uint16_t qs1;
     uint16_t qh;
     uint16_t signs;
 };
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8u;
-    const uint ib32 = ib % 8u;
-    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 4u + loadr];
-    blk.qh    = data_a_packed16[ib_k].qh[ib32 >> 1u];
-    blk.signs = data_a_packed16[ib_k].signs[ib32 * 2u + (loadr >> 1u)];
+    const uint ib_k = ib >> 3u;
+    const uint ib32_pair = ib & 7u;
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ib32 = ib32_pair + pair_ks;
+    blk.qs0   = data_a_packed16[ib_k].qs[ib32 * 4u + half_r * 2u     ];
+    blk.qs1   = data_a_packed16[ib_k].qs[ib32 * 4u + half_r * 2u + 1u];
+    blk.qh    = data_a_packed16[ib_k].qh[ib32_pair >> 1u];
+    blk.signs = data_a_packed16[ib_k].signs[ib32 * 2u + half_r];
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint qs = uint(blk.qs);
-    const uint qh = (uint(blk.qh) >> ((ib_lo & 1u) * 8u + 2u * loadr)) & 3u;
-    const uint signs = (uint(blk.signs) >> ((loadr & 1u) * 8u)) & 0xFFu;
-    const uint g0 = iq3s_grid[( qs        & 0xFFu) | ((qh & 1u) << 8u)];
-    const uint g1 = iq3s_grid[((qs >> 8u) & 0xFFu) | ((qh & 2u) << 7u)];
-    const uint m0 = ((signs        & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m1 = (((signs >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g0 ^ (m0 * 0xFFu)) + m0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks0, uint loadr) {
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ks = ks0 + pair_ks;
+    const uint qs0 = uint(blk.qs0);
+    const uint qs1 = uint(blk.qs1);
+    const uint qh4 = (uint(blk.qh) >> (pair_ks * 8u + half_r * 4u)) & 0xFu;
+    const uint signs = uint(blk.signs);
+    const uint g0 = iq3s_grid[( qs0        & 0xFFu) | ((qh4 & 1u) << 8u)];
+    const uint g1 = iq3s_grid[((qs0 >> 8u) & 0xFFu) | ((qh4 & 2u) << 7u)];
+    const uint g2 = iq3s_grid[( qs1        & 0xFFu) | ((qh4 & 4u) << 6u)];
+    const uint g3 = iq3s_grid[((qs1 >> 8u) & 0xFFu) | ((qh4 & 8u) << 5u)];
+    const uint m0 = (( signs         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((signs >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (((signs >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((signs >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint base = buf_ib * QPITCH + ks * (BK / 4u) + half_r * 4u;
+    buf_a_qs[base + 0u] = (g0 ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[base + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+    buf_a_qs[base + 2u] = (g2 ^ (m2 * 0xFFu)) + m2;
+    buf_a_qs[base + 3u] = (g3 ^ (m3 * 0xFFu)) + m3;
 }
 
 struct block_a_scale {
@@ -317,33 +337,54 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_IQ3_XXS)
 
-// ArifiLabs v1.2.5: IQ3_XXS INT8-CM1 (1 KiB LDS iq3xxs_grid[256] + bitCount parity + 3-op SWAR signs, Q8_1 B)
+// ArifiLabs v1.2.5: IQ3_XXS INT8-CM1 with A_PREFETCH_PAIR + zero-ALU block_a_load()
+// (eliminates vmcnt(0) prefetch stall on signs packing + cuts global loads & pre_a VGPRs by 33%).
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_PAIR
 struct block_a_prefetch {
-    uint16_t qs;
-    uint32_t signs;
+    uint16_t qs0;
+    uint16_t qs1;
+    uint16_t signs_lo;
+    uint16_t signs_hi;
 };
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8u;
-    const uint ib32 = ib % 8u;
-    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 4u + loadr];
-    blk.signs = uint(data_a_packed16[ib_k].qs[32u + ib32 * 2u]) |
-               (uint(data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u]) << 16u);
+    const uint ib_k = ib >> 3u;
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ib32 = (ib & 7u) + pair_ks;
+    blk.qs0      = data_a_packed16[ib_k].qs[ib32 * 4u + half_r * 2u     ];
+    blk.qs1      = data_a_packed16[ib_k].qs[ib32 * 4u + half_r * 2u + 1u];
+    blk.signs_lo = data_a_packed16[ib_k].qs[32u + ib32 * 2u     ];
+    blk.signs_hi = data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u];
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint qs = uint(blk.qs);
-    const uint s7 = bitfieldExtract(blk.signs, int(loadr * 7u), 7);
-    const uint s8 = s7 | ((bitCount(s7) & 1u) << 7u);
-    const uint g0 = iq3xxs_grid[ qs        & 0xFFu];
-    const uint g1 = iq3xxs_grid[(qs >> 8u) & 0xFFu];
-    const uint m0 = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m1 = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g0 ^ (m0 * 0xFFu)) + m0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks0, uint loadr) {
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ks = ks0 + pair_ks;
+    const uint qs0 = uint(blk.qs0);
+    const uint qs1 = uint(blk.qs1);
+    const uint signs = uint(blk.signs_lo) | (uint(blk.signs_hi) << 16u);
+    const uint s7_0 = bitfieldExtract(signs, int((half_r * 2u     ) * 7u), 7);
+    const uint s7_1 = bitfieldExtract(signs, int((half_r * 2u + 1u) * 7u), 7);
+    const uint s8_0 = s7_0 | ((uint(bitCount(s7_0)) & 1u) << 7u);
+    const uint s8_1 = s7_1 | ((uint(bitCount(s7_1)) & 1u) << 7u);
+    const uint g0 = iq3xxs_grid[ qs0        & 0xFFu];
+    const uint g1 = iq3xxs_grid[(qs0 >> 8u) & 0xFFu];
+    const uint g2 = iq3xxs_grid[ qs1        & 0xFFu];
+    const uint g3 = iq3xxs_grid[(qs1 >> 8u) & 0xFFu];
+    const uint m0 = (( s8_0        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((s8_0 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (( s8_1        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((s8_1 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint base = buf_ib * QPITCH + ks * (BK / 4u) + half_r * 4u;
+    buf_a_qs[base + 0u] = (g0 ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[base + 1u] = (g1 ^ (m1 * 0xFFu)) + m1;
+    buf_a_qs[base + 2u] = (g2 ^ (m2 * 0xFFu)) + m2;
+    buf_a_qs[base + 3u] = (g3 ^ (m3 * 0xFFu)) + m3;
 }
 
 struct block_a_scale {
@@ -366,8 +407,9 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_IQ2_XXS)
 
-// ArifiLabs v1.2.5: IQ2_XXS INT8-CM1 (2 KiB LDS iq2xxs_grid[256] uvec2 + bitCount parity + 3-op SWAR signs, Q8_1 B)
+// ArifiLabs v1.2.5: IQ2_XXS INT8-CM1 with A_PREFETCH_PAIR (3 loads vs 6, -50% global loads & pre_a VGPRs).
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_PAIR
 struct block_a_prefetch {
     uint16_t qs;
     uint16_t signs_lo;
@@ -376,24 +418,37 @@ struct block_a_prefetch {
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8u;
-    const uint ib32 = ib % 8u;
-    blk.qs       = data_a_packed16[ib_k].qs[ib32 * 4u + (loadr >> 1u)];
+    const uint ib_k = ib >> 3u;
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ib32 = (ib & 7u) + pair_ks;
+    blk.qs       = data_a_packed16[ib_k].qs[ib32 * 4u + half_r];
     blk.signs_lo = data_a_packed16[ib_k].qs[ib32 * 4u + 2u];
     blk.signs_hi = data_a_packed16[ib_k].qs[ib32 * 4u + 3u];
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint q_idx = (uint(blk.qs) >> ((loadr & 1u) * 8u)) & 0xFFu;
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks0, uint loadr) {
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ks = ks0 + pair_ks;
+    const uint qs = uint(blk.qs);
     const uint signs = uint(blk.signs_lo) | (uint(blk.signs_hi) << 16u);
-    const uint s7    = bitfieldExtract(signs, int(loadr * 7u), 7);
-    const uint s8    = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
-    const uvec2 g    = iq2xxs_grid[q_idx];
-    const uint m0    = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m1    = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g.x ^ (m0 * 0xFFu)) + m0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g.y ^ (m1 * 0xFFu)) + m1;
+    const uint s7_0  = bitfieldExtract(signs, int((half_r * 2u     ) * 7u), 7);
+    const uint s7_1  = bitfieldExtract(signs, int((half_r * 2u + 1u) * 7u), 7);
+    const uint s8_0  = s7_0 | ((uint(bitCount(s7_0)) & 1u) << 7u);
+    const uint s8_1  = s7_1 | ((uint(bitCount(s7_1)) & 1u) << 7u);
+    const uvec2 g0   = iq2xxs_grid[ qs        & 0xFFu];
+    const uvec2 g1   = iq2xxs_grid[(qs >> 8u) & 0xFFu];
+    const uint m0    = (( s8_0        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1    = (((s8_0 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2    = (( s8_1        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3    = (((s8_1 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint base  = buf_ib * QPITCH + ks * (BK / 4u) + half_r * 4u;
+    buf_a_qs[base + 0u] = (g0.x ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[base + 1u] = (g0.y ^ (m1 * 0xFFu)) + m1;
+    buf_a_qs[base + 2u] = (g1.x ^ (m2 * 0xFFu)) + m2;
+    buf_a_qs[base + 3u] = (g1.y ^ (m3 * 0xFFu)) + m3;
 }
 
 struct block_a_scale {
@@ -463,8 +518,9 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_IQ2_S)
 
-// ArifiLabs v1.2.5: IQ2_S INT8-CM1 (8 KiB LDS iq2s_grid[1024] uvec2 + 3-op SWAR signs, KSCALES=2, Q8_1 B)
+// ArifiLabs v1.2.5: IQ2_S INT8-CM1 with A_PREFETCH_PAIR (3 loads vs 6, -50% global loads & pre_a VGPRs, KSCALES=2, Q8_1 B).
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_PAIR
 struct block_a_prefetch {
     uint16_t qs;
     uint16_t signs;
@@ -473,23 +529,35 @@ struct block_a_prefetch {
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8u;
-    const uint ib32 = ib % 8u;
-    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 2u + (loadr >> 1u)];
-    blk.signs = data_a_packed16[ib_k].qs[16u + ib32 * 2u + (loadr >> 1u)];
-    blk.qh    = data_a_packed16[ib_k].qh[ib32 >> 1u];
+    const uint ib_k = ib >> 3u;
+    const uint ib32_pair = ib & 7u;
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ib32 = ib32_pair + pair_ks;
+    blk.qs    = data_a_packed16[ib_k].qs[ib32 * 2u + half_r];
+    blk.signs = data_a_packed16[ib_k].qs[16u + ib32 * 2u + half_r];
+    blk.qh    = data_a_packed16[ib_k].qh[ib32_pair >> 1u];
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    const uint q8  = (uint(blk.qs) >> ((loadr & 1u) * 8u)) & 0xFFu;
-    const uint qh2 = (uint(blk.qh) >> ((ib_lo & 1u) * 8u + loadr * 2u)) & 3u;
-    const uint s8  = (uint(blk.signs) >> ((loadr & 1u) * 8u)) & 0xFFu;
-    const uvec2 g  = iq2s_grid[q8 | (qh2 << 8u)];
-    const uint m0  = (( s8        & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m1  = (((s8 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = (g.x ^ (m0 * 0xFFu)) + m0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = (g.y ^ (m1 * 0xFFu)) + m1;
+void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks0, uint loadr) {
+    const uint pair_ks = loadr >> 1u;
+    const uint half_r  = loadr & 1u;
+    const uint ks  = ks0 + pair_ks;
+    const uint qs  = uint(blk.qs);
+    const uint qh4 = (uint(blk.qh) >> (pair_ks * 8u + half_r * 4u)) & 0xFu;
+    const uint s16 = uint(blk.signs);
+    const uvec2 g0 = iq2s_grid[( qs        & 0xFFu) | ((qh4 &  3u) << 8u)];
+    const uvec2 g1 = iq2s_grid[((qs >> 8u) & 0xFFu) | ((qh4 & 12u) << 6u)];
+    const uint m0  = (( s16         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1  = (((s16 >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2  = (((s16 >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3  = (((s16 >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint base = buf_ib * QPITCH + ks * (BK / 4u) + half_r * 4u;
+    buf_a_qs[base + 0u] = (g0.x ^ (m0 * 0xFFu)) + m0;
+    buf_a_qs[base + 1u] = (g0.y ^ (m1 * 0xFFu)) + m1;
+    buf_a_qs[base + 2u] = (g1.x ^ (m2 * 0xFFu)) + m2;
+    buf_a_qs[base + 3u] = (g1.y ^ (m3 * 0xFFu)) + m3;
 }
 
 struct block_a_scale {
@@ -891,6 +959,16 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             fn_a(arr_a[li], pos_a_ib + buf_ib * p.stride_a / BK, buf_ib, loadr_a);              \
         }                                                                                       \
     }
+#elif defined(A_PREFETCH_PAIR)
+#define A_STORE_LOOP_EX(fn_a, arr_a, IB)                                                        \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            [[unroll]] for (uint kp = 0; kp < BK_STEP / 2u; kp++) {                             \
+                fn_a(arr_a[li * (BK_STEP / 2u) + kp], 0u, buf_ib, kp * 2u, loadr_a);            \
+            }                                                                                   \
+        }                                                                                       \
+    }
 #else
 #define A_STORE_LOOP_EX(fn_a, arr_a, IB)                                                        \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
@@ -928,6 +1006,26 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         if (buf_ib < BM) {                                                                      \
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
             arr_a[li] = fn_a(ib, loadr_a);                                                      \
+        }                                                                                       \
+    }
+#elif defined(A_PREFETCH_PAIR)
+#define PREFETCH_A_EX(blk, fn_sc, arr_sc, fn_a, arr_a)                                          \
+    [[unroll]] for (uint li = 0; li < A_SCALE_LOADS; li++) {                                    \
+        const uint s_idx = gl_LocalInvocationID.x + li * BLOCK_SIZE;                            \
+        if (s_idx < BM * BK_STEP) {                                                             \
+            const uint ks = s_idx % BK_STEP;                                                    \
+            const uint ks_ld = ((blk) + ks * BK < end_k) ? ks : 0u;                             \
+            arr_sc[li] = fn_sc(pos_a_ib + (s_idx / BK_STEP) * p.stride_a / BK + ks_ld);         \
+        }                                                                                       \
+    }                                                                                           \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
+            [[unroll]] for (uint kp = 0; kp < BK_STEP / 2u; kp++) {                             \
+                const uint ib_p = ((blk) + (kp * 2u) * BK < end_k) ? (ib + kp * 2u) : ib;       \
+                arr_a[li * (BK_STEP / 2u) + kp] = fn_a(ib_p, loadr_a);                          \
+            }                                                                                   \
         }                                                                                       \
     }
 #else

@@ -17,6 +17,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
+#define NVFP4_INLINE_UE4M3
+
 #include "types.glsl"
 
 #if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_NVFP4) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
@@ -206,6 +208,9 @@ ACC_TYPE cm1_accumulate(ACC_TYPE prev, int acc_e, float scale_a, float nbias_a, 
 #ifdef A_PREFETCH_STEP
 #undef A_PREFETCH_STEP
 #endif
+#ifdef A_PREFETCH_PAIR
+#undef A_PREFETCH_PAIR
+#endif
 #define data_a data_a_up
 #define data_a_packed16 data_a_up_packed16
 #define data_a_packed32 data_a_up_packed32
@@ -265,11 +270,6 @@ void main() {
     if (gl_LocalInvocationIndex < 16u) {
         cm1_kvalues[gl_LocalInvocationIndex] = A_KVALUES[gl_LocalInvocationIndex];
     }
-#if defined(DATA_A_NVFP4) && !defined(USE_OCP_FP4)
-    for (uint i = gl_LocalInvocationIndex; i < 256u; i += BLOCK_SIZE) {
-        ue4m3_fp32_lut[i] = ue4m3_to_fp32_build(i);
-    }
-#endif
     barrier();
 #elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
     init_iq_shmem(gl_WorkGroupSize);
@@ -383,6 +383,8 @@ void main() {
 
 #ifdef A_PREFETCH_STEP
     block_a_prefetch pre_a[A_LOADS];
+#elif defined(A_PREFETCH_PAIR)
+    block_a_prefetch pre_a[A_LOADS * (BK_STEP / 2u)];
 #else
     block_a_prefetch pre_a[A_LOADS * BK_STEP];
 #endif
@@ -392,6 +394,8 @@ void main() {
 #ifdef ARIFI_GATE_UP_SWIGLU
 #ifdef A_PREFETCH_STEP
     block_a_up_prefetch pre_a_up[A_LOADS];
+#elif defined(A_PREFETCH_PAIR)
+    block_a_up_prefetch pre_a_up[A_LOADS * (BK_STEP / 2u)];
 #else
     block_a_up_prefetch pre_a_up[A_LOADS * BK_STEP];
 #endif
