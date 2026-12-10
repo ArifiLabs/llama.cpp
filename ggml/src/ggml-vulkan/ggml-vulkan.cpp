@@ -16835,10 +16835,10 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec) or 32 (cm1 prefill) tokens
+    // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec) or 64 (cm1 prefill) tokens
     const bool use_cm1 = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type]);
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 32u : 8u);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64u : 8u);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -18410,11 +18410,15 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t k = dst->ne[0];
 
     // tournament path is faster for small k / tiny rows; use 11-bit LDS radix-select past the
-    // tournament k limit OR when k >= 256 on large rows (k=512 shrinks only 2x/pass in tournament,
-    // taking 5-9 passes + intermediate buffers vs 1 single 2-pass LDS radix dispatch).
+    // tournament k limit OR when k >= 64 on large rows (k=128 for --qsa-photon-topk 512 and k=512
+    // take 5-11 tournament passes + intermediate buffers vs 1 single 2-pass LDS radix dispatch).
+    static const uint32_t topk_radix_min_k = [] {
+        const char * s = getenv("GGML_ARIFI_TOPK_RADIX_MIN_K");
+        return (s && atoi(s) > 0) ? (uint32_t)atoi(s) : 64u;
+    }();
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     const bool use_radix_mid_k = ctx->device->pipeline_topk_radix_f32 != nullptr &&
-                                 k >= 256 && ncols >= 2048 && (nrows >= 16 || ncols >= 16384);
+                                 k >= topk_radix_min_k && ncols >= 2048 && (nrows >= 16 || ncols >= 16384);
     if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr || use_radix_mid_k) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);

@@ -18,10 +18,11 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 
 #include "flash_attn_dequant.glsl"
 
-// Cooperative-matrix (16x16x16 FP16->FP32 WMMA) lightning indexer decode/verify kernel (n_tokens = 1..15).
+// ArifiLabs v1.2.5: Register-resident matK + aliased LDS cooperative-matrix (16x16x16 FP16->FP32 WMMA)
+// lightning indexer decode/verify kernel (n_tokens = 1..15).
 // Transposes the GEMM across heads: for each token t, multiplies K[64, 128] @ Q_t[32 heads, 128]^T
-// using 100% full 16x16x16 WMMA tensor cores even at single-token decode (n_tokens == 1),
-// while staging K[64, 128] into LDS once and reusing it across up to BT_DEC=8 verify tokens.
+// using 100% full 16x16x16 WMMA tensor cores even at n_tokens == 1, while hoisting matK0..matK7 into
+// registers once (8x fewer LDS loads) and aliasing sh_f16 to cut LDS 30.3 KiB -> 21.6 KiB (3 WGs/CU).
 #define HEAD_SIZE 128u
 #define BK        64u
 #define BH        32u
@@ -63,13 +64,11 @@ layout(push_constant) uniform PushConstants {
     uint k_off;
 };
 
-// Shared memory layout (30,336 bytes <= 32 KiB spec minimum; 16-byte aligned rows, bank-conflict free):
-//   k_sh:   64 x 136 x 2B = 17,408 B
-//   q_sh:   32 x 136 x 2B =  8,704 B (32 heads of current token t)
-//   s_sh:    4 x 256 x 4B =  4,096 B (per-subgroup 16 keys x 16 heads F32 staging)
-//   w_tile:       32 x 4B =    128 B
-shared float16_t k_sh[BK * LDP];
-shared float16_t q_sh[BH * LDP];
+// Shared memory layout (21,632 bytes <= 32 KiB; fits 3 WGs/CU on 64 KiB CU LDS):
+//   sh_f16:   64 x 136 x 2B = 17,408 B (stages K once at init, then Q[32, 128] per token/head-chunk)
+//   s_sh:      4 x 256 x 4B =  4,096 B (per-subgroup 16 keys x 16 heads F32 staging)
+//   w_tile:         32 x 4B =    128 B
+shared float16_t sh_f16[BK * LDP];
 shared float     s_sh[NSUB * 256u];
 shared float     w_tile[BH];
 
@@ -88,7 +87,7 @@ void main() {
     const uint k_block_elems = fa_block_elems(FaTypeK);
     const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
 
-    // Stage the [BK, HEAD_SIZE] key tile ONCE into k_sh (reused across all tokens in [t0, t0 + BT_DEC)).
+    // Stage [BK, HEAD_SIZE] key tile ONCE into sh_f16 and hoist all 8 matK slices into registers.
     [[unroll]] for (uint i = tid; i < BK * (HEAD_SIZE / 4u); i += WG_SIZE) {
         const uint r  = i / (HEAD_SIZE / 4u);
         const uint c4 = i % (HEAD_SIZE / 4u);
@@ -110,15 +109,26 @@ void main() {
         }
 
         const uint dst_off = r * LDP + c4 * 4u;
-        k_sh[dst_off + 0u] = float16_t(v.x);
-        k_sh[dst_off + 1u] = float16_t(v.y);
-        k_sh[dst_off + 2u] = float16_t(v.z);
-        k_sh[dst_off + 3u] = float16_t(v.w);
+        sh_f16[dst_off + 0u] = float16_t(v.x);
+        sh_f16[dst_off + 1u] = float16_t(v.y);
+        sh_f16[dst_off + 2u] = float16_t(v.z);
+        sh_f16[dst_off + 3u] = float16_t(v.w);
     }
+    barrier();
 
     const uint s_base    = sg * 256u;
     const uint k_sg_base = (sg * 16u) * LDP;
     const uint ik_lane   = ik0 + sg * 16u + lane;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matK0, matK1, matK2, matK3, matK4, matK5, matK6, matK7;
+    coopMatLoad(matK0, sh_f16, k_sg_base +   0u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK1, sh_f16, k_sg_base +  16u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK2, sh_f16, k_sg_base +  32u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK3, sh_f16, k_sg_base +  48u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK4, sh_f16, k_sg_base +  64u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK5, sh_f16, k_sg_base +  80u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK6, sh_f16, k_sg_base +  96u, LDP, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matK7, sh_f16, k_sg_base + 112u, LDP, gl_CooperativeMatrixLayoutRowMajor);
 
     for (uint t_off = 0u; t_off < BT_DEC; ++t_off) {
         const uint t = t0 + t_off;
@@ -129,7 +139,6 @@ void main() {
         float score = 0.0;
 
         for (uint h0 = 0u; h0 < n_heads; h0 += BH) {
-            // Wait for k_sh (on first iter) or prior head-chunk/token q_sh reads to complete.
             barrier();
 
             [[unroll]] for (uint i = tid; i < BH * (HEAD_SIZE / 4u); i += WG_SIZE) {
@@ -143,10 +152,10 @@ void main() {
                     v = vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
                 }
                 const uint dst_off = r * LDP + c4 * 4u;
-                q_sh[dst_off + 0u] = float16_t(v.x);
-                q_sh[dst_off + 1u] = float16_t(v.y);
-                q_sh[dst_off + 2u] = float16_t(v.z);
-                q_sh[dst_off + 3u] = float16_t(v.w);
+                sh_f16[dst_off + 0u] = float16_t(v.x);
+                sh_f16[dst_off + 1u] = float16_t(v.y);
+                sh_f16[dst_off + 2u] = float16_t(v.z);
+                sh_f16[dst_off + 3u] = float16_t(v.w);
             }
 
             if (tid < BH) {
@@ -162,22 +171,25 @@ void main() {
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> qk1 =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ0, matQ1;
 
-            [[unroll]] for (uint c = 0u; c < HEAD_SIZE; c += 16u) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matK;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ0;
-                coopMatLoad(matK,  k_sh, k_sg_base + c, LDP, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(matQ0, q_sh, c,             LDP, gl_CooperativeMatrixLayoutColumnMajor);
-                qk0 = coopMatMulAdd(matK, matQ0, qk0);
-                if (has_h1) {
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matQ1;
-                    coopMatLoad(matQ1, q_sh, 16u * LDP + c, LDP, gl_CooperativeMatrixLayoutColumnMajor);
-                    qk1 = coopMatMulAdd(matK, matQ1, qk1);
-                }
-            }
+            coopMatLoad(matQ0, sh_f16,   0u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK0, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +   0u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK0, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  16u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK1, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  16u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK1, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  32u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK2, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  32u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK2, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  48u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK3, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  48u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK3, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  64u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK4, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  64u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK4, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  80u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK5, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  80u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK5, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16,  96u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK6, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP +  96u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK6, matQ1, qk1); }
+            coopMatLoad(matQ0, sh_f16, 112u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk0 = coopMatMulAdd(matK7, matQ0, qk0);
+            if (has_h1) { coopMatLoad(matQ1, sh_f16, 16u * LDP + 112u, LDP, gl_CooperativeMatrixLayoutColumnMajor); qk1 = coopMatMulAdd(matK7, matQ1, qk1); }
 
-            // Column-major store: s_sh[s_base + c*16 + r] = dot(K[r], Q[h0+c]).
-            // Lanes 0..15 read bank-conflict-free across consecutive keys with uniform w_tile[c] broadcast.
             coopMatStore(qk0, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             if (lane < 16u) {

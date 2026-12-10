@@ -12070,9 +12070,11 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const bool      uniform_w;
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return uniform_w ? VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, uniform_w)
+                         : VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
     }
 
     double max_nmse_err() override {
@@ -12084,8 +12086,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, bool uniform_w = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), uniform_w(uniform_w) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -12114,6 +12116,9 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (uniform_w && strcmp(t->name, "w") == 0) {
+                std::vector<float> vals(ggml_nelements(t), 1.0f / sqrtf((float) hsk));
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(float));
             } else {
                 init_tensor_uniform(t);
             }
@@ -15696,6 +15701,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, k));
     }
 
+    // Mid-k radix-select (qwen4exp --qsa-photon-topk 256/512 -> k=64/128, with ties and multi-row)
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  3072, 32, 1, 1 },  64, false));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  3072, 32, 1, 1 },  64, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  3072, 32, 1, 1 }, 128, false));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {  3072, 32, 1, 1 }, 128, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 17600, 16, 1, 1 }, 128, false));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 17600, 16, 1, 1 }, 128, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 17664,  4, 1, 1 }, 128, true));
+
     // Large-k, including multi-row and ties (qwen4exp)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1024,  1, 1, 1 }, 1024));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 2048,  2, 1, 1 }, 1024));
@@ -16765,6 +16779,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // Uniform-weight fast path (qwen4exp: constant 1/sqrt(hsk) weights across tokens, including partial BT=64 tails)
+    for (int bs : { 22, 64, 470, 512 }) {
+        for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 256, bs, 1, 1, type_K, true));
         }
     }
 

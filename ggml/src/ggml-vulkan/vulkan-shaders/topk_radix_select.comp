@@ -20,7 +20,7 @@ const uint NUM_SUBGROUPS = BLOCK_SIZE / SUBGROUP_SIZE;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A  {float     data_a[];};   // input values, or QSA block scores [n_tps, n_blocks, n_stream]
-layout (binding = 1) writeonly buffer D {int       data_d[];};   // [k, ...]
+layout (binding = 1) coherent buffer D {int       data_d[];};   // [k, ...]
 layout (binding = 2) readonly buffer CB {int       cell_blk[];}; // QSA: cell->block map [n_kv, n_stream]
 layout (binding = 3) readonly buffer M  {float16_t mask[];};     // QSA: raw f16 kq_mask [n_kv, n_tps, n_stream]
 layout (binding = 4) buffer S           {float     scratch[];};  // QSA: [nrows, n_kv] gathered inputs
@@ -159,58 +159,73 @@ void scan_top_down(const uint tid, const uint nbuckets, const uint desired) {
     }
 }
 
-// deterministic invocation-order tie emission over global memory; optionally emits key > threshold too
+// deterministic ascending-index tie emission over global memory; optionally emits key > threshold too
 void emit_ties_global(const uint row, const uint tid, const uint ncols, const uint row_out,
                       const uint threshold, const uint desired, const bool emit_gt) {
-    uint ct = 0u;
-    for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
-        const uint key = f2ui(load(row, i, false));
-        if (emit_gt && key > threshold) {
-            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+    uint rem      = desired;
+    uint tie_base = p.k - desired;
+    for (uint base = 0u; base < ncols; base += uint(BLOCK_SIZE)) {
+        if (!emit_gt && rem == 0u) {
+            break;
         }
-        ct += key == threshold ? 1u : 0u;
-    }
-#if USE_SUBGROUPS
-    const uint sg = gl_SubgroupID;
-    const uint st = subgroupAdd(ct);
-    if (subgroupElect()) {
-        sg_tied[sg] = st;
-    }
-    barrier();
-
-    if (sg == 0u) {
-        const uint lane = gl_SubgroupInvocationID;
-        uint acc = 0u;
-        for (uint c0 = 0u; c0 < NUM_SUBGROUPS; c0 += uint(SUBGROUP_SIZE)) {
-            const uint c = c0 + lane;
-            const uint t = c < NUM_SUBGROUPS ? sg_tied[c] : 0u;
-            const uint e = subgroupExclusiveAdd(t);
-            if (c < NUM_SUBGROUPS) {
-                sg_tied[c] = acc + e;
+        const uint i = base + tid;
+        bool is_tie = false;
+        if (i < ncols) {
+            const uint key = f2ui(load(row, i, false));
+            if (emit_gt && key > threshold) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
             }
-            acc += subgroupAdd(t);
+            is_tie = (rem > 0u) && (key == threshold);
         }
-    }
-    barrier();
-
-    uint pos = p.k - desired + sg_tied[sg] + subgroupExclusiveAdd(ct);
-#else
-    uint src = 0u;
-    tie_scan[tid] = ct;
-    barrier();
-    for (uint off = 1u; off < uint(BLOCK_SIZE); off <<= 1u) {
-        const uint v = tie_scan[src + tid];
-        tie_scan[(uint(BLOCK_SIZE) - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
-        src = uint(BLOCK_SIZE) - src;
+        const uint ct = is_tie ? 1u : 0u;
+#if USE_SUBGROUPS
+        const uint sg = gl_SubgroupID;
+        const uint st = subgroupAdd(ct);
+        if (subgroupElect()) {
+            sg_tied[sg] = st;
+        }
         barrier();
-    }
-    uint pos = p.k - desired + tie_scan[src + tid] - ct;
-#endif
-    const uint pos_end = min(p.k, pos + ct);
-    for (uint i = tid; i < ncols && pos < pos_end; i += uint(BLOCK_SIZE)) {
-        if (f2ui(load(row, i, false)) == threshold) {
-            data_d[row_out + pos++] = int(i);
+
+        if (sg == 0u) {
+            const uint lane = gl_SubgroupInvocationID;
+            uint acc = 0u;
+            for (uint c0 = 0u; c0 < NUM_SUBGROUPS; c0 += uint(SUBGROUP_SIZE)) {
+                const uint c = c0 + lane;
+                const uint t = c < NUM_SUBGROUPS ? sg_tied[c] : 0u;
+                const uint e = subgroupExclusiveAdd(t);
+                if (c < NUM_SUBGROUPS) {
+                    sg_tied[c] = acc + e;
+                }
+                acc += subgroupAdd(t);
+            }
+            if (lane == 0u) {
+                sh_chunk_tot = acc;
+            }
         }
+        barrier();
+
+        const uint local_off = sg_tied[sg] + subgroupExclusiveAdd(ct);
+        const uint tile_tot  = sh_chunk_tot;
+#else
+        uint src = 0u;
+        tie_scan[tid] = ct;
+        barrier();
+        for (uint off = 1u; off < uint(BLOCK_SIZE); off <<= 1u) {
+            const uint v = tie_scan[src + tid];
+            tie_scan[(uint(BLOCK_SIZE) - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
+            src = uint(BLOCK_SIZE) - src;
+            barrier();
+        }
+        const uint local_off = tie_scan[src + tid] - ct;
+        const uint tile_tot  = tie_scan[src + uint(BLOCK_SIZE) - 1u];
+#endif
+        if (is_tie && local_off < rem) {
+            data_d[row_out + tie_base + local_off] = int(i);
+        }
+        const uint take = min(tile_tot, rem);
+        tie_base += take;
+        rem      -= take;
+        barrier();
     }
 }
 
@@ -532,9 +547,50 @@ void topk(const uint row) {
     emit_ties_global(row, tid, ncols, row_out, threshold, desired, true);
 }
 
+// Deterministic ascending-index sort of the p.k emitted indices in LDS (reuses cand_idx,
+// 0 extra LDS bytes). Eliminates atomicAdd emission-order non-determinism across runs and
+// gives FlashAttention monotonically increasing KV block indices for better L2 locality.
+void sort_row_indices_lds(const uint row_out, const uint k, const uint ncols, const uint tid) {
+    if (ncols <= k || k <= 1u || k > CAND_CAP) {
+        return;
+    }
+    uint n_pow2 = 1u;
+    while (n_pow2 < k) {
+        n_pow2 <<= 1u;
+    }
+    for (uint i = tid; i < n_pow2; i += uint(BLOCK_SIZE)) {
+        cand_idx[i] = (i < k) ? uint(data_d[row_out + i]) : 0xFFFFFFFFu;
+    }
+    barrier();
+
+    const uint half_n = n_pow2 >> 1u;
+    for (uint size = 2u; size <= n_pow2; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+                const uint a   = cand_idx[pos];
+                const uint b   = cand_idx[pos + stride];
+                const bool asc = (pos & size) == 0u;
+                if (asc ? (a > b) : (a < b)) {
+                    cand_idx[pos]          = b;
+                    cand_idx[pos + stride] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = tid; i < k; i += uint(BLOCK_SIZE)) {
+        data_d[row_out + i] = int(cand_idx[i]);
+    }
+}
+
 void main() {
     for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
         topk(row);
+        memoryBarrierBuffer();
+        barrier();
+        sort_row_indices_lds(row * p.k, p.k, p.ncols, gl_LocalInvocationID.x);
         barrier();
     }
 }
