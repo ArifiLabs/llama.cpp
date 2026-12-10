@@ -120,6 +120,19 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
                             kvalues_iq4nl[q.z], kvalues_iq4nl[q.w]);                              \
 }
 
+#if defined(FLOAT16)
+// ArifiLabs v1.2.5: bit-exact pure-FP16 IQ2_NL decode (0x373F = +0.45278, 0x3E0B = +1.51042, bit1 = sign).
+// Eliminates 8x int->fp32 casts, 12x fp32 ops, and 4x fp32->fp16 casts per vec4.
+#define FA_DEQUANT4_IQ2_NL(BUF) {                                                                 \
+    const uint b = uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u);             \
+    const uint h0 = (((b &   1u) != 0u) ? 0x3E0Bu : 0x373Fu) | ((b &   2u) << 14u);               \
+    const uint h1 = (((b &   4u) != 0u) ? 0x3E0Bu : 0x373Fu) | ((b &   8u) << 12u);               \
+    const uint h2 = (((b &  16u) != 0u) ? 0x3E0Bu : 0x373Fu) | ((b &  32u) << 10u);               \
+    const uint h3 = (((b &  64u) != 0u) ? 0x3E0Bu : 0x373Fu) | ((b & 128u) <<  8u);               \
+    return FLOAT_TYPE(BUF.data[a_offset + ib].d) * FLOAT_TYPEV4(                                  \
+        unpackFloat2x16(h0 | (h1 << 16u)), unpackFloat2x16(h2 | (h3 << 16u)));                    \
+}
+#else
 #define FA_DEQUANT4_IQ2_NL(BUF) {                                                                 \
     const uint b = uint(BUF.data[a_offset + ib].qs[iqs >> 3u]) >> ((iqs & 4u) << 1u);             \
     const uvec4 q = (uvec4(b) >> uvec4(0u, 2u, 4u, 6u)) & 3u;                                     \
@@ -127,6 +140,7 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
     const vec4 sgn = vec4(1.0f) - vec4(q & 2u);                                                   \
     return FLOAT_TYPE(BUF.data[a_offset + ib].d) * FLOAT_TYPEV4(sgn * mag);                       \
 }
+#endif
 
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
