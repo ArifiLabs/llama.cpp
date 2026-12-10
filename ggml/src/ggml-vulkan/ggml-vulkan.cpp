@@ -13364,9 +13364,13 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
     const std::pair<const vk_buffer_struct *, uint64_t> key = { k_buf.buffer.get(), k_buf.offset };
     bool need_alloc = false;
     bool need_sync  = false;
-    uint32_t want_cap = std::max<uint32_t>(n_blks, 256u);
+    uint32_t want_cap  = std::max<uint32_t>(n_blks, 256u);
+    uint32_t want_nek3 = nek3;
     if (k->view_src != nullptr) {
-        const uint64_t denom = std::max<uint64_t>(1ull, (uint64_t)HD * nek2 * nek3);
+        // view_src is [n_embd_k_gqa, kv_size, n_stream]; divide by total streams (not just current batch nek3)
+        // so -np 2 single-slot batches do not over-estimate per-stream capacity by 2x.
+        const uint64_t total_streams = std::max<uint64_t>(nek3, (uint64_t) std::max<int64_t>(1, k->view_src->ne[2]));
+        const uint64_t denom = std::max<uint64_t>(1ull, (uint64_t)HD * nek2 * total_streams);
         const uint64_t est_cells = (uint64_t)ggml_nelements(k->view_src) / denom;
         const uint32_t est_blks = (uint32_t)(est_cells / 64ull);
         if (est_blks >= n_blks && est_blks <= 8192u) {
@@ -13380,10 +13384,17 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
             need_alloc = true;
         } else {
             vk_photon_bank & b = it->second;
-            if (b.ak == nullptr || b.cap_blks < n_blks || b.HD != HD || b.nek2 != nek2 || b.nek3 != nek3) {
+            // All PHOTON shaders stride streams by (s * cap_blks + blk) * nek2, so b.nek3 >= nek3 is valid
+            // without realloc or pipeline sync (prevents 2->1->2 slot transitions from thrashing or doubling cap_blks!).
+            if (b.ak == nullptr || b.cap_blks < n_blks || b.HD != HD || b.nek2 != nek2 || b.nek3 < nek3) {
                 need_alloc = true;
                 need_sync  = (b.ak != nullptr);
-                want_cap   = std::max<uint32_t>(want_cap, b.cap_blks * 2u);
+                want_nek3  = std::max<uint32_t>(b.nek3, nek3);
+                if (b.cap_blks < n_blks) {
+                    want_cap = std::max<uint32_t>(want_cap, b.cap_blks * 2u);
+                } else {
+                    want_cap = std::max<uint32_t>(want_cap, b.cap_blks);
+                }
             }
         }
     }
@@ -13391,9 +13402,9 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
         if (need_sync) {
             ggml_vk_photon_sync_if_rebind(ctx, subctx);
         }
-        const size_t atom_bytes  = (size_t)nek3 * want_cap * nek2 * 2ull * HD * sizeof(ggml_fp16_t);
-        const size_t alw_bytes   = (size_t)nek3 * want_cap * nek2 * 2ull * sizeof(float);
-        const size_t built_bytes = (size_t)nek3 * want_cap * nek2 * sizeof(uint32_t);
+        const size_t atom_bytes  = (size_t)want_nek3 * want_cap * nek2 * 2ull * HD * sizeof(ggml_fp16_t);
+        const size_t alw_bytes   = (size_t)want_nek3 * want_cap * nek2 * 2ull * sizeof(float);
+        const size_t built_bytes = (size_t)want_nek3 * want_cap * nek2 * sizeof(uint32_t);
         vk_buffer new_ak    = ggml_vk_create_buffer_device(ctx->device, atom_bytes);
         vk_buffer new_av    = ggml_vk_create_buffer_device(ctx->device, atom_bytes);
         vk_buffer new_alw   = ggml_vk_create_buffer_device(ctx->device, alw_bytes);
@@ -13414,7 +13425,7 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
         b.cap_blks        = want_cap;
         b.HD              = HD;
         b.nek2            = nek2;
-        b.nek3            = nek3;
+        b.nek3            = want_nek3;
         b.need_full_clear = true;
         b.inval_ranges.clear();
         return &b;
@@ -20257,6 +20268,13 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     }
 
     if (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) {
+        // Geometric growth (up to +16 MiB headroom) when resizing an existing prealloc_x buffer
+        // eliminates per-ubatch vkQueueWaitIdle stalls as KV grows during long prefill.
+        if (ctx->prealloc_x != nullptr && ctx->prealloc_x->size > 0) {
+            const size_t doubled = ctx->prealloc_x->size * 2;
+            const size_t capped  = ctx->prealloc_size_x + (size_t(16) << 20);
+            ctx->prealloc_size_x = std::max(ctx->prealloc_size_x, std::min(doubled, capped));
+        }
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(x_size: " << ctx->prealloc_size_x << ")");
         // Resize buffer
         if (ctx->prealloc_x != nullptr) {
@@ -27995,6 +28013,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(hc_post_gate3_pattern, j) ||
                 (match_pattern(shexp_gate_add_pattern, j) && ggml_get_unary_op(graph->nodes[j]) == GGML_UNARY_OP_SIGMOID) ||
                 match_pattern(amax_scale_f16_pattern, j) ||
+                graph->nodes[j]->op == GGML_OP_LIGHTNING_INDEXER ||
+                graph->nodes[j]->op == GGML_OP_TOP_K_MASK ||
+                graph->nodes[j]->op == GGML_OP_FLASH_ATTN_EXT ||
                 ink_member[j]) {
                 continue;
             }

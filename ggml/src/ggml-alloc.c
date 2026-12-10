@@ -908,10 +908,11 @@ static bool ggml_gallocr_reserve_n_impl(
         }
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
-        bool realloc = galloc->buffers[i] == NULL;
+        const bool had_buffer = galloc->buffers[i] != NULL;
+        bool realloc = !had_buffer;
         size_t new_size = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+            size_t cur_chunk_size = had_buffer ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
             size_t new_chunk_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
             new_size += new_chunk_size;
             if (new_chunk_size > cur_chunk_size) {
@@ -919,6 +920,30 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
         if (realloc) {
+            if (!no_alloc && had_buffer) {
+                // When an already-reserved compute buffer grows incrementally during inference
+                // (e.g., growing masks across prefill ubatches), add bounded headroom so gallocr
+                // does not free/reallocate a ~180+ MiB device buffer on every single ubatch.
+                const size_t align     = galloc->buf_tallocs[i]->alignment;
+                const size_t max_chunk = galloc->buf_tallocs[i]->max_chunk_size;
+                for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                    const size_t cur_chunk_size = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                    const size_t req = galloc->buf_tallocs[i]->chunks[c]->max_size;
+                    if (req > cur_chunk_size) {
+                        const size_t max_pad = (size_t) 32 << 20;
+                        const size_t pad     = (req / 8) < max_pad ? (req / 8) : max_pad;
+                        size_t target        = GGML_PAD(req + pad, align);
+                        if (target > max_chunk || target < req) {
+                            target = max_chunk;
+                        }
+                        if (target > req) {
+                            galloc->buf_tallocs[i]->chunks[c]->max_size = target;
+                        }
+                    } else if (cur_chunk_size > req) {
+                        galloc->buf_tallocs[i]->chunks[c]->max_size = cur_chunk_size;
+                    }
+                }
+            }
 #ifndef NDEBUG
             {
                 size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;

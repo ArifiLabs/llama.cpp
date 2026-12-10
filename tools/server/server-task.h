@@ -436,6 +436,28 @@ struct completion_token_output {
 
 };
 
+struct server_reasoning_auto_meta {
+    int8_t  decision = 0; // 0 = off, 1 = fast, 2 = escalated
+    int8_t  mode     = 0; // 1 = tools, 2 = all
+    bool    trig     = false;
+    int32_t tok_idx  = 0;
+    float   lp       = 0.0f;
+    float   entropy  = 0.0f;
+
+    json to_json() const {
+        return json {
+            {"engaged",   decision == 2},
+            {"escalated", decision == 2},
+            {"decision",  decision == 2 ? "escalated" : "fast"},
+            {"mode",      mode == 2 ? "all" : "tools"},
+            {"trig",      trig},
+            {"tok_idx",   tok_idx},
+            {"lp",        lp},
+            {"entropy",   entropy},
+        };
+    }
+};
+
 struct server_task_result_cmpl_final : server_task_result {
     common_chat_input content;
     llama_tokens tokens;
@@ -471,6 +493,7 @@ struct server_task_result_cmpl_final : server_task_result {
     bool is_updated = false;
     bool reasoning_auto_escalated = false;
     int8_t reasoning_auto_decision = 0; // 0 = off, 1 = fast, 2 = escalated
+    server_reasoning_auto_meta reasoning_auto_meta;
 
     // for OpenAI Responses API
     std::string oai_resp_id;
@@ -540,6 +563,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     bool is_updated = false;
     bool reasoning_auto_escalated = false;
     int8_t reasoning_auto_decision = 0; // 0 = off, 1 = fast, 2 = escalated
+    server_reasoning_auto_meta reasoning_auto_meta;
     bool emit_reasoning_auto_meta = false;
 
     // Streaming state copied from task_result_state for this chunk

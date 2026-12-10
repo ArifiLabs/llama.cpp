@@ -327,6 +327,10 @@ struct server_slot {
     float ra_min_lp            = 0.0f;
     float ra_max_ent           = 0.0f;
     float ra_tok1_trig_lp      = -100.0f;
+    common_reasoning_auto_mode ra_decided_mode = COMMON_REASONING_AUTO_OFF;
+    int32_t ra_decided_tok_idx = 0;
+    float   ra_decided_lp      = 0.0f;
+    float   ra_decided_ent     = 0.0f;
     std::string ra_probe_text;
     std::vector<completion_token_output> ra_probe_buf;
     common_prompt_checkpoint ra_ckpt;
@@ -475,6 +479,10 @@ struct server_slot {
         ra_min_lp            = 0.0f;
         ra_max_ent           = 0.0f;
         ra_tok1_trig_lp      = -100.0f;
+        ra_decided_mode      = COMMON_REASONING_AUTO_OFF;
+        ra_decided_tok_idx   = 0;
+        ra_decided_lp        = 0.0f;
+        ra_decided_ent       = 0.0f;
         ra_probe_text.clear();
         ra_probe_buf.clear();
         ra_ckpt.clear();
@@ -1740,7 +1748,13 @@ private:
                 char desc_buf[256] = {};
                 llama_model_desc(model_tgt, desc_buf, sizeof(desc_buf));
                 fp = fp_mix(fp, desc_buf, std::strlen(desc_buf));
+                // Mix KV/state layout parameters + empty-seq state size probe so any binary/config
+                // change altering llama_state_seq_get_data_ext layout cleanly invalidates old .akvc files.
+                static constexpr int64_t AKVC_STATE_LAYOUT_TAG = 2; // compact blk_k indexer layout
+                const size_t tgt_state_probe = llama_state_seq_get_size_ext(ctx_tgt, 0, 0);
+                const size_t dft_state_probe = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, 0, 0) : 0;
                 const int64_t meta_vals[] = {
+                    AKVC_STATE_LAYOUT_TAG,
                     (int64_t) llama_vocab_n_tokens(vocab),
                     (int64_t) llama_model_n_layer(model_tgt),
                     (int64_t) llama_model_n_embd(model_tgt),
@@ -1749,6 +1763,13 @@ private:
                     (int64_t) params_base.cache_type_k,
                     (int64_t) params_base.cache_type_v,
                     (int64_t) n_ctx,
+                    (int64_t) params_base.flash_attn_type,
+                    (int64_t) (params_base.kv_unified ? 1 : 0),
+                    (int64_t) (params_base.swa_full ? 1 : 0),
+                    (int64_t) (params_base.qsa_photon ? 1 : 0),
+                    (int64_t) params_base.qsa_photon_topk,
+                    (int64_t) tgt_state_probe,
+                    (int64_t) dft_state_probe,
                     (int64_t) (ctx_dft != nullptr ? 1 : 0),
                 };
                 fp = fp_mix(fp, meta_vals, sizeof(meta_vals));
@@ -2198,6 +2219,10 @@ private:
             slot.ra_min_lp            = 0.0f;
             slot.ra_max_ent           = 0.0f;
             slot.ra_tok1_trig_lp      = -100.0f;
+            slot.ra_decided_mode      = COMMON_REASONING_AUTO_OFF;
+            slot.ra_decided_tok_idx   = 0;
+            slot.ra_decided_lp        = 0.0f;
+            slot.ra_decided_ent       = 0.0f;
             slot.ra_probe_text.clear();
             slot.ra_probe_buf.clear();
             slot.ra_ckpt.clear();
@@ -2518,6 +2543,14 @@ private:
                               (slot.ra_state == server_slot::RA_FAST)      ? 1 : 0;
         res->reasoning_auto_decision  = ra_dec;
         res->reasoning_auto_escalated = (ra_dec == 2);
+        res->reasoning_auto_meta      = {
+            ra_dec,
+            (int8_t) slot.ra_decided_mode,
+            slot.ra_seen_tool_trigger,
+            slot.ra_decided_tok_idx,
+            slot.ra_decided_lp,
+            slot.ra_decided_ent,
+        };
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -2589,6 +2622,14 @@ private:
                               (slot.ra_state == server_slot::RA_FAST)      ? 1 : 0;
         res->reasoning_auto_decision  = ra_dec;
         res->reasoning_auto_escalated = (ra_dec == 2);
+        res->reasoning_auto_meta      = {
+            ra_dec,
+            (int8_t) slot.ra_decided_mode,
+            slot.ra_seen_tool_trigger,
+            slot.ra_decided_tok_idx,
+            slot.ra_decided_lp,
+            slot.ra_decided_ent,
+        };
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -5305,6 +5346,11 @@ private:
                             n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger, slot.ra_tok1_trig_lp,
                             sampled_lp, plan.logprob_thresh, entropy, plan.entropy_thresh, result.text_to_send.c_str());
 
+                    slot.ra_decided_mode    = plan.mode;
+                    slot.ra_decided_tok_idx = n_probed;
+                    slot.ra_decided_lp      = sampled_lp;
+                    slot.ra_decided_ent     = entropy;
+
                     if (!slot.ra_ckpt.data_tgt.empty()) {
                         GGML_ASSERT(slot.ra_ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                     }
@@ -5356,6 +5402,10 @@ private:
                         n_probed, (int) plan.mode, (int) plan.has_tools, (int) slot.ra_seen_tool_trigger, slot.ra_tok1_trig_lp,
                         slot.ra_min_lp, plan.logprob_thresh, slot.ra_max_ent, plan.entropy_thresh, slot.ra_probe_text.c_str());
 
+                slot.ra_decided_mode    = plan.mode;
+                slot.ra_decided_tok_idx = n_probed;
+                slot.ra_decided_lp      = slot.ra_min_lp;
+                slot.ra_decided_ent     = slot.ra_max_ent;
                 slot.ra_state = server_slot::RA_FAST;
                 slot.ra_ckpt.clear();
                 auto buffered = std::move(slot.ra_probe_buf);

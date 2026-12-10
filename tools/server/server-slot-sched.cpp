@@ -69,7 +69,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 namespace {
 
 static constexpr uint32_t AKVC_MAGIC   = 0x43564B41u; // "AKVC"
-static constexpr uint32_t AKVC_VERSION = 1u;
+static constexpr uint32_t AKVC_VERSION = 2u;
 
 static uint64_t fnv1a64_update(uint64_t h, const void * data, size_t n) {
     const auto * p = static_cast<const uint8_t *>(data);
@@ -802,16 +802,24 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
+    if (tokens_new.empty()) {
+        lcp = 0;
+        return states.cend();
+    }
+
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
 
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    SRV_TRC(" - looking for better prompt, base lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp, f_keep_best, f_sim_best);
 
     auto it_best = states.cend();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    // Rank candidates primarily by largest common prefix (lcp_cur) while guarding against
+    // trashing large cached prompts (f_keep_cur >= 0.25). Break ties among cache entries
+    // by higher f_keep_cur (and newer recency via >= since newer entries sit later).
+    // Never replace a live slot prompt with a cache entry of equal or shorter lcp.
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
@@ -819,6 +827,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         }
 
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        if (lcp_cur <= 0) {
+            continue;
+        }
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -830,7 +841,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        const bool beats = (lcp_cur > lcp) ||
+                           (it_best != states.cend() && lcp_cur == lcp && f_keep_cur >= f_keep_best);
+        if (beats) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -840,7 +853,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     }
 
     if (it_best != states.cend()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        SRV_TRC(" - found better prompt with lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp, f_keep_best, f_sim_best);
     }
 
     return it_best;
@@ -878,7 +891,9 @@ std::list<server_prompt_disk_entry>::const_iterator server_prompt_cache::find_be
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        const bool beats = (lcp_cur > lcp) ||
+                           (it_best != disk_entries.cend() && lcp_cur == lcp && f_keep_cur >= f_keep_best);
+        if (beats) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -917,8 +932,6 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     }
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
     const int lcp_base = is_empty ? 0 : (int) prompt.tokens.get_common_prefix(tokens_new);
-    const float f_keep_base = is_empty ? -1.0f : float(lcp_base) / prompt.tokens.size();
-    const float f_sim_base  = float(lcp_base) / tokens_new.size();
     auto pending_better = [&](const server_tokens & toks, const std::vector<server_prompt_disk_lora> & loras) {
         if (toks.empty() || !disk_loras_equal(loras, lora_new)) {
             return false;
@@ -928,8 +941,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
             return false;
         }
         const float f_keep_cur = float(lcp_cur) / toks.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-        return f_keep_cur >= 0.25f && f_keep_base < f_keep_cur && f_sim_base < f_sim_cur;
+        return f_keep_cur >= 0.25f && lcp_cur > lcp_base;
     };
     if (disk_worker_busy && pending_better(disk_active_tokens, disk_active_lora)) {
         return true;
@@ -990,36 +1002,49 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    // disk_worker is now guaranteed idle whenever use_disk is true (only main thread enqueues jobs)
-    std::list<server_prompt_disk_entry>::const_iterator it_found_disk;
-    bool use_disk = false;
-    {
-        std::lock_guard<std::mutex> lk(disk_mtx);
-        it_found_disk = find_better_disk_locked(prompt, tokens_new, lora_new, lcp_disk, fk_disk, fs_disk);
-        use_disk = it_found_disk != disk_entries.cend() &&
-                   (it_found_ram == states.cend() || lcp_disk > lcp_ram);
-    }
+    // disk_worker is now guaranteed idle whenever we touch disk_entries (only main thread enqueues jobs).
+    // Retry next-best disk candidate (and eventually fall back to RAM L1) if a file is corrupt/incompatible.
+    while (disk_enabled()) {
+        std::list<server_prompt_disk_entry>::const_iterator it_found_disk;
+        bool use_disk = false;
+        {
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            it_found_disk = find_better_disk_locked(prompt, tokens_new, lora_new, lcp_disk, fk_disk, fs_disk);
+            use_disk = it_found_disk != disk_entries.cend() &&
+                       (it_found_ram == states.cend() || lcp_disk > lcp_ram);
+        }
+        if (!use_disk) {
+            break;
+        }
 
-    if (use_disk) {
         const auto it_disk = disk_entries.erase(it_found_disk, it_found_disk);
+        const std::string bad_path = it_disk->path;
+        auto drop_disk_entry = [&](bool unlink_file) {
+            if (unlink_file) {
+                std::error_code ec;
+                std::filesystem::remove(bad_path, ec);
+            }
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            disk_entries.erase(it_disk);
+        };
+
         const int64_t t_start = ggml_time_us();
 
         std::ifstream ifs(it_disk->path, std::ios::binary);
         if (!ifs || !ifs.seekg((std::streamoff) it_disk->payload_offset)) {
-            SRV_WRN("slot %d: NVMe prefix cache missing/unreadable '%s' - dropping index entry\n",
+            SRV_WRN("slot %d: NVMe prefix cache missing/unreadable '%s' - dropping index entry and retrying\n",
                     id_slot, it_disk->path.c_str());
-            disk_entries.erase(it_disk);
-            return false;
+            ifs.close();
+            drop_disk_entry(false);
+            continue;
         }
 
         uint64_t remaining = it_disk->file_bytes - it_disk->payload_offset;
         if (it_disk->main_size + it_disk->drft_size > remaining) {
-            SRV_WRN("slot %d: NVMe prefix cache truncated '%s' - removing\n", id_slot, it_disk->path.c_str());
-            std::error_code ec;
+            SRV_WRN("slot %d: NVMe prefix cache truncated '%s' - removing and retrying\n", id_slot, it_disk->path.c_str());
             ifs.close();
-            std::filesystem::remove(it_disk->path, ec);
-            disk_entries.erase(it_disk);
-            return false;
+            drop_disk_entry(true);
+            continue;
         }
 
         common_state_data main_buf;
@@ -1028,15 +1053,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             main_buf.resize((size_t) it_disk->main_size);
             drft_buf.resize((size_t) it_disk->drft_size);
         } catch (const std::bad_alloc &) {
-            SRV_ERR("slot %d: NVMe prefix cache OOM staging %.2f MiB\n",
+            SRV_ERR("slot %d: NVMe prefix cache OOM staging %.2f MiB - falling back to RAM cache\n",
                     id_slot, (it_disk->main_size + it_disk->drft_size) / (1024.0 * 1024.0));
-            return false;
+            break;
         }
 
         if ((it_disk->main_size > 0 && !ifs.read(reinterpret_cast<char *>(main_buf.data()), it_disk->main_size)) ||
             (it_disk->drft_size > 0 && !ifs.read(reinterpret_cast<char *>(drft_buf.data()), it_disk->drft_size))) {
-            SRV_WRN("slot %d: NVMe prefix cache read error '%s'\n", id_slot, it_disk->path.c_str());
-            return false;
+            SRV_WRN("slot %d: NVMe prefix cache read error '%s' - removing and retrying\n", id_slot, it_disk->path.c_str());
+            ifs.close();
+            drop_disk_entry(true);
+            continue;
         }
         remaining -= (it_disk->main_size + it_disk->drft_size);
 
@@ -1070,22 +1097,35 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 }
             }
         }
+        ifs.close();
 
         const size_t n_tgt = llama_state_seq_set_data_ext(ctx_tgt, main_buf.data(), main_buf.size(), id_slot, 0);
         if (n_tgt != main_buf.size()) {
-            SRV_WRN("slot %d: NVMe prefix cache failed restoring target state (%zu/%zu bytes)\n",
-                    id_slot, n_tgt, main_buf.size());
-            return false;
+            SRV_WRN("slot %d: NVMe prefix cache incompatible/corrupt target state '%s' (%zu/%zu bytes) - unlinking and retrying\n",
+                    id_slot, it_disk->path.c_str(), n_tgt, main_buf.size());
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+            if (ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+            }
+            drop_disk_entry(true);
+            continue;
         }
         if (!drft_buf.empty()) {
             if (!ctx_dft) {
-                return false;
+                SRV_WRN("slot %d: NVMe prefix cache '%s' contains draft state without active draft context - unlinking and retrying\n",
+                        id_slot, it_disk->path.c_str());
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+                drop_disk_entry(true);
+                continue;
             }
             const size_t n_dft = llama_state_seq_set_data_ext(ctx_dft, drft_buf.data(), drft_buf.size(), id_slot, 0);
             if (n_dft != drft_buf.size()) {
-                SRV_WRN("slot %d: NVMe prefix cache failed restoring draft state (%zu/%zu bytes)\n",
-                        id_slot, n_dft, drft_buf.size());
-                return false;
+                SRV_WRN("slot %d: NVMe prefix cache incompatible/corrupt draft state '%s' (%zu/%zu bytes) - unlinking and retrying\n",
+                        id_slot, it_disk->path.c_str(), n_dft, drft_buf.size());
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                drop_disk_entry(true);
+                continue;
             }
         }
 
@@ -1094,8 +1134,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         prompt.checkpoints = std::move(checkpoints);
 
         // refresh LRU order without deleting the persistent NVMe file
-        it_disk->lru_tick = ++disk_lru_clock;
-        disk_entries.splice(disk_entries.end(), disk_entries, it_disk);
+        {
+            std::lock_guard<std::mutex> lk(disk_mtx);
+            it_disk->lru_tick = ++disk_lru_clock;
+            disk_entries.splice(disk_entries.end(), disk_entries, it_disk);
+        }
 
         const double dt_s = std::max(1e-6, (ggml_time_us() - t_start) / 1e6);
         SRV_INF("slot %d: NVMe prefix cache HIT '%s' (lcp=%d/%zu tokens, %.2f MiB, %zu ckpts) restored in %.1f ms (%.2f GB/s)\n",

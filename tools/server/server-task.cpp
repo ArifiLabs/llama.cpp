@@ -352,7 +352,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"timings",             stats.to_json()},
     };
     if (reasoning_auto_decision != 0) {
-        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto"]           = reasoning_auto_meta.to_json();
         res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
     if (!stream && !probs_output.empty()) {
@@ -452,7 +452,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         res["__verbose"] = to_json_non_oaicompat();
     }
     if (reasoning_auto_decision != 0) {
-        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto"]           = reasoning_auto_meta.to_json();
         res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
     if (stats.is_set()) {
@@ -517,7 +517,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     }
 
     if (reasoning_auto_decision != 0 && !deltas.empty()) {
-        deltas.back()["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        deltas.back()["reasoning_auto"]           = reasoning_auto_meta.to_json();
         deltas.back()["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
 
@@ -1097,7 +1097,7 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
         res["prompt_progress"] = progress.to_json();
     }
     if (emit_reasoning_auto_meta) {
-        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto"]           = reasoning_auto_meta.to_json();
         res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
     if (!prob_output.probs.empty()) {
@@ -1180,7 +1180,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
 
     if (!deltas.empty()) {
         if (emit_reasoning_auto_meta) {
-            deltas.front()["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+            deltas.front()["reasoning_auto"]           = reasoning_auto_meta.to_json();
             deltas.front()["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
         }
         auto & last_json = deltas[deltas.size() - 1];
