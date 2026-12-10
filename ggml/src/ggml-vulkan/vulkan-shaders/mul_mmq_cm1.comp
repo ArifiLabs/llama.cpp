@@ -53,6 +53,16 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#ifdef ARIFI_GATE_UP_SWIGLU
+layout (binding = 5) readonly buffer AUp {A_TYPE data_a_up[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 5) readonly buffer AUp_PACKED16 {A_TYPE_PACKED16 data_a_up_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 5) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_packed32[];};
+#endif
+layout (binding = 5) readonly buffer AUp_U32 {uint32_t data_a_up_u32[];};
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -119,6 +129,17 @@ shared float buf_a_d[BM * BK_STEP * KSCALES];
 shared vec2 buf_a_dn[BM * BK_STEP];   // .x = d, .y = -ACC_BIAS_F * d
 #endif
 
+#ifdef ARIFI_GATE_UP_SWIGLU
+shared uint32_t buf_a_up_qs[BM * QPITCH];
+#ifdef A_HAS_MIN
+shared vec2 buf_a_up_dm[BM * BK_STEP];
+#elif KSCALES == 2
+shared float buf_a_up_d[BM * BK_STEP * KSCALES];
+#else
+shared vec2 buf_a_up_dn[BM * BK_STEP];
+#endif
+#endif
+
 // uvec4 so that the B stores and fragment loads move 16 bytes per access (upstream #32528)
 shared uvec4 buf_b_qs[BN * QPITCH / 4];
 shared float buf_b_d[BN * BK_STEP];
@@ -162,6 +183,60 @@ ACC_TYPE cm1_accumulate(ACC_TYPE prev, int acc_e, float scale_a, float nbias_a, 
 #endif
 
 #include "mul_mmq_cm1_funcs.glsl"
+
+#ifdef ARIFI_GATE_UP_SWIGLU
+#define ARIFI_CM1_UP_PASS
+#undef A_IB_LO_MASK
+#ifdef A_SCALE_F16_D
+#undef A_SCALE_F16_D
+#endif
+#ifdef A_SCALE_F16_DM
+#undef A_SCALE_F16_DM
+#endif
+#ifdef A_SCALE_K4
+#undef A_SCALE_K4
+#endif
+#define data_a data_a_up
+#define data_a_packed16 data_a_up_packed16
+#define data_a_packed32 data_a_up_packed32
+#define data_a_u32 data_a_up_u32
+#define buf_a_qs buf_a_up_qs
+#define buf_a_dm buf_a_up_dm
+#define buf_a_d buf_a_up_d
+#define buf_a_dn buf_a_up_dn
+#define a_scale_store a_scale_store_up
+#define a_scale_zero a_scale_zero_up
+#define a_scale_fetch a_scale_fetch_up
+#define a_load_window a_load_window_up
+#define block_a_prefetch block_a_up_prefetch
+#define block_a_load block_a_load_up
+#define block_a_to_shmem block_a_to_shmem_up
+#define block_a_scale block_a_up_scale
+#define block_a_scale_load block_a_scale_load_up
+#define block_a_scale_to_shmem block_a_scale_to_shmem_up
+#include "mul_mmq_cm1_funcs.glsl"
+#undef data_a
+#undef data_a_packed16
+#undef data_a_packed32
+#undef data_a_u32
+#undef buf_a_qs
+#undef buf_a_dm
+#undef buf_a_d
+#undef buf_a_dn
+#undef a_scale_store
+#undef a_scale_zero
+#undef a_scale_fetch
+#undef a_load_window
+#undef block_a_prefetch
+#undef block_a_load
+#undef block_a_to_shmem
+#undef block_a_scale
+#undef block_a_scale_load
+#undef block_a_scale_to_shmem
+#undef ARIFI_CM1_UP_PASS
+#define PREFETCH_A_UP(blk) PREFETCH_A_EX(blk, block_a_scale_load_up, pre_sc_up, block_a_load_up, pre_a_up)
+#define STORE_A_UP_TO_LDS(blk) STORE_A_TO_LDS_EX(blk, block_a_scale_to_shmem_up, a_scale_zero_up, pre_sc_up, block_a_to_shmem_up, pre_a_up)
+#endif
 
 void main() {
 #ifdef MUL_MAT_ID
@@ -271,6 +346,12 @@ void main() {
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
         sums[i] = ACC_TYPE(0.0);
     }
+#ifdef ARIFI_GATE_UP_SWIGLU
+    ACC_TYPE sums_up[cms_per_row * cms_per_col * CM_ELEMS];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
+        sums_up[i] = ACC_TYPE(0.0);
+    }
+#endif
 
     // Double-buffering: prefetch registers
     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
@@ -280,9 +361,16 @@ void main() {
     block_b_prefetch pre_b[B_LOADS * BK_STEP];
     const uint A_SCALE_LOADS = (BM * BK_STEP + BLOCK_SIZE - 1) / BLOCK_SIZE;
     block_a_scale pre_sc[A_SCALE_LOADS];
+#ifdef ARIFI_GATE_UP_SWIGLU
+    block_a_up_prefetch pre_a_up[A_LOADS * BK_STEP];
+    block_a_up_scale pre_sc_up[A_SCALE_LOADS];
+#endif
 
     if (start_k < end_k) {
         PREFETCH_BLOCK(start_k)
+#ifdef ARIFI_GATE_UP_SWIGLU
+        PREFETCH_A_UP(start_k)
+#endif
     }
 
     const uint a_row0 = warp_r * WM;
@@ -295,8 +383,108 @@ void main() {
 
     barrier();
 
+#if KSCALES == 2
+#define CM1_ACCUMULATE_HALF_A(BUF_A, SCALE_FETCH_FN, OUT_SUMS)                                  \
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                                 \
+                [[unroll]] for (uint h = 0; h < K_SUB; h++) {                                   \
+                    coopMatLoad(cache_a[r * K_SUB + h], BUF_A, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+                }                                                                               \
+            }                                                                                   \
+            [[unroll]] for (uint h = 0; h < K_SUB; h++) {                                       \
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                             \
+                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[cms_per_col]; \
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {                         \
+                        acc[c] = coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>( \
+                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);                                \
+                        acc[c] = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc[c]); \
+                    }                                                                           \
+                    float scale_a[CM_ELEMS];                                                    \
+                    float nbias_a[CM_ELEMS];                                                    \
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                            \
+                        const vec3 s = SCALE_FETCH_FN(ks, h, a_row0 + r * TM + cm_elem_row(e)); \
+                        scale_a[e] = s.x;                                                       \
+                        nbias_a[e] = s.y;                                                       \
+                    }                                                                           \
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {                         \
+                        const uint tile_idx = r * cms_per_col + c;                              \
+                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                        \
+                            OUT_SUMS[tile_idx * CM_ELEMS + e] = cm1_accumulate(                 \
+                                OUT_SUMS[tile_idx * CM_ELEMS + e], int(acc[c][e]),              \
+                                scale_a[e], nbias_a[e], scale_b[c], -0.0);                      \
+                        }                                                                       \
+                    }                                                                           \
+                }                                                                               \
+            }
+#elif defined(A_HAS_MIN)
+#define CM1_ACCUMULATE_HALF_A(BUF_A, SCALE_FETCH_FN, OUT_SUMS)                                  \
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                                 \
+                [[unroll]] for (uint h = 0; h < K_SUB; h++) {                                   \
+                    coopMatLoad(cache_a[r * K_SUB + h], BUF_A, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+                }                                                                               \
+            }                                                                                   \
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                                 \
+                float scale_a[CM_ELEMS];                                                        \
+                float nbias_a[CM_ELEMS];                                                        \
+                float min_a[CM_ELEMS];                                                          \
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                                \
+                    const vec3 s = SCALE_FETCH_FN(ks, 0, a_row0 + r * TM + cm_elem_row(e));     \
+                    scale_a[e] = s.x;                                                           \
+                    nbias_a[e] = s.y;                                                           \
+                    min_a[e] = s.z;                                                             \
+                }                                                                               \
+                [[unroll]] for (uint c = 0; c < cms_per_col; c++) {                             \
+                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =   \
+                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(    \
+                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);                                \
+                    [[unroll]] for (uint h = 0; h < K_SUB; h++) {                               \
+                        acc = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc); \
+                    }                                                                           \
+                    const uint tile_idx = r * cms_per_col + c;                                  \
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                            \
+                        const float min_term = min_a[e] * bs[c];                                \
+                        OUT_SUMS[tile_idx * CM_ELEMS + e] = cm1_accumulate(                     \
+                            OUT_SUMS[tile_idx * CM_ELEMS + e], int(acc[e]),                     \
+                            scale_a[e], nbias_a[e], scale_b[c], min_term);                      \
+                    }                                                                           \
+                }                                                                               \
+            }
+#else
+#define CM1_ACCUMULATE_HALF_A(BUF_A, SCALE_FETCH_FN, OUT_SUMS)                                  \
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                                 \
+                [[unroll]] for (uint h = 0; h < K_SUB; h++) {                                   \
+                    coopMatLoad(cache_a[r * K_SUB + h], BUF_A, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+                }                                                                               \
+            }                                                                                   \
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {                                 \
+                float scale_a[CM_ELEMS];                                                        \
+                float nbias_a[CM_ELEMS];                                                        \
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                                \
+                    const vec3 s = SCALE_FETCH_FN(ks, 0, a_row0 + r * TM + cm_elem_row(e));     \
+                    scale_a[e] = s.x;                                                           \
+                    nbias_a[e] = s.y;                                                           \
+                }                                                                               \
+                [[unroll]] for (uint c = 0; c < cms_per_col; c++) {                             \
+                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =   \
+                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(    \
+                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);                                \
+                    [[unroll]] for (uint h = 0; h < K_SUB; h++) {                               \
+                        acc = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc); \
+                    }                                                                           \
+                    const uint tile_idx = r * cms_per_col + c;                                  \
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {                            \
+                        OUT_SUMS[tile_idx * CM_ELEMS + e] = cm1_accumulate(                     \
+                            OUT_SUMS[tile_idx * CM_ELEMS + e], int(acc[e]),                     \
+                            scale_a[e], nbias_a[e], scale_b[c], -0.0);                          \
+                    }                                                                           \
+                }                                                                               \
+            }
+#endif
+
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
         STORE_BLOCK_TO_LDS(block)
+#ifdef ARIFI_GATE_UP_SWIGLU
+        STORE_A_UP_TO_LDS(block)
+#endif
 
         barrier();
 
@@ -306,78 +494,21 @@ void main() {
         const uint next_block = block + BK * BK_STEP;
         if (next_block < end_k) {
             PREFETCH_BLOCK(next_block)
+#ifdef ARIFI_GATE_UP_SWIGLU
+            PREFETCH_A_UP(next_block)
+#endif
         }
 
         if (active_col_tile) {
         [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
             const uint K_SUB = BK / TK;
-
-#if KSCALES == 2
-            // Preload all A/B fragments and scale_b up front (ILP, matching KSCALES == 1).
             coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row * K_SUB];
             coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col * K_SUB];
-
-            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                }
-            }
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 [[unroll]] for (uint h = 0; h < K_SUB; h++) {
                     coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
-
-            float scale_b[cms_per_col];
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                scale_b[c] = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
-            }
-
-            // Preserve exact h=0 then h=1 accumulation order (bit-identical) while issuing
-            // all cms_per_col WMMAs per row before scale_a LDS loads and cm1_accumulate.
-            [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[cms_per_col];
-                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                        acc[c] = coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
-                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
-                        acc[c] = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc[c]);
-                    }
-
-                    float scale_a[CM_ELEMS];
-                    float nbias_a[CM_ELEMS];
-                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                        const vec3 s = a_scale_fetch(ks, h, a_row0 + r * TM + cm_elem_row(e));
-                        scale_a[e] = s.x;
-                        nbias_a[e] = s.y;
-                    }
-
-                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                        const uint tile_idx = r * cms_per_col + c;
-                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                            sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
-                                sums[tile_idx * CM_ELEMS + e], int(acc[c][e]),
-                                scale_a[e], nbias_a[e], scale_b[c], -0.0);
-                        }
-                    }
-                }
-            }
-#else
-            // Preload all A/B fragments up front (ILP).
-            coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row * K_SUB];
-            coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col * K_SUB];
-
-            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_a[r * K_SUB + h], buf_a_qs, (a_row0 + r * TM) * QPITCH + ks * (BK / 4) + h * (TK / 4), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
-                }
-            }
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                    coopMatLoad(cache_b[c * K_SUB + h], buf_b_qs, ((b_col0 + c * TN) * QPITCH + ks * (BK / 4) + h * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
-                }
-            }
-
             float scale_b[cms_per_col];
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 scale_b[c] = buf_b_d[ks * BN + b_col0 + c * TN + elem_col0];
@@ -388,54 +519,42 @@ void main() {
                 bs[c] = float(buf_b_s[ks * BN + b_col0 + c * TN + elem_col0]);
             }
 #endif
-
-            // The scales are kept in scalar arrays: a vec3 array made LLPC stop fully unrolling the ks loop.
-            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-                float scale_a[CM_ELEMS];
-                float nbias_a[CM_ELEMS];
-                float min_a[CM_ELEMS];
-                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                    const vec3 s = a_scale_fetch(ks, 0, a_row0 + r * TM + cm_elem_row(e));
-                    scale_a[e] = s.x;
-                    nbias_a[e] = s.y;
-                    min_a[e] = s.z;
-                }
-
-                [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                    coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
-                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
-                            USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
-
-                    [[unroll]] for (uint h = 0; h < K_SUB; h++) {
-                        acc = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[c * K_SUB + h], acc);
-                    }
-
-                    const uint tile_idx = r * cms_per_col + c;
-                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-#ifdef A_HAS_MIN
-                        const float min_term = min_a[e] * bs[c];
-#else
-                        const float min_term = -0.0;
+            CM1_ACCUMULATE_HALF_A(buf_a_qs, a_scale_fetch, sums)
+#ifdef ARIFI_GATE_UP_SWIGLU
+            CM1_ACCUMULATE_HALF_A(buf_a_up_qs, a_scale_fetch_up, sums_up)
 #endif
-                        sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
-                            sums[tile_idx * CM_ELEMS + e], int(acc[e]),
-                            scale_a[e], nbias_a[e], scale_b[c], min_term);
-                    }
-                }
-            }
-#endif // KSCALES
         }
         }
 
         barrier();
     }
 
+#undef CM1_ACCUMULATE_HALF_A
+#ifdef ARIFI_GATE_UP_SWIGLU
+#undef PREFETCH_A_UP
+#undef STORE_A_UP_TO_LDS
+#endif
+#undef PREFETCH_A_EX
+#undef PREFETCH_B_ONLY
 #undef PREFETCH_BLOCK
+#undef STORE_A_TO_LDS_EX
+#undef STORE_B_TO_LDS_ONLY
 #undef STORE_BLOCK_TO_LDS
 #undef B_IB_CALC
+#undef A_STORE_LOOP_EX
 #undef A_STORE_LOOP
 #undef A_IB_LO_FIXED
 #undef A_IB_LO_UNIFORM
+
+#ifdef ARIFI_GATE_UP_SWIGLU
+    if (active_col_tile) {
+        [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
+            const float g = float(sums[i]);
+            const float u = float(sums_up[i]);
+            sums[i] = ACC_TYPE((g / (1.0f + exp(-g))) * u);
+        }
+    }
+#endif
 
     const uint dr = ir * BM + a_row0;
     const uint dc = ic * BN + b_col0;

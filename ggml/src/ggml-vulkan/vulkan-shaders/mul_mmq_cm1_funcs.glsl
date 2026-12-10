@@ -22,6 +22,7 @@ uvec2 a_load_window(uint byte_off) {
     return uvec2(data_a_u32[i], data_a_u32[i + 1u]);
 }
 
+#ifndef ARIFI_CM1_UP_PASS
 // The field from a_load_window(), for a block size and field offset both 2 mod 4.
 uint32_t a_window_u32(uvec2 w, uint ib_lo) {
     return (ib_lo & 1u) == 0u ? (w.x >> 16u) | (w.y << 16u) : w.x;
@@ -34,6 +35,7 @@ uint32_t a_kvalues4(uint32_t idx) {
     return pack32(i8vec4(cm1_kvalues[i.x], cm1_kvalues[i.y], cm1_kvalues[i.z], cm1_kvalues[i.w]));
 }
 #endif
+#endif // !ARIFI_CM1_UP_PASS
 
 // a_scale_fetch() returns (scale, -ACC_BIAS_F * scale, min) of scale group g for the epilogue.
 #ifdef A_HAS_MIN
@@ -833,6 +835,7 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #endif
 
+#ifndef ARIFI_CM1_UP_PASS
 // ===== B-side: load and store =====
 
 struct block_b_prefetch {
@@ -882,15 +885,17 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 #define B_ROW_VALID(buf_ib) ((buf_ib) < BN)
 #endif
 
-#define A_STORE_LOOP(IB)                                                                        \
+#define A_STORE_LOOP_EX(fn_a, arr_a, IB)                                                        \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                block_a_to_shmem(pre_a[li * BK_STEP + ks], (IB) & A_IB_LO_MASK, buf_ib, ks, loadr_a); \
+                fn_a(arr_a[li * BK_STEP + ks], (IB) & A_IB_LO_MASK, buf_ib, ks, loadr_a);       \
             }                                                                                   \
         }                                                                                       \
     }
+
+#define A_STORE_LOOP(IB) A_STORE_LOOP_EX(block_a_to_shmem, pre_a, IB)
 
 // If the row stride keeps ib_lo and the k step starts at a multiple of BK_STEP, every row has the same ib_lo
 // for block ks, and its bits below BK_STEP are ks: the decode then sees them as compile-time constants.
@@ -900,14 +905,13 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 // A scales are loaded with one (row, ks) block per thread instead of one per loadr group.
 // A k step past end_k re-reads an in-bounds block; its scale is zeroed in STORE_BLOCK_TO_LDS.
-#define PREFETCH_BLOCK(blk)                                                                     \
+#define PREFETCH_A_EX(blk, fn_sc, arr_sc, fn_a, arr_a)                                          \
     [[unroll]] for (uint li = 0; li < A_SCALE_LOADS; li++) {                                    \
         const uint s_idx = gl_LocalInvocationID.x + li * BLOCK_SIZE;                            \
         if (s_idx < BM * BK_STEP) {                                                             \
             const uint ks = s_idx % BK_STEP;                                                    \
             const uint ks_ld = ((blk) + ks * BK < end_k) ? ks : 0u;                             \
-            pre_sc[li] = block_a_scale_load(pos_a_ib + (s_idx / BK_STEP) * p.stride_a / BK      \
-                                            + ks_ld);                                           \
+            arr_sc[li] = fn_sc(pos_a_ib + (s_idx / BK_STEP) * p.stride_a / BK + ks_ld);         \
         }                                                                                       \
     }                                                                                           \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
@@ -916,10 +920,12 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
-                pre_a[li * BK_STEP + ks] = block_a_load(ib_k, loadr_a);                         \
+                arr_a[li * BK_STEP + ks] = fn_a(ib_k, loadr_a);                                 \
             }                                                                                   \
         }                                                                                       \
-    }                                                                                           \
+    }
+
+#define PREFETCH_B_ONLY(blk)                                                                    \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (B_ROW_VALID(buf_ib)) {                                                              \
@@ -931,24 +937,30 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         }                                                                                       \
     }
 
-#define STORE_BLOCK_TO_LDS(blk)                                                                 \
+#define PREFETCH_BLOCK(blk)                                                                     \
+    PREFETCH_A_EX(blk, block_a_scale_load, pre_sc, block_a_load, pre_a)                         \
+    PREFETCH_B_ONLY(blk)
+
+#define STORE_A_TO_LDS_EX(blk, fn_sc, fn_zero, arr_sc, fn_a, arr_a)                             \
     [[unroll]] for (uint li = 0; li < A_SCALE_LOADS; li++) {                                    \
         const uint s_idx = gl_LocalInvocationID.x + li * BLOCK_SIZE;                            \
         if (s_idx < BM * BK_STEP) {                                                             \
             const uint ks = s_idx % BK_STEP;                                                    \
             if ((blk) + ks * BK < end_k) {                                                      \
                 const uint ib = pos_a_ib + (s_idx / BK_STEP) * p.stride_a / BK + ks;            \
-                block_a_scale_to_shmem(pre_sc[li], ib & A_IB_LO_MASK, ks, s_idx / BK_STEP);     \
+                fn_sc(arr_sc[li], ib & A_IB_LO_MASK, ks, s_idx / BK_STEP);                      \
             } else {                                                                            \
-                a_scale_zero(ks, s_idx / BK_STEP);                                              \
+                fn_zero(ks, s_idx / BK_STEP);                                                   \
             }                                                                                   \
         }                                                                                       \
     }                                                                                           \
     if (A_IB_LO_UNIFORM) {                                                                      \
-        A_STORE_LOOP((pos_a_ib & ~A_IB_LO_FIXED) + ks)                                          \
+        A_STORE_LOOP_EX(fn_a, arr_a, (pos_a_ib & ~A_IB_LO_FIXED) + ks)                          \
     } else {                                                                                    \
-        A_STORE_LOOP(pos_a_ib + buf_ib * p.stride_a / BK + ks)                                  \
-    }                                                                                           \
+        A_STORE_LOOP_EX(fn_a, arr_a, pos_a_ib + buf_ib * p.stride_a / BK + ks)                  \
+    }
+
+#define STORE_B_TO_LDS_ONLY(blk)                                                                \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
@@ -959,3 +971,8 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             }                                                                                   \
         }                                                                                       \
     }
+
+#define STORE_BLOCK_TO_LDS(blk)                                                                 \
+    STORE_A_TO_LDS_EX(blk, block_a_scale_to_shmem, a_scale_zero, pre_sc, block_a_to_shmem, pre_a) \
+    STORE_B_TO_LDS_ONLY(blk)
+#endif // !ARIFI_CM1_UP_PASS
