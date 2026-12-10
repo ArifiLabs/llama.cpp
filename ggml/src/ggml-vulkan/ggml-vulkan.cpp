@@ -2692,7 +2692,7 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
     return supported;
 }
 
-static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type, bool fused_gu = false) {
 
     bool has_dm   = false;    // d+m as vec2 + b-side sum
     bool has_kvalues = false;
@@ -2714,13 +2714,17 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     const uint32_t BN         = warptile[2];
 
     const uint32_t BK      = 32;
-    const uint32_t BK_STEP = mul_mat_id ? 2u : 4u;
+    const uint32_t BK_STEP = (mul_mat_id || fused_gu) ? 2u : 4u;
     const uint32_t QPITCH  = BK_STEP * (BK / 4u) + 4u;
 
     uint32_t total = 0;
     total += BM * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_a_qs
     total += BN * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_b_qs
     total += BM * BK_STEP * 2u * (uint32_t)sizeof(float); // buf_a_dm / buf_a_dn (vec2) or buf_a_d (2 scales)
+    if (fused_gu) {
+        total += BM * QPITCH * (uint32_t)sizeof(uint32_t);    // buf_a_up_qs
+        total += BM * BK_STEP * 2u * (uint32_t)sizeof(float); // buf_a_up_dm / buf_a_up_dn / buf_a_up_d
+    }
     total += BN * BK_STEP * (uint32_t)sizeof(float);     // buf_b_d
     if (has_dm) {
         total += BN * BK_STEP * (uint32_t)sizeof(float); // buf_b_s
@@ -3901,7 +3905,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
-            auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            // For fused_gu, start from tc_base (BK_STEP=2 + BM<=64 fits 64x128 in 24 KiB LDS even where unfused 128x128 BK_STEP=4 exceeds 32 KiB)
+            // and filter by exact fused_gu shmem support after resizing.
+            auto tc = key.fused_gu ? tc_base : filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (mmid_bn32 && key.mul_mat_id && !tc.empty() && cm1_sg == 32u && tc[0].warptile.size() > WARP_SIZE_IDX && tc[0].warptile[2] == 32u) {
                 // hq145 MoE-Prefill: upgrade is_id small tile to BM=64, BN=32, BS=64 (2 wave32s in M x 1 in N -> 2x B reuse, 0 idle warps)
                 auto wt = tc[0].warptile;
@@ -3912,10 +3918,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             if (key.fused_gu && !tc.empty()) {
                 // ArifiLabs v1.2.5: fused gate+up holds both sums & sums_up in VGPRs; halve WM per warp (16 on wave32,
-                // 32 on wave64) and double BS so total accumulators stay at 32 VGPRs/lane (matching unfused CM1) and
-                // per-thread A/B prefetch VGPRs drop in half (eliminating the 253-VGPR ceiling cliff on iq3_s).
-                const uint32_t max_inv = std::min(device->properties.limits.maxComputeWorkGroupInvocations,
-                                                  device->properties.limits.maxComputeWorkGroupSize[0]);
+                // 32 on wave64) and cap BS <= 256 (8 wave32s / 4 wave64s) so RDNA3/3.5 never hits the BS=512 128-VGPR
+                // hardware ceiling (which caused 144 B scratch spill on 64x128 BS=512).
+                const uint32_t max_inv = std::min({device->properties.limits.maxComputeWorkGroupInvocations,
+                                                   device->properties.limits.maxComputeWorkGroupSize[0],
+                                                   256u});
                 const uint32_t target_wm = (cm1_sg == 32u) ? 16u : 32u;
                 for (auto & cfg : tc) {
                     if (cfg.warptile.size() <= WARP_SIZE_IDX) { continue; }
@@ -3923,16 +3930,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     uint32_t bm = wt[1];
                     uint32_t bn = wt[2];
                     const uint32_t wn = wt[5];
-                    // Cap BM at 64 on large tiles so BS stays <= 512 (8-16 warps).
+                    // Cap BM at 64 on large tiles; for BN>=128 under BS<=256, keep WM=32 (wave32) / WM=64 (wave64) if allowed.
                     if (bm > 64u && bn >= 128u) {
                         bm = 64u;
                     }
-                    // Upgrade RADV wave64 32x32 tile to 64x32 (2 wave64s in M -> 2x B reuse, still 32 acc VGPRs/lane).
-                    if (cm1_sg == 64u && bm == 32u && bn == 32u && mmid_bn32) {
+                    // Upgrade RADV wave64 32x32 tile to 64x32 on MUL_MAT_ID (2 wave64s in M -> 2x B reuse, still 32 acc VGPRs/lane).
+                    if (key.mul_mat_id && cm1_sg == 64u && bm == 32u && bn == 32u && mmid_bn32) {
                         bm = 64u;
                     }
-                    const uint32_t wm = std::min(target_wm, bm);
-                    const uint32_t bs = cm1_sg * (bm / wm) * (bn / wn);
+                    uint32_t wm = std::min(target_wm, bm);
+                    uint32_t bs = cm1_sg * (bm / wm) * (bn / wn);
+                    if (bs > max_inv && (bm % (wm * 2u)) == 0u) {
+                        wm *= 2u;
+                        bs = cm1_sg * (bm / wm) * (bn / wn);
+                    }
                     if (wm >= wt[7] && (bm % wm) == 0u && bs <= max_inv) {
                         wt[0] = bs;
                         wt[1] = bm;
@@ -3941,6 +3952,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         cfg.wg_denoms = { bm, bn, 1u };
                     }
                 }
+                tc.erase(std::remove_if(tc.begin(), tc.end(), [&](const vk_tile_config & cfg) {
+                    return cfg.warptile[0] > max_inv ||
+                           !ggml_vk_matmul_cm1_int_shmem_support(device, cfg.warptile, key.mul_mat_id, key.type_a, true);
+                }), tc.end());
             }
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
         };
@@ -4043,6 +4058,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
+            // ArifiLabs v1.2.5: fused dense INT8-CM1 MUL_MAT_GATE_UP_SWIGLU (create_mm_pipelines adds +1 -> param_count=4, binding 3 = AUp, BK_STEP=2 -> <=24 KiB LDS)
+            cm1_create_mmq({GGML_TYPE_Q4_0,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q4_0_q8_1",    matmul_gu_q4_0_q8_1_cm1_len,    matmul_gu_q4_0_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q4_1_q8_1",    matmul_gu_q4_1_q8_1_cm1_len,    matmul_gu_q4_1_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
+            cm1_create_mmq({GGML_TYPE_Q5_0,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q5_0_q8_1",    matmul_gu_q5_0_q8_1_cm1_len,    matmul_gu_q5_0_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q5_1_q8_1",    matmul_gu_q5_1_q8_1_cm1_len,    matmul_gu_q5_1_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
+            cm1_create_mmq({GGML_TYPE_Q8_0,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q8_0_q8_1",    matmul_gu_q8_0_q8_1_cm1_len,    matmul_gu_q8_0_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_iq2_xxs_q8_1", matmul_gu_iq2_xxs_q8_1_cm1_len, matmul_gu_iq2_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ2_XS,  GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_iq2_xs_q8_1",  matmul_gu_iq2_xs_q8_1_cm1_len,  matmul_gu_iq2_xs_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ2_S,   GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_iq2_s_q8_1",   matmul_gu_iq2_s_q8_1_cm1_len,   matmul_gu_iq2_s_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ3_S,   GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_iq3_s_q8_1",   matmul_gu_iq3_s_q8_1_cm1_len,   matmul_gu_iq3_s_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_IQ3_XXS, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_iq3_xxs_q8_1", matmul_gu_iq3_xxs_q8_1_cm1_len, matmul_gu_iq3_xxs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            if (!(rdna3 && !arifi_iq4nl_mmq_env())) { cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_iq4_nl_q8_1",  matmul_gu_iq4_nl_q8_1_cm1_len,  matmul_gu_iq4_nl_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
+            cm1_create_mmq({GGML_TYPE_IQ4_XS,  GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_iq4_xs_q8_1",  matmul_gu_iq4_xs_q8_1_cm1_len,  matmul_gu_iq4_xs_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_MXFP4,   GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_mxfp4_q8_1",   matmul_gu_mxfp4_q8_1_cm1_len,   matmul_gu_mxfp4_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create_mmq({GGML_TYPE_Q3_K,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_q3_k_q8_1",    matmul_gu_q3_k_q8_1_cm1_len,    matmul_gu_q3_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q4_k_q8_1",    matmul_gu_q4_k_q8_1_cm1_len,    matmul_gu_q4_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q5_k_q8_1",    matmul_gu_q5_k_q8_1_cm1_len,    matmul_gu_q5_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
+            cm1_create_mmq({GGML_TYPE_Q6_K,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_q6_k_q8_1",    matmul_gu_q6_k_q8_1_cm1_len,    matmul_gu_q6_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
+            if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_nvfp4_q8_1",   matmul_gu_nvfp4_q8_1_cm1_len,   matmul_gu_nvfp4_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
         }
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, true}, tc_mmq, "matmul_f8_e4m3_f32_f16acc", matmul_f8_e4m3_f32_f16acc_cm1_len, matmul_f8_e4m3_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -9199,7 +9233,7 @@ void ggml_vk_matmul(
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
         uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes,
-        const vk_subbuffer * ws_buf, uint32_t weight_scale_mode) {
+        const vk_subbuffer * ws_buf, uint32_t weight_scale_mode, const vk_subbuffer * a_up_buf) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     if (stream_k_groups != 0) {
         GGML_ASSERT(batch_stride_d == m * n);
@@ -9275,7 +9309,7 @@ void ggml_vk_matmul(
                 if (pipeline->parameter_count == 5) {
                     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk, (weight_scale_mode != 0u && ws_buf != nullptr) ? *ws_buf : d_chunk }, pc, { m, n_chunk, groups_z });
                 } else {
-                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, a_up_buf != nullptr ? *a_up_buf : d_chunk }, pc, { m, n_chunk, groups_z });
                 }
                 base_work_group_z += groups_z;
             }
@@ -9797,7 +9831,69 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
-static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, bool allow_ws_fold = true) {
+static bool arifi_mm_cm1_gu_env() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_MM_CM1_GU");
+        if (e != nullptr && *e) { return atoi(e) != 0; }
+        return true;
+    }();
+    return enabled;
+}
+
+static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_type src0_type, uint64_t ne01, uint64_t ne10, uint64_t ne11) {
+    // arifi lane-296 N12 (row 38): int8 coopmat1 MMQ wins prefill (n >= 48) but loses small-tile widths
+    // (n=9..32, served -ub 32). Below cm1_int_min_n, take the f32-B coopmat1 quant kernel instead.
+    // arifi v1.1.6: on RDNA3, IQ4_XS narrow-N (n=9..47) FP16-WMMA stalls at ~854 GFLOPS on wide-M/short-K
+    // matrices (ffn_gate/up, attn_qkv: ne10 < 2*ne01), whereas INT8-CM1 hits 1915 GFLOPS (+2.24x) while
+    // ffn_down (ne10 >= 2*ne01) stays on 3689 GFLOPS FP16-WMMA. Opt-out: GGML_ARIFI_IQ4XS_CM1_HYBRID=0.
+    static const int iq4xs_cm1_hybrid = [] {
+        const char * e = getenv("GGML_ARIFI_IQ4XS_CM1_HYBRID");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1;
+    }();
+    const bool rdna3_cm1_int_allowed = !(ctx->device->architecture == AMD_RDNA3 && !arifi_rdna3_cm1_int_env(ctx->device));
+    const bool iq4xs_verify_cm1 = src0_type == GGML_TYPE_IQ4_XS && ctx->device->architecture == AMD_RDNA3 &&
+                                  iq4xs_cm1_hybrid > 0 && ne10 < 2 * ne01 &&
+                                  (iq4xs_cm1_hybrid >= 2 ? (ne11 >= 9) : (ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n));
+    const bool q4k_verify_cm1   = src0_type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
+                                  iq4xs_cm1_hybrid > 0 && ne10 >= 2 * ne01 &&
+                                  ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
+    static const int iq3s_cm1_mode = [] {
+        const char * e = getenv("GGML_ARIFI_IQ3S_CM1");
+        if (e != nullptr && *e) { return atoi(e); }
+        return 1; // default ON (1 = n >= cm1_int_min_n; 2 = all n >= 9; 0 = off)
+    }();
+    const bool iq3s_cm1_skip = src0_type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
+    const bool iq3s_verify_cm1 = src0_type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
+    static const int q5k_cm1_env = [] {
+        const char * e = getenv("GGML_ARIFI_Q5K_CM1");
+        return (e != nullptr && *e) ? atoi(e) : -1;
+    }();
+    static const int q6k_cm1_env = [] {
+        const char * e = getenv("GGML_ARIFI_Q6K_CM1");
+        return (e != nullptr && *e) ? atoi(e) : -1;
+    }();
+    const bool is_radv = ctx->device->driver_id == vk::DriverId::eMesaRadv;
+    // arifi v1.2.2: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4);
+    // default OFF on Mesa RADV wave64 (SER7 780M 4-corner ablation: +0.75% recovered on Nemotron pp2048).
+    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 1);
+    const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : (is_radv ? 0 : 1);
+    const bool q5k_cm1_skip = src0_type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
+                              (q5k_cm1_mode == 0 || ne01 < 1024);
+    const bool q6k_cm1_skip = src0_type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
+                              q6k_cm1_mode == 0;
+    const bool iq4xs_prefill_skip = ((src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q4_K) &&
+                                     !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_cm1_skip || q6k_cm1_skip;
+    const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
+                              (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
+    return !iq4xs_prefill_skip &&
+           (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
+            ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || iq3s_verify_cm1);
+}
+
+static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, bool allow_ws_fold = true, const ggml_tensor * src0_up = nullptr, const ggml_tensor * prec_node = nullptr) {
+    const bool fused_gu = (src0_up != nullptr);
+    const ggml_tensor * prec_dst = (prec_node != nullptr) ? prec_node : dst;
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -9850,57 +9946,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = (src0->type == GGML_TYPE_BF16 && !bf16_f16_cm1) ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    // arifi lane-296 N12 (row 38): int8 coopmat1 MMQ wins prefill (n >= 48) but loses small-tile widths
-    // (n=9..32, served -ub 32). Below cm1_int_min_n, take the f32-B coopmat1 quant kernel instead.
-    // arifi v1.1.6: on RDNA3, IQ4_XS narrow-N (n=9..47) FP16-WMMA stalls at ~854 GFLOPS on wide-M/short-K
-    // matrices (ffn_gate/up, attn_qkv: ne10 < 2*ne01), whereas INT8-CM1 hits 1915 GFLOPS (+2.24x) while
-    // ffn_down (ne10 >= 2*ne01) stays on 3689 GFLOPS FP16-WMMA. Opt-out: GGML_ARIFI_IQ4XS_CM1_HYBRID=0.
-    static const int iq4xs_cm1_hybrid = [] {
-        const char * e = getenv("GGML_ARIFI_IQ4XS_CM1_HYBRID");
-        if (e != nullptr && *e) { return atoi(e); }
-        return 1;
-    }();
-    const bool rdna3_cm1_int_allowed = !(ctx->device->architecture == AMD_RDNA3 && !arifi_rdna3_cm1_int_env(ctx->device));
-    const bool iq4xs_verify_cm1 = src0->type == GGML_TYPE_IQ4_XS && ctx->device->architecture == AMD_RDNA3 &&
-                                  iq4xs_cm1_hybrid > 0 && ne10 < 2 * ne01 &&
-                                  (iq4xs_cm1_hybrid >= 2 ? (ne11 >= 9) : (ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n));
-    const bool q4k_verify_cm1   = src0->type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
-                                  iq4xs_cm1_hybrid > 0 && ne10 >= 2 * ne01 &&
-                                  ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
-    static const int iq3s_cm1_mode = [] {
-        const char * e = getenv("GGML_ARIFI_IQ3S_CM1");
-        if (e != nullptr && *e) { return atoi(e); }
-        return 1; // default ON (1 = n >= cm1_int_min_n; 2 = all n >= 9; 0 = off)
-    }();
-    const bool iq3s_cm1_skip = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
-    const bool iq3s_verify_cm1 = src0->type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
-    static const int q5k_cm1_env = [] {
-        const char * e = getenv("GGML_ARIFI_Q5K_CM1");
-        return (e != nullptr && *e) ? atoi(e) : -1;
-    }();
-    static const int q6k_cm1_env = [] {
-        const char * e = getenv("GGML_ARIFI_Q6K_CM1");
-        return (e != nullptr && *e) ? atoi(e) : -1;
-    }();
-    const bool is_radv = ctx->device->driver_id == vk::DriverId::eMesaRadv;
-    // arifi v1.2.2: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4);
-    // default OFF on Mesa RADV wave64 (SER7 780M 4-corner ablation: +0.75% recovered on Nemotron pp2048).
-    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 1);
-    const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : (is_radv ? 0 : 1);
-    const bool q5k_cm1_skip = src0->type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
-                              (q5k_cm1_mode == 0 || ne01 < 1024);
-    const bool q6k_cm1_skip = src0->type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
-                              q6k_cm1_mode == 0;
-    const bool iq4xs_prefill_skip = ((src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K) &&
-                                     !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_cm1_skip || q6k_cm1_skip;
-    const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
-                              (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
-    const bool cm1_int_width_ok = !iq4xs_prefill_skip &&
-                                  (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
-                                   ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || iq3s_verify_cm1);
+    const bool cm1_int_width_ok = arifi_mm_cm1_int_width_ok(ctx, src0->type, ne01, ne10, ne11);
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 cm1_int_width_ok &&
-                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(prec_dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps,
     // except on coopmat1 below cm1_int_min_n where f32-B avoids the small-n f16-B regression (row 38 N12).
     // (N11 availability guard for f32-B-only types is carried natively by ggml_vk_mul_mat_b_type, #29069.)
@@ -9909,8 +9958,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                              (ctx->device->cm1_f16b_mode == 0u && ne11 >= ctx->device->cm1_int_min_n);
     const bool prefer_f16_b = is_coopmat && cm1_f16b_ok && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
-                                        ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
+    const ggml_type y_kernel_type = fused_gu
+        ? GGML_TYPE_Q8_1
+        : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+                                 ggml_prec_get_acc(prec_dst), false, can_quantize_y, prefer_f16_b);
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
@@ -9919,7 +9970,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(prec_dst), false, false, fused_gu);
 
     const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
     const bool qy_needs_dequant = y_needs_reformat;
@@ -9927,10 +9978,11 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (qx_needs_dequant) {
         // dequant src0 to f16
         mmp_type_a = f16_type;
-        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(prec_dst));
     }
 
     GGML_ASSERT(mmp_map != nullptr);
+    GGML_ASSERT(!fused_gu || !qx_needs_dequant);
 
     const std::vector<vk_matmul_pipeline_pair> * regular_mmp_map = mmp_map;
     bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k;
@@ -10161,6 +10213,24 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
     }
 
+    vk_subbuffer x_up_sub{};
+    if (fused_gu) {
+        GGML_ASSERT(split_k == 1 && stream_k_groups == 0);
+        vk_buffer d_X_up = nullptr;
+        size_t x_up_buf_offset = 0;
+        if (ctx->device->uma) {
+            ggml_vk_host_get(ctx->device, src0_up->data, d_X_up, x_up_buf_offset);
+        }
+        if (d_X_up == nullptr) {
+            ggml_backend_vk_buffer_context * src0_up_buf_ctx = (ggml_backend_vk_buffer_context *)src0_up->buffer->context;
+            d_X_up = src0_up_buf_ctx->dev_buffer;
+            x_up_buf_offset = vk_tensor_offset(src0_up) + src0_up->view_offs;
+            GGML_ASSERT(d_X_up != nullptr);
+        }
+        const uint64_t x_up_range = std::min<uint64_t>(ggml_vk_align_size(ggml_nbytes(src0_up), 4), d_X_up->size - x_up_buf_offset);
+        x_up_sub = { d_X_up, x_up_buf_offset, x_up_range };
+    }
+
     // compute
     ggml_vk_matmul(
         ctx, subctx, pipeline,
@@ -10170,7 +10240,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
         b_col_bytes, (uint64_t)dst->nb[1],
-        ws_mode != 0u ? &ws_sub : nullptr, ws_mode
+        ws_mode != 0u ? &ws_sub : nullptr, ws_mode,
+        fused_gu ? &x_up_sub : nullptr
     );  // NOLINT
 
     if (x_non_contig || qx_needs_dequant) {
@@ -11470,6 +11541,14 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
                get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
+    } else if (ctx->fused_gate_up_swiglu_cm1) {
+        ggml_tensor * m0  = cgraph->nodes[node_idx + 0];
+        ggml_tensor * m1  = cgraph->nodes[node_idx + 1];
+        ggml_tensor * glu = cgraph->nodes[node_idx + 2];
+        const bool m0_is_gate = (glu->src[0] == m0 && glu->src[1] == m1);
+        ggml_tensor * gate_node = m0_is_gate ? m0 : m1;
+        ggml_tensor * up_node   = m0_is_gate ? m1 : m0;
+        folded = ggml_vk_mul_mat_q_f16(ctx, subctx, gate_node->src[0], gate_node->src[1], glu, true, false, up_node->src[0], gate_node);
     } else if (ctx->fused_gate_up_swiglu) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = true;
@@ -18623,7 +18702,7 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
     const bool is_id = (m0->op == GGML_OP_MUL_MAT_ID && m1->op == GGML_OP_MUL_MAT_ID);
     const bool is_mm = (m0->op == GGML_OP_MUL_MAT    && m1->op == GGML_OP_MUL_MAT);
     if (is_id && (mode & 1) == 0) { return 0; }
-    if (is_mm && (mode & 2) == 0) { return 0; }
+    if (is_mm && (mode & 2) == 0 && !arifi_mm_cm1_gu_env()) { return 0; }
     if (!is_id && !is_mm) { return 0; }
 
     const bool m0_is_gate = (glu->src[0] == m0 && glu->src[1] == m1);
@@ -18740,14 +18819,34 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
         }
         return 0;
     } else {
-        if (ne11 == 0 || ne11 > ggml_vk_mul_mat_vec_max_cols(ctx->device) || (ne11 > 1 && src1->ne[2] * src1->ne[3] != 1)) {
+        if (ne11 == 0 || (ne11 > 1 && src1->ne[2] * src1->ne[3] != 1)) {
             return 0;
         }
-        const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, gate_w->type);
-        if (!use_q8 || ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type][ne11 - 1] == nullptr) {
-            return 0;
+        if (ne11 <= ggml_vk_mul_mat_vec_max_cols(ctx->device)) {
+            if ((mode & 2) == 0) {
+                return 0;
+            }
+            const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, gate_w->type);
+            if (!use_q8 || ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type][ne11 - 1] == nullptr) {
+                return 0;
+            }
+            return 1;
         }
-        return 1;
+        // ArifiLabs v1.2.5: fused dense INT8-CM1 MUL_MAT_GATE_UP_SWIGLU for prefill widths (ne11 > max_cols).
+        if (arifi_mm_cm1_gu_env() &&
+            gate_node->src[2] == nullptr && up_node->src[2] == nullptr &&
+            gate_w->ne[2] == 1 && gate_w->ne[3] == 1 &&
+            src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ctx->device->coopmat_int_support && !ctx->device->coopmat2 && allows_q8 &&
+            arifi_mm_cm1_int_width_ok(ctx, gate_w->type, ne01, ne10, ne11) &&
+            ggml_prec_get_acc(gate_node) == ggml_prec_get_acc(up_node)) {
+            const vk_matmul_pipeline_key gu_key{gate_w->type, GGML_TYPE_Q8_1, false, false, false, true};
+            auto it = ctx->device->pipeline_matmul.find(gu_key);
+            if (it != ctx->device->pipeline_matmul.end() && !it->second.empty()) {
+                return 2;
+            }
+        }
+        return 0;
     }
 }
 
@@ -26592,21 +26691,23 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_topk_moe_pattern(topk_moe_late_softmax)) {
             continue;
         }
-        // arifi v1.2.1: preserve {MUL_MAT[_ID], MUL_MAT[_ID], GLU(SWIGLU)} adjacency & alloc deps ONLY for enabled FUSED_GATE_UP_SWIGLU modes
-        if (const int gu_mode = ggml_vk_gate_up_swiglu_mode(); gu_mode != 0) {
+        // arifi v1.2.1 + v1.2.5: preserve {MUL_MAT[_ID], MUL_MAT[_ID], GLU(SWIGLU)} adjacency & alloc deps ONLY for enabled FUSED_GATE_UP_SWIGLU modes
+        if (const int gu_mode = ggml_vk_gate_up_swiglu_mode(); gu_mode != 0 || arifi_mm_cm1_gu_env()) {
             static constexpr std::initializer_list<ggml_op> gate_up_id_pat = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
             static constexpr std::initializer_list<ggml_op> gate_up_mm_pat = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
-            auto keep_gu = [&](const std::initializer_list<ggml_op> & pat) -> bool {
+            auto keep_gu = [&](const std::initializer_list<ggml_op> & pat, bool require_prefill_n) -> bool {
                 if (!match_pattern(pat, first_unused)) { return false; }
                 const ggml_tensor * m0  = graph->nodes[first_unused + 0];
                 const ggml_tensor * m1  = graph->nodes[first_unused + 1];
                 const ggml_tensor * glu = graph->nodes[first_unused + 2];
+                if (require_prefill_n && (m0->src[1] == nullptr || m0->src[1]->ne[1] <= mul_mat_vec_max_cols)) { return false; }
                 if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0) { return false; }
                 if (!((glu->src[0] == m0 && glu->src[1] == m1) || (glu->src[0] == m1 && glu->src[1] == m0))) { return false; }
                 add_pattern_alloc_deps(pat, first_unused + 2);
                 return keep_pattern(pat);
             };
-            if (((gu_mode & 1) && keep_gu(gate_up_id_pat)) || ((gu_mode & 2) && keep_gu(gate_up_mm_pat))) {
+            if (((gu_mode & 1) && keep_gu(gate_up_id_pat, false)) ||
+                (((gu_mode & 2) || arifi_mm_cm1_gu_env()) && keep_gu(gate_up_mm_pat, (gu_mode & 2) == 0))) {
                 continue;
             }
         }

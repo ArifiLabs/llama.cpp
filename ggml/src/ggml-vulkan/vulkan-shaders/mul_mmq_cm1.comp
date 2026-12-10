@@ -53,16 +53,19 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#define AUP_BINDING 5
+#else
+#define AUP_BINDING 3
+#endif
 #ifdef ARIFI_GATE_UP_SWIGLU
-layout (binding = 5) readonly buffer AUp {A_TYPE data_a_up[];};
+layout (binding = AUP_BINDING) readonly buffer AUp {A_TYPE data_a_up[];};
 #if defined(A_TYPE_PACKED16)
-layout (binding = 5) readonly buffer AUp_PACKED16 {A_TYPE_PACKED16 data_a_up_packed16[];};
+layout (binding = AUP_BINDING) readonly buffer AUp_PACKED16 {A_TYPE_PACKED16 data_a_up_packed16[];};
 #endif
 #if defined(A_TYPE_PACKED32)
-layout (binding = 5) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_packed32[];};
+layout (binding = AUP_BINDING) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_packed32[];};
 #endif
-layout (binding = 5) readonly buffer AUp_U32 {uint32_t data_a_up_u32[];};
-#endif
+layout (binding = AUP_BINDING) readonly buffer AUp_U32 {uint32_t data_a_up_u32[];};
 #endif
 
 layout (push_constant) uniform parameter
@@ -111,7 +114,7 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) || defined(ARIFI_GATE_UP_SWIGLU)
 #define BK_STEP 2
 #else
 #define BK_STEP 4
@@ -272,9 +275,14 @@ void main() {
     // L2-friendly workgroup scheduling
     const uint blocks_n = (p.N + BN - 1) / BN;
 #if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
-    const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
+    const uint a_panel_bytes_1 = (BM * p.K) / 2 + (BM * p.K) / 32;
 #else
-    const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;
+    const uint a_panel_bytes_1 = BM * p.K + (BM * p.K) / 16;
+#endif
+#ifdef ARIFI_GATE_UP_SWIGLU
+    const uint a_panel_bytes = 2u * a_panel_bytes_1;
+#else
+    const uint a_panel_bytes = a_panel_bytes_1;
 #endif
     const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
     const uint tiles_per_group = group_m * blocks_n;
@@ -565,19 +573,23 @@ void main() {
     // and restrict dense MUL_MAT staging to wave32 (RADV wave64 regresses -3.9..-22% on dense MUL_MAT due to per-tile barriers).
     const uint stage_stride   = TM + 1u;
     const uint stage_per_warp = TN * stage_stride;
+    const uint num_warps      = BLOCK_SIZE / WARP;
+    const uint warps_per_buf  = (BM * QPITCH) / stage_per_warp;
 #ifdef MUL_MAT_ID
-    const bool use_lds_stage  = ((BLOCK_SIZE / WARP) * stage_per_warp <= BM * QPITCH) && ((WARP % TM) == 0u);
+    const bool use_lds_stage  = (num_warps <= warps_per_buf) && ((WARP % TM) == 0u);
+#elif defined(ARIFI_GATE_UP_SWIGLU)
+    const bool use_lds_stage  = (warps_per_buf >= 1u) && (WARP == 32u) && ((WARP % TM) == 0u);
 #else
-    const bool use_lds_stage  = ((BLOCK_SIZE / WARP) * stage_per_warp <= BM * QPITCH) && (WARP == 32u) && ((WARP % TM) == 0u);
+    const bool use_lds_stage  = (num_warps <= warps_per_buf) && (WARP == 32u) && ((WARP % TM) == 0u);
 #endif
 
     if (use_lds_stage) {
-        const uint wbase    = warp_i * stage_per_warp;
         const uint store_r  = gl_SubgroupInvocationID % TM;
         const uint store_c0 = gl_SubgroupInvocationID / TM;
         const uint col_step = WARP / TM;
 
 #ifdef MUL_MAT_ID
+        const uint wbase    = warp_i * stage_per_warp;
         [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
             const uint row_g = dr + r * TM + store_r;
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
@@ -602,7 +614,57 @@ void main() {
                 subgroupBarrier();
             }
         }
+#elif defined(ARIFI_GATE_UP_SWIGLU)
+        // Reuse both dead buf_a_qs and buf_a_up_qs for coalesced 16-lane stores (1 pass on 64x64, 2 passes on 64x128).
+        const uint offsets    = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+        const uint pass_warps = 2u * warps_per_buf;
+        const uint n_passes   = (num_warps + pass_warps - 1u) / pass_warps;
+
+        for (uint pass = 0u; pass < n_passes; pass++) {
+            const uint p0 = pass * pass_warps;
+            if (warp_i >= p0 && warp_i < p0 + pass_warps) {
+                const uint local_w    = warp_i - p0;
+                const bool use_up_buf = (local_w >= warps_per_buf);
+                const uint wbase      = (use_up_buf ? (local_w - warps_per_buf) : local_w) * stage_per_warp;
+
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint row_g = dr + r * TM + store_r;
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        const uint tile_idx = r * cms_per_col + c;
+                        if (use_up_buf) {
+                            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                                buf_a_up_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                            }
+                        } else {
+                            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                                buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                            }
+                        }
+                        memoryBarrierShared();
+                        subgroupBarrier();
+
+                        if (row_g < p.M) {
+                            [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                                const uint local_c = store_c0 + k * col_step;
+                                const uint col_g = dc + c * TN + local_c;
+                                if (col_g < p.N) {
+                                    const uint bits = use_up_buf
+                                        ? buf_a_up_qs[wbase + local_c * stage_stride + store_r]
+                                        : buf_a_qs[wbase + local_c * stage_stride + store_r];
+                                    data_d[offsets + col_g * p.stride_d + row_g] = D_TYPE(uintBitsToFloat(bits));
+                                }
+                            }
+                        }
+                        subgroupBarrier();
+                    }
+                }
+            }
+            if (n_passes > 1u) {
+                barrier();
+            }
+        }
 #else
+        const uint wbase    = warp_i * stage_per_warp;
         const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
 
         [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
