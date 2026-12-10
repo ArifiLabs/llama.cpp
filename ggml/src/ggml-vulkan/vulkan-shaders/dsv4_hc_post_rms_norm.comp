@@ -58,9 +58,45 @@ layout(binding = 6, std430) writeonly buffer XN { VEC_T data_xn[]; };
 
 #if USE_SUBGROUP_ADD
 shared float sumsh[64];
+shared vec4  sumsh4[64];
 #else
 shared float sumsh[BLOCK_SIZE];
+shared vec4  sumsh4[BLOCK_SIZE];
 #endif
+
+vec4 reduce_scale4(const uint tid, vec4 sum) {
+#if USE_SUBGROUP_ADD
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        sumsh4[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = vec4(0.0f);
+    if (gl_NumSubgroups <= 4u) {
+        [[unroll]] for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            sum += sumsh4[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh4[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+#else
+    sumsh4[tid] = sum;
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (tid < uint(s)) {
+            sum += sumsh4[tid + uint(s)];
+            sumsh4[tid] = sum;
+        }
+        barrier();
+    }
+    sum = sumsh4[0];
+#endif
+    const vec4 mean = sum / float(n_embd);
+    return inversesqrt(mean + vec4(eps));
+}
 
 float reduce_scale(const uint tid, float sum) {
 #if USE_SUBGROUP_ADD
@@ -104,6 +140,103 @@ void main() {
     }
     const uint tid = gl_LocalInvocationID.x;
 
+#if VEC4
+    const uint n_vec = n_embd >> 2u;
+    // ArifiLabs v1.2.5: 4-stream coalesced mode (gl_NumWorkGroups.x == 1, HAS_COMB == 1, n_vec <= BLOCK_SIZE).
+    // Loads data_x, data_r[0..3], and broadcast data_w ONCE per token (4x less DRAM/L2 read traffic + 1 barrier vs 4).
+    if (gl_NumWorkGroups.x == 1u && HAS_COMB == 1u && n_vec <= BLOCK_SIZE) {
+        const uint pb = p_offset + it * nbp1;
+        const float p0 = data_p[pb + 0u * nbp0];
+        const float p1 = data_p[pb + 1u * nbp0];
+        const float p2 = data_p[pb + 2u * nbp0];
+        const float p3 = data_p[pb + 3u * nbp0];
+        const float pw0 = gate != 0u ? (1.0f / (1.0f + exp(-(p0 * gate_scale_in)))) * gate_scale_out : p0;
+        const float pw1 = gate != 0u ? (1.0f / (1.0f + exp(-(p1 * gate_scale_in)))) * gate_scale_out : p1;
+        const float pw2 = gate != 0u ? (1.0f / (1.0f + exp(-(p2 * gate_scale_in)))) * gate_scale_out : p2;
+        const float pw3 = gate != 0u ? (1.0f / (1.0f + exp(-(p3 * gate_scale_in)))) * gate_scale_out : p3;
+
+        const uint cb_t = c_offset + it * nbc2;
+        const uint xb   = x_offset  + it * nbx1;
+        const uint rb   = r_offset  + it * nbr2;
+        const uint db   = d_offset  + it * nbd2;
+        const uint wb   = w_offset  + it * nbw2;
+        const uint xnb  = xn_offset + it * nbxn2;
+
+        VEC_T res0 = VEC_T(0.0f), res1 = VEC_T(0.0f), res2 = VEC_T(0.0f), res3 = VEC_T(0.0f);
+        vec4 s4 = vec4(0.0f);
+
+        if (tid < n_vec) {
+            const VEC_T xv = data_x[xb + tid];
+            const VEC_T r0 = data_r[rb + tid + 0u * nbr1];
+            const VEC_T r1 = data_r[rb + tid + 1u * nbr1];
+            const VEC_T r2 = data_r[rb + tid + 2u * nbr1];
+            const VEC_T r3 = data_r[rb + tid + 3u * nbr1];
+
+            {
+                const uint cb = cb_t + 0u * nbc0;
+                VEC_T res = xv * pw0;
+                res = fma(r0, VEC_T(data_c[cb + 0u * nbc1]), res);
+                res = fma(r1, VEC_T(data_c[cb + 1u * nbc1]), res);
+                res = fma(r2, VEC_T(data_c[cb + 2u * nbc1]), res);
+                res = fma(r3, VEC_T(data_c[cb + 3u * nbc1]), res);
+                data_d[db + 0u * nbd1 + tid] = res;
+                res0 = res;
+                s4.x = dot(res, res);
+            }
+            {
+                const uint cb = cb_t + 1u * nbc0;
+                VEC_T res = xv * pw1;
+                res = fma(r0, VEC_T(data_c[cb + 0u * nbc1]), res);
+                res = fma(r1, VEC_T(data_c[cb + 1u * nbc1]), res);
+                res = fma(r2, VEC_T(data_c[cb + 2u * nbc1]), res);
+                res = fma(r3, VEC_T(data_c[cb + 3u * nbc1]), res);
+                data_d[db + 1u * nbd1 + tid] = res;
+                res1 = res;
+                s4.y = dot(res, res);
+            }
+            {
+                const uint cb = cb_t + 2u * nbc0;
+                VEC_T res = xv * pw2;
+                res = fma(r0, VEC_T(data_c[cb + 0u * nbc1]), res);
+                res = fma(r1, VEC_T(data_c[cb + 1u * nbc1]), res);
+                res = fma(r2, VEC_T(data_c[cb + 2u * nbc1]), res);
+                res = fma(r3, VEC_T(data_c[cb + 3u * nbc1]), res);
+                data_d[db + 2u * nbd1 + tid] = res;
+                res2 = res;
+                s4.z = dot(res, res);
+            }
+            {
+                const uint cb = cb_t + 3u * nbc0;
+                VEC_T res = xv * pw3;
+                res = fma(r0, VEC_T(data_c[cb + 0u * nbc1]), res);
+                res = fma(r1, VEC_T(data_c[cb + 1u * nbc1]), res);
+                res = fma(r2, VEC_T(data_c[cb + 2u * nbc1]), res);
+                res = fma(r3, VEC_T(data_c[cb + 3u * nbc1]), res);
+                data_d[db + 3u * nbd1 + tid] = res;
+                res3 = res;
+                s4.w = dot(res, res);
+            }
+        }
+
+        const vec4 sc = reduce_scale4(tid, s4);
+        if (tid < n_vec) {
+            if (nbw1 == 0u) {
+                const VEC_T wv = data_w[wb + tid];
+                data_xn[xnb + 0u * nbxn1 + tid] = (sc.x * res0) * wv;
+                data_xn[xnb + 1u * nbxn1 + tid] = (sc.y * res1) * wv;
+                data_xn[xnb + 2u * nbxn1 + tid] = (sc.z * res2) * wv;
+                data_xn[xnb + 3u * nbxn1 + tid] = (sc.w * res3) * wv;
+            } else {
+                data_xn[xnb + 0u * nbxn1 + tid] = (sc.x * res0) * data_w[wb + 0u * nbw1 + tid];
+                data_xn[xnb + 1u * nbxn1 + tid] = (sc.y * res1) * data_w[wb + 1u * nbw1 + tid];
+                data_xn[xnb + 2u * nbxn1 + tid] = (sc.z * res2) * data_w[wb + 2u * nbw1 + tid];
+                data_xn[xnb + 3u * nbxn1 + tid] = (sc.w * res3) * data_w[wb + 3u * nbw1 + tid];
+            }
+        }
+        return;
+    }
+#endif
+
     // Workgroup-uniform gate weight for this (idst, it)
     const float p = data_p[p_offset + idst * nbp0 + it * nbp1];
     const float post_w = gate != 0u ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
@@ -124,9 +257,7 @@ void main() {
     const uint wb  = w_offset  + idst * nbw1  + it * nbw2;
     const uint xnb = xn_offset + idst * nbxn1 + it * nbxn2;
 
-#if VEC4
-    const uint n_vec = n_embd >> 2u;
-#else
+#if !VEC4
     const uint n_vec = n_embd;
 #endif
 

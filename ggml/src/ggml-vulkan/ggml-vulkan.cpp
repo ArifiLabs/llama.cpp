@@ -9953,12 +9953,13 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
         return (e != nullptr && *e) ? atoi(e) : -1;
     }();
     const bool is_radv = ctx->device->driver_id == vk::DriverId::eMesaRadv;
-    // arifi v1.2.2: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4);
+    // arifi v1.2.2 + v1.2.5: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4;
+    // lowering Q5_K min-M 1024 -> 128 accelerates Qwen4 hc_down m=260 k=8192 1.82x and shexp m=512 1.60x + fused GU);
     // default OFF on Mesa RADV wave64 (SER7 780M 4-corner ablation: +0.75% recovered on Nemotron pp2048).
-    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 1);
+    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 2);
     const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : (is_radv ? 0 : 1);
     const bool q5k_cm1_skip = src0_type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
-                              (q5k_cm1_mode == 0 || ne01 < 1024);
+                              (q5k_cm1_mode == 0 || (q5k_cm1_mode == 1 && ne01 < 1024) || (q5k_cm1_mode >= 2 && ne01 < 128));
     const bool q6k_cm1_skip = src0_type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
                               q6k_cm1_mode == 0;
     const bool iq4xs_prefill_skip = ((src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q4_K) &&
@@ -11436,7 +11437,14 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
 
     const uint32_t gy = std::min(n_tokens, 32768u);
     const uint32_t gz = CEIL_DIV(n_tokens, gy);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf, w_buf, xn_buf }, pc, { 4u, gy, gz });
+    static const bool hc4s_enabled = []() {
+        const char * e = getenv("GGML_ARIFI_HC_POST_RMS_NORM_4S");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    const bool use_4s = hc4s_enabled && use_vec4 && comb != nullptr && n_tokens >= 8u &&
+                        ((pipeline == ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_f32 && n_embd <= 2048u) ||
+                         (pipeline == ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_256_f32 && n_embd <= 1024u));
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf, w_buf, xn_buf }, pc, { use_4s ? 1u : 4u, gy, gz });
 }
 
 static void ggml_vk_shexp_gate_add_dispatch(
