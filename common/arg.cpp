@@ -2146,7 +2146,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling().set_env("LLAMA_ARG_TEMPERATURE"));
     add_opt(common_arg(
-        {"--temp-think", "--temperature-think"}, "N",
+        {"--temp-think", "--temperature-think", "--thinking-temperature"}, "N",
         "phase-aware temperature inside <think>...</think> blocks; switches back to --temp for the answer (default: -1.0 = disabled)",
         [](common_params & params, const std::string & value) {
             params.sampling.temp_think = std::stof(value);

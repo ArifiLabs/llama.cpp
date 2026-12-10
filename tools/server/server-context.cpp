@@ -2514,7 +2514,10 @@ private:
         res->res_type                 = slot.task->params.res_type;
         res->oaicompat_model          = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id        = slot.task->params.oaicompat_cmpl_id;
-        res->reasoning_auto_escalated = (slot.ra_state == server_slot::RA_ESCALATED);
+        const int8_t ra_dec = (slot.ra_state == server_slot::RA_ESCALATED) ? 2 :
+                              (slot.ra_state == server_slot::RA_FAST)      ? 1 : 0;
+        res->reasoning_auto_decision  = ra_dec;
+        res->reasoning_auto_escalated = (ra_dec == 2);
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -2582,7 +2585,10 @@ private:
         res->res_type                 = slot.task->params.res_type;
         res->oaicompat_model          = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id        = slot.task->params.oaicompat_cmpl_id;
-        res->reasoning_auto_escalated = (slot.ra_state == server_slot::RA_ESCALATED);
+        const int8_t ra_dec = (slot.ra_state == server_slot::RA_ESCALATED) ? 2 :
+                              (slot.ra_state == server_slot::RA_FAST)      ? 1 : 0;
+        res->reasoning_auto_decision  = ra_dec;
+        res->reasoning_auto_escalated = (ra_dec == 2);
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -4800,8 +4806,13 @@ private:
 
                         GGML_ASSERT(batch.size() > 0);
 
-                        // extract the logits only for the last token
-                        batch.set_output(batch.size() - 1, true);
+                        // extract the logits only for the last token (skip lm_head entirely on n_predict == 0 prefix pre-warm)
+                        const bool is_prewarm_only = (slot.n_predict_max == 0 &&
+                                                      slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                                      slot.task->params.sampling.n_probs == 0);
+                        if (!is_prewarm_only) {
+                            batch.set_output(batch.size() - 1, true);
+                        }
 
                         // and at the answer of each packed question
                         for (const int32_t pos : slot.task->decision.label_pos) {
@@ -5107,6 +5118,18 @@ private:
 
                 if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
                     send_decision(slot, batch.view, slot.i_batch - off);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
+
+                // ArifiLabs v1.2.5: zero-lm_head, zero-sample speculative prefix pre-warm (n_predict == 0)
+                if (slot.n_predict_max == 0 &&
+                    slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    slot.task->params.sampling.n_probs == 0) {
+                    slot.stats.update_prompt_last();
+                    slot.stop = STOP_TYPE_LIMIT;
+                    send_final_response(slot);
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -5851,7 +5874,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // ArifiLabs v1.2.5: attach --reasoning-auto escalation plan if oaicompat produced dual sessions
             if (chat_session_think != nullptr && chat_session_think->has_template() &&
                 data.contains("__reasoning_auto_think_prompt") && inputs.size() == 1 &&
-                task.params.n_cmpl == 1 && !task.tokens.has_mtmd && files.empty()) {
+                task.params.n_predict != 0 && task.params.n_cmpl == 1 && !task.tokens.has_mtmd && files.empty()) {
                 const json & tp_json = data.at("__reasoning_auto_think_prompt");
                 auto think_inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, tp_json, true, true, ctx_server.init_opt);
                 if (think_inputs.size() == 1 && !think_inputs[0].empty() && !task.tokens.empty()) {

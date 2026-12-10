@@ -351,6 +351,10 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             stats.to_json()},
     };
+    if (reasoning_auto_decision != 0) {
+        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
@@ -447,6 +451,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
     }
+    if (reasoning_auto_decision != 0) {
+        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
+    }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
@@ -506,6 +514,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
             {"object",             "chat.completion.chunk"},
             {"usage",              usage_json_oaicompat()},
         });
+    }
+
+    if (reasoning_auto_decision != 0 && !deltas.empty()) {
+        deltas.back()["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        deltas.back()["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
 
     if (stats.is_set()) {
@@ -1005,6 +1018,10 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         return; // begin marker only flushes headers, skip parsing
     }
     state.maybe_swap_think_session(reasoning_auto_escalated);
+    if (reasoning_auto_decision != 0 && !state.reasoning_auto_decision_sent) {
+        emit_reasoning_auto_meta = true;
+        state.reasoning_auto_decision_sent = true;
+    }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
@@ -1078,6 +1095,10 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
     }
     if (is_progress) {
         res["prompt_progress"] = progress.to_json();
+    }
+    if (emit_reasoning_auto_meta) {
+        res["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+        res["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
     }
     if (!prob_output.probs.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json({prob_output}, post_sampling_probs);
@@ -1158,6 +1179,10 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     }
 
     if (!deltas.empty()) {
+        if (emit_reasoning_auto_meta) {
+            deltas.front()["reasoning_auto"]           = (reasoning_auto_decision == 2) ? "escalated" : "fast";
+            deltas.front()["reasoning_auto_escalated"] = (reasoning_auto_decision == 2);
+        }
         auto & last_json = deltas[deltas.size() - 1];
         GGML_ASSERT(last_json.at("choices").size() >= 1);
 

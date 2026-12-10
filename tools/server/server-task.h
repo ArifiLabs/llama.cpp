@@ -139,6 +139,7 @@ struct task_result_state {
     common_chat_session chat_session; // owns all parsing for this generation
     std::optional<common_chat_session> chat_session_think; // ArifiLabs v1.2.5: --reasoning-auto escalation parser
     bool reasoning_auto_swapped = false;
+    bool reasoning_auto_decision_sent = false;
     common_chat_msg chat_msg;
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
@@ -469,6 +470,7 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
     bool reasoning_auto_escalated = false;
+    int8_t reasoning_auto_decision = 0; // 0 = off, 1 = fast, 2 = escalated
 
     // for OpenAI Responses API
     std::string oai_resp_id;
@@ -537,6 +539,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
     bool reasoning_auto_escalated = false;
+    int8_t reasoning_auto_decision = 0; // 0 = off, 1 = fast, 2 = escalated
+    bool emit_reasoning_auto_meta = false;
 
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;
