@@ -43,12 +43,21 @@ layout (push_constant) uniform parameter {
     uint sm_ne3;
     uint sm_s1;
     uint sm_s3;
-    uint mode;       // 0 = QSA Hopfield Residual (#8511), 1 = Dense PHOTON (#8510)
+    uint mode;       // 0 = QSA Hopfield Residual F16 mask (#8511), 1 = Dense PHOTON (#8510), 2 = QSA Residual I32 coverage
     float scale;
     float log_alpha;
 } p;
 
 const uint N_SG    = 256u / SG_SIZE;
+#ifdef TOK_BATCH_4
+const uint MAX_DPL = 256u / SG_SIZE;
+const uint MAX_HPW = 8u / N_SG;
+const uint TB      = 4u;
+shared uint      s_red_u[32];
+shared float16_t s_ak[2][256];
+shared float16_t s_av[2][256];
+shared float     s_alw[2];
+#else
 const uint MAX_DPL = 512u / SG_SIZE;
 const uint MAX_HPW = 16u / N_SG;
 
@@ -56,6 +65,7 @@ shared uint      s_red_u[32];
 shared float16_t s_ak[2][512];
 shared float16_t s_av[2][512];
 shared float     s_alw[2];
+#endif
 
 uint wg_sum_u32(uint v) {
     v = subgroupAdd(v);
@@ -75,14 +85,198 @@ void main() {
     const uint split = gl_WorkGroupID.x;
     const uint kvh   = gl_WorkGroupID.y;
     const uint row_z = gl_WorkGroupID.z;
-    const uint tok   = row_z % p.neq1;
-    const uint iq3   = row_z / p.neq1;
 
     const uint tid  = gl_LocalInvocationID.x;
     const uint sg   = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint G   = p.neq2 / p.nek2;
+    const uint G = p.neq2 / p.nek2;
+
+#ifdef TOK_BATCH_4
+    const uint tok_groups = (p.neq1 + 3u) / 4u;
+    const uint tok0       = (row_z % tok_groups) * 4u;
+    const uint iq3        = row_z / tok_groups;
+    const uint t_cnt      = min(4u, p.neq1 - tok0);
+    const uint ik3        = iq3 / (p.neq3 / p.nek3);
+
+    float q_reg[MAX_HPW][TB][MAX_DPL];
+    float acc_reg[MAX_HPW][TB][MAX_DPL];
+    float m_run[MAX_HPW][TB];
+    float l_run[MAX_HPW][TB];
+
+    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+        const uint h_loc  = sg + hi * N_SG;
+        const uint h_glob = kvh * G + h_loc;
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            m_run[hi][t] = -1.0e38;
+            l_run[hi][t] = 0.0;
+            const uint tok    = min(tok0 + t, p.neq1 - 1u);
+            const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                acc_reg[hi][t][e] = 0.0;
+                q_reg[hi][t][e]   = (t < t_cnt && h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+            }
+        }
+    }
+
+    const uint fm_b3 = (iq3 % p.fm_ne3) * p.fm_s3;
+
+    for (uint blk = split; blk < p.n_blks; blk += p.atom_splits) {
+        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+        if (data_built[built_idx] == 0u) {
+            continue;
+        }
+
+        uint vis_mask = 0u;
+        float log_adj[TB];
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            log_adj[t] = 0.0;
+        }
+
+        if (p.mode == 1u) {
+            [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                if (t < t_cnt && data_opened[(iq3 * p.neq1 + tok0 + t) * p.n_blks + blk] == 0u) {
+                    vis_mask |= (1u << t);
+                }
+            }
+            if (vis_mask == 0u) {
+                continue;
+            }
+        } else {
+            // Mode 2: QSA Residual with I32 coverage counts in data_opened (1 barrier, zero data_sm reads)
+            uint need_mask = 0u;
+            uint cov[TB];
+            [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                if (t < t_cnt) {
+                    cov[t] = data_opened[(iq3 * p.neq1 + tok0 + t) * p.n_blks + blk];
+                    if (cov[t] < 64u) {
+                        need_mask |= (1u << t);
+                    }
+                } else {
+                    cov[t] = 64u;
+                }
+            }
+            if (need_mask == 0u) {
+                continue;
+            }
+            uint packed = 0u;
+            if (tid < 64u) {
+                const uint cell = blk * 64u + tid;
+                [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                    if ((need_mask & (1u << t)) != 0u) {
+                        if ((data_fm[fm_b3 + (tok0 + t) * p.fm_s1 + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                            packed += (1u << (t * 8u));
+                        }
+                    }
+                }
+            }
+            const uint sg_sum = subgroupAdd(packed);
+            if (tid < 64u && lane == 0u) {
+                s_red_u[sg] = sg_sum;
+            }
+            barrier();
+            const uint tot = (SG_SIZE >= 64u) ? s_red_u[0] : (s_red_u[0] + s_red_u[1]);
+            [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                if (((tot >> (t * 8u)) & 0xFFu) == 64u) {
+                    vis_mask |= (1u << t);
+                    const uint rem = 64u - cov[t];
+                    log_adj[t] = p.log_alpha + (rem < 64u ? log(float(rem) * (1.0 / 64.0)) : 0.0);
+                }
+            }
+            if (vis_mask == 0u) {
+                barrier();
+                continue;
+            }
+        }
+
+        const uint abase = built_idx * 2u;
+        for (uint d = tid; d < p.HD; d += 256u) {
+            s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+            s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+            s_av[0][d] = data_av[(abase + 0u) * p.HD + d];
+            s_av[1][d] = data_av[(abase + 1u) * p.HD + d];
+        }
+        if (tid < 2u) {
+            s_alw[tid] = data_alw[abase + tid];
+        }
+        barrier();
+
+        [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+            const float lw_base = s_alw[a];
+            if (lw_base <= -1.0e10) {
+                continue;
+            }
+            float k_r[MAX_DPL];
+            float v_r[MAX_DPL];
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                k_r[e] = (d < p.HD) ? float(s_ak[a][d]) : 0.0;
+                v_r[e] = (d < p.HD) ? float(s_av[a][d]) : 0.0;
+            }
+            [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                const uint h_loc = sg + hi * N_SG;
+                if (h_loc >= G) {
+                    continue;
+                }
+                [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                    if ((vis_mask & (1u << t)) == 0u) {
+                        continue;
+                    }
+                    float dot = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        dot = fma(q_reg[hi][t][e], k_r[e], dot);
+                    }
+                    precise float lw  = lw_base + log_adj[t];
+                    const float sc    = subgroupAdd(dot) + lw;
+                    const float m_old = m_run[hi][t];
+                    const float m_new = max(m_old, sc);
+                    const float e_old = (l_run[hi][t] > 0.0) ? exp(m_old - m_new) : 0.0;
+                    const float e_new = exp(sc - m_new);
+                    l_run[hi][t] = l_run[hi][t] * e_old + e_new;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        acc_reg[hi][t][e] = fma(e_new, v_r[e], acc_reg[hi][t][e] * e_old);
+                    }
+                    m_run[hi][t] = m_new;
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint ne1 = p.neq2;
+    const uint ne2 = p.neq1;
+    const uint ne3 = p.neq3;
+    const uint D   = p.HD;
+
+    [[unroll]] for (uint t = 0u; t < TB; ++t) {
+        if (t >= t_cnt) {
+            break;
+        }
+        const uint tok          = tok0 + t;
+        const uint o_slot_base  = D * ne1 * (split + p.atom_splits * (tok + ne2 * iq3));
+        const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.atom_splits + ne1 * 2u * (split + p.atom_splits * (tok + ne2 * iq3));
+        [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+            const uint h_loc = sg + hi * N_SG;
+            if (h_loc >= G) {
+                continue;
+            }
+            const uint h_glob = kvh * G + h_loc;
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                if (d < D) {
+                    data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][t][e];
+                }
+            }
+            if (lane == 0u) {
+                data_atom[lm_slot_base + h_glob]       = l_run[hi][t];
+                data_atom[lm_slot_base + ne1 + h_glob] = m_run[hi][t];
+            }
+        }
+    }
+#else
+    const uint tok = row_z % p.neq1;
+    const uint iq3 = row_z / p.neq1;
     const uint ik3 = iq3 / (p.neq3 / p.nek3);
 
     // Load G query heads for this KV head into registers (compile-time constant indexing -> zero spills)
@@ -116,8 +310,7 @@ void main() {
 
         float log_adj = 0.0;
         if (p.mode == 0u) {
-            // Mode 0: QSA Zero-Drop Hopfield Residual (#8511)
-            // Exact per-cell visibility + QSA coverage count in a single packed reduction
+            // Mode 0: QSA Zero-Drop Hopfield Residual (#8511), dense F16 mask
             uint packed_cnt = 0u;
             if (tid < 64u) {
                 const uint cell = blk * 64u + tid;
@@ -129,6 +322,31 @@ void main() {
             const uint full_vis   = tot_packed >> 16;
             const uint covered    = tot_packed & 0xFFFFu;
             if (full_vis != 64u || covered >= 64u) {
+                continue;
+            }
+            const uint rem = 64u - covered;
+            log_adj = p.log_alpha + (rem < 64u ? log(float(rem) * (1.0 / 64.0)) : 0.0);
+        } else if (p.mode == 2u) {
+            // Mode 2: QSA Residual with I32 coverage counts in data_opened (1 barrier, zero data_sm reads)
+            const uint covered = data_opened[om_base + blk];
+            if (covered >= 64u) {
+                continue;
+            }
+            uint fv_cnt = 0u;
+            if (tid < 64u) {
+                const uint cell = blk * 64u + tid;
+                fv_cnt = ((data_fm[fm_row + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) ? 1u : 0u;
+            }
+            const uint sg_sum = subgroupAdd(fv_cnt);
+            if (tid < 64u && lane == 0u) {
+                s_red_u[sg] = sg_sum;
+            }
+            barrier();
+            const uint full_vis = (SG_SIZE >= 64u) ? s_red_u[0]
+                                : (SG_SIZE >= 32u) ? (s_red_u[0] + s_red_u[1])
+                                : (s_red_u[0] + s_red_u[1] + s_red_u[2] + s_red_u[3]);
+            if (full_vis != 64u) {
+                barrier();
                 continue;
             }
             const uint rem = 64u - covered;
@@ -214,4 +432,5 @@ void main() {
             data_atom[lm_slot_base + ne1 + h_glob] = m_run[hi];
         }
     }
+#endif
 }

@@ -1683,7 +1683,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
         // On multi-token prefill when KV < 2*n_sel (~4102), dense Br=32 FA beats sparse GQA Br=16 by 3x
         // while the F16 mask is <= 8 MiB. Above 2*n_sel (and on all decode/probe batches), emit compact I32 indices.
-        const bool use_i32_sel = cparams.fused_top_k_indices && cparams.flash_attn && !cparams.qsa_photon &&
+        const bool use_i32_sel = cparams.fused_top_k_indices && cparams.flash_attn &&
                                  (cparams.auto_ftki || n_tokens <= 16 || inp_kpool->n_kv >= 2 * inp_kpool->n_sel);
         if (use_i32_sel) {
             ggml_tensor * sel = ggml_top_k_indices(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_sel, n_tokens] I32
@@ -1803,7 +1803,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * full_mask = (cparams.qsa_photon && inp->self_attn_mask.rows == nullptr) ? inp->self_attn_mask.raw : nullptr;
+    ggml_tensor * full_mask = (cparams.qsa_photon && n_tokens <= 16 && inp->self_attn_mask.rows == nullptr) ? inp->self_attn_mask.raw : nullptr;
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), il, full_mask);
     cb(cur, "kqv_out", il);

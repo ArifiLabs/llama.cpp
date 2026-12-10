@@ -982,7 +982,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
             ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
             GGML_ASSERT(kpool*n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
 
-            if (cparams.fused_top_k_indices && cparams.flash_attn && !cparams.qsa_photon) {
+            if (cparams.fused_top_k_indices && cparams.flash_attn) {
                 ggml_tensor * sel = ggml_top_k_indices(ctx0, n_kv, top_k, score, inp_kpool->pool_idxs, tail); // [n_sel, n_tokens] I32
                 res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
                 cb(sel, "indexer_sel", il);

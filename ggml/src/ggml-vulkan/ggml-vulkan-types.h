@@ -1330,9 +1330,11 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     vk_pipeline pipeline_photon_build_atoms;
+    vk_pipeline pipeline_photon_qsa_cover;
     vk_pipeline pipeline_photon_score_dense;
     vk_pipeline pipeline_photon_select_dense;
     vk_pipeline pipeline_photon_atom_attn;
+    vk_pipeline pipeline_photon_atom_attn_q4;
     vk_pipeline pipeline_photon_merge_reduce;
     vk_pipeline pipeline_photon_prefill_score;
     vk_pipeline pipeline_photon_prefill_prune;

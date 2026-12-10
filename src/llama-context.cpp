@@ -824,7 +824,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 
     if (cparams.auto_ftki) {
-        cparams.fused_top_k_indices = cparams.flash_attn && cparams.fused_top_k_mask && !cparams.qsa_photon;
+        cparams.fused_top_k_indices = cparams.flash_attn && cparams.fused_top_k_mask;
         if (cparams.fused_top_k_indices) {
             LLAMA_LOG_INFO("%s: resolving direct-indexed top-k sparse attention support:\n", func);
             resolve(llm_fused_op_top_k_indices_probe, cparams.fused_top_k_indices);

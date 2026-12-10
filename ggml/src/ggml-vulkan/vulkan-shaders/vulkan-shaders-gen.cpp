@@ -1194,13 +1194,17 @@ void process_shaders() {
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
-    // arifi v1.2.2-rc4: native Vulkan PHOTON-Hopfield (QSA Zero-Drop Residual #8511 + Dense Hierarchical KV #8510)
+    // arifi v1.2.2-rc4 + v1.2.5: native Vulkan PHOTON-Hopfield (QSA Zero-Drop Residual #8511 + Dense Hierarchical KV #8510)
     string_to_spv("photon_build_atoms",  "photon_build_atoms.comp",  {});
+    string_to_spv("photon_qsa_cover",    "photon_qsa_cover.comp",    {});
     string_to_spv("photon_merge_reduce", "photon_merge_reduce.comp", {});
     for (const std::string sg : {"16", "32", "64"}) {
         string_to_spv("photon_score_dense_sg"    + sg, "photon_score_dense.comp",    {{"SG_SIZE", sg + "u"}});
         string_to_spv("photon_select_dense_sg"   + sg, "photon_select_dense.comp",   {{"SG_SIZE", sg + "u"}});
         string_to_spv("photon_atom_attn_sg"      + sg, "photon_atom_attn.comp",      {{"SG_SIZE", sg + "u"}});
+        if (sg == "32" || sg == "64") {
+            string_to_spv("photon_atom_attn_q4_sg" + sg, "photon_atom_attn.comp", {{"SG_SIZE", sg + "u"}, {"TOK_BATCH_4", "1"}});
+        }
         string_to_spv("photon_prefill_score_sg"  + sg, "photon_prefill_score.comp",  {{"SG_SIZE", sg + "u"}});
         string_to_spv("photon_prefill_prune_sg"  + sg, "photon_prefill_prune.comp",  {{"SG_SIZE", sg + "u"}});
     }

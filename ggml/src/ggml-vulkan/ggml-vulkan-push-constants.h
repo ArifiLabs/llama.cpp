@@ -1233,6 +1233,20 @@ struct vk_op_photon_prefill_prune_push_constants {
 };
 static_assert(sizeof(vk_op_photon_prefill_prune_push_constants) <= 128, "photon_prefill_prune pc > 128B");
 
+struct vk_op_photon_qsa_cover_push_constants {
+    uint32_t KV;
+    uint32_t n_blks;
+    uint32_t n_sel;
+    uint32_t neq1;
+    uint32_t neq3;
+    uint32_t idx_s1;
+    uint32_t idx_s3;
+    uint32_t fm_ne3;
+    uint32_t fm_s1;
+    uint32_t fm_s3;
+};
+static_assert(sizeof(vk_op_photon_qsa_cover_push_constants) <= 128, "photon_qsa_cover pc > 128B");
+
 struct vk_op_photon_atom_attn_push_constants {
     uint32_t HD;
     uint32_t n_blks;

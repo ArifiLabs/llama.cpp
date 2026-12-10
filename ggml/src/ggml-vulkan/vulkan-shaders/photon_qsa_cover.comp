@@ -1,0 +1,57 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+// ArifiLabs v1.2.5: O(n_sel) per-block QSA coverage counter for I32 direct-indexed PHOTON v2.
+// Replaces the dense [n_kv, n_tokens] F16 QSA mask + sparse_compact scan with a ~3 us counter
+// kernel at any context length from 2K to 1M+ (zero O(n_kv) mask allocation, bit-exact log_adj).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly  buffer IDX    { int      data_idx[];    };
+layout (binding = 1, std430) readonly  buffer FM     { uint16_t data_fm[];     };
+layout (binding = 2, std430) coherent  buffer OPENED { uint     data_opened[]; };
+
+layout (push_constant) uniform parameter {
+    uint KV;
+    uint n_blks;
+    uint n_sel;
+    uint neq1;
+    uint neq3;
+    uint idx_s1;
+    uint idx_s3;
+    uint fm_ne3;
+    uint fm_s1;
+    uint fm_s3;
+} p;
+
+void main() {
+    const uint tok   = gl_WorkGroupID.x;
+    const uint iq3   = gl_WorkGroupID.z;
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint row_z = iq3 * p.neq1 + tok;
+
+    const uint om_base = row_z * p.n_blks;
+    for (uint b = tid; b < p.n_blks; b += 256u) {
+        data_opened[om_base + b] = 0u;
+    }
+
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+
+    const uint idx_row      = iq3 * p.idx_s3 + tok * p.idx_s1;
+    const uint fm_row       = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
+    const uint max_blk_cell = p.n_blks * 64u;
+
+    for (uint i = tid; i < p.n_sel; i += 256u) {
+        const int cell = data_idx[idx_row + i];
+        if (cell >= 0 && uint(cell) < max_blk_cell) {
+            if ((data_fm[fm_row + uint(cell)] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                atomicAdd(data_opened[om_base + (uint(cell) >> 6u)], 1u);
+            }
+        }
+    }
+}
