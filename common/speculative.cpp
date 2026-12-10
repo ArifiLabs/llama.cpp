@@ -4758,6 +4758,15 @@ struct common_curvek_controller {
             disabled_streak = 0;
             return K;
         }
+        // Single-stream guard (SER7 Item C): when only 1 slot is actively decoding (even under -np 2+),
+        // target verify is memory-bandwidth-bound across k=1..K and block-parallel drafters (DFlash2/D-MTP)
+        // pay one forward pass regardless of k. Auto-bypass CurveK (keep full K) on single-stream decode
+        // so single-stream throughput and greedy output stay identical to unthrottled drafting, while still
+        // updating z_ewma so CurveK engages immediately with warm stats when 2+ slots decode concurrently.
+        if (active_seqs.size() <= 1) {
+            disabled_streak = 0;
+            return K;
+        }
         int32_t best_k = 0;
         float   best_r = 1.0f; // R(0) = 1.0
         for (int32_t k = 1; k <= K; ++k) {
