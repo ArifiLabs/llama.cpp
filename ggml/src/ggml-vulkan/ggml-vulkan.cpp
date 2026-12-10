@@ -4978,6 +4978,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             }
                             create_cs(ce, 1, cs_c, cs_r);
                             create_cs(ce, 2, cs_c, cs_r);
+                            // v1.2.5: Measured k=2048 (kc=0: 1024 <= k < 4096) VGPR-spill winners on RDNA3/3.5/4:
+                            // MXFP4 n=5..8 (+25..+53%), Q4_0 n=5..8 (+20..+58%), IQ3_XXS n=5,6,8 (+13..+69%),
+                            // IQ3_S n=5..7 (+7..+37%), Q2_K n=6..8 (+11..+31%), IQ4_XS n=5..8 (+5..+17%).
+                            if (ce.type == GGML_TYPE_MXFP4) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_Q4_0) {
+                                create_cs(ce, 0, 2u, 4u);
+                            } else if (ce.type == GGML_TYPE_IQ3_XXS && i != 6) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_IQ3_S && i != 7) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_Q2_K && i >= 5) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_IQ4_XS) {
+                                create_cs(ce, 0, n_tot, 1u);
+                            }
                         }
                     }
                 }
@@ -8628,7 +8644,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             const bool allow_kc0 = (kc != 0) ||
                 (num_cols <= 4) ||
                 (a_type == GGML_TYPE_Q4_K && num_cols == 5) ||
-                (a_type == GGML_TYPE_Q8_0 && num_cols == 8 && k >= 1024u && m >= 512u && m <= 32768u);
+                (a_type == GGML_TYPE_Q8_0 && num_cols == 8 && k >= 1024u && m >= 512u && m <= 32768u) ||
+                (a_type != GGML_TYPE_Q8_0 && k >= 1024u);
             if (allow_kc0) {
                 vk_pipeline cs = ctx->device->pipeline_mul_mat_vec_cs_q8_1[a_type][kc][num_cols - 1];
                 if (cs) {
