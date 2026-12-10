@@ -68,6 +68,10 @@ layout (binding = AUP_BINDING) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 dat
 layout (binding = AUP_BINDING) readonly buffer AUp_U32 {uint32_t data_a_up_u32[];};
 #endif
 
+#ifdef ARIFI_HC_PRE_GATED
+layout (binding = 3) readonly buffer XN { float data_xn[]; };
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -281,6 +285,8 @@ void main() {
 #endif
 #ifdef ARIFI_GATE_UP_SWIGLU
     const uint a_panel_bytes = 2u * a_panel_bytes_1;
+#elif defined(ARIFI_HC_PRE_GATED)
+    const uint a_panel_bytes = 4u * a_panel_bytes_1;
 #else
     const uint a_panel_bytes = a_panel_bytes_1;
 #endif
@@ -296,6 +302,10 @@ void main() {
 #endif
 
 #ifndef MUL_MAT_ID
+#ifdef ARIFI_HC_PRE_GATED
+    const uint batch_idx   = 0u;
+    const uint batch_idx_a = 0u;
+#else
     const uint batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
 
     const uint i13 = batch_idx / p.ne12;
@@ -305,6 +315,7 @@ void main() {
     const uint i02 = i12 / p.broadcast2;
 
     const uint batch_idx_a = i03 * p.ne02 + i02;
+#endif
 #endif
 
     const uint warp_i = gl_SubgroupID;
@@ -488,6 +499,30 @@ void main() {
             }
 #endif
 
+#ifdef ARIFI_HC_PRE_GATED
+    const uint dr             = ir * BM + a_row0;
+    const uint dc             = ic * BN + b_col0;
+    const uint stage_stride   = TM + 1u;
+    const uint stage_per_warp = TN * stage_stride;
+    const uint num_warps      = BLOCK_SIZE / WARP;
+    const uint warps_per_buf  = (BM * QPITCH) / stage_per_warp;
+    const uint n_passes       = (num_warps + warps_per_buf - 1u) / warps_per_buf;
+    const uint store_r        = gl_SubgroupInvocationID % TM;
+    const uint store_c0       = gl_SubgroupInvocationID / TM;
+    const uint col_step       = WARP / TM;
+    const uint stride_xn      = p.batch_stride_d;
+    const uint stream_xn      = p.broadcast2;
+    const uint xn_offset      = p.broadcast3;
+    const float hc_scale      = uintBitsToFloat(p.base_work_group_z);
+
+    float mixed_out[cms_per_row * cms_per_col * CM_ELEMS];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
+        mixed_out[i] = 0.0f;
+    }
+
+    for (uint ih = 0u; ih < 4u; ++ih) {
+#endif
+
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
         STORE_BLOCK_TO_LDS(block)
 #ifdef ARIFI_GATE_UP_SWIGLU
@@ -537,6 +572,73 @@ void main() {
         barrier();
     }
 
+#ifdef ARIFI_HC_PRE_GATED
+        // Stage stream ih's gate tile through dead buf_a_qs for 16-lane coalesced data_xn loads (zero 33.5 MB gate DRAM round-trip).
+        for (uint pass = 0u; pass < n_passes; pass++) {
+            const uint p0 = pass * warps_per_buf;
+            if (warp_i >= p0 && warp_i < p0 + warps_per_buf) {
+                const uint wbase = (warp_i - p0) * stage_per_warp;
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint row_g = dr + r * TM + store_r;
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        const uint tile_idx = r * cms_per_col + c;
+                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                            buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                        }
+                        memoryBarrierShared();
+                        subgroupBarrier();
+
+                        if (row_g < p.M) {
+                            [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                                const uint local_c = store_c0 + k * col_step;
+                                const uint col_g = dc + c * TN + local_c;
+                                if (col_g < p.N) {
+                                    const float g = uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]);
+                                    const float x = data_xn[xn_offset + col_g * stride_xn + ih * stream_xn + row_g];
+                                    mixed_out[tile_idx * CM_ELEMS + k] = fma(x, 1.0f / (1.0f + exp(-g)), mixed_out[tile_idx * CM_ELEMS + k]);
+                                }
+                            }
+                        }
+                        subgroupBarrier();
+                    }
+                }
+            }
+            if (n_passes > 1u) {
+                barrier();
+            }
+        }
+
+        if (ih < 3u) {
+            [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
+                sums[i] = ACC_TYPE(0.0);
+            }
+            pos_a_ib = (ih + 1u) * (p.batch_stride_a / BK) + (ir * BM * p.stride_a + start_k) / BK;
+            pos_b_ib = (ic * BN * p.stride_b + start_k) / BK;
+            if (start_k < end_k) {
+                PREFETCH_BLOCK(start_k)
+            }
+            barrier();
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+        const uint row_g = dr + r * TM + store_r;
+        if (row_g < p.M) {
+            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                const uint tile_idx = r * cms_per_col + c;
+                [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                    const uint local_c = store_c0 + k * col_step;
+                    const uint col_g = dc + c * TN + local_c;
+                    if (col_g < p.N) {
+                        data_d[col_g * p.stride_d + row_g] = D_TYPE(hc_scale * mixed_out[tile_idx * CM_ELEMS + k]);
+                    }
+                }
+            }
+        }
+    }
+    return;
+#endif
+
 #undef CM1_ACCUMULATE_HALF_A
 #ifdef ARIFI_GATE_UP_SWIGLU
 #undef PREFETCH_A_UP
@@ -554,6 +656,7 @@ void main() {
 #undef A_IB_LO_FIXED
 #undef A_IB_LO_UNIFORM
 
+#ifndef ARIFI_HC_PRE_GATED
 #ifdef ARIFI_GATE_UP_SWIGLU
     if (active_col_tile) {
         [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
@@ -733,4 +836,5 @@ void main() {
         }
 #endif // MUL_MAT_ID
     }
+#endif // !ARIFI_HC_PRE_GATED
 }

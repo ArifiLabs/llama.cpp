@@ -298,10 +298,11 @@ struct vk_matmul_pipeline_key {
     bool f16acc;
     bool stream_k = false;
     bool fused_gu = false;
+    bool fused_hc_pre = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, fused_gu)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.fused_gu);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, fused_gu, fused_hc_pre)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.fused_gu, o.fused_hc_pre);
     }
 };
 
@@ -1683,6 +1684,7 @@ struct ggml_backend_vk_context {
     bool fused_amax_scale_f16 {};
     bool fused_gate_up_swiglu {};
     bool fused_gate_up_swiglu_cm1 {};
+    bool fused_mm_hc_pre_gated {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,
