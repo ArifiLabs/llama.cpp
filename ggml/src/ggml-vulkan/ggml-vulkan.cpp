@@ -6257,7 +6257,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_timestep_embedding_f32, "timestep_embedding_f32", timestep_embedding_f32_len, timestep_embedding_f32_data, "main", 2, sizeof(vk_op_timestep_embedding_push_constants), {256, 1, 1}, {}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f32, "conv_transpose_1d_f32", conv_transpose_1d_f32_len, conv_transpose_1d_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f32, "conv_transpose_1d_f32", conv_transpose_1d_f32_len, conv_transpose_1d_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {1, 1, 1}, {}, 1, true);
+    if (device->fp16) {
+        ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f16_f32, "conv_transpose_1d_f16_f32", conv_transpose_1d_f16_f32_len, conv_transpose_1d_f16_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {1, 1, 1}, {}, 1, true);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_col2im_1d_f32,  "col2im_1d_f32",  col2im_1d_f32_len,  col2im_1d_f32_data,  "main", 2, sizeof(vk_op_col2im_1d_push_constants), {256, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_col2im_1d_f16,  "col2im_1d_f16",  col2im_1d_f16_len,  col2im_1d_f16_data,  "main", 2, sizeof(vk_op_col2im_1d_push_constants), {256, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_col2im_1d_bf16, "col2im_1d_bf16", col2im_1d_bf16_len, col2im_1d_bf16_data, "main", 2, sizeof(vk_op_col2im_1d_push_constants), {256, 1, 1}, {}, 1, true);
@@ -15292,8 +15295,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_CONV_TRANSPOSE_1D:
-        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_conv_transpose_1d_f32;
+        if (dst->type == GGML_TYPE_F32) {
+            if (src0->type == GGML_TYPE_F32) {
+                return ctx->device->pipeline_conv_transpose_1d_f32;
+            }
+            if (src0->type == GGML_TYPE_F16 && ctx->device->pipeline_conv_transpose_1d_f16_f32) {
+                return ctx->device->pipeline_conv_transpose_1d_f16_f32;
+            }
         }
         return nullptr;
     case GGML_OP_COL2IM_1D:
@@ -15764,7 +15772,15 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_CONV_TRANSPOSE_1D:
         {
-            elements = {uint32_t(src0->ne[1]), 1, 1}; // parallelize in {Cout, 1, 1}
+            const uint32_t groups_x = CEIL_DIV(uint32_t(dst->ne[0]), 64u);
+            const uint32_t groups_y = CEIL_DIV(uint32_t(src0->ne[1]), 32u);
+            const uint32_t max_gx   = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+            if (groups_x > max_gx) {
+                const uint32_t groups_z = CEIL_DIV(groups_x, max_gx);
+                elements = { CEIL_DIV(groups_x, groups_z), groups_y, groups_z };
+            } else {
+                elements = { groups_x, groups_y, 1u };
+            }
         } break;
     case GGML_OP_COL2IM_1D:
         {
@@ -18560,13 +18576,13 @@ void ggml_vk_conv_transpose_1d(ggml_backend_vk_context * ctx, vk_context& subctx
     // src1: (L, Cin, 1, 1) -- input
     // dst: (*, Cout, 1, 1)
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    GGML_ASSERT(nb00 == sizeof(float));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
 
     const int32_t s0 = dst->op_params[0];
@@ -28446,7 +28462,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_SSM_CONV:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CONV_TRANSPOSE_1D:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+            return (op->src[0]->type == GGML_TYPE_F32 || (op->src[0]->type == GGML_TYPE_F16 && device->fp16)) && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_COL2IM_1D:
             return (op->src[0]->type == GGML_TYPE_F32 ||
                     op->src[0]->type == GGML_TYPE_F16 ||

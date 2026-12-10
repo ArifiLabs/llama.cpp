@@ -1,12 +1,27 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : require
+#ifdef FLOAT16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
 #include "types.glsl"
 
-layout (binding = 0) readonly buffer A {A_TYPE data_a[];};   // src0 - kernel:    [K, Cout, Cin]
-layout (binding = 1) readonly buffer B {B_TYPE data_b[];};   // src1 - input:     [L, Cin]
-layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};     // dst - result      [KL, Cout]
+layout (binding = 0) readonly  buffer A { A_TYPE data_a[]; }; // src0 - kernel: [K, Cout, Cin]
+layout (binding = 1) readonly  buffer B { B_TYPE data_b[]; }; // src1 - input:  [L, Cin]
+layout (binding = 2) writeonly buffer D { D_TYPE data_d[]; }; // dst  - result: [KL, Cout]
 
-layout(local_size_x = 128 , local_size_y = 1, local_size_z = 1) in;
+// 2D output-tiled coalesced-K transposed 1D convolution (portable Vulkan, RDNA3/3.5 + NVIDIA + Intel).
+// TILE_OUT=64 x TILE_COUT=32 x TILE_CIN=4 (9.25 KiB LDS -> 3 WGs/CU on 32 KiB AMDVLK, 6 on 64 KiB RADV),
+// conflict-free vec4 LDS loads (ly + j*8 channel mapping), 4x4 register blocking per thread,
+// power-of-2 bitshift indexing, adaptive K-stride staging, zero length limit, and native F32 + F16 kernels.
+#define TILE_OUT  64u
+#define TILE_COUT 32u
+#define TILE_K    16u
+#define TILE_CIN   4u
+#define MAX_NL    80u // <= TILE_OUT + TILE_K (worst case s0 == 1)
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform parameter {
     uint32_t Cout;
@@ -23,76 +38,156 @@ layout (push_constant) uniform parameter {
     int32_t s0;
 } p;
 
+// Total LDS = 16*32*4*4 + 80*4*4 = 8,192 + 1,280 = 9,472 B (9.25 KiB -> 3 WGs/CU on 32 KiB AMDVLK).
+shared float sA[TILE_K][TILE_COUT][TILE_CIN];
+shared float sB[MAX_NL][TILE_CIN];
 
-uint32_t Cout_idx = gl_WorkGroupID.x;
-const uint32_t bs = gl_WorkGroupSize.x;
-uint32_t tid = gl_LocalInvocationID.x;
-// Code is more straightforward if we assume it is bs*s0+K instead of (bs-1)*s0+K.
-uint32_t tmp_len = bs*p.s0+p.K;
-shared D_TYPE tmp[4096];
+void main() {
+    const uint lx  = gl_LocalInvocationID.x; // 0..15 -> 4 outputs: out0 + lx + i*16
+    const uint ly  = gl_LocalInvocationID.y; // 0..7  -> 4 channels: c0 + ly + j*8 (0 LDS bank conflicts!)
+    const uint tid = ly * 16u + lx;          // 0..127
 
-uint splitWork(uint workSize){
-    return (bs + workSize -1) / bs;
-}
+    const uint wg_x = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint out0 = wg_x * TILE_OUT;
+    const uint c0   = gl_WorkGroupID.y * TILE_COUT;
 
-void main(){
-    for(uint32_t i = 0; i < splitWork(tmp_len); i++){
-        uint32_t idx = i*bs+tid;
-        if(idx < tmp_len){
-            tmp[idx] = 0.0;
+    if (out0 >= p.KL || c0 >= p.Cout) {
+        return;
+    }
+
+    const uint s0 = uint(p.s0);
+
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = 0.0;
         }
     }
 
-    uint32_t L_blocks = splitWork(p.L);
-    for(uint32_t L_block_id = 0; L_block_id < L_blocks; L_block_id++){
-        if(L_block_id > 0){
-            barrier();
-            // Shift values in tmp to the current processing window
-            for(int i = 0; i < splitWork(tmp_len); i++){
-                uint32_t idx = i*bs+tid;
-                if(idx >= bs*p.s0 && idx < tmp_len){
-                    tmp[idx-bs*p.s0] = tmp[idx];
-                    tmp[idx] = 0.0;
-                }else if(idx >= p.K && idx < bs*p.s0){
-                    tmp[idx] = 0.0;
-                }
-            }
-        }
-        barrier();
+    const bool fast_pow2_s0 = (s0 == 1u || s0 == 2u || s0 == 4u || s0 == 8u || s0 == 16u);
+    const uint s0_shift     = fast_pow2_s0 ? uint(findLSB(s0)) : 0u;
+    const uint k_off_fast   = fast_pow2_s0 ? (lx & (s0 - 1u)) : 0u;
 
-        // Save contributions of the block to tmp
-        uint32_t L_idx = L_block_id*bs + tid;
-        for(uint32_t K_idx = 0; K_idx < p.K; K_idx++){
-            D_TYPE dp = 0.0;
-            for(uint32_t Cin_idx = 0; Cin_idx < p.Cin; Cin_idx++){
-                A_TYPE elemKrn = data_a[K_idx + Cout_idx * p.nb01 + Cin_idx * p.nb02];
-                if(L_idx < p.L){
-                    B_TYPE elemInp = data_b[L_idx + Cin_idx*p.nb11];
-                    dp = fma(elemKrn, elemInp, dp);
-                }
-            }
-            tmp[tid*p.s0 + K_idx] += dp;
-            barrier();
-        }
+    for (uint k_base = 0u; k_base < p.K; k_base += TILE_K) {
+        const uint k_end = min(p.K, k_base + TILE_K);
+        const uint k_len = k_end - k_base;
 
-        // Save the computed values except the last block that can have different size
-        uint32_t KLb_idx = L_block_id*bs*p.s0;
-        if(L_block_id < L_blocks-1){
-            for(uint32_t s0_idx = 0; s0_idx < p.s0; s0_idx++){
-                uint32_t sh_idx = p.s0*tid+s0_idx;
-                uint32_t KL_idx = KLb_idx+sh_idx;
-                if(KL_idx < p.KL){
-                    data_d[KL_idx + Cout_idx*p.nb1] = tmp[sh_idx];
+        if (out0 + TILE_OUT - 1u < k_base) {
+            continue;
+        }
+        const uint l_min     = (out0 >= (k_end - 1u)) ? (fast_pow2_s0 ? ((out0 - (k_end - 1u)) >> s0_shift) : ((out0 - (k_end - 1u)) / s0)) : 0u;
+        const uint l_max_raw = fast_pow2_s0 ? ((out0 + TILE_OUT - 1u - k_base) >> s0_shift) : ((out0 + TILE_OUT - 1u - k_base) / s0);
+        if (l_min >= p.L || l_max_raw < l_min) {
+            continue;
+        }
+        const uint l_max = min(p.L - 1u, l_max_raw);
+        const uint n_l   = l_max - l_min + 1u; // guaranteed 1 <= n_l <= MAX_NL
+
+        // Adaptive K staging stride eliminates idle lanes for K <= 4 or K <= 8 while staying coalesced along K.
+        const uint k_shift = (k_len <= 4u) ? 2u : ((k_len <= 8u) ? 3u : 4u);
+        const uint k_mask  = (1u << k_shift) - 1u;
+        const uint total_a = (TILE_CIN * TILE_COUT) << k_shift;
+        const uint total_b = TILE_CIN * n_l;
+
+        for (uint cin0 = 0u; cin0 < p.Cin; cin0 += TILE_CIN) {
+            // Stage A[k_base..k_end-1, c0..c0+31, cin0..cin0+3] coalesced along k
+            for (uint idx = tid; idx < total_a; idx += 128u) {
+                const uint k_loc = idx & k_mask;
+                const uint rem   = idx >> k_shift;
+                const uint c_loc = rem & 31u;
+                const uint ci    = rem >> 5u;
+                const uint k_idx = k_base + k_loc;
+                const uint cout  = c0 + c_loc;
+                const uint cin   = cin0 + ci;
+                float val = 0.0;
+                if (k_loc < k_len && cout < p.Cout && cin < p.Cin) {
+                    val = float(data_a[k_idx + cout * p.nb01 + cin * p.nb02]);
+                }
+                sA[k_loc][c_loc][ci] = val;
+            }
+
+            // Stage B[l_min..l_max, cin0..cin0+3] coalesced along l
+            for (uint idx = tid; idx < total_b; idx += 128u) {
+                const uint ci  = idx / n_l;
+                const uint dl  = idx - ci * n_l;
+                const uint cin = cin0 + ci;
+                const uint l   = l_min + dl;
+                float val = 0.0;
+                if (cin < p.Cin) {
+                    val = float(data_b[l + cin * p.nb11]);
+                }
+                sB[dl][ci] = val;
+            }
+
+            barrier();
+
+            if (fast_pow2_s0) {
+                for (uint k_loc = k_off_fast; k_loc < k_len; k_loc += s0) {
+                    const uint k = k_base + k_loc;
+
+                    vec4 bv[4];
+                    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                        const uint oi = out0 + lx + i * 16u;
+                        if (oi >= k && oi < p.KL) {
+                            const uint l = (oi - k) >> s0_shift;
+                            if (l < p.L) {
+                                const uint dl = l - l_min;
+                                bv[i] = vec4(sB[dl][0], sB[dl][1], sB[dl][2], sB[dl][3]);
+                            } else {
+                                bv[i] = vec4(0.0);
+                            }
+                        } else {
+                            bv[i] = vec4(0.0);
+                        }
+                    }
+
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const uint c_loc = ly + j * 8u;
+                        const vec4 av = vec4(sA[k_loc][c_loc][0], sA[k_loc][c_loc][1], sA[k_loc][c_loc][2], sA[k_loc][c_loc][3]);
+                        acc[0][j] += dot(av, bv[0]);
+                        acc[1][j] += dot(av, bv[1]);
+                        acc[2][j] += dot(av, bv[2]);
+                        acc[3][j] += dot(av, bv[3]);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    const uint oi = out0 + lx + i * 16u;
+                    if (oi < p.KL && oi >= k_base) {
+                        const uint k_first = (oi - k_base) % s0;
+                        for (uint k_loc = k_first; k_loc < k_len; k_loc += s0) {
+                            const uint k = k_base + k_loc;
+                            if (oi >= k) {
+                                const uint l = (oi - k) / s0;
+                                if (l < p.L) {
+                                    const uint dl = l - l_min;
+                                    const vec4 bv = vec4(sB[dl][0], sB[dl][1], sB[dl][2], sB[dl][3]);
+                                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                                        const uint c_loc = ly + j * 8u;
+                                        const vec4 av = vec4(sA[k_loc][c_loc][0], sA[k_loc][c_loc][1], sA[k_loc][c_loc][2], sA[k_loc][c_loc][3]);
+                                        acc[i][j] += dot(av, bv);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+            barrier();
         }
     }
 
-    for(uint32_t i = 0; i < splitWork(tmp_len); i++){
-        uint32_t idx = i*bs+tid;
-        uint32_t KL_idx = (L_blocks-1)*bs*p.s0+idx;
-        if(KL_idx < p.KL){
-            data_d[KL_idx + Cout_idx*p.nb1] = tmp[idx];
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        const uint cout = c0 + ly + j * 8u;
+        if (cout < p.Cout) {
+            const uint base_d = cout * p.nb1;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint oi = out0 + lx + i * 16u;
+                if (oi < p.KL) {
+                    data_d[oi + base_d] = D_TYPE(acc[i][j]);
+                }
+            }
         }
     }
 }
