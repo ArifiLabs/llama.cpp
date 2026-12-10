@@ -22472,7 +22472,14 @@ static bool ggml_vk_inkling2_can_bcast(const ggml_tensor * src, const ggml_tenso
     return true;
 }
 
-static bool ggml_vk_inkling2_check_ranges(const ggml_cgraph * cgraph, int start, int n, const int * outs, int n_outs) {
+static bool ggml_vk_inkling2_check_ranges(const ggml_cgraph * cgraph, int start, int n, const int * outs, int n_outs,
+                                          const ggml_tensor * may_alias = nullptr) {
+    auto same_range = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return a && b && a->buffer == b->buffer &&
+               (vk_tensor_offset(a) + a->view_offs) == (vk_tensor_offset(b) + b->view_offs) &&
+               ggml_nbytes(a) == ggml_nbytes(b) &&
+               ggml_is_contiguous(a) && ggml_is_contiguous(b);
+    };
     for (int o = 0; o < n_outs; ++o) {
         const ggml_tensor * dst = cgraph->nodes[outs[o]];
         for (int k = 0; k < n; ++k) {
@@ -22485,6 +22492,9 @@ static bool ggml_vk_inkling2_check_ranges(const ggml_cgraph * cgraph, int start,
                     if (cgraph->nodes[start + m] == src) { internal = true; break; }
                 }
                 if (!internal && ggml_vk_inkling2_overlap(src, dst)) {
+                    if (may_alias && same_range(src, may_alias)) {
+                        continue;
+                    }
                     return false;
                 }
             }
@@ -22864,10 +22874,16 @@ static const char * ggml_vk_try_fuse_inkling2(ggml_backend_vk_context * ctx, ggm
                     for (const ggml_tensor * w : { wd, wf, wg }) {
                         if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) shapes_ok = false;
                     }
+                    // dst may identically alias cur: loop_ctrl_down reads cur before barrier, loop_ctrl_up reads cur[i] before writing dst[i] (#34098).
+                    const bool in_place = cur->buffer == dst->buffer &&
+                        (vk_tensor_offset(cur) + cur->view_offs) == (vk_tensor_offset(dst) + dst->view_offs) &&
+                        ggml_nbytes(cur) == ggml_nbytes(dst) &&
+                        ggml_is_contiguous(cur) && ggml_is_contiguous(dst);
                     const int outs[] = { i + 3, i + n - 1 };
                     if (shapes_ok && ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 2) &&
-                        ggml_vk_inkling2_check_ranges(cgraph, i, n, outs, 2) &&
-                        !ggml_vk_inkling2_overlap(dst, down)) {
+                        ggml_vk_inkling2_check_ranges(cgraph, i, n, &outs[0], 1) &&
+                        ggml_vk_inkling2_check_ranges(cgraph, i, n, &outs[1], 1, in_place ? cur : nullptr) &&
+                        !ggml_vk_inkling2_overlap(dst, down) && !ggml_vk_inkling2_overlap(dst, msg)) {
                         ctx->num_additional_fused_ops = n - 1;
                         ctx->fused_ops_write_mask |= (1ULL << 3);
                         ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_LOOP_CTRL;
@@ -23202,6 +23218,16 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
 
     if (rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
         return false;
+    }
+
+    // The fused shader never materializes rms or mul, so neither can be reused as the weight or rope freq factors (#34163).
+    if (mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    for (int k = 1; k < GGML_MAX_SRC; ++k) {
+        if (rope->src[k] == rms || rope->src[k] == mul) {
+            return false;
+        }
     }
 
     const ggml_tensor *weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];

@@ -5255,6 +5255,7 @@ struct test_depth_mix : public test_case {
 // and forget projections and (cur - tanh(forget)*cur) + tanh(gain)*msg
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
+    const bool in_place;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5262,19 +5263,26 @@ struct test_loop_ctrl : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return in_place; }
 
     std::string vars() override {
-        return VARS_TO_STR3(n, r, T);
+        return VARS_TO_STR4(n, r, T, in_place);
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1) : n(n), r(r), T(T) {}
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, bool in_place = false) :
+        n(n), r(r), T(T), in_place(in_place) {}
 
     double max_nmse_err() override {
         return 5e-3;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T)
+                                     : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * msg = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
@@ -5295,7 +5303,10 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * gain   = ggml_tanh(ctx, gain_raw);
         ggml_tensor * forget = ggml_tanh(ctx, forget_raw);
 
-        ggml_tensor * out = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+        ggml_tensor * fc  = ggml_mul(ctx, forget, cur);
+        ggml_tensor * gm  = ggml_mul(ctx, gain, msg);
+        ggml_tensor * out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm)
+                                     : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
         ggml_set_name(out, "out");
         return out;
     }
@@ -13030,6 +13041,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t T : { 1, 4, 8, 16 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, true));
+    test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, true));
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
     test_cases.emplace_back(new test_loop_ctrl(102, 32, 16));
 
