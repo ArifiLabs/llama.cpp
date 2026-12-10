@@ -21025,7 +21025,7 @@ bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill
 
     // Fast direct path when the re-allocated buffer is host-visible and coherent (e.g. Windows ReBAR / Linux RADV DL|HV|HC).
     // Opt-in GGML_ARIFI_COLD_WAKE_STAGING=1 routes through double-buffered cached staging + transfer-queue DMA
-    // so Linux RADV can A/B TTM page-fault contention on fresh vkAllocateMemory without changing Windows default (8.0 GB/s).
+    // so Linux RADV can A/B TTM page-fault contention on fresh vkAllocateMemory without changing Windows default.
     static const bool force_staging = [] {
         const char * e = getenv("GGML_ARIFI_COLD_WAKE_STAGING");
         return e && e[0] != '\0' && atoi(e) != 0;
@@ -21045,11 +21045,12 @@ bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill
     }
 
     // Pipelined double-buffered staging upload for non-host-visible DEVICE_LOCAL buffers (or GGML_ARIFI_COLD_WAKE_STAGING=1).
-    // Overlaps parallel NVMe reads into cached staging[slot] with transfer-queue vkCmdCopyBuffer from staging[slot ^ 1].
+    // Prefer HOST_CACHED staging (with HV|HC fallback) to avoid uncached WC WDDM allocation spikes and overlap parallel NVMe reads
+    // into staging[slot] with transfer-queue vkCmdCopyBuffer from staging[slot ^ 1].
     const size_t chunk_max  = 32ull << 20;
     const size_t staging_sz = std::min<size_t>(cold_size, chunk_max);
-    const auto HV_HC = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-    const auto stg_req = force_staging ? (HV_HC | vk::MemoryPropertyFlagBits::eHostCached) : HV_HC;
+    const auto HV_HC   = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    const auto stg_req = HV_HC | vk::MemoryPropertyFlagBits::eHostCached;
 
     vk_buffer staging[2];
     vk::Fence fences[2] = {};
@@ -21130,7 +21131,6 @@ bool ggml_backend_vk_buffer_wake(ggml_backend_buffer_t buffer, ggml_vk_cold_fill
     {
         std::lock_guard<std::recursive_mutex> guard(dev->mutex);
         ggml_vk_queue_command_pools_cleanup(dev);
-        dev->device.waitIdle();
     }
     ggml_vk_destroy_buffer(staging[0]);
     ggml_vk_destroy_buffer(staging[1]);
