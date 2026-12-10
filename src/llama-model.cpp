@@ -3675,7 +3675,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     uint32_t kv_init_h = cparams.n_ctx_seq;
-                    if (params.kv_size_init > 0 && params.mem_other == nullptr && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
+                    if (params.kv_size_init > 0 && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
                         const uint32_t min_init = std::max<uint32_t>(256u, cparams.n_ubatch);
                         kv_init_h = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(std::max<uint32_t>(params.kv_size_init, min_init), 256u));
                         if (kv_init_h < cparams.n_ctx_seq) {
@@ -3775,7 +3775,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                         uint32_t kv_init = cparams.n_ctx_seq;
-                        if (params.kv_size_init > 0 && params.mem_other == nullptr && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
+                        if (params.kv_size_init > 0 && arch != LLM_ARCH_GEMMA4_ASSISTANT && !params.no_alloc && params.kv_size_init < cparams.n_ctx_seq) {
                             const uint32_t min_init = std::max<uint32_t>(256u, cparams.n_ubatch);
                             kv_init = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(std::max<uint32_t>(params.kv_size_init, min_init), 256u));
                             if (kv_init < cparams.n_ctx_seq) {
