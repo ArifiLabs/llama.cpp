@@ -1,0 +1,91 @@
+#version 450
+
+#if defined(BASE_F16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define BASE_TYPE uint16_t
+float load_base(BASE_TYPE x) { return unpackHalf2x16(uint(x)).x; }
+#elif defined(BASE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define BASE_TYPE uint16_t
+float load_base(BASE_TYPE x) { return uintBitsToFloat(uint(x) << 16u); }
+#else
+#define BASE_TYPE float
+float load_base(BASE_TYPE x) { return x; }
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer Hidden  { float     data_h[];   };
+layout(binding = 1) readonly  buffer Dynamic { float     data_dyn[]; };
+layout(binding = 2) readonly  buffer Base    { BASE_TYPE data_b[];   };
+layout(binding = 3) writeonly buffer Dst     { float     data_d[];   };
+
+layout(push_constant) uniform parameter {
+    uint hidden_size;
+    uint block_size;
+    uint n_blocks;
+    uint kernel_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+    uint h_off;
+    uint dyn_off;
+    uint b_off;
+    uint d_off;
+} p;
+
+void main() {
+    const uint d   = gl_GlobalInvocationID.x;
+    const uint blk = gl_WorkGroupID.y;
+    if (d >= p.hidden_size || blk >= p.n_blocks) {
+        return;
+    }
+
+    const uint g      = d / p.group_size;
+    const uint b_base = p.b_off + p.side * (p.kernel_size * p.hidden_size) + d;
+    const uint h_blk  = p.h_off + blk * (p.block_size * p.hidden_size) + d;
+    const uint d_blk  = p.d_off + blk * (p.block_size * p.hidden_size) + d;
+    const uint dyn_s  = 2u * p.kernel_size * p.n_groups;
+    const uint dyn_o  = p.dyn_off + p.side * (p.kernel_size * p.n_groups) + g;
+
+    // Loop pos strictly backwards (block_size-1 down to 0) so:
+    //  1) base weights stay pinned in VGPRs across the entire block (block_size x fewer reads),
+    //  2) exact in-place aliasing (dst == hidden) is 100% race-free,
+    //  3) kernel_size == 2 reuses h_prev -> h_cur with 1x hidden read per token.
+    if (p.kernel_size == 2u) {
+        const float b0 = load_base(data_b[b_base]);
+        const float b1 = load_base(data_b[b_base + p.hidden_size]);
+        float h_cur = data_h[h_blk + (p.block_size - 1u) * p.hidden_size];
+        for (int pos = int(p.block_size) - 1; pos >= 0; --pos) {
+            const uint upos = uint(pos);
+            const uint t    = blk * p.block_size + upos;
+            const uint dy   = dyn_o + t * dyn_s;
+            precise float sum = (data_dyn[dy] + b0) * h_cur;
+            float h_prev = 0.0;
+            if (upos >= 1u) {
+                h_prev = data_h[h_blk + (upos - 1u) * p.hidden_size];
+                precise float term = (data_dyn[dy + p.n_groups] + b1) * h_prev;
+                sum = sum + term;
+            }
+            data_d[d_blk + upos * p.hidden_size] = sum;
+            h_cur = h_prev;
+        }
+    } else {
+        for (int pos = int(p.block_size) - 1; pos >= 0; --pos) {
+            const uint upos   = uint(pos);
+            const uint t      = blk * p.block_size + upos;
+            const uint dy     = dyn_o + t * dyn_s;
+            const uint n_taps = min(p.kernel_size, upos + 1u);
+            precise float sum = (data_dyn[dy] + load_base(data_b[b_base])) * data_h[h_blk + upos * p.hidden_size];
+            for (uint tap = 1u; tap < n_taps; ++tap) {
+                const float w = data_dyn[dy + tap * p.n_groups] + load_base(data_b[b_base + tap * p.hidden_size]);
+                const float v = data_h[h_blk + (upos - tap) * p.hidden_size];
+                precise float term = w * v;
+                sum = sum + term;
+            }
+            data_d[d_blk + upos * p.hidden_size] = sum;
+        }
+    }
+}

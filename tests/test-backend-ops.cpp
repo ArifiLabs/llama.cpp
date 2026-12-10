@@ -5318,6 +5318,85 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+struct test_dflash2_conv : public test_case {
+    const ggml_type base_type;
+    const int64_t hidden_size;
+    const int64_t group_size;
+    const int64_t kernel_size;
+    const int64_t block_size;
+    const int64_t n_blocks;
+    const int side;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DFLASH2_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-7; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(base_type, hidden_size, group_size, kernel_size, block_size, n_blocks, side);
+    }
+
+    test_dflash2_conv(ggml_type base_type = GGML_TYPE_F32, int64_t hidden_size = 2048, int64_t group_size = 32,
+                      int64_t kernel_size = 4, int64_t block_size = 8, int64_t n_blocks = 1, int side = 0) :
+        base_type(base_type), hidden_size(hidden_size), group_size(group_size),
+        kernel_size(kernel_size), block_size(block_size), n_blocks(n_blocks), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = block_size * n_blocks;
+        const int64_t n_groups = hidden_size / group_size;
+
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, n_tokens);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * kernel_size * n_groups, n_tokens);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, base_type, hidden_size, kernel_size, 2);
+        ggml_set_name(hidden,  "hidden");
+        ggml_set_name(dynamic, "dynamic");
+        ggml_set_name(base,    "base");
+
+        ggml_tensor * blocks = ggml_reshape_3d(ctx, hidden, hidden_size, block_size, n_blocks);
+        ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, kernel_size, 2, n_tokens);
+        ggml_tensor * coeffs_side = ggml_view_3d(ctx, coeffs, n_groups, kernel_size, n_tokens,
+                coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+
+        ggml_tensor * coeff_all = ggml_cont(ctx, coeffs_side);
+        coeff_all = ggml_reshape_4d(ctx, coeff_all, 1, n_groups, kernel_size, n_tokens);
+        coeff_all = ggml_repeat_4d(ctx, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+
+        ggml_tensor * base_side = ggml_reshape_4d(ctx,
+                ggml_view_1d(ctx, base, hidden_size * kernel_size, side * base->nb[2]),
+                group_size, n_groups, kernel_size, 1);
+        if (base_side->type != coeff_all->type) {
+            base_side = ggml_cast(ctx, base_side, coeff_all->type);
+        }
+
+        ggml_tensor * weight_all = ggml_add(ctx, coeff_all, base_side);
+        const int64_t n_taps = std::min(kernel_size, block_size);
+
+        ggml_tensor * result = nullptr;
+        for (int64_t tap = 0; tap < n_taps; ++tap) {
+            ggml_tensor * values = blocks;
+            if (tap > 0) {
+                ggml_tensor * previous = ggml_view_3d(ctx, blocks, hidden_size, block_size - tap, n_blocks,
+                        blocks->nb[1], blocks->nb[2], 0);
+                values = ggml_pad_ext(ctx, previous, 0, 0, tap, 0, 0, 0, 0, 0);
+            }
+            values = ggml_reshape_2d(ctx, values, hidden_size, n_tokens);
+
+            ggml_tensor * weight = ggml_reshape_2d(ctx,
+                    ggml_cont(ctx, ggml_view_4d(ctx, weight_all, group_size, n_groups, 1, n_tokens,
+                            weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
+                    hidden_size, n_tokens);
+
+            ggml_tensor * term = ggml_mul(ctx, weight, values);
+            result = result ? ggml_add(ctx, result, term) : term;
+        }
+        return result;
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -13045,6 +13124,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_loop_ctrl(2304, 64, 16, true));
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
     test_cases.emplace_back(new test_loop_ctrl(102, 32, 16));
+
+    for (ggml_type bt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int side : { 0, 1 }) {
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 1, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 2, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 1, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 2, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt,  256, 16, 4, 2, 3, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt,  300, 15, 4, 1, 2, side));
+        }
+    }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));

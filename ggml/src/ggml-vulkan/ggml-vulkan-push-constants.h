@@ -1320,6 +1320,12 @@ struct vk_op_inkling2_rel_bias_push_constants {
 };
 static_assert(sizeof(vk_op_inkling2_rel_bias_push_constants) <= 128, "inkling2_rel_bias pc > 128B");
 
+struct vk_op_dflash2_conv_push_constants {
+    uint32_t hidden_size, block_size, n_blocks, kernel_size, group_size, n_groups, side;
+    uint32_t h_off, dyn_off, b_off, d_off;
+};
+static_assert(sizeof(vk_op_dflash2_conv_push_constants) <= 128, "dflash2_conv pc > 128B");
+
 template <typename T> void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, T &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
     GGML_UNUSED(p);
     GGML_UNUSED(src0);

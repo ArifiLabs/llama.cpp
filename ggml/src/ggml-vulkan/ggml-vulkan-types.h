@@ -1256,6 +1256,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32;
     vk_pipeline pipeline_inkling2_loop_ctrl_apply_f32_vec4;
     vk_pipeline pipeline_inkling2_rel_bias_f32;
+    vk_pipeline pipeline_dflash2_conv_f32;
+    vk_pipeline pipeline_dflash2_conv_f16;
+    vk_pipeline pipeline_dflash2_conv_bf16;
     vk_pipeline pipeline_pool1d_f32;
     vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
@@ -1759,6 +1762,23 @@ struct ggml_backend_vk_context {
     };
     std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion> rms_norm_gated;
     std::set<const ggml_tensor *> rms_norm_gated_skip;
+
+    // DFLASH2_CONV: per graph, build_dflash2_conv causal dynamic grouped conv fused into one pass
+    // (dataflow prepass immune to ggml_vk_graph_optimize node reordering).
+    struct dflash2_conv_fusion {
+        const ggml_tensor * hidden;
+        const ggml_tensor * dynamic;
+        const ggml_tensor * base;
+        uint32_t hidden_size;
+        uint32_t block_size;
+        uint32_t n_blocks;
+        uint32_t kernel_size;
+        uint32_t group_size;
+        uint32_t n_groups;
+        uint32_t side;
+    };
+    std::unordered_map<const ggml_tensor *, dflash2_conv_fusion> dflash2_conv;
+    std::set<const ggml_tensor *> dflash2_conv_skip;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

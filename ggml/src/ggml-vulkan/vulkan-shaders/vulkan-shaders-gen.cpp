@@ -1368,6 +1368,9 @@ void process_shaders() {
     string_to_spv("inkling2_loop_ctrl_apply_f32",              "inkling2_loop_ctrl_apply.comp", {});
     string_to_spv("inkling2_loop_ctrl_apply_f32_vec4",         "inkling2_loop_ctrl_apply.comp", {{"ARIFI_VEC4", "1"}});
     string_to_spv("inkling2_rel_bias_f32",                     "inkling2_rel_bias.comp",        {});
+    string_to_spv("dflash2_conv_f32",                          "dflash2_conv.comp",             {});
+    string_to_spv("dflash2_conv_f16",                          "dflash2_conv.comp",             {{"BASE_F16",  "1"}});
+    string_to_spv("dflash2_conv_bf16",                         "dflash2_conv.comp",             {{"BASE_BF16", "1"}});
 
     string_to_spv("pool1d_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("pool1d_subgroup_f32", "pool1d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP", "1"}}));
