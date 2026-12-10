@@ -1812,6 +1812,70 @@ struct ggml_backend_vk_context {
     std::unordered_map<const ggml_tensor *, moe_wsum_shexp_fusion> moe_wsum_shexp;
     std::set<const ggml_tensor *> moe_wsum_shexp_skip;
 
+    // Per-node L1-resident prepass flag table & reused-graph prepass cache
+    enum vk_prepass_node_flag : uint16_t {
+        VK_PREPASS_SKIP_GDN_BANK        = 1u << 0,
+        VK_PREPASS_SKIP_SSM_CONV_CONCAT = 1u << 1,
+        VK_PREPASS_SKIP_RMS_NORM_GATED  = 1u << 2,
+        VK_PREPASS_SKIP_GDN_PROLOGUE    = 1u << 3,
+        VK_PREPASS_SKIP_SSM_CONV_HIST   = 1u << 4,
+        VK_PREPASS_SKIP_DFLASH2_CONV    = 1u << 5,
+        VK_PREPASS_SKIP_MOE_WSUM_SHEXP  = 1u << 6,
+        VK_PREPASS_SKIP_ANY             = 0x007Fu,
+
+        VK_PREPASS_FUSE_GDN_BANK        = 1u << 7,
+        VK_PREPASS_FUSE_SSM_CONV_CONCAT = 1u << 8,
+        VK_PREPASS_FUSE_RMS_NORM_GATED  = 1u << 9,
+        VK_PREPASS_FUSE_GDN_PROLOGUE    = 1u << 10,
+        VK_PREPASS_FUSE_SSM_CONV_HIST   = 1u << 11,
+        VK_PREPASS_FUSE_DFLASH2_CONV    = 1u << 12,
+        VK_PREPASS_FUSE_MOE_WSUM_SHEXP  = 1u << 13,
+
+        VK_PREPASS_BLOCK_INLINE_FUSE    = VK_PREPASS_SKIP_ANY |
+                                          VK_PREPASS_FUSE_RMS_NORM_GATED |
+                                          VK_PREPASS_FUSE_GDN_PROLOGUE |
+                                          VK_PREPASS_FUSE_SSM_CONV_HIST |
+                                          VK_PREPASS_FUSE_DFLASH2_CONV |
+                                          VK_PREPASS_FUSE_MOE_WSUM_SHEXP,
+        VK_PREPASS_BLOCK_FUSED_TAIL     = VK_PREPASS_SKIP_GDN_PROLOGUE |
+                                          VK_PREPASS_SKIP_SSM_CONV_HIST |
+                                          VK_PREPASS_SKIP_DFLASH2_CONV |
+                                          VK_PREPASS_FUSE_DFLASH2_CONV |
+                                          VK_PREPASS_SKIP_MOE_WSUM_SHEXP |
+                                          VK_PREPASS_FUSE_MOE_WSUM_SHEXP,
+        VK_PREPASS_BLOCK_ADD_RMS_NEXT   = VK_PREPASS_SKIP_RMS_NORM_GATED |
+                                          VK_PREPASS_SKIP_GDN_PROLOGUE |
+                                          VK_PREPASS_SKIP_DFLASH2_CONV |
+                                          VK_PREPASS_SKIP_MOE_WSUM_SHEXP,
+    };
+    struct prepass_cache_slot {
+        std::unordered_map<const ggml_tensor *, gdn_bank_fusion>        gdn_bank;
+        std::unordered_map<const ggml_tensor *, gdn_prologue_fusion>    gdn_prologue;
+        std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
+        std::unordered_map<const ggml_tensor *, ssm_conv_hist_fusion>   ssm_conv_hist;
+        std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion>  rms_norm_gated;
+        std::unordered_map<const ggml_tensor *, dflash2_conv_fusion>    dflash2_conv;
+        std::unordered_map<const ggml_tensor *, moe_wsum_shexp_fusion>  moe_wsum_shexp;
+        std::vector<uint16_t>            node_flags;
+        std::vector<const ggml_tensor *> ptrs;
+        uint64_t h1 {};
+        uint64_t h2 {};
+        uint64_t lru_tick {};
+        bool disable_fusion {};
+        bool valid {};
+        bool has_block_fused_tail {};
+    };
+    std::vector<uint16_t> prepass_node_flags;
+    std::vector<const ggml_tensor *> prepass_cache_ptrs;
+    uint64_t prepass_cache_h1 {};
+    uint64_t prepass_cache_h2 {};
+    uint64_t prepass_cache_tick {};
+    bool prepass_cache_disable_fusion {};
+    bool prepass_cache_valid {};
+    bool prepass_any_active {};
+    bool prepass_has_block_fused_tail {};
+    std::unique_ptr<std::array<prepass_cache_slot, 7>> prepass_standby;
+
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
     vk::QueryPool query_pool;
