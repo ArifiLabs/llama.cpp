@@ -5125,6 +5125,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.loop_cd_omega     = 0.0f;
     result.loop_think_only   = false;
     result.loop_prompt_split = false;
+    result.loop_adaptive     = false;
 
     if (has_draft) {
         // default to global devices value

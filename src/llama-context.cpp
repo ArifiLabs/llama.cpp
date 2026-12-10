@@ -385,6 +385,7 @@ llama_context::llama_context(
     cparams.kv_quantized    = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
     cparams.loop_think_only   = params.loop_think_only;
     cparams.loop_prompt_split = params.loop_prompt_split;
+    cparams.loop_adaptive     = params.loop_adaptive;
     cparams.qsa_photon        = params.qsa_photon;
     cparams.qsa_photon_alpha  = params.qsa_photon_alpha > 0.0f ? params.qsa_photon_alpha : 1.0f;
     cparams.qsa_photon_topk   = params.qsa_photon_topk;
@@ -399,6 +400,17 @@ llama_context::llama_context(
     }
     if (cparams.loop_prompt_split && model.loop_adapter && model.loop_adapter->active()) {
         LLAMA_LOG_INFO("%s: loop_prompt_split     = true (T_prompt=1 -> T_gen=%d)\n",
+                __func__, model.loop_adapter->num_passes);
+    }
+    if (!cparams.loop_adaptive) {
+        if (const char * ad_env = std::getenv("LLAMA_LOOP_ADAPTIVE"); ad_env && ad_env[0] != '\0') {
+            if (std::strcmp(ad_env, "1") == 0 || std::strcmp(ad_env, "true") == 0 || std::strcmp(ad_env, "yes") == 0) {
+                cparams.loop_adaptive = true;
+            }
+        }
+    }
+    if (cparams.loop_adaptive && model.loop_adapter && model.loop_adapter->active()) {
+        LLAMA_LOG_INFO("%s: loop_adaptive         = true (4-stream HC syndrome early-exit, T=%d)\n",
                 __func__, model.loop_adapter->num_passes);
     }
     cparams.loop_passes_override = 0;
@@ -5012,6 +5024,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.loop_think_only             =*/ false,
         /*.loop_prompt_split           =*/ false,
+        /*.loop_adaptive               =*/ false,
         /*.qsa_photon                  =*/ false,
         /*.qsa_photon_alpha            =*/ 1.0f,
         /*.qsa_photon_topk             =*/ 0,

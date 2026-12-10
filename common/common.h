@@ -611,6 +611,7 @@ struct common_params {
     float       loop_cd_omega = 0.0f; // optional LoopCD-Hidden weight (0.0 disables)
     bool        loop_think_only = false; // run T passes only during prefill and <think>...</think>, 1-pass for final answer
     bool        loop_prompt_split = false; // Prompt-Split (T_prompt=1 -> T_gen=T): bypass bridges during prefill, apply during generation
+    bool        loop_adaptive = false; // 4-stream HC syndrome adaptive early-exit when --loop-adapter is active with T=3
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

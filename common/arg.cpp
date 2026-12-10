@@ -3246,6 +3246,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop-adaptive"},
+        "when --loop-adapter is active with T=3 (e.g. Adaptive-Looped-Qwen4), enable zero-parameter 4-stream HC syndrome per-token adaptive early-exit",
+        [](common_params & params) {
+            params.loop_adaptive = true;
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

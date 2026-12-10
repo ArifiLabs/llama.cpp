@@ -549,7 +549,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_workspace_entry(
     // RMS of anchor per (stream, token): sqrt(mean(anchor^2) + eps) -> [1, hc, nt]
     ggml_tensor * a_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, anchor)), 1.0f / (float) n_embd);
     ggml_tensor * rms_a = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, a_ms, 1.0f, eps));
-    ggml_tensor * s_hat = ggml_mul(ctx0, ns, rms_a);
+    ggml_tensor * s_hat = la.s_hat_rms_match
+        ? ggml_mul(ctx0, ggml_rms_norm(ctx0, ns, eps), rms_a)
+        : ggml_mul(ctx0, ns, rms_a);
 
     ggml_tensor * cat   = ggml_concat(ctx0,
             ggml_reshape_2d(ctx0, ns, hc_dim, nt),
@@ -1001,11 +1003,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
             }
         } else {
-            // Legacy gated_workspace / Open-Channel v4 path
+            // Legacy gated_workspace / Open-Channel v4 / Adaptive-Looped v3 path
             for (int il = la->core_start; il < la->core_end; ++il) {
                 run_layer(il, 0);
             }
             ggml_tensor * m0       = res_hc;
+            ggml_tensor * m1       = nullptr;
             ggml_tensor * m_prev   = m0;
             ggml_tensor * m_penult = m0;
 
@@ -1023,14 +1026,50 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                         maybe_tap_layer_inp(il + 1);
                     }
                 }
+                if (p == 1) {
+                    m1 = res_hc;
+                }
                 m_prev = res_hc;
             }
 
             if (!apply_bridges) {
                 res_hc = m0;
-            } else if (la->cd_omega != 0.0f) {
-                ggml_tensor * m_ref = la->cd_ref_first ? m0 : m_penult;
-                res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
+            } else {
+                if (cparams.loop_adaptive && la->num_passes == 3 && m1 != nullptr) {
+                    // Zero-parameter 4-stream HC unit-residual syndrome early-exit (Adaptive-Looped-Qwen4)
+                    float tau1 = 2.536153f;
+                    float tau2 = 2.607781f;
+                    if (const char * e1 = std::getenv("LLAMA_LOOP_TAU_P1"); e1 && e1[0] != '\0') {
+                        tau1 = std::strtof(e1, nullptr);
+                    }
+                    if (const char * e2 = std::getenv("LLAMA_LOOP_TAU_P2"); e2 && e2[0] != '\0') {
+                        tau2 = std::strtof(e2, nullptr);
+                    }
+                    const int64_t nt = m0->ne[2];
+                    auto build_hc_syndrome = [&](ggml_tensor * h) -> ggml_tensor * {
+                        ggml_tensor * l2    = ggml_scale_bias(ctx0, ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h))), 1.0f, 1e-8f);
+                        ggml_tensor * u     = ggml_div(ctx0, h, l2);
+                        ggml_tensor * u_t   = ggml_cont(ctx0, ggml_permute(ctx0, u, 1, 0, 2, 3));
+                        ggml_tensor * s_vec = ggml_reshape_3d(ctx0, ggml_sum_rows(ctx0, u_t), n_embd, 1, nt);
+                        ggml_tensor * s_sq  = ggml_sum_rows(ctx0, ggml_sqr(ctx0, s_vec));
+                        return ggml_scale_bias(ctx0, s_sq, -1.0f / (float) hc, (float) hc);
+                    };
+                    ggml_tensor * syn1   = build_hc_syndrome(m0);
+                    ggml_tensor * syn2   = build_hc_syndrome(m1);
+                    ggml_tensor * mask1  = ggml_step(ctx0, ggml_scale_bias(ctx0, syn1, -1.0f, tau1));
+                    ggml_tensor * m2_raw = ggml_step(ctx0, ggml_scale_bias(ctx0, syn2, -1.0f, tau2));
+                    ggml_tensor * not_m1 = ggml_scale_bias(ctx0, mask1, -1.0f, 1.0f);
+                    ggml_tensor * mask2  = ggml_mul(ctx0, not_m1, m2_raw);
+                    ggml_tensor * mask3  = ggml_mul(ctx0, not_m1, ggml_scale_bias(ctx0, m2_raw, -1.0f, 1.0f));
+                    res_hc = ggml_add(ctx0,
+                            ggml_add(ctx0, ggml_mul(ctx0, m0, mask1), ggml_mul(ctx0, m1, mask2)),
+                            ggml_mul(ctx0, res_hc, mask3));
+                    cb(res_hc, "loop_adaptive_out", -1);
+                }
+                if (la->cd_omega != 0.0f) {
+                    ggml_tensor * m_ref = la->cd_ref_first ? m0 : m_penult;
+                    res_hc = build_loop_cd_hidden(res_hc, m_ref, la->cd_omega);
+                }
             }
         }
         maybe_tap_layer_inp(la->core_end);

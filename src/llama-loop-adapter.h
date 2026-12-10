@@ -88,7 +88,8 @@ struct llama_loop_adapter {
     float lora_alpha       = 32.0f;
     float cd_omega         = 0.0f;  // optional LoopCD-Hidden weight
     bool  cd_ref_first     = false; // false = "prev" (m_{T-2}), true = "first" (m_0)
-    bool  delta_rms_match  = false; // Open-Channel v4: per-stream RMS-match delta to target stream before tanh gates
+    bool  delta_rms_match  = false; // Open-Channel v4 / Adaptive-Looped v3: per-stream RMS-match delta to target stream + tanh gates
+    bool  s_hat_rms_match  = false; // Adaptive-Looped v3: s_hat = rms_match(ns, anchor) instead of ns * rms(anchor)
     bool  depth_attnres    = false; // Loop4-HC v3.0: Depth-AttnRes WorkspaceEntry + post-layer CrossPassMixers
     int   query_dim        = 0;     // Loop4-HC v3.0 Depth-AttnRes query projection dim (e.g. 64)
     float rms_eps          = 1e-6f; // RMSNorm epsilon for loop bridges

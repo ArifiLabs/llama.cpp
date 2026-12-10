@@ -462,6 +462,7 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool loop_think_only;   // when --loop-adapter is active, run T passes only during prefill and <think>...</think>; drop to 1 pass for the final answer
         bool loop_prompt_split; // when --loop-adapter is active, bypass loop bridges during prompt prefill (populate per-pass caches from anchor & emit pass-0 m0), applying full T-pass recurrence during generation
+        bool loop_adaptive;     // when --loop-adapter is active with T=3, enable zero-parameter 4-stream HC syndrome per-token adaptive early-exit (tau_p1=2.536153, tau_p2=2.607781)
         bool qsa_photon;        // opt-in native Vulkan PHOTON-Hopfield Zero-Drop QSA residual (default: false)
 
         float   qsa_photon_alpha; // log-weight multiplier alpha for QSA Hopfield residual (default: 1.0)

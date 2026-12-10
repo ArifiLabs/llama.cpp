@@ -1392,7 +1392,8 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
         throw std::runtime_error("loop_adapter: currently supported for qwen4exp, qwen35, and deepseek41 models only");
     }
 
-    // Check for directory-style or file-style sidecars (Loop4-HC v3.0 or mlx_serve_looped_qwen4_exp_v1)
+    // Check for directory-style or file-style sidecars (Loop4-HC v3.0, Adaptive-Looped v3, or mlx_serve_looped_qwen4_exp_v1)
+    std::string resolved_st_path = safetensors_path;
     {
         std::string p = safetensors_path;
         while (!p.empty() && (p.back() == '/' || p.back() == '\\')) {
@@ -1422,7 +1423,11 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
                     break;
                 }
             }
-            if (cand_st.empty()) {
+            if (cand_st.empty() && file_exists(p + "/loop_sidecar.safetensors")) {
+                cand_st          = p + "/loop_sidecar.safetensors";
+                cand_json        = p + "/loop_sidecar.json";
+                resolved_st_path = cand_st;
+            } else if (cand_st.empty()) {
                 cand_json = p + "/loop_adapter_mlx.json";
                 cand_st   = p + "/loop_adapter_mlx.safetensors";
             }
@@ -1443,27 +1448,27 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
                     return load_loop4hc_v3_qwen4(model, cand_st, &jroot, nullptr, num_passes, cd_omega);
                 }
             }
-        } else if (!cand_st.empty() && cand_st != p && file_exists(cand_st)) {
+        } else if (!cand_st.empty() && cand_st != p && cand_st != resolved_st_path && file_exists(cand_st)) {
             // Directory matched a Loop4-HC v3.0 .safetensors file without a sibling .json
             return load_loop4hc_v3_qwen4(model, cand_st, nullptr, nullptr, num_passes, cd_omega);
         }
     }
 
-    const int resolved_passes = num_passes > 0 ? num_passes : 2;
     auto la = std::make_unique<llama_loop_adapter>();
-    la->num_passes = resolved_passes;
     la->cd_omega   = cd_omega;
     la->n_layers   = model.hparams.n_layer();
     la->n_embd     = model.hparams.n_embd;
     la->hc         = (model.arch == LLM_ARCH_QWEN4EXP) ? model.hparams.dsv4_hc_mult : 1;
     la->hc_dim     = la->n_embd * la->hc;
-    la->ckpt_path  = safetensors_path;
+    la->ckpt_path  = resolved_st_path;
 
-    bool per_pass_cond = true;
+    bool per_pass_cond   = true;
+    int  json_num_passes = 0;
+    std::vector<int> mixer_layers;
 
     // Parse optional sibling JSON (<stem>.json), supporting both nested "loop_config" and flat keys.
     {
-        std::string jpath = safetensors_path;
+        std::string jpath = resolved_st_path;
         const size_t dot = jpath.rfind(".safetensors");
         if (dot != std::string::npos && dot + 12 == jpath.size()) {
             jpath.replace(dot, 12, ".json");
@@ -1473,6 +1478,10 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
+                auto it_top_tmax = jroot.obj.find("T_max");
+                if (it_top_tmax != jroot.obj.end() && it_top_tmax->second.type == JsonVal::kNum) {
+                    la->t_max = (int) it_top_tmax->second.num;
+                }
                 const JsonVal * cfg_obj = &jroot;
                 auto it_lc = jroot.obj.find("loop_config");
                 if (it_lc != jroot.obj.end() && it_lc->second.type == JsonVal::kObj) {
@@ -1505,16 +1514,32 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
                 get_int("core_start", la->core_start);
                 get_int("core_end", la->core_end);
                 get_int("coda_lora_layers", la->coda_lora_layers);
+                get_int("num_passes", json_num_passes);
                 get_int("t_max", la->t_max);
+                get_int("T_max", la->t_max);
+                get_int("max_trained_passes", la->t_max);
                 get_flt("lora_alpha", la->lora_alpha);
                 get_bool("per_pass_conditioning", per_pass_cond);
+                get_bool("delta_rms_match", la->delta_rms_match);
                 get_str("mode", la->mode);
                 std::string cd_ref = "prev";
                 get_str("loop_cd_ref", cd_ref);
                 la->cd_ref_first = (cd_ref == "first");
+                std::string s_hat_mode;
+                get_str("s_hat_mode", s_hat_mode);
+                la->s_hat_rms_match = (s_hat_mode == "rms_match");
+                auto it_ml = cfg_obj->obj.find("mixer_layers");
+                if (it_ml != cfg_obj->obj.end() && it_ml->second.type == JsonVal::kArr) {
+                    for (const auto & v : it_ml->second.arr) {
+                        if (v.type == JsonVal::kNum) {
+                            mixer_layers.push_back((int) v.num);
+                        }
+                    }
+                }
             }
         }
     }
+    la->num_passes = (num_passes > 0) ? num_passes : (json_num_passes >= 2 ? json_num_passes : 2);
 
     if (la->core_start < 0 || la->core_end <= la->core_start || la->core_end > la->n_layers) {
         throw std::runtime_error("loop_adapter: invalid core range [" + std::to_string(la->core_start) + ", " +
@@ -1525,11 +1550,11 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     }
 
     std::map<std::string, HostTensor> tensors;
-    load_safetensors_cpu(safetensors_path, tensors);
+    load_safetensors_cpu(resolved_st_path, tensors);
 
     // Fallback key-based detection for Loop4-HC v3.0 when sibling .json is absent
     if (tensors.find("workspace_entry.q_proj") != tensors.end()) {
-        return load_loop4hc_v3_qwen4(model, safetensors_path, nullptr, &tensors, num_passes, cd_omega);
+        return load_loop4hc_v3_qwen4(model, resolved_st_path, nullptr, &tensors, num_passes, cd_omega);
     }
 
     auto req = [&](const std::string & name) -> const HostTensor & {
@@ -1615,6 +1640,11 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
             for (float & v : gs) {
                 v = std::tanh(v);
             }
+            if (la->delta_rms_match) {
+                for (float & v : gm) {
+                    v = std::tanh(v);
+                }
+            }
             la->we.gs_eff[(size_t) p_idx] = alloc.add_2d(il_we, la->n_embd, la->hc,
                     "loop.we.gs_p" + std::to_string(p), std::move(gs));
             la->we.gm_eff[(size_t) p_idx] = alloc.add_2d(il_we, la->n_embd, la->hc,
@@ -1622,11 +1652,34 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
         }
     }
 
-    // 2. CrossPassMixers [core_len]
+    // 2. CrossPassMixers [core_len] (dense core_steps.{i}.mixer.* OR sparse cross_pass_mixers.{il_phys}.*)
     la->mixers.resize((size_t) core_len);
-    for (int i = 0; i < core_len; ++i) {
+    const bool use_sparse_key = (tensors.find("core_steps.0.mixer.mix_a") == tensors.end());
+    std::vector<int> active_mixer_steps;
+    if (!mixer_layers.empty()) {
+        for (int il_phys : mixer_layers) {
+            if (il_phys < la->core_start || il_phys >= la->core_end) {
+                throw std::runtime_error("loop_adapter: mixer_layer " + std::to_string(il_phys) + " outside core range");
+            }
+            active_mixer_steps.push_back(il_phys - la->core_start);
+        }
+    } else if (use_sparse_key) {
+        for (int i = 0; i < core_len; ++i) {
+            const int il_phys = la->core_start + i;
+            if (tensors.find("cross_pass_mixers." + std::to_string(il_phys) + ".mix_a") != tensors.end()) {
+                active_mixer_steps.push_back(i);
+            }
+        }
+    } else {
+        for (int i = 0; i < core_len; ++i) {
+            active_mixer_steps.push_back(i);
+        }
+    }
+    for (int i : active_mixer_steps) {
         const int il_phys = la->core_start + i;
-        const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+        const std::string cpm_pfx = "cross_pass_mixers." + std::to_string(il_phys) + ".";
+        const std::string cs_pfx  = "core_steps." + std::to_string(i) + ".mixer.";
+        const std::string pfx = (tensors.find(cpm_pfx + "mix_a") != tensors.end()) ? cpm_pfx : cs_pfx;
         const auto & nw = req(pfx + "norm.weight");
         const auto & ma = req(pfx + "mix_a");
         const auto & mb = req(pfx + "mix_b");
@@ -1668,8 +1721,17 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
                                       it_dr->second.data[(size_t) ri * (size_t) la->hc_dim + (size_t) j];
                 }
             }
-            for (float & v : dv) {
-                v += 1.0f;
+            if (la->delta_rms_match) {
+                for (float & v : gv) {
+                    v = std::tanh(v);
+                }
+                for (float & v : dv) {
+                    v = 1.0f + std::tanh(v);
+                }
+            } else {
+                for (float & v : dv) {
+                    v += 1.0f;
+                }
             }
             mx.g_eff[(size_t) p_idx] = alloc.add_2d(il_phys, la->n_embd, la->hc,
                     "loop.mx" + std::to_string(i) + ".g_p" + std::to_string(p), std::move(gv));
@@ -1774,9 +1836,10 @@ std::unique_ptr<llama_loop_adapter> llama_loop_adapter_load(
     alloc.finalize(*la);
     la->total_lora_hooks = total_hooks;
 
-    LLAMA_LOG_INFO("%s: loaded '%s' (T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_ref=%s extra_mem_layers=%u)\n",
-            __func__, safetensors_path, la->num_passes, la->core_start, la->core_end,
-            la->coda_lora_layers, la->total_lora_hooks, la->mode.c_str(),
+    LLAMA_LOG_INFO("%s: loaded '%s' (T=%d trained=%d core=[%d,%d) mixers=%zu coda=%d hooks=%d mode=%s delta_rms_match=%d s_hat_rms_match=%d cd_omega=%.3f cd_ref=%s extra_mem_layers=%u)\n",
+            __func__, resolved_st_path.c_str(), la->num_passes, la->t_max, la->core_start, la->core_end,
+            active_mixer_steps.size(), la->coda_lora_layers, la->total_lora_hooks, la->mode.c_str(),
+            (int) la->delta_rms_match, (int) la->s_hat_rms_match,
             la->cd_omega, la->cd_ref_first ? "first" : "prev", la->extra_layers());
 
     return la;
