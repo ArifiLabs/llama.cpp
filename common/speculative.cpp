@@ -1347,6 +1347,16 @@ public:
             }
             const int32_t n_rows = (int32_t) rows.size();
 
+            if (n_rows > 0) {
+                const llama_pos first_pos = batch_in.tokens[rows[0]].pos[0];
+                const llama_pos p0        = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p0 >= 0 && first_pos > p0 + 1) {
+                    // Draft window skipped [p0 + 1, first_pos): clear stale out-of-window prefix in ctx_dft
+                    // so non-M-RoPE all-SWA drafters (e.g. Inkling-2-Mini, Nemotron-3.5-Bolt) accept the new window.
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+            }
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
