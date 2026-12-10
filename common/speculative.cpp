@@ -1983,7 +1983,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
-                        const double eff_draft_conf = (sample && !draft_conf_explicit) ? 0.0 : draft_conf;
+                        const double eff_draft_conf = draft_conf;
                         if (eff_draft_conf > 0.0) {
                             float p_sum = sum;
                             if (temp != 1.0f) {
@@ -2591,8 +2591,8 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 t1_q[seq_id].assign(cur_p->data, cur_p->data + cur_p->size);
             }
 
-            const double eff_draft_conf = (sample && !draft_conf_explicit) ? 0.0 : draft_conf;
-            if (!sample && eff_draft_conf > 0.0) {
+            const double eff_draft_conf = draft_conf;
+            if (eff_draft_conf > 0.0) {
                 float max_l = cur_p->data[0].logit;
                 for (size_t k = 1; k < cur_p->size; ++k) {
                     if (cur_p->data[k].logit > max_l) {
@@ -2614,7 +2614,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             }
             // D-MTP T1 early-exit: when MTP's own T1 confidence is already below draft_conf,
             // skip Phase 2 (5-layer DFlash2) completely and emit [T1] only (saves both draft & target MoE verify!)
-            if (!sample && eff_draft_conf > 0.0 && t1_prob[seq_id] < eff_draft_conf) {
+            if (eff_draft_conf > 0.0 && t1_prob[seq_id] < eff_draft_conf) {
                 if (dbg_level > 0) {
                     dbg_dft_skipped++;
                 }
@@ -2689,7 +2689,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                double  chain       = (!sample && draft_conf > 0.0) ? t1_prob[seq_id] : 1.0;
+                double  chain       = (draft_conf > 0.0) ? t1_prob[seq_id] : 1.0;
                 int32_t predecessor = 0;
                 const int32_t top_k = selector_top_k;
                 for (int32_t i = 1; i <= n_tail; ++i) {
@@ -2708,7 +2708,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                         if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
-                        const double eff_draft_conf = (sample && !draft_conf_explicit) ? 0.0 : draft_conf;
+                        const double eff_draft_conf = draft_conf;
                         if (eff_draft_conf > 0.0) {
                             float p_sum = sum;
                             if (temp != 1.0f) {
