@@ -22,10 +22,22 @@ uvec2 a_load_window(uint byte_off) {
     return uvec2(data_a_u32[i], data_a_u32[i + 1u]);
 }
 
+// 3x32-bit window covering an 8-byte 2-byte-aligned slice (Q6_K/Q3_K); pure global loads, zero ALU wait.
+uvec3 a_load_window8(uint word_off) {
+    return uvec3(data_a_u32[word_off], data_a_u32[word_off + 1u], data_a_u32[word_off + 2u]);
+}
+
 #ifndef ARIFI_CM1_UP_PASS
 // The field from a_load_window(), for a block size and field offset both 2 mod 4.
 uint32_t a_window_u32(uvec2 w, uint ib_lo) {
     return (ib_lo & 1u) == 0u ? (w.x >> 16u) | (w.y << 16u) : w.x;
+}
+
+// Extract an 8-byte 2-byte-aligned field from a_load_window8() for even (ib_k_odd==0) or odd (ib_k_odd==1) superblocks.
+uvec2 a_window8_uvec2(uvec3 w, uint ib_k_odd) {
+    return ib_k_odd != 0u
+        ? uvec2((w.x >> 16u) | (w.y << 16u), (w.y >> 16u) | (w.z << 16u))
+        : uvec2(w.x, w.y);
 }
 
 #ifdef A_KVALUES
@@ -590,52 +602,43 @@ void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, ui
 
 #elif defined(DATA_A_Q6_K)
 
-// 210-byte blocks: block_a_load packs u16 loads and decodes; a 32-bit word window would cost ~32 VGPRs.
+// 210-byte superblocks (QK_K=256 = 8*BK): share ql0/ql1/qh across all BK_STEP (2 or 4) blocks via
+// pure 32-bit a_load_window8() prefetches (zero ALU stall before WMMA, 3.5x fewer load instructions).
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_STEP
 struct block_a_prefetch {
-    uint32_t qs0;
-    uint32_t qs1;
+    uvec3 ql0;
+    uvec3 ql1;
+    uvec3 qh;
 };
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8;
-    const uint sub = ib % 8;
-    const uint g = sub / 4;
-    const uint j = sub % 4;
-
-    const uint ql_u16 = g * 32 + (j & 1) * 16 + loadr * 4;
-    const uint qh_u16 = g * 16 + loadr * 4;
-    const uint qh_shift = j * 2;
-
-    uint32_t ql0 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16    ],
-                                   data_a_packed16[ib_k].ql[ql_u16 + 1]));
-    uint32_t ql1 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16 + 2],
-                                   data_a_packed16[ib_k].ql[ql_u16 + 3]));
-    if (j >= 2) {
-        ql0 = (ql0 >> 4) & 0x0F0F0F0F;
-        ql1 = (ql1 >> 4) & 0x0F0F0F0F;
-    } else {
-        ql0 = ql0 & 0x0F0F0F0F;
-        ql1 = ql1 & 0x0F0F0F0F;
-    }
-
-    uint32_t qh0 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16    ],
-                                   data_a_packed16[ib_k].qh[qh_u16 + 1]));
-    uint32_t qh1 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16 + 2],
-                                   data_a_packed16[ib_k].qh[qh_u16 + 3]));
-
-    blk.qs0 = ql0 | (((qh0 >> qh_shift) & 0x03030303) << 4);
-    blk.qs1 = ql1 | (((qh1 >> qh_shift) & 0x03030303) << 4);
-
+    const uint ib_k = ib >> 3u;
+    const uint g = (ib >> 2u) & 1u;
+    const uint base_w = ib_k * 52u + (ib_k >> 1u) + loadr * 2u;
+    blk.ql0 = a_load_window8(base_w + g * 16u);
+    blk.ql1 = a_load_window8(base_w + g * 16u + 8u);
+    blk.qh  = a_load_window8(base_w + 32u + g * 8u);
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    uint32_t v0 = ((blk.qs0 | 0x80808080) - 0x20202020) ^ 0x80808080;
-    uint32_t v1 = ((blk.qs1 | 0x80808080) - 0x20202020) ^ 0x80808080;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = v0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = v1;
+void block_a_to_shmem(block_a_prefetch blk, uint ib, uint buf_ib, uint loadr) {
+    const uint ib_k_odd = (ib >> 3u) & 1u;
+    const uint j0 = ib & 3u;
+    const uvec2 ql0 = a_window8_uvec2(blk.ql0, ib_k_odd);
+    const uvec2 ql1 = a_window8_uvec2(blk.ql1, ib_k_odd);
+    const uvec2 qh  = a_window8_uvec2(blk.qh,  ib_k_odd);
+    [[unroll]] for (uint ks = 0u; ks < BK_STEP; ++ks) {
+        const uint j = j0 + ks;
+        const uvec2 ql_raw = ((j & 1u) == 0u) ? ql0 : ql1;
+        const uvec2 ql = (j >= 2u) ? ((ql_raw >> 4u) & 0x0F0F0F0Fu) : (ql_raw & 0x0F0F0F0Fu);
+        const uint qh_shift = j * 2u;
+        const uvec2 qs = ql | (((qh >> qh_shift) & 0x03030303u) << 4u);
+        const uvec2 v  = ((qs | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = v.x;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = v.y;
+    }
 }
 
 struct block_a_scale {
@@ -658,45 +661,40 @@ void block_a_scale_to_shmem(block_a_scale sc, uint ib_lo, uint ks, uint row) {
 
 #elif defined(DATA_A_Q3_K)
 
-// 110-byte blocks: block_a_load packs u16 loads and decodes; a 32-bit word window would cost ~32 VGPRs.
+// 110-byte superblocks (QK_K=256 = 8*BK): share qs/hmask across all BK_STEP (2 or 4) blocks via
+// pure 32-bit a_load_window8() prefetches (zero ALU stall before WMMA, 5.3x fewer load instructions).
 #define A_IB_LO_MASK 7u
+#define A_PREFETCH_STEP
 struct block_a_prefetch {
-    uint32_t qs0;
-    uint32_t qs1;
+    uvec3 qs;
+    uvec3 hm;
 };
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    const uint ib_k = ib / 8;
-    const uint sub = ib % 8;
-    const uint g = sub / 4;
-    const uint j = sub % 4;
-    const uint qs_shift = j * 2;
-    const uint hm_bit = j + g * 4;
-
-    const uint qs_u16 = g * 16 + loadr * 4;
-    uint32_t qs0 = pack32(u16vec2(data_a_packed16[ib_k].qs[qs_u16    ],
-                                   data_a_packed16[ib_k].qs[qs_u16 + 1]));
-    uint32_t qs1 = pack32(u16vec2(data_a_packed16[ib_k].qs[qs_u16 + 2],
-                                   data_a_packed16[ib_k].qs[qs_u16 + 3]));
-
-    const uint hm_u16 = loadr * 4;
-    uint32_t hm0 = pack32(u16vec2(data_a_packed16[ib_k].hmask[hm_u16    ],
-                                   data_a_packed16[ib_k].hmask[hm_u16 + 1]));
-    uint32_t hm1 = pack32(u16vec2(data_a_packed16[ib_k].hmask[hm_u16 + 2],
-                                   data_a_packed16[ib_k].hmask[hm_u16 + 3]));
-
-    blk.qs0 = ((qs0 >> qs_shift) & 0x03030303) | (((hm0 >> hm_bit) & 0x01010101) << 2);
-    blk.qs1 = ((qs1 >> qs_shift) & 0x03030303) | (((hm1 >> hm_bit) & 0x01010101) << 2);
-
+    const uint ib_k = ib >> 3u;
+    const uint g = (ib >> 2u) & 1u;
+    const uint base_w = ib_k * 27u + (ib_k >> 1u) + loadr * 2u;
+    blk.hm = a_load_window8(base_w);
+    blk.qs = a_load_window8(base_w + 8u + g * 8u);
     return blk;
 }
 
-void block_a_to_shmem(block_a_prefetch blk, uint ib_lo, uint buf_ib, uint ks, uint loadr) {
-    uint32_t v0 = ((blk.qs0 | 0x80808080) - 0x04040404) ^ 0x80808080;
-    uint32_t v1 = ((blk.qs1 | 0x80808080) - 0x04040404) ^ 0x80808080;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = v0;
-    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = v1;
+void block_a_to_shmem(block_a_prefetch blk, uint ib, uint buf_ib, uint loadr) {
+    const uint ib_k_odd = (ib >> 3u) & 1u;
+    const uint g = (ib >> 2u) & 1u;
+    const uint j0 = ib & 3u;
+    const uvec2 qs = a_window8_uvec2(blk.qs, ib_k_odd);
+    const uvec2 hm = a_window8_uvec2(blk.hm, ib_k_odd);
+    [[unroll]] for (uint ks = 0u; ks < BK_STEP; ++ks) {
+        const uint j = j0 + ks;
+        const uint qs_shift = j * 2u;
+        const uint hm_bit = j + g * 4u;
+        const uvec2 q = ((qs >> qs_shift) & 0x03030303u) | (((hm >> hm_bit) & 0x01010101u) << 2u);
+        const uvec2 v = ((q | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u     ] = v.x;
+        buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2u + 1u] = v.y;
+    }
 }
 
 struct block_a_scale {
@@ -885,6 +883,15 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 #define B_ROW_VALID(buf_ib) ((buf_ib) < BN)
 #endif
 
+#ifdef A_PREFETCH_STEP
+#define A_STORE_LOOP_EX(fn_a, arr_a, IB)                                                        \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            fn_a(arr_a[li], pos_a_ib + buf_ib * p.stride_a / BK, buf_ib, loadr_a);              \
+        }                                                                                       \
+    }
+#else
 #define A_STORE_LOOP_EX(fn_a, arr_a, IB)                                                        \
     [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
@@ -894,6 +901,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             }                                                                                   \
         }                                                                                       \
     }
+#endif
 
 #define A_STORE_LOOP(IB) A_STORE_LOOP_EX(block_a_to_shmem, pre_a, IB)
 
@@ -905,6 +913,24 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
 // A scales are loaded with one (row, ks) block per thread instead of one per loadr group.
 // A k step past end_k re-reads an in-bounds block; its scale is zeroed in STORE_BLOCK_TO_LDS.
+#ifdef A_PREFETCH_STEP
+#define PREFETCH_A_EX(blk, fn_sc, arr_sc, fn_a, arr_a)                                          \
+    [[unroll]] for (uint li = 0; li < A_SCALE_LOADS; li++) {                                    \
+        const uint s_idx = gl_LocalInvocationID.x + li * BLOCK_SIZE;                            \
+        if (s_idx < BM * BK_STEP) {                                                             \
+            const uint ks = s_idx % BK_STEP;                                                    \
+            const uint ks_ld = ((blk) + ks * BK < end_k) ? ks : 0u;                             \
+            arr_sc[li] = fn_sc(pos_a_ib + (s_idx / BK_STEP) * p.stride_a / BK + ks_ld);         \
+        }                                                                                       \
+    }                                                                                           \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
+            arr_a[li] = fn_a(ib, loadr_a);                                                      \
+        }                                                                                       \
+    }
+#else
 #define PREFETCH_A_EX(blk, fn_sc, arr_sc, fn_a, arr_a)                                          \
     [[unroll]] for (uint li = 0; li < A_SCALE_LOADS; li++) {                                    \
         const uint s_idx = gl_LocalInvocationID.x + li * BLOCK_SIZE;                            \
@@ -924,6 +950,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
             }                                                                                   \
         }                                                                                       \
     }
+#endif
 
 #define PREFETCH_B_ONLY(blk)                                                                    \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
