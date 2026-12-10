@@ -375,6 +375,11 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool      cache_type_k_explicit = false;
+    bool      cache_type_v_explicit = false;
+    ggml_type tgt_cache_type_k = GGML_TYPE_F16; // target KV K type inherited by ctx_mtp when -ctkd is unset
+    ggml_type tgt_cache_type_v = GGML_TYPE_F16; // target KV V type inherited by ctx_mtp when -ctvd is unset
+    uint32_t  kv_size_init     = 0;             // target --kv-grow/--kv-init inherited by ctx_mtp
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

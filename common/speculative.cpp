@@ -2189,8 +2189,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         mtp_cparams.kv_unified      = tgt_unified;
         mtp_cparams.n_threads       = llama_n_threads(ctx_tgt);
         mtp_cparams.n_threads_batch = llama_n_threads_batch(ctx_tgt);
-        mtp_cparams.type_k          = this->params.cache_type_k;
-        mtp_cparams.type_v          = this->params.cache_type_v;
+        mtp_cparams.kv_size_init    = this->params.kv_size_init;
+        mtp_cparams.type_k          = this->params.cache_type_k_explicit ? this->params.cache_type_k : this->params.tgt_cache_type_k;
+        mtp_cparams.type_v          = this->params.cache_type_v_explicit ? this->params.cache_type_v : this->params.tgt_cache_type_v;
         mtp_cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         mtp_cparams.embeddings      = true; // exports head_mix.cur (mtp_t1_hidden) via res->t_embd
         mtp_cparams.n_rs_seq        = 0;
