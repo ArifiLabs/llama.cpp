@@ -1797,7 +1797,9 @@ struct llama_model_dflash : public llama_model_base {
 
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
     static ggml_tensor * build_dflash2_conv(llm_graph_context & g, ggml_tensor * hidden, ggml_tensor * dynamic, ggml_tensor * base, int side);
-    static void          build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens);
+    static ggml_tensor * slice_dflash2_scored(llm_graph_context & g, ggml_tensor * cur, int64_t & out_slot_beg, int64_t & out_n_scored);
+    static void          build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
+            ggml_tensor * embd_scored = nullptr, int64_t slot_beg = 0, int64_t n_scored = -1);
 
     // DSpine code bridge write after layer il, run by the base layers of DSpine drafts
     static ggml_tensor * build_dspine_write(llm_graph_context & g, const llama_model & model,
