@@ -705,9 +705,31 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
+    auto cached_ckpts = prompt.checkpoints;
     size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
+    for (const auto & ckpt : cached_ckpts) {
         checkpoints_size += ckpt->size();
+    }
+
+    // If base state fits within limit_size but accumulated recurrent checkpoints push over limit_size,
+    // trim intermediate checkpoints (preserving front() system-prompt anchor last) instead of dropping
+    // the entire prompt cache entry and forcing full re-prefill on subsequent turns.
+    if (limit_size > 0 && state_size_tgt + state_size_dft <= limit_size &&
+        state_size_tgt + state_size_dft + checkpoints_size > limit_size) {
+        size_t trimmed = 0;
+        while (!cached_ckpts.empty() && state_size_tgt + state_size_dft + checkpoints_size > limit_size) {
+            auto erase_it = (cached_ckpts.size() >= 2)
+                ? std::next(cached_ckpts.begin())
+                : cached_ckpts.begin();
+            checkpoints_size -= (*erase_it)->size();
+            cached_ckpts.erase(erase_it);
+            trimmed++;
+        }
+        if (trimmed > 0) {
+            SRV_INF(" - trimmed %zu cached context checkpoint(s) to fit --cache-ram %.3f MiB (kept %zu, total %.3f MiB)\n",
+                    trimmed, limit_size / (1024.0 * 1024.0), cached_ckpts.size(),
+                    (state_size_tgt + state_size_dft + checkpoints_size) / (1024.0 * 1024.0));
+        }
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
@@ -764,7 +786,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ std::move(cached_ckpts),
             /*.lora        =*/ prompt.lora,
         },
         /*.data   =*/ {
@@ -1041,7 +1063,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
             checkpoints.push_back(std::move(ckpt));
             while (checkpoints.size() > (size_t) disk_max_ckpts) {
-                checkpoints.pop_front();
+                if (disk_max_ckpts >= 2 && checkpoints.size() >= 2) {
+                    checkpoints.erase(std::next(checkpoints.begin()));
+                } else {
+                    checkpoints.pop_front();
+                }
             }
         }
 

@@ -2885,17 +2885,7 @@ private:
             }
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+        // replace an existing checkpoint at the same n_tokens before enforcing the cap
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
@@ -2906,6 +2896,38 @@ private:
                     ++it;
                 }
             }
+        }
+
+        // Compute effective checkpoint limit: for heavy recurrent/hybrid states (e.g. DeltaNet ~86 MiB/ckpt),
+        // keeping 32 checkpoints blows past --cache-ram and turns NVMe saves into 2.8 GiB/turn writes.
+        // Unless --ctx-checkpoints was set explicitly, cap heavy checkpoints (>= 8 MiB) to 4 (oldest system-prompt
+        // anchor + 3 most recent turn boundaries), scaling down to >= 2 if --cache-ram is tighter.
+        size_t max_ckpts = (size_t) std::max<int32_t>(1, params_base.n_ctx_checkpoints);
+        if (!params_base.n_ctx_checkpoints_explicit) {
+            const size_t single_ckpt_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (single_ckpt_bytes >= (8u << 20)) {
+                max_ckpts = std::min<size_t>(max_ckpts, 4);
+                if (params_base.cache_ram_mib > 0) {
+                    const size_t ram_budget = ((size_t) params_base.cache_ram_mib * (1024ULL * 1024ULL)) / 2ULL;
+                    const size_t ram_fit = std::max<size_t>(2, ram_budget / single_ckpt_bytes);
+                    max_ckpts = std::min<size_t>(max_ckpts, ram_fit);
+                }
+            }
+        }
+
+        while (slot.prompt.checkpoints.size() >= max_ckpts) {
+            // Preserve front() (the oldest / system-prompt anchor) when keeping >= 2 checkpoints:
+            // evict the second-oldest (oldest intermediate turn) instead so brand-new turns sharing
+            // the same system prompt still hit the cache with zero re-prefill.
+            auto erase_it = (max_ckpts >= 2 && slot.prompt.checkpoints.size() >= 2)
+                ? std::next(slot.prompt.checkpoints.begin())
+                : slot.prompt.checkpoints.begin();
+            const auto & cur = **erase_it;
+
+            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+            slot.prompt.checkpoints.erase(erase_it);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -2926,8 +2948,8 @@ private:
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+                "created context checkpoint %d of %zu (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                (int) slot.prompt.checkpoints.size(), max_ckpts, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
@@ -3046,7 +3068,11 @@ private:
             }
             checkpoints.push_back(std::move(ckpt));
             if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                checkpoints.pop_front();
+                if (params_base.n_ctx_checkpoints >= 2 && checkpoints.size() >= 2) {
+                    checkpoints.erase(std::next(checkpoints.begin()));
+                } else {
+                    checkpoints.pop_front();
+                }
             }
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
