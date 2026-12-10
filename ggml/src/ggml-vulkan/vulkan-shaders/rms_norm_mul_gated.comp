@@ -5,11 +5,19 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#ifdef FUSE_Q8_1_X4
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #include "types.glsl"
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 64;
 layout(constant_id = 1) const uint GATE_OP    = 0; // 0 = SILU, 1 = SIGMOID
+#ifdef FUSE_Q8_1_X4
+layout(constant_id = 2) const uint WRITE_F32  = 1;
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,6 +25,9 @@ layout(binding = 0, std430) readonly buffer A { float data_a[]; };
 layout(binding = 1, std430) readonly buffer W { float data_w[]; };
 layout(binding = 2, std430) readonly buffer G { float data_g[]; };
 layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+#ifdef FUSE_Q8_1_X4
+layout(binding = 4, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint ne0;  uint ne1;  uint ne2;  uint ne3;
@@ -94,8 +105,54 @@ void main() {
                 const float scale = inversesqrt(sum / 128.0f + p.eps);
                 const float g0 = data_g[g_base + tid];
                 const float g1 = data_g[g_base + tid + 64u];
-                data_d[d_base + tid]       = (scale * x0 * data_w[p.w_off + tid])       * apply_gate(g0);
-                data_d[d_base + tid + 64u] = (scale * x1 * data_w[p.w_off + tid + 64u]) * apply_gate(g1);
+                const float y0 = (scale * x0 * data_w[p.w_off + tid])       * apply_gate(g0);
+                const float y1 = (scale * x1 * data_w[p.w_off + tid + 64u]) * apply_gate(g1);
+#ifdef FUSE_Q8_1_X4
+                if (WRITE_F32 != 0u) {
+                    data_d[d_base + tid]       = y0;
+                    data_d[d_base + tid + 64u] = y1;
+                }
+                const uint ibx4    = ((i3 * p.ne2 + i2) * p.ne1 + i1);
+                const uint half_id = tid >> 5u;
+                const uint lane32  = tid & 31u;
+                const uint iqs     = lane32 >> 2u;
+                const uint sg_base = gl_SubgroupInvocationID & ~3u;
+
+                const float amax0 = subgroupClusteredMax(abs(y0), 32);
+                const float d0    = amax0 / 127.0f;
+                const float dinv0 = (d0 != 0.0f) ? (1.0f / d0) : 0.0f;
+                const float qf0   = round(y0 * dinv0);
+                const int   qi0   = int(qf0);
+                const int   q0_1  = subgroupShuffle(qi0, sg_base + 1u);
+                const int   q0_2  = subgroupShuffle(qi0, sg_base + 2u);
+                const int   q0_3  = subgroupShuffle(qi0, sg_base + 3u);
+                if ((lane32 & 3u) == 0u) {
+                    data_q8[ibx4].qs[half_id * 8u + iqs] = pack32(i8vec4(qi0, q0_1, q0_2, q0_3));
+                }
+                const float sum0 = subgroupClusteredAdd(qf0, 32);
+                if (lane32 == 0u) {
+                    data_q8[ibx4].ds[half_id] = f16vec2(vec2(d0, sum0 * d0));
+                }
+
+                const float amax1 = subgroupClusteredMax(abs(y1), 32);
+                const float d1    = amax1 / 127.0f;
+                const float dinv1 = (d1 != 0.0f) ? (1.0f / d1) : 0.0f;
+                const float qf1   = round(y1 * dinv1);
+                const int   qi1   = int(qf1);
+                const int   q1_1  = subgroupShuffle(qi1, sg_base + 1u);
+                const int   q1_2  = subgroupShuffle(qi1, sg_base + 2u);
+                const int   q1_3  = subgroupShuffle(qi1, sg_base + 3u);
+                if ((lane32 & 3u) == 0u) {
+                    data_q8[ibx4].qs[(half_id + 2u) * 8u + iqs] = pack32(i8vec4(qi1, q1_1, q1_2, q1_3));
+                }
+                const float sum1 = subgroupClusteredAdd(qf1, 32);
+                if (lane32 == 0u) {
+                    data_q8[ibx4].ds[half_id + 2u] = f16vec2(vec2(d1, sum1 * d1));
+                }
+#else
+                data_d[d_base + tid]       = y0;
+                data_d[d_base + tid + 64u] = y1;
+#endif
             } else if (p.ne0 == 64u) {
                 const float x0 = data_a[a_base + tid];
                 const float sum = reduce_sum(x0 * x0, tid);

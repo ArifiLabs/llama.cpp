@@ -1301,6 +1301,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_hist_f32;
     vk_pipeline pipeline_rms_norm_mul_silu_f32;
     vk_pipeline pipeline_rms_norm_mul_sigmoid_f32;
+    vk_pipeline pipeline_rms_norm_mul_silu_q8_f32;
+    vk_pipeline pipeline_rms_norm_mul_silu_q8_only_f32;
+    vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_f32;
+    vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_only_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1768,6 +1772,8 @@ struct ggml_backend_vk_context {
         const ggml_tensor * gate;
         float eps;
         uint32_t gate_op; // 0 = SILU, 1 = SIGMOID
+        const ggml_tensor * q8_src1; // non-null if immediately consumed by quantized MUL_MAT reading Q8_1_X4 in prealloc_y
+        bool q8_only;                // true if dst F32 output is dead (sole consumer is that MUL_MAT via prealloc_y)
     };
     std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion> rms_norm_gated;
     std::set<const ggml_tensor *> rms_norm_gated_skip;
