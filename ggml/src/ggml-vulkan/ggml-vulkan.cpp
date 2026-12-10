@@ -4122,7 +4122,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q4_k_q8_1",    matmul_gu_q4_k_q8_1_cm1_len,    matmul_gu_q4_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int,   "matmul_gu_q5_k_q8_1",    matmul_gu_q5_k_q8_1_cm1_len,    matmul_gu_q5_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q6_K,    GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_q6_k_q8_1",    matmul_gu_q6_k_q8_1_cm1_len,    matmul_gu_q6_k_q8_1_cm1_data,    sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_nvfp4_q8_1",   matmul_gu_nvfp4_q8_1_cm1_len,   matmul_gu_nvfp4_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int_k, "matmul_gu_nvfp4_q8_1",   matmul_gu_nvfp4_q8_1_cm1_len,   matmul_gu_nvfp4_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
         }
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, true}, tc_mmq, "matmul_f8_e4m3_f32_f16acc", matmul_f8_e4m3_f32_f16acc_cm1_len, matmul_f8_e4m3_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -4241,7 +4241,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q4_K,    GGML_TYPE_Q8_1, true, false, false, true}, tc_mmq_cm1_int,   "matmul_id_subgroup_gu_q4_k_q8_1",    matmul_id_subgroup_gu_q4_k_q8_1_cm1_len,    matmul_id_subgroup_gu_q4_k_q8_1_cm1_data,    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_gu_param_count);
             cm1_create_mmq({GGML_TYPE_Q5_K,    GGML_TYPE_Q8_1, true, false, false, true}, tc_mmq_cm1_int,   "matmul_id_subgroup_gu_q5_k_q8_1",    matmul_id_subgroup_gu_q5_k_q8_1_cm1_len,    matmul_id_subgroup_gu_q5_k_q8_1_cm1_data,    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_gu_param_count);
             cm1_create_mmq({GGML_TYPE_Q6_K,    GGML_TYPE_Q8_1, true, false, false, true}, tc_mmq_cm1_int_k, "matmul_id_subgroup_gu_q6_k_q8_1",    matmul_id_subgroup_gu_q6_k_q8_1_cm1_len,    matmul_id_subgroup_gu_q6_k_q8_1_cm1_data,    sizeof(vk_mat_mat_id_push_constants), mul_mat_id_gu_param_count);
-            if (!rdna4 && !(rdna3 && !arifi_nvfp4_mmq_env())) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false, false, true}, tc_mmq_cm1_int_k, "matmul_id_subgroup_gu_nvfp4_q8_1", matmul_id_subgroup_gu_nvfp4_q8_1_cm1_len, matmul_id_subgroup_gu_nvfp4_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_gu_param_count); }
+            if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false, false, true}, tc_mmq_cm1_int_k, "matmul_id_subgroup_gu_nvfp4_q8_1", matmul_id_subgroup_gu_nvfp4_q8_1_cm1_len, matmul_id_subgroup_gu_nvfp4_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_gu_param_count); }
         }
     } else
 #endif  // defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
