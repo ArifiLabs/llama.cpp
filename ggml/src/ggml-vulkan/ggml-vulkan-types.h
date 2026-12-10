@@ -1248,6 +1248,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_moe_weighted_sum_f32;
     vk_pipeline pipeline_moe_weighted_sum_f32_vec4;
+    vk_pipeline pipeline_moe_weighted_sum_shexp_f32[3];
+    vk_pipeline pipeline_moe_weighted_sum_shexp_f32_vec4[3];
     vk_pipeline pipeline_amax_scale_f16_f32;
     vk_pipeline pipeline_inkling2_situ_f32;
     vk_pipeline pipeline_inkling2_l2_clip_f32;
@@ -1794,6 +1796,20 @@ struct ggml_backend_vk_context {
     };
     std::unordered_map<const ggml_tensor *, dflash2_conv_fusion> dflash2_conv;
     std::set<const ggml_tensor *> dflash2_conv_skip;
+
+    // MOE_WEIGHTED_SUM_SHEXP: per graph, fuse MOE_WEIGHTED_SUM (MUL + K VIEWs + K-1 ADDs -> moe_out)
+    // with downstream ADD(moe_out, shexp) or SIGMOID(gate) -> MUL(shexp, sig) -> ADD(moe_out, s_gated) [+ ADD(res)].
+    struct moe_wsum_shexp_fusion {
+        const ggml_tensor * x;
+        const ggml_tensor * w;
+        const ggml_tensor * shexp;
+        const ggml_tensor * gate;
+        const ggml_tensor * res;
+        uint32_t extra_mode; // 1 = +shexp, 2 = +sigmoid(gate)*shexp, 3 = +sigmoid(gate)*shexp+res
+        uint32_t n_exp;
+    };
+    std::unordered_map<const ggml_tensor *, moe_wsum_shexp_fusion> moe_wsum_shexp;
+    std::set<const ggml_tensor *> moe_wsum_shexp_skip;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

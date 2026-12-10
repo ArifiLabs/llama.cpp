@@ -3,6 +3,10 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef FUSE_SHEXP
+layout(constant_id = 0) const uint EXTRA_MODE = 2; // 1 = +shexp, 2 = +sigmoid(gate)*shexp, 3 = +sigmoid(gate)*shexp+res
+#endif
+
 #ifdef VEC4
 #define ELEM_TYPE vec4
 #else
@@ -12,6 +16,11 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly  buffer X { ELEM_TYPE data_x[]; };
 layout(binding = 1) readonly  buffer W { float     data_w[]; };
 layout(binding = 2) writeonly buffer D { ELEM_TYPE data_d[]; };
+#ifdef FUSE_SHEXP
+layout(binding = 3) readonly  buffer S { ELEM_TYPE data_s[]; };
+layout(binding = 4) readonly  buffer G { float     data_g[]; };
+layout(binding = 5) readonly  buffer R { ELEM_TYPE data_r[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint ne0;
@@ -25,6 +34,14 @@ layout(push_constant) uniform parameter {
     uint x_off;
     uint w_off;
     uint d_off;
+#ifdef FUSE_SHEXP
+    uint s_s1;
+    uint g_s1;
+    uint r_s1;
+    uint s_off;
+    uint g_off;
+    uint r_off;
+#endif
 } p;
 
 void main() {
@@ -43,6 +60,18 @@ void main() {
             precise ELEM_TYPE next = acc + prod;
             acc = next;
         }
+#ifdef FUSE_SHEXP
+        if (EXTRA_MODE == 1u) {
+            acc = acc + data_s[p.s_off + tok * p.s_s1 + col];
+        } else {
+            const float g = 1.0f / (1.0f + exp(-data_g[p.g_off + tok * p.g_s1]));
+            precise ELEM_TYPE s_gated = data_s[p.s_off + tok * p.s_s1 + col] * g;
+            acc = acc + s_gated;
+            if (EXTRA_MODE == 3u) {
+                acc = acc + data_r[p.r_off + tok * p.r_s1 + col];
+            }
+        }
+#endif
 
         data_d[p.d_off + tok * p.d_s1 + col] = acc;
     }

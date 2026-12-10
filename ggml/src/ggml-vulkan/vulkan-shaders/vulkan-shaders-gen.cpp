@@ -1358,6 +1358,8 @@ void process_shaders() {
     // arifi v1.2.1: fused MoE weighted expert reduction (MUL + VIEW*K + ADD*(K-1))
     string_to_spv("moe_weighted_sum_f32",      "moe_weighted_sum.comp", {});
     string_to_spv("moe_weighted_sum_f32_vec4", "moe_weighted_sum.comp", {{"VEC4", "1"}});
+    string_to_spv("moe_weighted_sum_shexp_f32",      "moe_weighted_sum.comp", {{"FUSE_SHEXP", "1"}});
+    string_to_spv("moe_weighted_sum_shexp_f32_vec4", "moe_weighted_sum.comp", {{"VEC4", "1"}, {"FUSE_SHEXP", "1"}});
     // arifi v1.2.1: fused build_amax_src1_f16 (ABS + POOL_1D + SCALE/LOG/SCALE/CEIL/CLAMP/SCALE/EXP + DIV)
     string_to_spv("amax_scale_f16_f32",        "amax_scale_f16.comp",   {});
 

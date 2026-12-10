@@ -802,6 +802,27 @@ struct vk_op_moe_weighted_sum_push_constants {
     uint32_t d_off;
 };
 
+struct vk_op_moe_weighted_sum_shexp_push_constants {
+    uint32_t ne0;
+    uint32_t n_exp;
+    uint32_t n_tok;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t w_s1;
+    uint32_t w_s2;
+    uint32_t d_s1;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t d_off;
+    uint32_t s_s1;
+    uint32_t g_s1;
+    uint32_t r_s1;
+    uint32_t s_off;
+    uint32_t g_off;
+    uint32_t r_off;
+};
+static_assert(sizeof(vk_op_moe_weighted_sum_shexp_push_constants) <= 128, "moe_weighted_sum_shexp pc > 128B");
+
 struct vk_op_amax_scale_f16_push_constants {
     uint32_t ne0;
     uint32_t n_rows;

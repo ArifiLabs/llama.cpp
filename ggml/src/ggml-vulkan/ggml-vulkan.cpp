@@ -6281,6 +6281,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_f32,      "moe_weighted_sum_f32",      moe_weighted_sum_f32_len,      moe_weighted_sum_f32_data,      "main", 3, sizeof(vk_op_moe_weighted_sum_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_f32_vec4, "moe_weighted_sum_f32_vec4", moe_weighted_sum_f32_vec4_len, moe_weighted_sum_f32_vec4_data, "main", 3, sizeof(vk_op_moe_weighted_sum_push_constants), {256, 1, 1}, {}, 1);
+    for (uint32_t m = 0; m < 3u; ++m) {
+        const std::string sfx = std::to_string(m + 1u);
+        ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_shexp_f32[m],
+            ("moe_weighted_sum_shexp" + sfx + "_f32").c_str(),
+            moe_weighted_sum_shexp_f32_len, moe_weighted_sum_shexp_f32_data,
+            "main", 6, sizeof(vk_op_moe_weighted_sum_shexp_push_constants), {256, 1, 1}, { m + 1u }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_shexp_f32_vec4[m],
+            ("moe_weighted_sum_shexp" + sfx + "_f32_vec4").c_str(),
+            moe_weighted_sum_shexp_f32_vec4_len, moe_weighted_sum_shexp_f32_vec4_data,
+            "main", 6, sizeof(vk_op_moe_weighted_sum_shexp_push_constants), {256, 1, 1}, { m + 1u }, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_amax_scale_f16_f32,        "amax_scale_f16_f32",        amax_scale_f16_f32_len,        amax_scale_f16_f32_data,        "main", 3, sizeof(vk_op_amax_scale_f16_push_constants),   {1,   1, 1}, {}, 1);
 
     const bool ink2_sg_env = [] {
@@ -18995,6 +19006,63 @@ static void ggml_vk_moe_weighted_sum_dispatch_fused(ggml_backend_vk_context * ct
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { pc.ne0, wg_y, 1u });
 }
 
+static void ggml_vk_moe_wsum_shexp(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const auto & f = ctx->moe_wsum_shexp.at(dst);
+    GGML_ASSERT(f.extra_mode >= 1u && f.extra_mode <= 3u);
+
+    vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, f.x, true);
+    vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, f.w, true);
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+    vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, f.shexp, true);
+    vk_subbuffer g_buf = f.gate ? ggml_vk_tensor_subbuffer(ctx, f.gate, true) : w_buf;
+    vk_subbuffer r_buf = f.res  ? ggml_vk_tensor_subbuffer(ctx, f.res,  true) : s_buf;
+
+    vk_op_moe_weighted_sum_shexp_push_constants pc{};
+    pc.ne0   = static_cast<uint32_t>(dst->ne[0]);
+    pc.n_exp = f.n_exp;
+    pc.n_tok = static_cast<uint32_t>(dst->ne[1]);
+    pc.x_s1  = static_cast<uint32_t>(f.x->nb[1] / sizeof(float));
+    pc.x_s2  = static_cast<uint32_t>(f.x->nb[2] / sizeof(float));
+    pc.w_s1  = static_cast<uint32_t>(f.w->nb[1] / sizeof(float));
+    pc.w_s2  = (f.w->ne[2] == 1) ? 0u : static_cast<uint32_t>(f.w->nb[2] / sizeof(float));
+    pc.d_s1  = static_cast<uint32_t>(dst->nb[1] / sizeof(float));
+    pc.x_off = static_cast<uint32_t>(get_misalign_bytes(ctx, f.x) / sizeof(float));
+    pc.w_off = static_cast<uint32_t>(get_misalign_bytes(ctx, f.w) / sizeof(float));
+    pc.d_off = static_cast<uint32_t>(get_misalign_bytes(ctx, dst) / sizeof(float));
+    pc.s_s1  = static_cast<uint32_t>(f.shexp->nb[1] / sizeof(float));
+    pc.g_s1  = f.gate ? static_cast<uint32_t>(f.gate->nb[1] / sizeof(float)) : 0u;
+    pc.r_s1  = f.res  ? static_cast<uint32_t>(f.res->nb[1]  / sizeof(float)) : 0u;
+    pc.s_off = static_cast<uint32_t>(get_misalign_bytes(ctx, f.shexp) / sizeof(float));
+    pc.g_off = f.gate ? static_cast<uint32_t>(get_misalign_bytes(ctx, f.gate) / sizeof(float)) : 0u;
+    pc.r_off = f.res  ? static_cast<uint32_t>(get_misalign_bytes(ctx, f.res)  / sizeof(float)) : 0u;
+
+    const bool can_vec4 = (pc.ne0 % 4u) == 0u &&
+                          (pc.x_s1 % 4u) == 0u && (pc.x_s2 % 4u) == 0u &&
+                          (pc.d_s1 % 4u) == 0u && (pc.s_s1 % 4u) == 0u &&
+                          (pc.x_off % 4u) == 0u && (pc.d_off % 4u) == 0u && (pc.s_off % 4u) == 0u &&
+                          (!f.res || ((pc.r_s1 % 4u) == 0u && (pc.r_off % 4u) == 0u));
+    const uint32_t mi = f.extra_mode - 1u;
+    vk_pipeline pipeline = can_vec4 ? ctx->device->pipeline_moe_weighted_sum_shexp_f32_vec4[mi]
+                                    : ctx->device->pipeline_moe_weighted_sum_shexp_f32[mi];
+    GGML_ASSERT(pipeline != nullptr);
+    if (can_vec4) {
+        pc.ne0   /= 4u;
+        pc.x_s1  /= 4u;
+        pc.x_s2  /= 4u;
+        pc.d_s1  /= 4u;
+        pc.s_s1  /= 4u;
+        pc.r_s1  /= 4u;
+        pc.x_off /= 4u;
+        pc.d_off /= 4u;
+        pc.s_off /= 4u;
+        pc.r_off /= 4u;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    const uint32_t wg_y = std::min(pc.n_tok, 65535u);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf, s_buf, g_buf, r_buf }, pc, { pc.ne0, wg_y, 1u });
+}
+
 static int ggml_vk_gate_up_swiglu_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_ARIFI_GATE_UP_SWIGLU");
@@ -20095,6 +20163,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     if (!ctx->dflash2_conv_skip.empty() && ctx->dflash2_conv_skip.count(node)) {
         return false;
     }
+    // MOE_WEIGHTED_SUM_SHEXP: intermediate MUL/VIEW/ADD + optional SIGMOID/MUL run inside the fused ADD output node
+    if (!ctx->moe_wsum_shexp_skip.empty() && ctx->moe_wsum_shexp_skip.count(node)) {
+        return false;
+    }
 
     VK_LOG_DEBUG("ggml_vk_build_graph(" << node << ", " << ggml_op_name(node->op) << ")");
     ctx->semaphore_idx = 0;
@@ -20104,13 +20176,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     ggml_tensor * src2 = node->src[2];
     ggml_tensor * src3 = node->src[3];
 
-    if (node->op == GGML_OP_ADD && ctx->dflash2_conv.count(node) == 0) {
+    if (node->op == GGML_OP_ADD && ctx->dflash2_conv.count(node) == 0 && ctx->moe_wsum_shexp.count(node) == 0) {
         int next_node_idx = node_idx + 1 + ctx->num_additional_fused_ops;
         if (next_node_idx < cgraph->n_nodes &&
             cgraph->nodes[next_node_idx]->op == GGML_OP_RMS_NORM &&
             ctx->rms_norm_gated_skip.count(cgraph->nodes[next_node_idx]) == 0 &&
             ctx->gdn_prologue_skip.count(cgraph->nodes[next_node_idx]) == 0 &&
             ctx->dflash2_conv_skip.count(cgraph->nodes[next_node_idx]) == 0 &&
+            ctx->moe_wsum_shexp_skip.count(cgraph->nodes[next_node_idx]) == 0 &&
             cgraph->nodes[next_node_idx]->src[0] == cgraph->nodes[next_node_idx - 1] &&
             cgraph->nodes[next_node_idx]->type == GGML_TYPE_F32 &&
             node->type == GGML_TYPE_F32 &&
@@ -20256,6 +20329,23 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             check_r(f.base);
         }
 
+        // MOE_WEIGHTED_SUM_SHEXP: the fused ADD reads x, w, shexp, and optional gate/res directly
+        auto moe_sh_it = node->op == GGML_OP_ADD ? ctx->moe_wsum_shexp.find(node) : ctx->moe_wsum_shexp.end();
+        if (moe_sh_it != ctx->moe_wsum_shexp.end()) {
+            const auto & f = moe_sh_it->second;
+            auto check_r = [&](const ggml_tensor * t) {
+                while (t) {
+                    if (overlaps_unsynced(t, ctx->unsynced_nodes_written)) { need_sync = true; return; }
+                    t = t->view_src;
+                }
+            };
+            check_r(f.x);
+            check_r(f.w);
+            check_r(f.shexp);
+            check_r(f.gate);
+            check_r(f.res);
+        }
+
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
@@ -20355,6 +20445,15 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             push_r(f.dynamic);
             push_r(f.base);
         }
+        if (moe_sh_it != ctx->moe_wsum_shexp.end()) {
+            const auto & f = moe_sh_it->second;
+            auto push_r = [&](const ggml_tensor * t) { while (t) { ctx->unsynced_nodes_read.push_back(t); t = t->view_src; } };
+            push_r(f.x);
+            push_r(f.w);
+            push_r(f.shexp);
+            push_r(f.gate);
+            push_r(f.res);
+        }
         // Add all fused nodes to the unsynchronized lists.
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
@@ -20419,6 +20518,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_ADD:
         if (!ctx->dflash2_conv.empty() && ctx->dflash2_conv.count(node)) {
             ggml_vk_dflash2_conv(ctx, compute_ctx, node);
+        } else if (!ctx->moe_wsum_shexp.empty() && ctx->moe_wsum_shexp.count(node)) {
+            ggml_vk_moe_wsum_shexp(ctx, compute_ctx, node);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_multi_add(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -25912,6 +26013,275 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
     }
 }
 
+// MOE_WEIGHTED_SUM_SHEXP: dataflow prepass fusing MOE_WEIGHTED_SUM (MUL + K VIEWs + K-1 ADDs -> moe_out)
+// with downstream ADD(moe_out, shexp) or SIGMOID(gate) -> MUL(shexp, sig) -> ADD(moe_out, s_gated) [+ ADD(res)].
+// Eliminates the 8 MiB/layer moe_out write+read (640 MiB/chunk on Qwen4) and 40 dispatches/barriers with bit-exact FP32 parity.
+static void ggml_vk_moe_wsum_shexp_prepass(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->moe_wsum_shexp.clear();
+    ctx->moe_wsum_shexp_skip.clear();
+    if (ctx->device->disable_fusion || !ggml_vk_moe_wsum_enabled()) {
+        return;
+    }
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_MOE_WSUM_SHEXP");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (!enabled) {
+        return;
+    }
+
+    // Fast-exit with zero allocations on decode / verify (T < min_t) and non-MoE graphs.
+    std::vector<int> cand_muls;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (ggml_vk_match_moe_weighted_sum_shape(cgraph, i) > 0) {
+            cand_muls.push_back(i);
+        }
+    }
+    if (cand_muls.empty()) {
+        return;
+    }
+
+    std::unordered_map<const ggml_tensor *, int> node_pos;
+    std::unordered_map<const ggml_tensor *, int> ref_count;
+    std::unordered_map<const ggml_tensor *, int> first_consumer;
+    node_pos.reserve(cgraph->n_nodes * 2);
+    ref_count.reserve(cgraph->n_nodes * 2);
+    first_consumer.reserve(cgraph->n_nodes * 2);
+
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * m = cgraph->nodes[j];
+        node_pos[m] = j;
+        const ggml_tensor * seen[GGML_MAX_SRC + 1] {};
+        int n_seen = 0;
+        auto touch = [&](const ggml_tensor * ref) {
+            if (!ref) return;
+            for (int k = 0; k < n_seen; ++k) if (seen[k] == ref) return;
+            seen[n_seen++] = ref;
+            ref_count[ref]++;
+            if (first_consumer.find(ref) == first_consumer.end()) {
+                first_consumer[ref] = j;
+            }
+        };
+        touch(m->view_src);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) touch(m->src[s]);
+    }
+
+    auto const mem_range = [](const ggml_tensor * t, vk_buffer & buf, uint64_t & lo, uint64_t & hi) -> bool {
+        if (!t || !t->buffer) return false;
+        auto * bctx = (ggml_backend_vk_buffer_context *) t->buffer->context;
+        if (!bctx) return false;
+        buf = bctx->dev_buffer;
+        lo  = vk_tensor_offset(t) + t->view_offs;
+        hi  = lo + ggml_nbytes(t);
+        return hi > lo;
+    };
+    auto const ranges_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        vk_buffer ba, bb; uint64_t la, ha, lb, hb;
+        if (!mem_range(a, ba, la, ha) || !mem_range(b, bb, lb, hb)) return false;
+        return ba == bb && la < hb && lb < ha;
+    };
+    auto const exact_elemwise = [&](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+        vk_buffer ba, bb; uint64_t la, ha, lb, hb;
+        if (!mem_range(a, ba, la, ha) || !mem_range(b, bb, lb, hb)) return false;
+        return ba == bb && la == lb &&
+               a->nb[0] == b->nb[0] && a->nb[1] == b->nb[1] && a->nb[2] == b->nb[2] && a->nb[3] == b->nb[3];
+    };
+
+    for (int i : cand_muls) {
+        const int span = ggml_vk_match_moe_weighted_sum_shape(cgraph, i);
+        if (span <= 0) {
+            continue;
+        }
+        const ggml_tensor * mul     = cgraph->nodes[i];
+        const ggml_tensor * moe_out = cgraph->nodes[i + span - 1];
+        const int K = span / 2;
+        if ((moe_out->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            continue;
+        }
+        const ggml_tensor * x = (mul->src[0]->ne[0] == mul->ne[0]) ? mul->src[0] : mul->src[1];
+        const ggml_tensor * w = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
+        if (!x || !w || !x->buffer || !w->buffer) {
+            continue;
+        }
+
+        // Verify all MOE_WEIGHTED_SUM internal nodes are private to the chain and not already skipped
+        bool chain_ok = true;
+        if (ref_count[mul] != K) {
+            chain_ok = false;
+        }
+        for (int j = 0; j < span && chain_ok; ++j) {
+            const ggml_tensor * nd = cgraph->nodes[i + j];
+            if ((nd->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                ctx->dflash2_conv.count(nd) || ctx->dflash2_conv_skip.count(nd) ||
+                ctx->rms_norm_gated.count(nd) || ctx->rms_norm_gated_skip.count(nd) ||
+                ctx->gdn_prologue.count(nd) || ctx->gdn_prologue_skip.count(nd) ||
+                ctx->ssm_conv_hist.count(nd) || ctx->ssm_conv_hist_skip.count(nd) ||
+                ctx->moe_wsum_shexp.count(nd) || ctx->moe_wsum_shexp_skip.count(nd)) {
+                chain_ok = false;
+                break;
+            }
+            if (j >= 1 && ref_count[nd] != 1) {
+                chain_ok = false;
+                break;
+            }
+        }
+        if (!chain_ok) {
+            continue;
+        }
+
+        auto cons_it = first_consumer.find(moe_out);
+        if (cons_it == first_consumer.end()) {
+            continue;
+        }
+        const int add0_i = cons_it->second;
+        if (add0_i <= i + span - 1) {
+            continue;
+        }
+        const ggml_tensor * add0 = cgraph->nodes[add0_i];
+        if (add0->op != GGML_OP_ADD || add0->type != GGML_TYPE_F32 ||
+            (add0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (add0->src[0] != moe_out && add0->src[1] != moe_out) ||
+            add0->nb[0] != sizeof(float) || !ggml_are_same_shape(add0, moe_out) || !add0->buffer) {
+            continue;
+        }
+        const ggml_tensor * other = (add0->src[0] == moe_out) ? add0->src[1] : add0->src[0];
+        if (!other) {
+            continue;
+        }
+
+        const ggml_tensor * shexp   = nullptr;
+        const ggml_tensor * gate    = nullptr;
+        const ggml_tensor * res     = nullptr;
+        const ggml_tensor * sig_nd  = nullptr;
+        const ggml_tensor * mul_nd  = nullptr;
+        const ggml_tensor * dst     = add0;
+        int dst_i = add0_i;
+        uint32_t extra_mode = 0u;
+
+        // Case A: SIGMOID(gate) -> MUL(shexp, sig) -> ADD(moe_out, s_gated) [+ ADD(res)]
+        if (other->op == GGML_OP_MUL && other->type == GGML_TYPE_F32 &&
+            (other->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (other->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            ref_count[other] == 1 && other->src[0] && other->src[1]) {
+            const ggml_tensor * cand_sig = nullptr;
+            const ggml_tensor * cand_sh  = nullptr;
+            if (other->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(other->src[1]) == GGML_UNARY_OP_SIGMOID) {
+                cand_sig = other->src[1]; cand_sh = other->src[0];
+            } else if (other->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(other->src[0]) == GGML_UNARY_OP_SIGMOID) {
+                cand_sig = other->src[0]; cand_sh = other->src[1];
+            }
+            if (cand_sig && cand_sh && cand_sig->src[0] &&
+                (cand_sig->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (cand_sig->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                ref_count[cand_sig] == 1 &&
+                cand_sig->src[0]->type == GGML_TYPE_F32 && cand_sig->src[0]->nb[0] == sizeof(float) &&
+                cand_sig->src[0]->ne[0] == 1 && cand_sig->src[0]->ne[1] == moe_out->ne[1] &&
+                cand_sig->src[0]->ne[2] == 1 && cand_sig->src[0]->ne[3] == 1 &&
+                cand_sh->type == GGML_TYPE_F32 && cand_sh->nb[0] == sizeof(float) &&
+                ggml_are_same_shape(cand_sh, moe_out) && cand_sh->ne[2] == 1 && cand_sh->ne[3] == 1 &&
+                cand_sh->buffer && cand_sig->src[0]->buffer) {
+                shexp      = cand_sh;
+                gate       = cand_sig->src[0];
+                sig_nd     = cand_sig;
+                mul_nd     = other;
+                extra_mode = 2u;
+
+                // Optional residual ADD(add0, res)
+                if ((add0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ref_count[add0] == 1) {
+                    auto r_it = first_consumer.find(add0);
+                    if (r_it != first_consumer.end() && r_it->second > add0_i) {
+                        const ggml_tensor * add1 = cgraph->nodes[r_it->second];
+                        if (add1->op == GGML_OP_ADD && add1->type == GGML_TYPE_F32 &&
+                            (add1->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                            (add1->src[0] == add0 || add1->src[1] == add0) &&
+                            add1->nb[0] == sizeof(float) && ggml_are_same_shape(add1, moe_out) && add1->buffer) {
+                            const ggml_tensor * cand_res = (add1->src[0] == add0) ? add1->src[1] : add1->src[0];
+                            if (cand_res && cand_res->type == GGML_TYPE_F32 && cand_res->nb[0] == sizeof(float) &&
+                                ggml_are_same_shape(cand_res, moe_out) && cand_res->buffer) {
+                                res        = cand_res;
+                                dst        = add1;
+                                dst_i      = r_it->second;
+                                extra_mode = 3u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case B: plain ADD(moe_out, shexp) (DeepSeek-V2/V3)
+        if (extra_mode == 0u && other->type == GGML_TYPE_F32 && other->nb[0] == sizeof(float) &&
+            ggml_are_same_shape(other, moe_out) && other->ne[2] == 1 && other->ne[3] == 1 && other->buffer) {
+            shexp      = other;
+            extra_mode = 1u;
+        }
+        if (extra_mode == 0u) {
+            continue;
+        }
+        if (ctx->dflash2_conv.count(dst) || ctx->dflash2_conv_skip.count(dst) ||
+            ctx->moe_wsum_shexp.count(dst) || ctx->moe_wsum_shexp_skip.count(dst)) {
+            continue;
+        }
+
+        std::set<const ggml_tensor *> skip_set;
+        for (int j = 0; j < span; ++j) {
+            skip_set.insert(cgraph->nodes[i + j]);
+        }
+        if (sig_nd) skip_set.insert(sig_nd);
+        if (mul_nd) skip_set.insert(mul_nd);
+        if (extra_mode == 3u) skip_set.insert(add0);
+
+        bool overlap_ok = true;
+        auto check_unclobbered = [&](const ggml_tensor * src_t, int from_i) {
+            if (!src_t || !overlap_ok) return;
+            for (int k = from_i + 1; k < dst_i && overlap_ok; ++k) {
+                ggml_tensor * m = cgraph->nodes[k];
+                if (skip_set.count(m) || ggml_vk_is_empty(m) || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    ctx->rms_norm_gated_skip.count(m) || ctx->gdn_prologue_skip.count(m) ||
+                    ctx->ssm_conv_hist_skip.count(m) || ctx->dflash2_conv_skip.count(m) ||
+                    ctx->moe_wsum_shexp_skip.count(m)) {
+                    continue;
+                }
+                if (ranges_overlap(m, src_t) || (src_t->view_src && ranges_overlap(m, src_t->view_src))) {
+                    overlap_ok = false;
+                }
+            }
+        };
+        check_unclobbered(x, i);
+        check_unclobbered(w, i);
+        if (gate && sig_nd && node_pos.count(sig_nd)) {
+            check_unclobbered(gate, node_pos[sig_nd]);
+        }
+        if (shexp && mul_nd && node_pos.count(mul_nd)) {
+            check_unclobbered(shexp, node_pos[mul_nd]);
+        } else if (shexp && extra_mode == 1u && node_pos.count(shexp)) {
+            check_unclobbered(shexp, node_pos[shexp]);
+        }
+        if (res && node_pos.count(res)) {
+            check_unclobbered(res, node_pos[res]);
+        }
+        if (!overlap_ok) {
+            continue;
+        }
+        // Destination aliasing safety: dst may not overlap x, w, or gate; shexp/res allowed only if exact elementwise.
+        if (ranges_overlap(dst, x) || (x->view_src && ranges_overlap(dst, x->view_src)) ||
+            ranges_overlap(dst, w) || (w->view_src && ranges_overlap(dst, w->view_src)) ||
+            (gate && (ranges_overlap(dst, gate) || (gate->view_src && ranges_overlap(dst, gate->view_src))))) {
+            continue;
+        }
+        if (ranges_overlap(dst, shexp) && !exact_elemwise(dst, shexp)) {
+            continue;
+        }
+        if (res && ranges_overlap(dst, res) && !exact_elemwise(dst, res)) {
+            continue;
+        }
+
+        ctx->moe_wsum_shexp[dst] = { x, w, shexp, gate, res, extra_mode, (uint32_t) K };
+        for (const ggml_tensor * sk : skip_set) {
+            ctx->moe_wsum_shexp_skip.insert(sk);
+        }
+    }
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -25943,6 +26313,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ggml_vk_gdn_prologue_prepass(ctx, cgraph);
     ggml_vk_ssm_conv_hist_prepass(ctx, cgraph);
     ggml_vk_dflash2_conv_prepass(ctx, cgraph);
+    ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);
 
     int last_node = cgraph->n_nodes - 1;
 
@@ -25953,7 +26324,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                              ctx->rms_norm_gated_skip.count(cgraph->nodes[last_node]) ||
                              ctx->gdn_prologue_skip.count(cgraph->nodes[last_node]) ||
                              ctx->ssm_conv_hist_skip.count(cgraph->nodes[last_node]) ||
-                             ctx->dflash2_conv_skip.count(cgraph->nodes[last_node]))) {
+                             ctx->dflash2_conv_skip.count(cgraph->nodes[last_node]) ||
+                             ctx->moe_wsum_shexp_skip.count(cgraph->nodes[last_node]))) {
         last_node -= 1;
     }
 
@@ -26110,11 +26482,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             (!ctx->rms_norm_gated_skip.empty() && ctx->rms_norm_gated_skip.count(cgraph->nodes[i])) ||
             (!ctx->gdn_prologue_skip.empty() && ctx->gdn_prologue_skip.count(cgraph->nodes[i])) ||
             (!ctx->ssm_conv_hist_skip.empty() && ctx->ssm_conv_hist_skip.count(cgraph->nodes[i])) ||
-            (!ctx->dflash2_conv_skip.empty() && ctx->dflash2_conv_skip.count(cgraph->nodes[i]));
+            (!ctx->dflash2_conv_skip.empty() && ctx->dflash2_conv_skip.count(cgraph->nodes[i])) ||
+            (!ctx->moe_wsum_shexp_skip.empty() && ctx->moe_wsum_shexp_skip.count(cgraph->nodes[i]));
         const bool is_rms_norm_gated = !ctx->rms_norm_gated.empty() && ctx->rms_norm_gated.count(cgraph->nodes[i]);
         const bool is_gdn_prologue   = !ctx->gdn_prologue.empty() && ctx->gdn_prologue.count(cgraph->nodes[i]);
         const bool is_ssm_conv_hist  = !ctx->ssm_conv_hist.empty() && ctx->ssm_conv_hist.count(cgraph->nodes[i]);
         const bool is_dflash2_conv   = !ctx->dflash2_conv.empty() && ctx->dflash2_conv.count(cgraph->nodes[i]);
+        const bool is_moe_wsum_shexp = !ctx->moe_wsum_shexp.empty() && ctx->moe_wsum_shexp.count(cgraph->nodes[i]);
         if (is_rms_norm_gated) {
             fusion_string = "RMS_NORM_MUL_GATED";
         } else if (is_gdn_prologue) {
@@ -26123,8 +26497,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             fusion_string = "SSM_CONV_HIST";
         } else if (is_dflash2_conv) {
             fusion_string = "DFLASH2_CONV";
+        } else if (is_moe_wsum_shexp) {
+            fusion_string = "MOE_WEIGHTED_SUM_SHEXP";
         }
-        if (!ctx->device->disable_fusion && !prepass_skip && !is_rms_norm_gated && !is_gdn_prologue && !is_ssm_conv_hist && !is_dflash2_conv) {
+        if (!ctx->device->disable_fusion && !prepass_skip && !is_rms_norm_gated && !is_gdn_prologue && !is_ssm_conv_hist && !is_dflash2_conv && !is_moe_wsum_shexp) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
@@ -26421,10 +26797,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
         GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
-        if (ctx->num_additional_fused_ops > 0 && (!ctx->gdn_prologue_skip.empty() || !ctx->ssm_conv_hist_skip.empty() || !ctx->dflash2_conv_skip.empty() || !ctx->dflash2_conv.empty())) {
+        if (ctx->num_additional_fused_ops > 0 && (!ctx->gdn_prologue_skip.empty() || !ctx->ssm_conv_hist_skip.empty() || !ctx->dflash2_conv_skip.empty() || !ctx->dflash2_conv.empty() || !ctx->moe_wsum_shexp_skip.empty() || !ctx->moe_wsum_shexp.empty())) {
             for (int k = 1; k <= ctx->num_additional_fused_ops; ++k) {
                 if (ctx->gdn_prologue_skip.count(cgraph->nodes[i + k]) || ctx->ssm_conv_hist_skip.count(cgraph->nodes[i + k]) ||
-                    ctx->dflash2_conv_skip.count(cgraph->nodes[i + k]) || ctx->dflash2_conv.count(cgraph->nodes[i + k])) {
+                    ctx->dflash2_conv_skip.count(cgraph->nodes[i + k]) || ctx->dflash2_conv.count(cgraph->nodes[i + k]) ||
+                    ctx->moe_wsum_shexp_skip.count(cgraph->nodes[i + k]) || ctx->moe_wsum_shexp.count(cgraph->nodes[i + k])) {
                     ctx->num_additional_fused_ops = 0;
                     ctx->fused_ops_write_mask = 1;
                     ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
@@ -26794,6 +27171,56 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 params->add_alloc_dep(params->user_data, hidden,  dst);
                 params->add_alloc_dep(params->user_data, dynamic, dst);
                 params->add_alloc_dep(params->user_data, base,    dst);
+            }
+        }
+        // MOE_WEIGHTED_SUM_SHEXP: keep MoE expert outputs (x) and probs (w) alive across ffn_shexp until the final ADD runs.
+        static const bool moe_sh_opt = [] {
+            const char * e = getenv("GGML_ARIFI_MOE_WSUM_SHEXP");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        if (moe_sh_opt && ggml_vk_moe_wsum_enabled()) {
+            for (int i = 0; i < graph->n_nodes; ++i) {
+                const int span = ggml_vk_match_moe_weighted_sum_shape(graph, i);
+                if (span <= 0) continue;
+                ggml_tensor * mul     = graph->nodes[i];
+                ggml_tensor * moe_out = graph->nodes[i + span - 1];
+                ggml_tensor * x = (mul->src[0]->ne[0] == mul->ne[0]) ? mul->src[0] : mul->src[1];
+                ggml_tensor * w = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
+                if (!x || !w) continue;
+                ggml_tensor * add0 = nullptr;
+                int add0_i = -1;
+                for (int j = i + span; j < graph->n_nodes; ++j) {
+                    ggml_tensor * m = graph->nodes[j];
+                    if (m->op == GGML_OP_ADD && (m->src[0] == moe_out || m->src[1] == moe_out)) {
+                        add0 = m; add0_i = j; break;
+                    }
+                }
+                if (!add0) continue;
+                ggml_tensor * dst = add0;
+                ggml_tensor * other = (add0->src[0] == moe_out) ? add0->src[1] : add0->src[0];
+                ggml_tensor * shexp = other;
+                ggml_tensor * gate  = nullptr;
+                if (other && other->op == GGML_OP_MUL && other->src[0] && other->src[1]) {
+                    ggml_tensor * sig = nullptr;
+                    if (other->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(other->src[1]) == GGML_UNARY_OP_SIGMOID) {
+                        sig = other->src[1]; shexp = other->src[0];
+                    } else if (other->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(other->src[0]) == GGML_UNARY_OP_SIGMOID) {
+                        sig = other->src[0]; shexp = other->src[1];
+                    }
+                    if (sig && sig->src[0]) {
+                        gate = sig->src[0];
+                        for (int j = add0_i + 1; j < graph->n_nodes; ++j) {
+                            ggml_tensor * m = graph->nodes[j];
+                            if (m->op == GGML_OP_ADD && (m->src[0] == add0 || m->src[1] == add0)) {
+                                dst = m; break;
+                            }
+                        }
+                    }
+                }
+                params->add_alloc_dep(params->user_data, x, dst);
+                params->add_alloc_dep(params->user_data, w, dst);
+                if (shexp) params->add_alloc_dep(params->user_data, shexp, dst);
+                if (gate)  params->add_alloc_dep(params->user_data, gate,  dst);
             }
         }
     }
