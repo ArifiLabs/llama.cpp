@@ -1222,6 +1222,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_f32;
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_f32;
     vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_q8_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_q8_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_q8_f32;
+    vk_pipeline pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_q8_f32;
     vk_pipeline pipeline_shexp_gate_add_f32;
     vk_pipeline pipeline_shexp_gate_add2_f32;
     vk_pipeline pipeline_shexp_gate_add_vec4_f32;

@@ -6214,6 +6214,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_f32, "dsv4_hc_post_rms_norm_vec4_256_nocomb_f32", v4_len, v4_data, "main", 7, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 256u, 0u }, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_512_f32,        "dsv4_hc_post_rms_norm_vec4_512_f32",        v4_len, v4_data, "main", 7, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 512u, 1u }, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_f32, "dsv4_hc_post_rms_norm_vec4_512_nocomb_f32", v4_len, v4_data, "main", 7, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 512u, 0u }, 1, true, rms_subgroups);
+        if (rms_subgroups && device->subgroup_clustered && device->subgroup_require_full_support) {
+            const size_t          q8_len  = dsv4_hc_post_rms_norm_vec4_q8_f32_subgroup_len;
+            const unsigned char * q8_data = dsv4_hc_post_rms_norm_vec4_q8_f32_subgroup_data;
+            ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_256_q8_f32,        "dsv4_hc_post_rms_norm_vec4_256_q8_f32",        q8_len, q8_data, "main", 8, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 256u, 1u }, 1, true, true);
+            ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_q8_f32, "dsv4_hc_post_rms_norm_vec4_256_nocomb_q8_f32", q8_len, q8_data, "main", 8, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 256u, 0u }, 1, true, true);
+            ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_512_q8_f32,        "dsv4_hc_post_rms_norm_vec4_512_q8_f32",        q8_len, q8_data, "main", 8, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 512u, 1u }, 1, true, true);
+            ggml_vk_create_pipeline2(device, device->pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_q8_f32, "dsv4_hc_post_rms_norm_vec4_512_nocomb_q8_f32", q8_len, q8_data, "main", 8, sizeof(vk_op_dsv4_hc_post_rms_norm_push_constants), {1, 1, 1}, { 512u, 0u }, 1, true, true);
+        }
     }
     ggml_vk_create_pipeline(device, device->pipeline_shexp_gate_add_f32,       "shexp_gate_add_f32",       shexp_gate_add_f32_len,      shexp_gate_add_f32_data,      "main", 5, sizeof(vk_op_shexp_gate_add_push_constants), {1, 1, 1}, { 256u, 0u }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_shexp_gate_add2_f32,      "shexp_gate_add2_f32",      shexp_gate_add_f32_len,      shexp_gate_add_f32_data,      "main", 5, sizeof(vk_op_shexp_gate_add_push_constants), {1, 1, 1}, { 256u, 1u }, 1, true);
@@ -11384,9 +11392,51 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
                             (w_norm->ne[1] == 1 ? 0u : w_norm->nb[1]) | (w_norm->ne[2] == 1 ? 0u : w_norm->nb[2]) |
                             mul->nb[1] | mul->nb[2]) & 15u) == 0u;
 
+    const int end_idx = node_idx + ctx->num_additional_fused_ops;
+    int next_mm_idx = end_idx + 1;
+    while (next_mm_idx < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[next_mm_idx]->op)) {
+        ++next_mm_idx;
+    }
+    const ggml_tensor * next_1 = (next_mm_idx < cgraph->n_nodes) ? cgraph->nodes[next_mm_idx] : nullptr;
+    const ggml_tensor * next_0 = (next_1 != nullptr && next_1->op == GGML_OP_MUL_MAT) ? next_1->src[1] : nullptr;
+    const uint64_t q8_y_ne = (uint64_t) 4u * n_embd * n_tokens;
+    const uint64_t q8_y_sz = ggml_vk_align_size(q8_y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
+    static const bool hc_q8_enabled = []() {
+        const char * e = getenv("GGML_ARIFI_HC_POST_Q8");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    const bool use_512 = use_vec4 && ((vec4_mode == 2) || (vec4_mode < 0 && n_tokens > 8u && n_embd > 1024u));
+    const bool can_fuse_q8 = hc_q8_enabled &&
+                             use_vec4 &&
+                             (n_embd % 256u) == 0u &&
+                             mul->view_src == nullptr &&
+                             ggml_is_contiguous(mul) &&
+                             mul->ne[0] == (int64_t) n_embd && mul->ne[1] == 4 && mul->ne[2] == (int64_t) n_tokens && mul->ne[3] == 1 &&
+                             next_0 != nullptr && next_0->op == GGML_OP_RESHAPE &&
+                             next_0->view_src == mul && next_0->view_offs == 0 &&
+                             ggml_is_contiguous(next_0) &&
+                             next_0->ne[0] == 4 * (int64_t) n_embd && next_0->ne[1] == (int64_t) n_tokens &&
+                             next_0->ne[2] == 1 && next_0->ne[3] == 1 &&
+                             next_1 != nullptr && next_1->op == GGML_OP_MUL_MAT &&
+                             next_1->src[1] == next_0 && next_1->src[0] != nullptr &&
+                             ggml_is_quantized(next_1->src[0]->type) &&
+                             ctx->device->pipeline_quantize_q8_1_x4 != nullptr &&
+                             q8_y_sz <= ctx->device->properties.limits.maxStorageBufferRange;
+
     vk_pipeline pipeline = nullptr;
-    if (use_vec4) {
-        const bool use_512 = (vec4_mode == 2) || (vec4_mode < 0 && n_tokens > 8u && n_embd > 1024u);
+    bool fuse_q8 = false;
+    if (can_fuse_q8) {
+        vk_pipeline q8_pipe = use_512
+            ? (comb ? ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_q8_f32
+                    : ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_q8_f32)
+            : (comb ? ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_256_q8_f32
+                    : ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_256_nocomb_q8_f32);
+        if (q8_pipe != nullptr) {
+            pipeline = q8_pipe;
+            fuse_q8 = true;
+        }
+    }
+    if (!pipeline && use_vec4) {
         if (use_512) {
             pipeline = comb ? ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_f32
                             : ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_nocomb_f32;
@@ -11400,6 +11450,11 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
                         : ctx->device->pipeline_dsv4_hc_post_rms_norm_nocomb_f32;
     }
     GGML_ASSERT(pipeline != nullptr);
+
+    if (fuse_q8 && (ctx->prealloc_y == nullptr || ctx->prealloc_size_y < q8_y_sz)) {
+        ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, q8_y_sz);
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
@@ -11442,9 +11497,20 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
         return !(e != nullptr && e[0] == '0');
     }();
     const bool use_4s = hc4s_enabled && use_vec4 && comb != nullptr && n_tokens >= 8u &&
-                        ((pipeline == ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_512_f32 && n_embd <= 2048u) ||
-                         (pipeline == ctx->device->pipeline_dsv4_hc_post_rms_norm_vec4_256_f32 && n_embd <= 1024u));
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf, w_buf, xn_buf }, pc, { use_4s ? 1u : 4u, gy, gz });
+                        ((use_512 && n_embd <= 2048u) || (!use_512 && n_embd <= 1024u));
+    if (fuse_q8) {
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const vk_subbuffer q8_buf = { ctx->prealloc_y, 0, q8_y_sz };
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf, w_buf, xn_buf, q8_buf }, pc, { use_4s ? 1u : 4u, gy, gz });
+        ctx->prealloc_y_last_pipeline_used = ctx->device->pipeline_quantize_q8_1_x4.get();
+        ctx->prealloc_y_last_tensor_used   = next_0;
+        ctx->prealloc_y_last_k_padded      = false;
+        ctx->prealloc_y_need_sync          = true;
+    } else {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf, w_buf, xn_buf }, pc, { use_4s ? 1u : 4u, gy, gz });
+    }
 }
 
 static void ggml_vk_shexp_gate_add_dispatch(

@@ -5,6 +5,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#if FUSE_Q8_1_X4
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "types.glsl"
+#endif
 
 // arifi v1.2.1 (Wave 4D): Fused DSV4_HC_POST (+ optional sigmoid gate) + RMS_NORM + weight MUL.
 // 1 workgroup per (stream idst in 0..3, token it in 0..n_tokens-1).
@@ -55,6 +60,24 @@ layout(binding = 3, std430) readonly  buffer C  { float data_c[];  };
 layout(binding = 4, std430) buffer           D  { VEC_T data_d[];  };
 layout(binding = 5, std430) readonly  buffer W  { VEC_T data_w[];  };
 layout(binding = 6, std430) writeonly buffer XN { VEC_T data_xn[]; };
+#if FUSE_Q8_1_X4
+layout(binding = 7, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+
+void write_q8_1_x4(const uint ibx4_outer, const uint ibx4_inner, const uint iqs, vec4 vals) {
+    const vec4 abs_vals = abs(vals);
+    const float thread_max = max(max(abs_vals.x, abs_vals.y), max(abs_vals.z, abs_vals.w));
+    const float amax = subgroupClusteredMax(thread_max, 8);
+    const float d = amax / 127.0;
+    const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
+    vals = round(vals * d_inv);
+    data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(round(vals)));
+    const float thread_sum = vals.x + vals.y + vals.z + vals.w;
+    const float sum = subgroupClusteredAdd(thread_sum, 8);
+    if (iqs == 0u) {
+        data_q8[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, sum * d));
+    }
+}
+#endif
 
 #if USE_SUBGROUP_ADD
 shared float sumsh[64];
@@ -220,17 +243,44 @@ void main() {
 
         const vec4 sc = reduce_scale4(tid, s4);
         if (tid < n_vec) {
-            if (nbw1 == 0u) {
-                const VEC_T wv = data_w[wb + tid];
-                data_xn[xnb + 0u * nbxn1 + tid] = (sc.x * res0) * wv;
-                data_xn[xnb + 1u * nbxn1 + tid] = (sc.y * res1) * wv;
-                data_xn[xnb + 2u * nbxn1 + tid] = (sc.z * res2) * wv;
-                data_xn[xnb + 3u * nbxn1 + tid] = (sc.w * res3) * wv;
-            } else {
-                data_xn[xnb + 0u * nbxn1 + tid] = (sc.x * res0) * data_w[wb + 0u * nbw1 + tid];
-                data_xn[xnb + 1u * nbxn1 + tid] = (sc.y * res1) * data_w[wb + 1u * nbw1 + tid];
-                data_xn[xnb + 2u * nbxn1 + tid] = (sc.z * res2) * data_w[wb + 2u * nbw1 + tid];
-                data_xn[xnb + 3u * nbxn1 + tid] = (sc.w * res3) * data_w[wb + 3u * nbw1 + tid];
+#if FUSE_Q8_1_X4
+            const uint x4_ps   = n_vec >> 5u;
+            const uint x4_col  = tid >> 5u;
+            const uint x4_in   = (tid >> 3u) & 3u;
+            const uint iqs     = tid & 7u;
+            const uint x4_base = (it * 4u) * x4_ps + x4_col;
+#endif
+            const VEC_T w0 = data_w[wb + tid];
+            {
+                const VEC_T o = (sc.x * res0) * w0;
+                data_xn[xnb + 0u * nbxn1 + tid] = o;
+#if FUSE_Q8_1_X4
+                write_q8_1_x4(x4_base + 0u * x4_ps, x4_in, iqs, o);
+#endif
+            }
+            {
+                const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 1u * nbw1 + tid];
+                const VEC_T o = (sc.y * res1) * w;
+                data_xn[xnb + 1u * nbxn1 + tid] = o;
+#if FUSE_Q8_1_X4
+                write_q8_1_x4(x4_base + 1u * x4_ps, x4_in, iqs, o);
+#endif
+            }
+            {
+                const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 2u * nbw1 + tid];
+                const VEC_T o = (sc.z * res2) * w;
+                data_xn[xnb + 2u * nbxn1 + tid] = o;
+#if FUSE_Q8_1_X4
+                write_q8_1_x4(x4_base + 2u * x4_ps, x4_in, iqs, o);
+#endif
+            }
+            {
+                const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 3u * nbw1 + tid];
+                const VEC_T o = (sc.w * res3) * w;
+                data_xn[xnb + 3u * nbxn1 + tid] = o;
+#if FUSE_Q8_1_X4
+                write_q8_1_x4(x4_base + 3u * x4_ps, x4_in, iqs, o);
+#endif
             }
         }
         return;
@@ -283,7 +333,12 @@ void main() {
         }
         const float scale = reduce_scale(tid, sum);
         if (tid < n_vec) {
-            data_xn[xnb + tid] = (scale * v0) * data_w[wb + tid];
+            const VEC_T out_v = (scale * v0) * data_w[wb + tid];
+            data_xn[xnb + tid] = out_v;
+#if FUSE_Q8_1_X4
+            const uint x4_ps = n_vec >> 5u;
+            write_q8_1_x4((it * 4u + idst) * x4_ps + (tid >> 5u), (tid >> 3u) & 3u, tid & 7u, out_v);
+#endif
         }
     } else if (n_vec <= 2u * BLOCK_SIZE) {
         VEC_T v[2];
@@ -309,7 +364,12 @@ void main() {
         [[unroll]] for (uint k = 0u; k < 2u; ++k) {
             const uint col = tid + k * BLOCK_SIZE;
             if (col < n_vec) {
-                data_xn[xnb + col] = (scale * v[k]) * data_w[wb + col];
+                const VEC_T out_v = (scale * v[k]) * data_w[wb + col];
+                data_xn[xnb + col] = out_v;
+#if FUSE_Q8_1_X4
+                const uint x4_ps = n_vec >> 5u;
+                write_q8_1_x4((it * 4u + idst) * x4_ps + (col >> 5u), (col >> 3u) & 3u, col & 7u, out_v);
+#endif
             }
         }
     } else {
@@ -329,7 +389,12 @@ void main() {
         }
         const float scale = reduce_scale(tid, sum);
         for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
-            data_xn[xnb + col] = (scale * data_d[db + col]) * data_w[wb + col];
+            const VEC_T out_v = (scale * data_d[db + col]) * data_w[wb + col];
+            data_xn[xnb + col] = out_v;
+#if FUSE_Q8_1_X4
+            const uint x4_ps = n_vec >> 5u;
+            write_q8_1_x4((it * 4u + idst) * x4_ps + (col >> 5u), (col >> 3u) & 3u, col & 7u, out_v);
+#endif
         }
     }
 #else

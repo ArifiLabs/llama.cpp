@@ -1319,6 +1319,7 @@ void process_shaders() {
     string_to_spv("dsv4_hc_post_rms_norm_f32_subgroup", "dsv4_hc_post_rms_norm.comp", {{"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("dsv4_hc_post_rms_norm_vec4_f32", "dsv4_hc_post_rms_norm.comp", {{"VEC4", "1"}});
     string_to_spv("dsv4_hc_post_rms_norm_vec4_f32_subgroup", "dsv4_hc_post_rms_norm.comp", {{"VEC4", "1"}, {"USE_SUBGROUP_ADD", "1"}});
+    string_to_spv("dsv4_hc_post_rms_norm_vec4_q8_f32_subgroup", "dsv4_hc_post_rms_norm.comp", {{"VEC4", "1"}, {"USE_SUBGROUP_ADD", "1"}, {"FUSE_Q8_1_X4", "1"}});
     string_to_spv("shexp_gate_add_f32", "shexp_gate_add.comp", {});
     string_to_spv("shexp_gate_add_vec4_f32", "shexp_gate_add.comp", {{"VEC4", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
