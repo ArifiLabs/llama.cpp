@@ -11653,7 +11653,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     static const uint32_t mmid_cm1_min_avgn = [] {
         const char * e = getenv("GGML_ARIFI_MMID_CM1_MIN_AVGN");
         if (e != nullptr && *e) { return (uint32_t)std::max(0, atoi(e)); }
-        return 24u;
+        // ArifiLabs v1.2.5: lower default from 24 to 2 now that BN=32 small-N tiles + IQ3_XXS/IQ2_* INT8-CM1 exist.
+        // Previously 24 skipped INT8-CM1 at default -ub 512 on 256-expert MoEs (avg_n=16 < 24).
+        // Measured 2x ABBA on Qwen4 -ub 512: Dondon Q3_K_S +3.1%..+12.0% (2.4K +6.2%), GSQ-RCO-IQ3_XXS +2.8%..+13.8% (2.4K +7.3%), Flint NVFP4 n=288 +5.6%.
+        return 2u;
     }();
     static const int mmid_cm1_scope = [] {
         const char * e = getenv("GGML_ARIFI_MMID_CM1_SCOPE");
