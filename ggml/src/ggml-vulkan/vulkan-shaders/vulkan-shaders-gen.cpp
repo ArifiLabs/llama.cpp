@@ -1119,6 +1119,11 @@ void process_shaders() {
         for (std::string dst : {"f32", "f16", "bf16", "f8_e4m3", "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "iq2_nl"}) {
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+            if (dst == "iq4_nl" || dst == "iq2_nl") {
+                const std::string sg_lanes = (dst == "iq4_nl") ? "16" : "8";
+                string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_sg_i32", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"SUBGROUP_QUANT", sg_lanes}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+                string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_sg_i64", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"SUBGROUP_QUANT", sg_lanes}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+            }
         }
     }
 

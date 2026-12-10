@@ -2802,6 +2802,23 @@ uint32_t get_subgroup_size(const std::string &pipeline_name, const vk_device_arc
     return 0; // If no matching configuration is found
 }
 
+static uint32_t ggml_vk_set_rows_sg_blocks_per_wg(const vk_device& device, ggml_type dst_type) {
+    static const bool sg_en = [] {
+        const char * s = getenv("GGML_ARIFI_SET_ROWS_SG");
+        return !(s != nullptr && s[0] == '0');
+    }();
+    if (!sg_en || !device->subgroup_shuffle || device->subgroup_size < 16u) {
+        return 0u;
+    }
+    if (dst_type == GGML_TYPE_IQ4_NL) {
+        return 4u; // 64 threads / 16 lanes per 32-elem block
+    }
+    if (dst_type == GGML_TYPE_IQ2_NL) {
+        return 8u; // 64 threads / 8 lanes per 32-elem block
+    }
+    return 0u;
+}
+
 static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
     switch (type) {
     case GGML_TYPE_IQ4_NL:
@@ -5688,8 +5705,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q5_0], "set_rows_" #src "_q5_0" #itype, set_rows_ ## src ## _q5_0 ## itype ## _len, set_rows_ ## src ## _q5_0 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q5_1], "set_rows_" #src "_q5_1" #itype, set_rows_ ## src ## _q5_1 ## itype ## _len, set_rows_ ## src ## _q5_1 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_Q8_0], "set_rows_" #src "_q8_0" #itype, set_rows_ ## src ## _q8_0 ## itype ## _len, set_rows_ ## src ## _q8_0 ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl" #itype, set_rows_ ## src ## _iq4_nl ## itype ## _len, set_rows_ ## src ## _iq4_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ2_NL], "set_rows_" #src "_iq2_nl" #itype, set_rows_ ## src ## _iq2_nl ## itype ## _len, set_rows_ ## src ## _iq2_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        if (ggml_vk_set_rows_sg_blocks_per_wg(device, GGML_TYPE_IQ4_NL) > 0u) { \
+            ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl_sg" #itype, set_rows_ ## src ## _iq4_nl_sg ## itype ## _len, set_rows_ ## src ## _iq4_nl_sg ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        } else { \
+            ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_" #src "_iq4_nl" #itype, set_rows_ ## src ## _iq4_nl ## itype ## _len, set_rows_ ## src ## _iq4_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        } \
+        if (ggml_vk_set_rows_sg_blocks_per_wg(device, GGML_TYPE_IQ2_NL) > 0u) { \
+            ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ2_NL], "set_rows_" #src "_iq2_nl_sg" #itype, set_rows_ ## src ## _iq2_nl_sg ## itype ## _len, set_rows_ ## src ## _iq2_nl_sg ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        } else { \
+            ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [src_idx][GGML_TYPE_IQ2_NL], "set_rows_" #src "_iq2_nl" #itype, set_rows_ ## src ## _iq2_nl ## itype ## _len, set_rows_ ## src ## _iq2_nl ## itype ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
+        }
 
     SET_ROWS(0, f32, _i32)
     SET_ROWS(0, f32, _i64)
@@ -15553,7 +15578,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_SET_ROWS:
         {
             uint32_t ne = ggml_nelements(src0);
-            if (ggml_is_quantized(dst->type)) {
+            const uint32_t sg_bpw = ggml_vk_set_rows_sg_blocks_per_wg(ctx->device, dst->type);
+            if (sg_bpw > 0u) {
+                ne = CEIL_DIV(ne, sg_bpw * ggml_blck_size(dst->type));
+            } else if (ggml_is_quantized(dst->type)) {
                 // quants run 32 threads each doing QUANT_K elements
                 ne = CEIL_DIV(ne, 32 * ggml_blck_size(dst->type));
             } else {
