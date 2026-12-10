@@ -1695,6 +1695,7 @@ struct ggml_backend_vk_context {
     bool fused_amax_scale_f16 {};
     bool fused_gate_up_swiglu {};
     bool fused_gate_up_swiglu_cm1 {};
+    bool fused_gate_up_swiglu_wmma {};
     bool fused_mm_hc_pre_gated {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {

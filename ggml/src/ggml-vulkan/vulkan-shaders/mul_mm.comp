@@ -43,6 +43,12 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #define IQ_NO_SHMEM
 #endif
 
+// ArifiLabs v1.2.5: in NVFP4 mul_mm, inline 1-VGPR UE4M3 decode eliminates the 1,024 B
+// ue4m3_fp32_lut[256] LDS table and 256-entry init loop across all NVFP4 matmul & MoE workgroups.
+#if defined(DATA_A_NVFP4)
+#define NVFP4_INLINE_UE4M3
+#endif
+
 #include "types.glsl"
 #include "dot_product_funcs.glsl"
 #include "utils.glsl"
@@ -133,9 +139,17 @@ layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifndef MUL_MAT_ID
+#ifdef ARIFI_GATE_UP_SWIGLU
+layout (binding = 3) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_packed32[];};
+#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+layout (binding = 4) readonly buffer WS {float data_ws[];};
+layout (binding = 5) readonly buffer WS_UP {float data_ws_up[];};
+#endif
+#else
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
 layout (binding = 4) readonly buffer WS {float data_ws[];};
+#endif
 #endif
 #endif
 
@@ -144,6 +158,10 @@ layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
 #if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
 layout (binding = 5) readonly buffer WS {float data_ws[];};
+#ifdef ARIFI_GATE_UP_SWIGLU
+layout (binding = 6) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_packed32[];};
+layout (binding = 7) readonly buffer WS_UP {float data_ws_up[];};
+#endif
 #endif
 #endif
 
@@ -230,6 +248,9 @@ layout(constant_id = 15) const bool stream_k = false;
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+#if defined(COOPMAT) && defined(ARIFI_GATE_UP_SWIGLU)
+shared FLOAT_TYPEV2 buf_a_up[BM * SHMEM_STRIDE];
+#endif
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
@@ -396,9 +417,15 @@ void main() {
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
     coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+#ifdef ARIFI_GATE_UP_SWIGLU
+    coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums_up[cms_per_row * cms_per_col];
+#endif
 
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
         sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+#ifdef ARIFI_GATE_UP_SWIGLU
+        sums_up[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+#endif
     }
 #else
     ACC_TYPEV2 sums[WMITER * TM * WNITER * TN/2];
@@ -418,6 +445,9 @@ void main() {
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+#if defined(COOPMAT) && defined(ARIFI_GATE_UP_SWIGLU)
+            load_a_up_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+#endif
         }
         #ifdef MUL_MAT_ID
         if (gl_LocalInvocationID.x < required_work_items) {
@@ -438,6 +468,31 @@ void main() {
         pos_a += BK / LOAD_VEC_A_EFF;
         pos_b += BK / LOAD_VEC_B_EFF;
 
+#if defined(COOPMAT) && defined(ARIFI_GATE_UP_SWIGLU)
+#ifdef MUL_MAT_ID
+        if (warp_c < required_warp_c) {
+#endif
+        [[unroll]] for (uint i = 0; i < BK; i += TK) {
+            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef MUL_MAT_ID
+                if (warp_c * WN + cm_col * TN < _ne1) {
+#endif
+                coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                    sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+                    coopMatLoad(cache_a, buf_a_up, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                    sums_up[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums_up[cm_col * cms_per_row + cm_row]);
+                }
+#ifdef MUL_MAT_ID
+                }
+#endif
+            }
+        }
+#ifdef MUL_MAT_ID
+        }
+#endif
+#else
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
         if (warp_c < required_warp_c) {
@@ -498,6 +553,7 @@ void main() {
 
         }
 #endif
+#endif // COOPMAT && ARIFI_GATE_UP_SWIGLU
 
         barrier();
     }
@@ -520,7 +576,34 @@ void main() {
     const uint dr = ir * BM + warp_r * WM;
     const uint dc = ic * BN + warp_c * WN;
 
+#if defined(COOPMAT) && defined(ARIFI_GATE_UP_SWIGLU)
+    {
+        float ws_g = 1.0f;
+        float ws_u = 1.0f;
 #if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+        if (p.weight_scale_mode == 1u
+#ifdef MUL_MAT_ID
+            || p.weight_scale_mode == 2u
+#endif
+        ) {
+#ifdef MUL_MAT_ID
+            ws_g = (p.weight_scale_mode == 2u) ? data_ws[expert_idx]    : data_ws[0];
+            ws_u = (p.weight_scale_mode == 2u) ? data_ws_up[expert_idx] : data_ws_up[0];
+#else
+            ws_g = data_ws[0];
+            ws_u = data_ws_up[0];
+#endif
+        }
+#endif
+        [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; ++j) {
+            [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
+                const float g = float(sums[j][i])    * ws_g;
+                const float u = float(sums_up[j][i]) * ws_u;
+                sums[j][i] = ACC_TYPE(g / (1.0f + exp(-g)) * u);
+            }
+        }
+    }
+#elif defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
     if (p.weight_scale_mode == 1u
 #ifdef MUL_MAT_ID
         || p.weight_scale_mode == 2u
@@ -575,7 +658,7 @@ void main() {
 
                 if (dr + cm_row * TM + store_r < p.M) {
                     float val = float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
-#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+#if (defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)) && !defined(ARIFI_GATE_UP_SWIGLU)
                     if (p.weight_scale_mode == 3u) {
                         val *= data_ws[expert_idx * p.stride_d + dr + cm_row * TM + store_r];
                     }
@@ -591,16 +674,19 @@ void main() {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
             coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
             if (stream_k) {
+#ifndef ARIFI_GATE_UP_SWIGLU
                 if (stream_k_store_scratch) {
                     const uint scratch_offset = group_idx * BM * BN + (warp_c * WN + cm_col * TN) * BM + warp_r * WM + cm_row * TM;
                     coopMatStore(cm_dtype, data_s, scratch_offset, BM, gl_CooperativeMatrixLayoutColumnMajor);
-                } else {
+                } else
+#endif
+                {
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             } else {
                 const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
                 const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
-#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+#if (defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)) && !defined(ARIFI_GATE_UP_SWIGLU)
                 const bool per_row_ws = (p.weight_scale_mode == 2u);
 #else
                 const bool per_row_ws = false;

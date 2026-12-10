@@ -758,3 +758,37 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
     }
 }
 #endif
+
+#if defined(ARIFI_GATE_UP_SWIGLU) && defined(DATA_A_NVFP4)
+void store_a_up(uint m, uint k_pair, FLOAT_TYPEV2 value) {
+    buf_a_up[a_shmem_index(m, k_pair)] = value;
+}
+
+void load_a_up_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+    const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
+    const uint eff_row = (row & 1u) * 2u + (row & ~1u) * 4u;
+
+    const uint ib = idx / 8u;
+    const uint iqs = idx & 7u;
+    const uint sub = iqs >> 1u;
+    const uint32_t vui = data_a_up_packed32[ib].qs[iqs];
+    const uint8_t d_byte = uint8_t((data_a_up_packed32[ib].d[0] >> (sub * 8u)) & 0xFFu);
+
+#ifdef USE_OCP_FP4
+    const FLOAT_TYPE d = FLOAT_TYPE(ue4m3_from_bits(d_byte));
+    const u8vec4 packed = unpack8(vui);
+    store_a_up(col, eff_row,     FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.xy, 0u)) * d);
+    store_a_up(col, eff_row + 1, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.zw, 0u)) * d);
+    store_a_up(col, eff_row + 4, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.xy, 4u)) * d);
+    store_a_up(col, eff_row + 5, FLOAT_TYPEV2(bitcastExtractfe2m1EXT(packed.zw, 4u)) * d);
+#else
+    const float d = ue4m3_to_fp32(d_byte) * 0.5;
+    const u8vec4 q_lo = unpack8( vui        & 0x0F0F0F0Fu);
+    const u8vec4 q_hi = unpack8((vui >> 4u) & 0x0F0F0F0Fu);
+    store_a_up(col, eff_row,     FLOAT_TYPEV2(kvalues_mxfp4[q_lo.x] * d, kvalues_mxfp4[q_lo.y] * d));
+    store_a_up(col, eff_row + 1, FLOAT_TYPEV2(kvalues_mxfp4[q_lo.z] * d, kvalues_mxfp4[q_lo.w] * d));
+    store_a_up(col, eff_row + 4, FLOAT_TYPEV2(kvalues_mxfp4[q_hi.x] * d, kvalues_mxfp4[q_hi.y] * d));
+    store_a_up(col, eff_row + 5, FLOAT_TYPEV2(kvalues_mxfp4[q_hi.z] * d, kvalues_mxfp4[q_hi.w] * d));
+#endif
+}
+#endif
