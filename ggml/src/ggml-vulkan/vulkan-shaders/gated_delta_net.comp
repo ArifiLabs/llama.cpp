@@ -171,31 +171,28 @@ void main() {
                 k_reg[r] = FLOAT_TYPE(data_pk[k_off + row_index(r, lane)]);
             }
 
-            FLOAT_TYPE g_exp[ROWS_PER_LANE];
+            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
+
+            // Scale state once before dot product (eliminates duplicate g*s multiply & live VGPRs across reduce_partial)
+            FLOAT_TYPE kv_shard = 0.0;
             if (KDA == 0) {
                 const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_pgb[g_off]));
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    g_exp[r] = g_val;
+                    s_shard[r] *= g_val;
+                    kv_shard += s_shard[r] * k_reg[r];
                 }
             } else {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    g_exp[r] = exp(FLOAT_TYPE(data_pgb[g_off + row_index(r, lane)]));
+                    s_shard[r] *= exp(FLOAT_TYPE(data_pgb[g_off + row_index(r, lane)]));
+                    kv_shard += s_shard[r] * k_reg[r];
                 }
-            }
-
-            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
-
-            // same update as below, without the attention output
-            FLOAT_TYPE kv_shard = 0.0;
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
             }
             FLOAT_TYPE kv_col = reduce_partial(kv_shard);
 
             FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
 
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+                s_shard[r] = fma(k_reg[r], delta_col, s_shard[r]);
             }
         }
 
@@ -248,19 +245,23 @@ void main() {
         }
         const FLOAT_TYPE pro_eps      = FLOAT_TYPE(uintBitsToFloat(spk1));
         const FLOAT_TYPE pro_qk_scale = FLOAT_TYPE(uintBitsToFloat(spk2));
-        const FLOAT_TYPE scale_k = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + pro_eps);
-        const FLOAT_TYPE scale_q = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + pro_eps);
+        const FLOAT_TYPE scale_k = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
+        const FLOAT_TYPE scale_q = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            k_reg[r] = (scale_k * k_reg[r]) * pro_qk_scale;
-            q_reg[r] = (scale_q * q_reg[r]) * pro_qk_scale;
+            k_reg[r] *= scale_k;
+            q_reg[r] *= scale_q;
         }
 
         const FLOAT_TYPE alpha_val = FLOAT_TYPE(data_g[spv2 + gb_off]) + FLOAT_TYPE(data_pk[spg1 + head_id]);
         const FLOAT_TYPE g_log = ((alpha_val > FLOAT_TYPE(20.0)) ? alpha_val : log(FLOAT_TYPE(1.0) + exp(alpha_val))) * FLOAT_TYPE(data_pv[spg2 + head_id]);
         const FLOAT_TYPE g_val = exp(g_log);
-        FLOAT_TYPE g_exp[ROWS_PER_LANE];
+
+        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
+
+        FLOAT_TYPE kv_shard = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            g_exp[r] = g_val;
+            s_shard[r] *= g_val;
+            kv_shard += s_shard[r] * k_reg[r];
         }
 #else
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
@@ -273,34 +274,31 @@ void main() {
             q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
         }
 
-        FLOAT_TYPE g_exp[ROWS_PER_LANE];
+        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
+
+        FLOAT_TYPE kv_shard = 0.0;
         if (KDA == 0) {
             const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                g_exp[r] = g_val;
+                s_shard[r] *= g_val;
+                kv_shard += s_shard[r] * k_reg[r];
             }
         } else {
             const uint g_base = gb_off * S_V;
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 const uint i = row_index(r, lane);
-                g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
+                s_shard[r] *= exp(FLOAT_TYPE(data_g[g_base + i]));
+                kv_shard += s_shard[r] * k_reg[r];
             }
         }
 #endif
-
-        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
-
-        FLOAT_TYPE kv_shard = 0.0;
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
-        }
         FLOAT_TYPE kv_col = reduce_partial(kv_shard);
 
         FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
 
         FLOAT_TYPE attn_partial = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+            s_shard[r] = fma(k_reg[r], delta_col, s_shard[r]);
             attn_partial += s_shard[r] * q_reg[r];
         }
         FLOAT_TYPE attn_col = reduce_partial(attn_partial);
