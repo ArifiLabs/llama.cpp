@@ -4364,7 +4364,13 @@ bool llama_model::cold_experts_wake(size_t * reloaded_bytes) {
         return true;
     }
 
+#ifdef __linux__
+    // SER7 RADV wake sweep: 2 threads is +10.3% faster warm (3.77 s vs 4.16 s 8t), matches 8t on cold NVMe
+    // (4.88 s vs 4.82 s), and avoids 8t mmap_lock/TTM fault contention and 4t stall.
+    size_t wake_threads = 2;
+#else
     size_t wake_threads = 8;
+#endif
     if (const char * e = getenv("GGML_ARIFI_COLD_WAKE_THREADS"); e && e[0] != '\0') {
         const int v = atoi(e);
         if (v >= 1 && v <= 32) {

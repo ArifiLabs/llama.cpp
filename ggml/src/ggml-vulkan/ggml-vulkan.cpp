@@ -25488,10 +25488,6 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
     }
 }
 
-#ifdef __linux__
-void ggml_vk_numa_collapse_pending();   // lane-304 D300, ggml-vulkan-buffers.cpp
-#endif
-
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;

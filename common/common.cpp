@@ -1349,7 +1349,7 @@ static void arifi_auto_moe_pool(common_params & params) {
     if (params.devices.empty()) {
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) { devs.push_back(ggml_backend_dev_get(i)); }
     }
-    size_t fit = 0, reported = 0;
+    size_t fit = 0;
     bool any_gpu = false, probed = false;
     for (auto * d : devs) {
         const auto ty = ggml_backend_dev_type(d);
@@ -1359,7 +1359,6 @@ static void arifi_auto_moe_pool(common_params & params) {
         any_gpu = true;
         size_t free_b = 0, total_b = 0;
         ggml_backend_dev_memory(d, &free_b, &total_b);
-        reported += free_b;
         if (free_b < want || want <= (free_b / 5) * 4) { fit += free_b; continue; }
         probed = true;
         // an integrated GPU reports host memory in its free count (lane-308 u1-P: 72.98 GiB reported, 59.77 fit): when the

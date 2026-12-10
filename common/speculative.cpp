@@ -5497,8 +5497,36 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
     result->curvek.init(params, n_seq, n_max_effective);
     if (result->curvek.enabled) {
-        LOG_INF("%s: CurveK dynamic draft-length controller enabled (c_r=%.3f, alpha=%.2f, probe=%d, k_max=%d)\n",
-                __func__, result->curvek.c_r, result->curvek.alpha, result->curvek.probe, result->curvek.k_max);
+        // ArifiLabs v1.2.5 (SER7 -np 2 verification): CurveK models linear O(k) autoregressive draft cost.
+        // Parallel single-pass block drafters (DFlash/DFlash2/D-MTP/DSpark/LiliCorr/DFly2) have O(1) draft
+        // cost per step, so shrinking k under high acceptance discards free accepted tokens (-37.8% at -np 2).
+        // Auto-bypass unless GGML_ARIFI_CURVEK_FORCE=1 or an autoregressive drafter is active.
+        auto is_parallel_block = [](enum common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP    ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
+        };
+        auto is_autoregressive = [](enum common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP    ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        };
+        const bool has_parallel = std::any_of(params.types.begin(), params.types.end(), is_parallel_block);
+        const bool has_ar       = std::any_of(params.types.begin(), params.types.end(), is_autoregressive);
+        const char * force_env  = std::getenv("GGML_ARIFI_CURVEK_FORCE");
+        const bool force_curvek = (force_env != nullptr && std::atoi(force_env) != 0);
+        if (has_parallel && !has_ar && !force_curvek) {
+            result->curvek.enabled = false;
+            LOG_INF("%s: CurveK auto-bypassed for O(1) parallel block drafter (set GGML_ARIFI_CURVEK_FORCE=1 to override)\n",
+                    __func__);
+        } else {
+            LOG_INF("%s: CurveK dynamic draft-length controller enabled (c_r=%.3f, alpha=%.2f, probe=%d, k_max=%d)\n",
+                    __func__, result->curvek.c_r, result->curvek.alpha, result->curvek.probe, result->curvek.k_max);
+        }
     }
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 

@@ -398,3 +398,8 @@ inline void ggml_vk_dispatch_pipeline_indirect(ggml_backend_vk_context* ctx, vk_
     }
 }
 
+#ifdef __linux__
+void ggml_vk_numa_collapse_pending();   // lane-304 D300, ggml-vulkan-buffers.cpp
+#endif
+
+
