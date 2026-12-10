@@ -1,5 +1,7 @@
 #include "ggml-vulkan-common.h"
 
+#include <climits>
+
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
@@ -1063,16 +1065,17 @@ static bool arifi_iq4nl_mmq_env() {
     }();
     return on;
 }
-// arifi v1.1.3 + v1.1.4: On RDNA3 + AMD proprietary Windows driver (AMDVLK), FP16-WMMA beats
-// INT8 coopmat1 MMQ on dense Q4_K / Q5_K / Q6_K / IQ4_XS prefill (+11.7% Nemotron Q4_K pp2048).
-// On Linux Mesa RADV (SER7 780M v1.1.3 verified), INT8 MMQ beats FP16-WMMA (+17.2% Flint pp2k,
-// +2.6% Nemotron pp2048). Explicit GGML_ARIFI_RDNA3_CM1_INT=0|1 overrides on either driver.
+// arifi v1.2.5: With fused dense INT8-CM1 gate+up+SwiGLU + 128x128 BK_STEP=2 BS=256 fitting 32 KiB AMDVLK LDS,
+// INT8 coopmat1 MMQ beats FP16-WMMA on dense Q4_K / IQ4_XS across BOTH Windows AMDVLK (+6.1%..+15.6% across
+// Nemotron Q4_K_M/IQ4_XS, Nanbeige Q4_K_M, Qwen3.5-9B Q4_K_M, Qwen3.8-27B Q4_K_XL) and Linux RADV.
+// Explicit GGML_ARIFI_RDNA3_CM1_INT=0|1 overrides on either driver.
 static bool arifi_rdna3_cm1_int_env(const vk_device & device) {
+    GGML_UNUSED(device);
     const char * e = getenv("GGML_ARIFI_RDNA3_CM1_INT");
     if (e != nullptr && *e) {
         return e[0] == '1';
     }
-    return device->driver_id != vk::DriverId::eAmdProprietary;
+    return true;
 }
 
 // lane-310 D1910: GGML_ARIFI_MOE_GATHER=0 = upstream per-token dispatch loop (the gather's off switch)
@@ -2714,7 +2717,9 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     const uint32_t BN         = warptile[2];
 
     const uint32_t BK      = 32;
-    const uint32_t BK_STEP = (mul_mat_id || fused_gu) ? 2u : 4u;
+    const uint32_t BK_STEP = (warptile.size() > 13u && warptile[13] > 0u)
+        ? warptile[13]
+        : ((mul_mat_id || fused_gu) ? 2u : 4u);
     const uint32_t QPITCH  = BK_STEP * (BK / 4u) + 4u;
 
     uint32_t total = 0;
@@ -3908,6 +3913,47 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // For fused_gu, start from tc_base (BK_STEP=2 + BM<=64 fits 64x128 in 24 KiB LDS even where unfused 128x128 BK_STEP=4 exceeds 32 KiB)
             // and filter by exact fused_gu shmem support after resizing.
             auto tc = key.fused_gu ? tc_base : filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            // ArifiLabs v1.2.5: on 32 KiB LDS GPUs (e.g. Windows AMDVLK), unfused 128x128 BK_STEP=4 (43+ KiB)
+            // drops the large tile and silently falls back to 64x64 (2x DRAM weight traffic). Restore a BN=128 large tile
+            // that fits in LDS (64x128 BK_STEP=4 at 31.7 KiB, or 64x128/128x128 BK_STEP=2 at 19-31 KiB, BS=256 zero-spill).
+            // Untouched on 64 KiB GPUs (e.g. Linux RADV) where filter_tc already keeps all 3 tiles.
+            if (!key.mul_mat_id && !key.fused_gu && tc.size() == 2u && tc_base.size() >= 3u) {
+                static const int cm1_l_mode = [] {
+                    const char * e = getenv("GGML_ARIFI_CM1_L_MODE");
+                    if (e != nullptr && *e) { return atoi(e); }
+                    return 2;
+                }();
+                auto try_push = [&](std::vector<uint32_t> wt) -> bool {
+                    if (wt[0] <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                        wt[0] <= device->properties.limits.maxComputeWorkGroupSize[0] &&
+                        ggml_vk_matmul_cm1_int_shmem_support(device, wt, false, key.type_a, false)) {
+                        tc.push_back({ wt, { wt[1], wt[2], 1u }, l_align });
+                        return true;
+                    }
+                    return false;
+                };
+                if (cm1_l_mode > 0) {
+                    const std::vector<uint32_t> wt_64x128_bk4 = l_warptile_mmq_cm1_int_k;
+                    std::vector<uint32_t> wt_64x128_bk2 = l_warptile_mmq_cm1_int_k;
+                    wt_64x128_bk2.push_back(2u);
+                    std::vector<uint32_t> wt_128x128_bk2 = l_warptile_mmq_cm1_int;
+                    // Cap BS<=256 (WM=64 on wave32, 2x4 warps) to avoid BS=512 128-VGPR ceiling
+                    if (cm1_sg == 32u) {
+                        wt_128x128_bk2[0] = 256u;
+                        wt_128x128_bk2[4] = 64u;
+                    }
+                    wt_128x128_bk2.push_back(2u);
+                    if (cm1_l_mode == 1) {
+                        if (!try_push(wt_64x128_bk4)) { try_push(wt_64x128_bk2); }
+                    } else if (cm1_l_mode == 2) {
+                        if (!try_push(wt_128x128_bk2)) { try_push(wt_64x128_bk2); }
+                    } else if (cm1_l_mode == 3) {
+                        if (!try_push(wt_64x128_bk4)) {
+                            if (!try_push(wt_128x128_bk2)) { try_push(wt_64x128_bk2); }
+                        }
+                    }
+                }
+            }
             if (mmid_bn32 && key.mul_mat_id && !tc.empty() && cm1_sg == 32u && tc[0].warptile.size() > WARP_SIZE_IDX && tc[0].warptile[2] == 32u) {
                 // hq145 MoE-Prefill: upgrade is_id small tile to BM=64, BN=32, BS=64 (2 wave32s in M x 1 in N -> 2x B reuse, 0 idle warps)
                 auto wt = tc[0].warptile;

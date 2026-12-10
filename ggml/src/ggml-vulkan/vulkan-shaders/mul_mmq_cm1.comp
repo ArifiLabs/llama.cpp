@@ -115,9 +115,9 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 
 #define BK 32
 #if defined(MUL_MAT_ID) || defined(ARIFI_GATE_UP_SWIGLU)
-#define BK_STEP 2
+layout (constant_id = 13) const uint BK_STEP = 2;
 #else
-#define BK_STEP 4
+layout (constant_id = 13) const uint BK_STEP = 4;
 #endif
 #define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
@@ -577,10 +577,8 @@ void main() {
     const uint warps_per_buf  = (BM * QPITCH) / stage_per_warp;
 #ifdef MUL_MAT_ID
     const bool use_lds_stage  = (num_warps <= warps_per_buf) && ((WARP % TM) == 0u);
-#elif defined(ARIFI_GATE_UP_SWIGLU)
-    const bool use_lds_stage  = (warps_per_buf >= 1u) && (WARP == 32u) && ((WARP % TM) == 0u);
 #else
-    const bool use_lds_stage  = (num_warps <= warps_per_buf) && (WARP == 32u) && ((WARP % TM) == 0u);
+    const bool use_lds_stage  = (warps_per_buf >= 1u) && (WARP == 32u) && ((WARP % TM) == 0u);
 #endif
 
     if (use_lds_stage) {
@@ -615,7 +613,7 @@ void main() {
             }
         }
 #elif defined(ARIFI_GATE_UP_SWIGLU)
-        // Reuse both dead buf_a_qs and buf_a_up_qs for coalesced 16-lane stores (1 pass on 64x64, 2 passes on 64x128).
+        // Reuse both dead buf_a_qs and buf_a_up_qs for coalesced 16-lane stores (1 pass on 64x64 & 64x128 at BS=256).
         const uint offsets    = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
         const uint pass_warps = 2u * warps_per_buf;
         const uint n_passes   = (num_warps + pass_warps - 1u) / pass_warps;
@@ -664,29 +662,39 @@ void main() {
             }
         }
 #else
-        const uint wbase    = warp_i * stage_per_warp;
-        const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+        const uint offsets  = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+        const uint n_passes = (num_warps + warps_per_buf - 1u) / warps_per_buf;
 
-        [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-            const uint row_g = dr + r * TM + store_r;
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                const uint tile_idx = r * cms_per_col + c;
-                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                    buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
-                }
-                memoryBarrierShared();
-                subgroupBarrier();
+        for (uint pass = 0u; pass < n_passes; pass++) {
+            const uint p0 = pass * warps_per_buf;
+            if (warp_i >= p0 && warp_i < p0 + warps_per_buf) {
+                const uint wbase = (warp_i - p0) * stage_per_warp;
 
-                if (row_g < p.M) {
-                    [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
-                        const uint local_c = store_c0 + k * col_step;
-                        const uint col_g = dc + c * TN + local_c;
-                        if (col_g < p.N) {
-                            data_d[offsets + col_g * p.stride_d + row_g] = D_TYPE(uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]));
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint row_g = dr + r * TM + store_r;
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        const uint tile_idx = r * cms_per_col + c;
+                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                            buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
                         }
+                        memoryBarrierShared();
+                        subgroupBarrier();
+
+                        if (row_g < p.M) {
+                            [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                                const uint local_c = store_c0 + k * col_step;
+                                const uint col_g = dc + c * TN + local_c;
+                                if (col_g < p.N) {
+                                    data_d[offsets + col_g * p.stride_d + row_g] = D_TYPE(uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]));
+                                }
+                            }
+                        }
+                        subgroupBarrier();
                     }
                 }
-                subgroupBarrier();
+            }
+            if (n_passes > 1u) {
+                barrier();
             }
         }
 #endif // MUL_MAT_ID
