@@ -145,11 +145,36 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
+#if defined(FLOAT16)
+// ArifiLabs v1.2.5: 256/256 bit-exact branchless pure-FP16 F8_E4M3 decode (eliminates branches + FP32->FP16 casts).
+f16vec2 fa_e4m3_pair_to_f16(const uint b0, const uint b1) {
+    const uint s0 = (b0 & 0x80u) << 8u;
+    const uint u0 =  b0 & 0x7Fu;
+    const uint h0 = (u0 == 0x7Fu) ? (s0 | 0x7E00u) : (s0 | ((u0 << 7u) + 0x2000u));
+
+    const uint s1 = (b1 & 0x80u) << 8u;
+    const uint u1 =  b1 & 0x7Fu;
+    const uint h1 = (u1 == 0x7Fu) ? (s1 | 0x7E00u) : (s1 | ((u1 << 7u) + 0x2000u));
+
+    const f16vec2 norm = unpackFloat2x16(h0 | (h1 << 16u));
+    const f16vec2 sc   = unpackFloat2x16((s0 | 0x1800u) | ((s1 | 0x1800u) << 16u)); // +-2^-9 (1/512)
+    const f16vec2 sub  = f16vec2(float16_t(u0), float16_t(u1)) * sc;
+    return mix(norm, sub, bvec2(u0 < 8u, u1 < 8u));
+}
+
+#define FA_DEQUANT4_F8_E4M3(BUF) {                                                                 \
+    const uint w = BUF.data[a_offset + ib];                                                        \
+    return FLOAT_TYPEV4(                                                                           \
+        fa_e4m3_pair_to_f16( w         & 0xFFu, (w >>  8u) & 0xFFu),                               \
+        fa_e4m3_pair_to_f16((w >> 16u) & 0xFFu,  w >> 24u));                                       \
+}
+#else
 #define FA_DEQUANT4_F8_E4M3(BUF) { \
     const uint w = BUF.data[a_offset + ib]; \
     return FLOAT_TYPEV4(e4m3_to_fp32(w & 0xFFu), e4m3_to_fp32((w >> 8u) & 0xFFu), \
                         e4m3_to_fp32((w >> 16u) & 0xFFu), e4m3_to_fp32(w >> 24u)); \
 }
+#endif
 
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
