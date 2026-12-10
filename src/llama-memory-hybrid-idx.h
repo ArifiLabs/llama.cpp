@@ -82,6 +82,10 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_kv_cache * get_mem_blk() const;   // compact pooled block-key storage (nullptr if disabled or no kpool)
+
+    static bool     kpool_compact_enabled();
+    static uint32_t kpool_blk_size(uint32_t kv_size, uint32_t kpool, uint32_t n_seq_max, bool unified);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -97,6 +101,7 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+    kpool_layout       & kpool_layout_mut();
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -121,8 +126,10 @@ private:
     // the indexer cache holds one key head per layer, so it needs its own hparams:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
+    llama_hparams hparams_blk;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+    const std::unique_ptr<llama_kv_cache> mem_blk;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -164,7 +171,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k_raw, ggml_tensor * k_blk, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -207,6 +214,9 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    // true when pooled block keys live in dedicated compact blk_k storage (mem_idx holds only per-token keys)
+    bool has_kpool_blk() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
