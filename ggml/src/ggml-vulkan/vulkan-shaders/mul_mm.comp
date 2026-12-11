@@ -221,12 +221,20 @@ layout (constant_id = 8) const uint TN = 2;
 layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 
-#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(FLOAT16_BF16)
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(FLOAT16_BF16) || (defined(DATA_A_BF16) && defined(COOPMAT))
 #define BK 32
 #define BK_STEP 4
 #else
 layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working with a quant
 #define BK_STEP 2
+#endif
+
+#ifndef MUL_MAT_ID
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
+#define GROUP_A_BUDGET (2u * 1024u * 1024u)
+#else
+#define GROUP_A_BUDGET (8u * 1024u * 1024u)
+#endif
 #endif
 
 #ifdef COOPMAT
@@ -366,9 +374,33 @@ void main() {
         ic = outer_tile - batch_idx * blocks_n;
     } else {
         const uint blocks_m = (p.M + BM - 1) / BM;
-        ic = gl_WorkGroupID.y;
+        const uint blocks_n = (p.N + BN - 1) / BN;
+        // ArifiLabs v1.2.5: L2-friendly 2D workgroup swizzle (matches mul_mmq_cm1 / mul_mm_cm2)
+        // so concurrent CUs share A and B strips in L2 instead of streaming all of M before stepping N.
+#if defined(DATA_A_F32)
+        const uint a_panel_bytes_1 = BM * p.K * 4u;
+#elif defined(DATA_A_F16) || defined(DATA_A_BF16)
+        const uint a_panel_bytes_1 = BM * p.K * 2u;
+#elif defined(DATA_A_F8_E4M3) || defined(DATA_A_Q8_0)
+        const uint a_panel_bytes_1 = BM * p.K;
+#else
+        const uint a_panel_bytes_1 = (BM * p.K) / 2u + (BM * p.K) / 16u;
+#endif
+#ifdef ARIFI_GATE_UP_SWIGLU
+        const uint a_panel_bytes = 2u * a_panel_bytes_1;
+#else
+        const uint a_panel_bytes = a_panel_bytes_1;
+#endif
+        const uint group_m = clamp(GROUP_A_BUDGET / max(a_panel_bytes, 1u), 1u, min(blocks_m, 32u));
+        const uint tiles_per_group = group_m * blocks_n;
+        const uint lin = gl_WorkGroupID.y * blocks_m + (group_idx % blocks_m);
+        const uint group_id = lin / tiles_per_group;
+        const uint first_m = group_id * group_m;
+        const uint gsize = min(blocks_m - first_m, group_m);
+        const uint in_group = lin - group_id * tiles_per_group;
+        ir = first_m + in_group % gsize;
+        ic = in_group / gsize;
         batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
-        ir = group_idx % blocks_m;
         ik = group_idx / blocks_m;
     }
 

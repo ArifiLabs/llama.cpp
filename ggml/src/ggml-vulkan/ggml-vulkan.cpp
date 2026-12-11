@@ -2598,7 +2598,11 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
 
-    const uint32_t load_bufs = ((fused_gu ? 2u : 1u) * warptile[1] + warptile[2]) * (warptile[3] + bank_conflict_offset) * type_size;
+    const uint32_t eff_bk = (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_F16 ||
+                             (src0_type == GGML_TYPE_BF16 && device->coopmat_support))
+                            ? std::max(warptile[3], 32u)
+                            : warptile[3];
+    const uint32_t load_bufs = ((fused_gu ? 2u : 1u) * warptile[1] + warptile[2]) * (eff_bk + bank_conflict_offset) * type_size;
     const uint32_t mmid_row_ids = mul_mat_id ? (warptile[2] * 2 * sizeof(uint16_t)) : 0;
     const uint32_t coopmat_stage = device->coopmat_support ? warptile[7] * warptile[8] * warps * sizeof(float) : 0;
 
@@ -6532,16 +6536,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         4u * device->subgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
         4u * device->subgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
         device->properties.limits.maxComputeSharedMemorySize >= 32768u) {
+        // ArifiLabs v1.2.5: Keep native wave64 on RDNA3/3.5 (halves per-thread coopmat VGPRs for
+        // matK0..7 + acc0..3) and enable direct register-column weight scaling (FastWCol) on AMD RDNA3/RDNA4.
         const bool is_sg64 = device->subgroup_size == 64u;
+        const uint32_t li_fast_w = (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) ? 1u : 0u;
         const size_t cm1_len = is_sg64 ? lightning_indexer_sg64_f32_cm1_len : lightning_indexer_sg32_f32_cm1_len;
         const unsigned char * cm1_data = is_sg64 ? lightning_indexer_sg64_f32_cm1_data : lightning_indexer_sg32_f32_cm1_data;
         const size_t cm1_dec_len = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_len : lightning_indexer_dec_sg32_f32_cm1_len;
         const unsigned char * cm1_dec_data = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_data : lightning_indexer_dec_sg32_f32_cm1_data;
         for (ggml_type k_type : lightning_indexer_k_types) {
             const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), cm1_len, cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), cm1_len, cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
             const std::string dec_name = "lightning_indexer_cm1_dec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
         }
     }
 #endif
