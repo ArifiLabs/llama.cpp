@@ -5,10 +5,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// ArifiLabs v1.2.5: O(n_sel) per-block QSA coverage counter for I32 direct-indexed PHOTON v2.
-// Replaces the dense [n_kv, n_tokens] F16 QSA mask + sparse_compact scan with a ~3 us counter
-// kernel at any context length from 2K to 1M+ (zero O(n_kv) mask allocation, bit-exact log_adj).
+// ArifiLabs v1.2.5: O(n_sel) per-block QSA coverage counter + hoisted full-block visibility
+// bit (bit 31 = 0x80000000u) for I32 direct-indexed PHOTON v2.
+// Checking data_fm full-block visibility ONCE here per (tok, iq3) instead of nek2 times inside
+// photon_atom_attn eliminates all data_fm DRAM sweeps and per-block barriers from photon_atom_attn.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,6 +32,8 @@ layout (push_constant) uniform parameter {
     uint fm_s3;
 } p;
 
+shared uint s_vis[32];
+
 void main() {
     const uint tok   = gl_WorkGroupID.x;
     const uint iq3   = gl_WorkGroupID.z;
@@ -36,14 +41,51 @@ void main() {
     const uint row_z = iq3 * p.neq1 + tok;
 
     const uint om_base = row_z * p.n_blks;
-    for (uint b = tid; b < p.n_blks; b += 256u) {
-        data_opened[om_base + b] = 0u;
+    const uint fm_row  = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
+    const uint blk_grp = tid >> 6;
+    const uint lane64  = tid & 63u;
+
+    // Initialize data_opened[om_base + b] with bit 31 set iff all 64 cells in block b are visible
+    // (non-Inf/NaN in data_fm). 4 blocks per iteration, 128-byte coalesced uint16_t reads.
+    if (gl_SubgroupSize >= 64u) {
+        // Wave64 fast path (AMD RDNA3/3.5 AMDVLK & RADV): zero barriers across all n_blks.
+        for (uint b = blk_grp; b < p.n_blks; b += 4u) {
+            const uint vis = ((data_fm[fm_row + b * 64u + lane64] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) ? 1u : 0u;
+            const uint sg_sum = subgroupAdd(vis);
+            if (lane64 == 0u) {
+                data_opened[om_base + b] = (sg_sum == 64u) ? 0x80000000u : 0u;
+            }
+        }
+    } else {
+        // Wave32 / Wave16 portable path: uniform loop with per-block subgroup sum in s_vis[].
+        const uint n_iters    = (p.n_blks + 3u) >> 2u;
+        const uint sg_per_blk = 64u / gl_SubgroupSize;
+        for (uint it = 0u; it < n_iters; ++it) {
+            const uint b = it * 4u + blk_grp;
+            uint vis = 0u;
+            if (b < p.n_blks) {
+                vis = ((data_fm[fm_row + b * 64u + lane64] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) ? 1u : 0u;
+            }
+            const uint sg_sum = subgroupAdd(vis);
+            if (gl_SubgroupInvocationID == 0u) {
+                s_vis[gl_SubgroupID] = sg_sum;
+            }
+            barrier();
+            if (lane64 == 0u && b < p.n_blks) {
+                uint tot = 0u;
+                const uint sg0 = blk_grp * sg_per_blk;
+                for (uint s = 0u; s < sg_per_blk; ++s) {
+                    tot += s_vis[sg0 + s];
+                }
+                data_opened[om_base + b] = (tot == 64u) ? 0x80000000u : 0u;
+            }
+            barrier();
+        }
     }
 
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
 
     const uint idx_row      = iq3 * p.idx_s3 + tok * p.idx_s1;
-    const uint fm_row       = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
     const uint max_blk_cell = p.n_blks * 64u;
 
     for (uint i = tid; i < p.n_sel; i += 256u) {

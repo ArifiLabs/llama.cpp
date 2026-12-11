@@ -5777,7 +5777,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(vk_op_photon_merge_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_photon_qsa_cover, "photon_qsa_cover",
                                 photon_qsa_cover_len, photon_qsa_cover_data, "main", 3,
-                                sizeof(vk_op_photon_qsa_cover_push_constants), {1, 1, 1}, {}, 1, true);
+                                sizeof(vk_op_photon_qsa_cover_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_kv_tail_inval, "kv_tail_inval",
                                 kv_tail_inval_len, kv_tail_inval_data, "main", 1,
                                 sizeof(vk_op_kv_tail_inval_push_constants), {1, 1, 1}, {}, 1, true);

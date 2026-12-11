@@ -23,14 +23,30 @@
 #define MAX_G 16
 #endif
 
+// Adaptive vector width: f16vec4 by default, f16vec2 when USE_VEC2 is defined
+// (HD=128 on wave64 -> 100% of 64 lanes active, half VGPRs vs vec4).
+#if !defined(USE_VEC2)
+#define VEC_W     4u
+#define VEC_SHIFT 2u
+#define F16V      f16vec4
+#define F32V      vec4
+#define LOAD_Q_V(base, d0) vec4(data_q[(base)+(d0)+0u], data_q[(base)+(d0)+1u], data_q[(base)+(d0)+2u], data_q[(base)+(d0)+3u])
+#else
+#define VEC_W     2u
+#define VEC_SHIFT 1u
+#define F16V      f16vec2
+#define F32V      vec2
+#define LOAD_Q_V(base, d0) vec2(data_q[(base)+(d0)+0u], data_q[(base)+(d0)+1u])
+#endif
+
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
-layout (binding = 1) readonly  buffer AK     { float16_t data_ak[]; };
-layout (binding = 2) readonly  buffer ALW    { float     data_alw[]; };
-layout (binding = 3) readonly  buffer BUILT  { uint      data_built[]; };
-layout (binding = 4) readonly  buffer HULL   { float16_t data_hull[]; };
-layout (binding = 5) writeonly buffer HSCORE { vec2      data_hscore[]; }; // x=Hopfield atom score, y=Lux Hull UB
+layout (binding = 0) readonly  buffer Q      { float data_q[]; };
+layout (binding = 1) readonly  buffer AK     { F16V  data_akv[]; };
+layout (binding = 2) readonly  buffer ALW    { float data_alw[]; };
+layout (binding = 3) readonly  buffer BUILT  { uint  data_built[]; };
+layout (binding = 4) readonly  buffer HULL   { F16V  data_hullv[]; };
+layout (binding = 5) writeonly buffer HSCORE { vec2  data_hscore[]; }; // x=Hopfield atom score, y=Lux Hull UB
 
 layout (push_constant) uniform parameter {
     uint HD;
@@ -48,25 +64,22 @@ layout (push_constant) uniform parameter {
     float scale;
 } p;
 
-const uint WG_U    = uint(WG_SIZE);
-const uint N_SG    = WG_U / SG_SIZE;
-const uint MAX_DPL = uint(MAX_HD) / SG_SIZE;
-const uint MAX_HPW = (uint(MAX_G) + N_SG - 1u) / N_SG;
+const uint WG_U     = uint(WG_SIZE);
+const uint N_SG     = WG_U / SG_SIZE;
+const uint MAX_DPLV = (uint(MAX_HD) / VEC_W + SG_SIZE - 1u) / SG_SIZE;
+const uint MAX_HPW  = (uint(MAX_G) + N_SG - 1u) / N_SG;
 
-shared float16_t s_ak[2][MAX_HD];
-shared float16_t s_hull[2][MAX_HD];
-shared float     s_alw[2];
-
+// Zero LDS, zero workgroup barriers, adaptive vectorized f16vec4/f16vec2 loads.
 void main() {
     const uint split = gl_WorkGroupID.x;
     const uint kvh   = gl_WorkGroupID.y;
     const uint row_z = gl_WorkGroupID.z;
 
-    const uint tid  = gl_LocalInvocationID.x;
     const uint sg   = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint G = p.neq2 / p.nek2;
+    const uint G   = p.neq2 / p.nek2;
+    const uint HDV = p.HD >> VEC_SHIFT; // host enforces (HSK % 8) == 0
 
 #ifdef TOK_BATCH_4
     const uint TB = 4u;
@@ -76,16 +89,21 @@ void main() {
     const uint t_cnt      = min(4u, p.neq1 - tok0);
     const uint ik3        = iq3 / (p.neq3 / p.nek3);
 
-    float q_reg[MAX_HPW][TB][MAX_DPL];
+    F32V q_reg[MAX_HPW][TB][MAX_DPLV];
     [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
         const uint h_loc  = sg + hi * N_SG;
         const uint h_glob = kvh * G + h_loc;
         [[unroll]] for (uint t = 0u; t < TB; ++t) {
             const uint tok    = min(tok0 + t, p.neq1 - 1u);
             const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
-            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                const uint d = lane + e * SG_SIZE;
-                q_reg[hi][t][e] = (t < t_cnt && h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+            [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                const uint dv = lane + e * SG_SIZE;
+                if (t < t_cnt && h_loc < G && dv < HDV) {
+                    const uint d0 = dv << VEC_SHIFT;
+                    q_reg[hi][t][e] = LOAD_Q_V(q_base, d0) * p.scale;
+                } else {
+                    q_reg[hi][t][e] = F32V(0.0);
+                }
             }
         }
     }
@@ -114,59 +132,21 @@ void main() {
         }
 
         const uint abase = built_idx * 2u;
-#if MAX_HD == 128 && WG_SIZE == 512
-        {
-            const uint d = tid & 127u;
-            if (d < p.HD) {
-                const uint q = tid >> 7;
-                if (q == 0u)      { s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d]; }
-                else if (q == 1u) { s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d]; }
-                else if (q == 2u) { s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d]; }
-                else              { s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d]; }
-            }
-        }
-#elif MAX_HD == 128
-        {
-            const uint d = tid & 127u;
-            if (d < p.HD) {
-                if (tid < 128u) {
-                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
-                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
-                } else {
-                    s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
-                    s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
-                }
-            }
-        }
-#else
-        for (uint d = tid; d < p.HD; d += WG_U) {
-            s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d];
-            s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d];
-            s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
-            s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
-        }
-#endif
-        if (tid < 2u) {
-            s_alw[tid] = data_alw[abase + tid];
-        }
-        barrier();
-
-        const float lw0 = s_alw[0];
-        const float lw1 = s_alw[1];
-        float k0_r[MAX_DPL];
-        float k1_r[MAX_DPL];
-        float hm_r[MAX_DPL];
-        float hr_r[MAX_DPL];
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            if (e * SG_SIZE >= p.HD) {
-                break;
-            }
-            const uint d = lane + e * SG_SIZE;
-            const bool v = d < p.HD;
-            k0_r[e] = (v && lw0 > -1.0e10) ? float(s_ak[0][d]) : 0.0;
-            k1_r[e] = (v && lw1 > -1.0e10) ? float(s_ak[1][d]) : 0.0;
-            hm_r[e] = v ? float(s_hull[0][d]) : 0.0;
-            hr_r[e] = v ? float(s_hull[1][d]) : 0.0;
+        const float lw0 = data_alw[abase + 0u];
+        const float lw1 = data_alw[abase + 1u];
+        const uint vb0  = (abase + 0u) * HDV;
+        const uint vb1  = (abase + 1u) * HDV;
+        F32V k0_r[MAX_DPLV];
+        F32V k1_r[MAX_DPLV];
+        F32V hm_r[MAX_DPLV];
+        F32V hr_r[MAX_DPLV];
+        [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+            const uint dv = lane + e * SG_SIZE;
+            const bool v  = dv < HDV;
+            k0_r[e] = (v && lw0 > -1.0e10) ? F32V(data_akv[vb0 + dv]) : F32V(0.0);
+            k1_r[e] = (v && lw1 > -1.0e10) ? F32V(data_akv[vb1 + dv]) : F32V(0.0);
+            hm_r[e] = v ? F32V(data_hullv[vb0 + dv]) : F32V(0.0);
+            hr_r[e] = v ? F32V(data_hullv[vb1 + dv]) : F32V(0.0);
         }
 
         [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
@@ -181,33 +161,23 @@ void main() {
                 }
                 float best_hop = -1.0e20;
                 if (lw0 > -1.0e10) {
-                    float dot = 0.0;
-                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                        if (e * SG_SIZE >= p.HD) { break; }
-                        if (lane + e * SG_SIZE < p.HD) {
-                            dot = fma(q_reg[hi][t][e], k0_r[e], dot);
-                        }
+                    float dsum = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                        dsum += dot(q_reg[hi][t][e], k0_r[e]);
                     }
-                    best_hop = max(best_hop, subgroupAdd(dot) + lw0);
+                    best_hop = max(best_hop, subgroupAdd(dsum) + lw0);
                 }
                 if (lw1 > -1.0e10) {
-                    float dot = 0.0;
-                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                        if (e * SG_SIZE >= p.HD) { break; }
-                        if (lane + e * SG_SIZE < p.HD) {
-                            dot = fma(q_reg[hi][t][e], k1_r[e], dot);
-                        }
+                    float dsum = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                        dsum += dot(q_reg[hi][t][e], k1_r[e]);
                     }
-                    best_hop = max(best_hop, subgroupAdd(dot) + lw1);
+                    best_hop = max(best_hop, subgroupAdd(dsum) + lw1);
                 }
                 float hull_dot = 0.0;
-                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                    if (e * SG_SIZE >= p.HD) { break; }
-                    if (lane + e * SG_SIZE < p.HD) {
-                        const float qv = q_reg[hi][t][e];
-                        hull_dot = fma(qv, hm_r[e], hull_dot);
-                        hull_dot = fma(abs(qv), hr_r[e], hull_dot);
-                    }
+                [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                    const F32V qv = q_reg[hi][t][e];
+                    hull_dot += dot(qv, hm_r[e]) + dot(abs(qv), hr_r[e]);
                 }
                 const float best_hull = subgroupAdd(hull_dot);
                 if (lane == 0u) {
@@ -216,22 +186,25 @@ void main() {
                 }
             }
         }
-        barrier();
     }
 #else
     const uint tok = row_z % p.neq1;
     const uint iq3 = row_z / p.neq1;
     const uint ik3 = iq3 / (p.neq3 / p.nek3);
 
-    // Load G query heads for this KV head into registers once (GQA-grouped -> Gx fewer DRAM reads of ak+hull)
-    float q_reg[MAX_HPW][MAX_DPL];
+    F32V q_reg[MAX_HPW][MAX_DPLV];
     [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
         const uint h_loc  = sg + hi * N_SG;
         const uint h_glob = kvh * G + h_loc;
         const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            const uint d = lane + e * SG_SIZE;
-            q_reg[hi][e] = (h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+        [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+            const uint dv = lane + e * SG_SIZE;
+            if (h_loc < G && dv < HDV) {
+                const uint d0 = dv << VEC_SHIFT;
+                q_reg[hi][e] = LOAD_Q_V(q_base, d0) * p.scale;
+            } else {
+                q_reg[hi][e] = F32V(0.0);
+            }
         }
     }
 
@@ -254,103 +227,44 @@ void main() {
         }
 
         const uint abase = built_idx * 2u;
-#if MAX_HD == 128 && WG_SIZE == 512
-        {
-            const uint d = tid & 127u;
-            if (d < p.HD) {
-                const uint q = tid >> 7;
-                if (q == 0u)      { s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d]; }
-                else if (q == 1u) { s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d]; }
-                else if (q == 2u) { s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d]; }
-                else              { s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d]; }
-            }
-        }
-#elif MAX_HD == 128
-        {
-            const uint d = tid & 127u;
-            if (d < p.HD) {
-                if (tid < 128u) {
-                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
-                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
-                } else {
-                    s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
-                    s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
-                }
-            }
-        }
-#elif MAX_HD == 256 && WG_SIZE == 512
-        {
-            const uint d = tid & 255u;
-            if (d < p.HD) {
-                if (tid < 256u) {
-                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
-                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
-                } else {
-                    s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
-                    s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
-                }
-            }
-        }
-#else
-        for (uint d = tid; d < p.HD; d += WG_U) {
-            s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d];
-            s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d];
-            s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
-            s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
-        }
-#endif
-        if (tid < 2u) {
-            s_alw[tid] = data_alw[abase + tid];
-        }
-        barrier();
-
-        const float lw0 = s_alw[0];
-        const float lw1 = s_alw[1];
-        float k0_r[MAX_DPL];
-        float k1_r[MAX_DPL];
-        float hm_r[MAX_DPL];
-        float hr_r[MAX_DPL];
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            if (e * SG_SIZE >= p.HD) { break; }
-            const uint d = lane + e * SG_SIZE;
-            const bool v = d < p.HD;
-            k0_r[e] = (v && lw0 > -1.0e10) ? float(s_ak[0][d]) : 0.0;
-            k1_r[e] = (v && lw1 > -1.0e10) ? float(s_ak[1][d]) : 0.0;
-            hm_r[e] = v ? float(s_hull[0][d]) : 0.0;
-            hr_r[e] = v ? float(s_hull[1][d]) : 0.0;
+        const float lw0 = data_alw[abase + 0u];
+        const float lw1 = data_alw[abase + 1u];
+        const uint vb0  = (abase + 0u) * HDV;
+        const uint vb1  = (abase + 1u) * HDV;
+        F32V k0_r[MAX_DPLV];
+        F32V k1_r[MAX_DPLV];
+        F32V hm_r[MAX_DPLV];
+        F32V hr_r[MAX_DPLV];
+        [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+            const uint dv = lane + e * SG_SIZE;
+            const bool v  = dv < HDV;
+            k0_r[e] = (v && lw0 > -1.0e10) ? F32V(data_akv[vb0 + dv]) : F32V(0.0);
+            k1_r[e] = (v && lw1 > -1.0e10) ? F32V(data_akv[vb1 + dv]) : F32V(0.0);
+            hm_r[e] = v ? F32V(data_hullv[vb0 + dv]) : F32V(0.0);
+            hr_r[e] = v ? F32V(data_hullv[vb1 + dv]) : F32V(0.0);
         }
         [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
             const uint h_loc = sg + hi * N_SG;
             if (h_loc >= G) { continue; }
             float best_hop = -1.0e20;
             if (lw0 > -1.0e10) {
-                float dot = 0.0;
-                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                    if (e * SG_SIZE >= p.HD) { break; }
-                    if (lane + e * SG_SIZE < p.HD) {
-                        dot = fma(q_reg[hi][e], k0_r[e], dot);
-                    }
+                float dsum = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                    dsum += dot(q_reg[hi][e], k0_r[e]);
                 }
-                best_hop = max(best_hop, subgroupAdd(dot) + lw0);
+                best_hop = max(best_hop, subgroupAdd(dsum) + lw0);
             }
             if (lw1 > -1.0e10) {
-                float dot = 0.0;
-                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                    if (e * SG_SIZE >= p.HD) { break; }
-                    if (lane + e * SG_SIZE < p.HD) {
-                        dot = fma(q_reg[hi][e], k1_r[e], dot);
-                    }
+                float dsum = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                    dsum += dot(q_reg[hi][e], k1_r[e]);
                 }
-                best_hop = max(best_hop, subgroupAdd(dot) + lw1);
+                best_hop = max(best_hop, subgroupAdd(dsum) + lw1);
             }
             float hull_dot = 0.0;
-            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                if (e * SG_SIZE >= p.HD) { break; }
-                if (lane + e * SG_SIZE < p.HD) {
-                    const float qv = q_reg[hi][e];
-                    hull_dot = fma(qv, hm_r[e], hull_dot);
-                    hull_dot = fma(abs(qv), hr_r[e], hull_dot);
-                }
+            [[unroll]] for (uint e = 0u; e < MAX_DPLV; ++e) {
+                const F32V qv = q_reg[hi][e];
+                hull_dot += dot(qv, hm_r[e]) + dot(abs(qv), hr_r[e]);
             }
             const float best_hull = subgroupAdd(hull_dot);
             if (lane == 0u) {
@@ -358,7 +272,6 @@ void main() {
                 data_hscore[(row_z * p.neq2 + h_glob) * p.n_blks + blk] = vec2(best_hop, best_hull);
             }
         }
-        barrier();
     }
 #endif
 }
