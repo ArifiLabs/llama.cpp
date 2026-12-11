@@ -1232,6 +1232,8 @@ void process_shaders() {
         if (sg == "32" || sg == "64") {
             string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
             string_to_spv("kv_tail_attn_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}});
+            string_to_spv("kv_tail_attn_q4_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
+            string_to_spv("kv_tail_attn_q4_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
         }
     }
 

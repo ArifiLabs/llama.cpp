@@ -1373,6 +1373,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_kv_tail_attn;
     vk_pipeline pipeline_kv_tail_attn_hd128;
     vk_pipeline pipeline_kv_tail_attn_hd256;
+    vk_pipeline pipeline_kv_tail_attn_q4_hd128;
+    vk_pipeline pipeline_kv_tail_attn_q4_hd256;
     bool photon_supported = false;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;

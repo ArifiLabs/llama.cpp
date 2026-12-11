@@ -25,6 +25,18 @@
 #define MAX_G 16
 #endif
 
+#ifndef TOK_BATCH
+#define TOK_BATCH 1
+#endif
+
+#if MAX_HD <= 256
+#define BK_TILE 4
+#else
+#define BK_TILE 2
+#endif
+
+#define MAX_SLOTS 272
+
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer Q        { float     data_q[]; };
@@ -67,13 +79,15 @@ const uint WG_U    = uint(WG_SIZE);
 const uint N_SG    = WG_U / SG_SIZE;
 const uint MAX_DPL = uint(MAX_HD) / SG_SIZE;
 const uint MAX_HPW = (uint(MAX_G) + N_SG - 1u) / N_SG;
+const uint TB      = uint(TOK_BATCH);
 
 shared uint      s_red_u[32];
-shared uint      s_slot[256];
-shared uint      s_cell[256];
-shared float     s_bias[256];
-shared float16_t s_k[MAX_HD];
-shared float16_t s_v[MAX_HD];
+shared uint      s_slot[MAX_SLOTS];
+shared uint      s_cell[MAX_SLOTS];
+shared uint      s_vmask[MAX_SLOTS];
+shared uint16_t  s_mb[MAX_SLOTS * TB];
+shared float16_t s_k[BK_TILE][MAX_HD];
+shared float16_t s_v[BK_TILE][MAX_HD];
 
 void main() {
     const uint tail_split = gl_WorkGroupID.x;
@@ -84,180 +98,256 @@ void main() {
     const uint sg   = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint tok  = row_z % p.neq1;
-    const uint iq3  = row_z / p.neq1;
-    const uint ik3  = iq3 / (p.neq3 / p.nek3);
-    const uint strm = p.stream0 + ik3;
-    const uint G    = p.neq2 / p.nek2;
+    const uint tok_groups = (p.neq1 + TB - 1u) / TB;
+    const uint tok0       = (row_z % tok_groups) * TB;
+    const uint iq3        = row_z / tok_groups;
+    const uint t_cnt      = min(TB, p.neq1 - tok0);
+    const uint ik3        = iq3 / (p.neq3 / p.nek3);
+    const uint strm       = p.stream0 + ik3;
+    const uint G          = p.neq2 / p.nek2;
 
-    // 1. Cooperatively compact active tail slots in this split's [slot_s, slot_e) slice (<= 256 slots).
+    const bool is_sparse  = (p.flags & 1u) != 0u;
+    const uint tail_words = (p.tail_n + 31u) >> 5;
+
+    // 1. Cooperatively compact active tail slots in this split's [slot_s, slot_e) slice (<= MAX_SLOTS).
     const uint per_split = (p.tail_n + p.tail_splits - 1u) / p.tail_splits;
     const uint slot_s    = tail_split * per_split;
     const uint slot_e    = min(slot_s + per_split, p.tail_n);
 
-    const uint slot = slot_s + tid;
-    bool  valid  = false;
-    uint  cell   = 0xFFFFFFFFu;
-    float m_bias = 0.0;
-    if (slot < slot_e) {
-        cell = data_tcell[strm * p.tail_n + slot];
-        if (cell < p.KV) {
-            if ((p.flags & 1u) == 0u) {
-                const uint16_t mb = data_m[iq3 * p.m_s3 + tok * p.m_s1 + cell];
-                if ((mb & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
-                    valid  = true;
-                    m_bias = unpackHalf2x16(uint(mb)).x;
+    uint n_active = 0u;
+    for (uint base_s = slot_s; base_s < slot_e; base_s += WG_U) {
+        const uint slot = base_s + tid;
+        uint cell = 0xFFFFFFFFu;
+        uint vmask = 0u;
+        uint16_t mb_loc[TB];
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            mb_loc[t] = uint16_t(0u);
+        }
+        if (slot < slot_e) {
+            cell = data_tcell[strm * p.tail_n + slot];
+            if (cell < p.KV) {
+                if (!is_sparse) {
+                    const uint m_base = iq3 * p.m_s3 + cell;
+                    [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                        if (t < t_cnt) {
+                            const uint16_t mb = data_m[m_base + (tok0 + t) * p.m_s1];
+                            if ((mb & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                                vmask |= (1u << t);
+                                mb_loc[t] = mb;
+                            }
+                        }
+                    }
+                } else {
+                    const uint word_idx = slot >> 5;
+                    const uint bit_mask = 1u << (slot & 31u);
+                    const uint s_base   = iq3 * p.m_s1;
+                    [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                        if (t < t_cnt) {
+                            const uint w = data_sel_bits[(s_base + tok0 + t) * tail_words + word_idx];
+                            if ((w & bit_mask) != 0u) {
+                                vmask |= (1u << t);
+                            }
+                        }
+                    }
                 }
-            } else {
-                const uint tail_words = (p.tail_n + 31u) >> 5;
-                const uint w = data_sel_bits[(iq3 * p.m_s1 + tok) * tail_words + (slot >> 5)];
-                valid = ((w & (1u << (slot & 31u))) != 0u);
             }
         }
+        const bool valid   = (vmask != 0u);
+        const uvec4 vb     = subgroupBallot(valid);
+        const uint  sg_cnt = subgroupBallotBitCount(vb);
+        if (lane == 0u) {
+            s_red_u[sg] = sg_cnt;
+        }
+        barrier();
+
+        uint sg_off       = 0u;
+        uint chunk_active = 0u;
+        for (uint s = 0u; s < N_SG; ++s) {
+            sg_off       += (s < sg) ? s_red_u[s] : 0u;
+            chunk_active += s_red_u[s];
+        }
+        if (valid) {
+            const uint pos = n_active + sg_off + subgroupBallotExclusiveBitCount(vb);
+            s_slot[pos]  = slot;
+            s_cell[pos]  = cell;
+            s_vmask[pos] = vmask;
+            if (!is_sparse) {
+                [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                    s_mb[pos * TB + t] = mb_loc[t];
+                }
+            }
+        }
+        n_active += chunk_active;
+        barrier();
     }
 
-    const uvec4 vb     = subgroupBallot(valid);
-    const uint  sg_cnt = subgroupBallotBitCount(vb);
-    if (lane == 0u) {
-        s_red_u[sg] = sg_cnt;
-    }
-    barrier();
-
-    uint sg_off   = 0u;
-    uint n_active = 0u;
-    for (uint s = 0u; s < N_SG; ++s) {
-        sg_off   += (s < sg) ? s_red_u[s] : 0u;
-        n_active += s_red_u[s];
-    }
-    if (valid) {
-        const uint pos = sg_off + subgroupBallotExclusiveBitCount(vb);
-        s_slot[pos] = slot;
-        s_cell[pos] = cell;
-        s_bias[pos] = m_bias;
-    }
-    barrier();
-
-    float q_reg[MAX_HPW][MAX_DPL];
-    float acc_reg[MAX_HPW][MAX_DPL];
-    float m_run[MAX_HPW];
-    float l_run[MAX_HPW];
+    float q_reg[MAX_HPW][TB][MAX_DPL];
+    float acc_reg[MAX_HPW][TB][MAX_DPL];
+    float m_run[MAX_HPW][TB];
+    float l_run[MAX_HPW][TB];
 
     [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
         const uint h_loc  = sg + hi * N_SG;
         const uint h_glob = kvh * G + h_loc;
-        m_run[hi] = -1.0e38;
-        l_run[hi] = 0.0;
-        const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            const uint d = lane + e * SG_SIZE;
-            acc_reg[hi][e] = 0.0;
-            q_reg[hi][e]   = (n_active > 0u && h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            m_run[hi][t] = -1.0e38;
+            l_run[hi][t] = 0.0;
+            const uint tok    = min(tok0 + t, p.neq1 - 1u);
+            const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                const uint d = lane + e * SG_SIZE;
+                acc_reg[hi][t][e] = 0.0;
+                q_reg[hi][t][e]   = (n_active > 0u && t < t_cnt && h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+            }
         }
     }
 
     const bool k_in_tail = (p.flags & 2u) != 0u;
     const bool v_in_tail = (p.flags & 4u) != 0u;
 
-    for (uint ai = 0u; ai < n_active; ++ai) {
-        const uint  a_slot = s_slot[ai];
-        const uint  a_cell = s_cell[ai];
-        const float a_bias = s_bias[ai];
-        const uint  gslot  = strm * p.tail_n + a_slot;
+    for (uint ai0 = 0u; ai0 < n_active; ai0 += uint(BK_TILE)) {
+        const uint k_cnt = min(uint(BK_TILE), n_active - ai0);
 
-        const uint k_base = k_in_tail
-            ? ((gslot * p.nek2 + kvh) * p.HD)
-            : (ik3 * p.k_s3 + kvh * p.k_s2 + a_cell * p.k_s1);
-        const uint v_base = v_in_tail
-            ? ((gslot * p.nek2 + kvh) * p.HD)
-            : (ik3 * p.v_s3 + kvh * p.v_s2 + a_cell * p.v_s1);
-
-#if MAX_HD <= 256 && WG_SIZE == 512
+#if MAX_HD <= 128 && WG_SIZE == 512 && BK_TILE == 4
         {
-            const uint d = tid & 255u;
+            const uint bi = tid >> 7u;
+            const uint d  = tid & 127u;
+            if (bi < k_cnt && d < p.HD) {
+                const uint a_slot = s_slot[ai0 + bi];
+                const uint a_cell = s_cell[ai0 + bi];
+                const uint gslot  = strm * p.tail_n + a_slot;
+                const uint k_base = k_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.k_s3 + kvh * p.k_s2 + a_cell * p.k_s1);
+                const uint v_base = v_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.v_s3 + kvh * p.v_s2 + a_cell * p.v_s1);
+                s_k[bi][d] = data_tk[k_base + d];
+                s_v[bi][d] = data_tv[v_base + d];
+            }
+        }
+#elif MAX_HD <= 256 && WG_SIZE == 512
+        {
+            const uint half_wg = tid >> 8u;
+            const uint d       = tid & 255u;
             if (d < p.HD) {
-                if (tid < 256u) {
-                    s_k[d] = data_tk[k_base + d];
-                } else {
-                    s_v[d] = data_tv[v_base + d];
+                [[unroll]] for (uint bi_base = 0u; bi_base < uint(BK_TILE); bi_base += 2u) {
+                    const uint bi = bi_base + half_wg;
+                    if (bi < k_cnt) {
+                        const uint a_slot = s_slot[ai0 + bi];
+                        const uint a_cell = s_cell[ai0 + bi];
+                        const uint gslot  = strm * p.tail_n + a_slot;
+                        const uint k_base = k_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.k_s3 + kvh * p.k_s2 + a_cell * p.k_s1);
+                        const uint v_base = v_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.v_s3 + kvh * p.v_s2 + a_cell * p.v_s1);
+                        s_k[bi][d] = data_tk[k_base + d];
+                        s_v[bi][d] = data_tv[v_base + d];
+                    }
                 }
             }
         }
 #elif MAX_HD <= 128 && WG_SIZE == 256
         {
-            const uint d = tid & 127u;
+            const uint half_wg = tid >> 7u;
+            const uint d       = tid & 127u;
             if (d < p.HD) {
-                if (tid < 128u) {
-                    s_k[d] = data_tk[k_base + d];
-                } else {
-                    s_v[d] = data_tv[v_base + d];
+                [[unroll]] for (uint bi_base = 0u; bi_base < uint(BK_TILE); bi_base += 2u) {
+                    const uint bi = bi_base + half_wg;
+                    if (bi < k_cnt) {
+                        const uint a_slot = s_slot[ai0 + bi];
+                        const uint a_cell = s_cell[ai0 + bi];
+                        const uint gslot  = strm * p.tail_n + a_slot;
+                        const uint k_base = k_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.k_s3 + kvh * p.k_s2 + a_cell * p.k_s1);
+                        const uint v_base = v_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.v_s3 + kvh * p.v_s2 + a_cell * p.v_s1);
+                        s_k[bi][d] = data_tk[k_base + d];
+                        s_v[bi][d] = data_tv[v_base + d];
+                    }
                 }
             }
         }
 #else
-        for (uint d = tid; d < p.HD; d += WG_U) {
-            s_k[d] = data_tk[k_base + d];
-            s_v[d] = data_tv[v_base + d];
+        for (uint bi = 0u; bi < k_cnt; ++bi) {
+            const uint a_slot = s_slot[ai0 + bi];
+            const uint a_cell = s_cell[ai0 + bi];
+            const uint gslot  = strm * p.tail_n + a_slot;
+            const uint k_base = k_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.k_s3 + kvh * p.k_s2 + a_cell * p.k_s1);
+            const uint v_base = v_in_tail ? ((gslot * p.nek2 + kvh) * p.HD) : (ik3 * p.v_s3 + kvh * p.v_s2 + a_cell * p.v_s1);
+            for (uint d = tid; d < p.HD; d += WG_U) {
+                s_k[bi][d] = data_tk[k_base + d];
+                s_v[bi][d] = data_tv[v_base + d];
+            }
         }
 #endif
         barrier();
 
-        float k_r[MAX_DPL];
-        float v_r[MAX_DPL];
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            if (e * SG_SIZE >= p.HD) { break; }
-            const uint d = lane + e * SG_SIZE;
-            k_r[e] = (d < p.HD) ? float(s_k[d]) : 0.0;
-            v_r[e] = (d < p.HD) ? float(s_v[d]) : 0.0;
-        }
+        for (uint bi = 0u; bi < k_cnt; ++bi) {
+            const uint vmask = s_vmask[ai0 + bi];
+            float k_r[MAX_DPL];
+            float v_r[MAX_DPL];
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                if (e * SG_SIZE >= p.HD) { break; }
+                const uint d = lane + e * SG_SIZE;
+                k_r[e] = (d < p.HD) ? float(s_k[bi][d]) : 0.0;
+                v_r[e] = (d < p.HD) ? float(s_v[bi][d]) : 0.0;
+            }
 
+            [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                const uint h_loc = sg + hi * N_SG;
+                if (h_loc >= G) {
+                    continue;
+                }
+                [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                    if ((vmask & (1u << t)) == 0u) {
+                        continue;
+                    }
+                    const float a_bias = !is_sparse ? unpackHalf2x16(uint(s_mb[(ai0 + bi) * TB + t])).x : 0.0;
+                    float dot = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        if (e * SG_SIZE >= p.HD) { break; }
+                        dot = fma(q_reg[hi][t][e], k_r[e], dot);
+                    }
+                    const float sc    = subgroupAdd(dot) + a_bias;
+                    const float m_old = m_run[hi][t];
+                    const float m_new = max(m_old, sc);
+                    const float e_old = (l_run[hi][t] > 0.0) ? exp(m_old - m_new) : 0.0;
+                    const float e_new = exp(sc - m_new);
+                    l_run[hi][t] = l_run[hi][t] * e_old + e_new;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        if (e * SG_SIZE >= p.HD) { break; }
+                        acc_reg[hi][t][e] = fma(e_new, v_r[e], acc_reg[hi][t][e] * e_old);
+                    }
+                    m_run[hi][t] = m_new;
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_split = p.tail_split_base + tail_split;
+    const uint ne1       = p.neq2;
+    const uint ne2       = p.neq1;
+    const uint ne3       = p.neq3;
+    const uint D         = p.HD;
+    const uint lm_off0   = D * ne1 * ne2 * ne3 * p.out_splits;
+
+    [[unroll]] for (uint t = 0u; t < TB; ++t) {
+        if (t >= t_cnt) {
+            break;
+        }
+        const uint tok          = tok0 + t;
+        const uint o_slot_base  = D * ne1 * (out_split + p.out_splits * (tok + ne2 * iq3));
+        const uint lm_slot_base = lm_off0 + ne1 * 2u * (out_split + p.out_splits * (tok + ne2 * iq3));
         [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
             const uint h_loc = sg + hi * N_SG;
             if (h_loc >= G) {
                 continue;
             }
-            float dot = 0.0;
+            const uint h_glob = kvh * G + h_loc;
             [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                if (e * SG_SIZE >= p.HD) { break; }
-                dot = fma(q_reg[hi][e], k_r[e], dot);
+                const uint d = lane + e * SG_SIZE;
+                if (d < D) {
+                    data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][t][e];
+                }
             }
-            const float sc    = subgroupAdd(dot) + a_bias;
-            const float m_old = m_run[hi];
-            const float m_new = max(m_old, sc);
-            const float e_old = (l_run[hi] > 0.0) ? exp(m_old - m_new) : 0.0;
-            const float e_new = exp(sc - m_new);
-            l_run[hi] = l_run[hi] * e_old + e_new;
-            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                if (e * SG_SIZE >= p.HD) { break; }
-                acc_reg[hi][e] = fma(e_new, v_r[e], acc_reg[hi][e] * e_old);
+            if (lane == 0u) {
+                data_atom[lm_slot_base + h_glob]       = l_run[hi][t];
+                data_atom[lm_slot_base + ne1 + h_glob] = m_run[hi][t];
             }
-            m_run[hi] = m_new;
-        }
-        barrier();
-    }
-
-    const uint out_split    = p.tail_split_base + tail_split;
-    const uint ne1          = p.neq2;
-    const uint ne2          = p.neq1;
-    const uint ne3          = p.neq3;
-    const uint D            = p.HD;
-    const uint o_slot_base  = D * ne1 * (out_split + p.out_splits * (tok + ne2 * iq3));
-    const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.out_splits + ne1 * 2u * (out_split + p.out_splits * (tok + ne2 * iq3));
-
-    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
-        const uint h_loc = sg + hi * N_SG;
-        if (h_loc >= G) {
-            continue;
-        }
-        const uint h_glob = kvh * G + h_loc;
-        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-            const uint d = lane + e * SG_SIZE;
-            if (d < D) {
-                data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][e];
-            }
-        }
-        if (lane == 0u) {
-            data_atom[lm_slot_base + h_glob]       = l_run[hi];
-            data_atom[lm_slot_base + ne1 + h_glob] = m_run[hi];
         }
     }
 }

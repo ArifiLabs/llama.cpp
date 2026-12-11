@@ -5824,6 +5824,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_hd256, "kv_tail_attn_hd256_sg64",
                                     kv_tail_attn_hd256_sg64_len, kv_tail_attn_hd256_sg64_data, "main", 7,
                                     sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_q4_hd128, "kv_tail_attn_q4_hd128_sg64",
+                                    kv_tail_attn_q4_hd128_sg64_len, kv_tail_attn_q4_hd128_sg64_data, "main", 7,
+                                    sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_q4_hd256, "kv_tail_attn_q4_hd256_sg64",
+                                    kv_tail_attn_q4_hd256_sg64_len, kv_tail_attn_q4_hd256_sg64_data, "main", 7,
+                                    sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
         } else if (device->subgroup_size == 32) {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg32",
                                     photon_score_dense_sg32_len, photon_score_dense_sg32_data, "main", 6,
@@ -5881,6 +5887,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
             ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_hd256, "kv_tail_attn_hd256_sg32",
                                     kv_tail_attn_hd256_sg32_len, kv_tail_attn_hd256_sg32_data, "main", 7,
+                                    sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_q4_hd128, "kv_tail_attn_q4_hd128_sg32",
+                                    kv_tail_attn_q4_hd128_sg32_len, kv_tail_attn_q4_hd128_sg32_data, "main", 7,
+                                    sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_kv_tail_attn_q4_hd256, "kv_tail_attn_q4_hd256_sg32",
+                                    kv_tail_attn_q4_hd256_sg32_len, kv_tail_attn_q4_hd256_sg32_data, "main", 7,
                                     sizeof(vk_op_kv_tail_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
         } else {
             ggml_vk_create_pipeline(device, device->pipeline_photon_score_dense, "photon_score_dense_sg16",
@@ -6755,7 +6767,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_concat_f32,          "ssm_conv_concat_f32",          ssm_conv_concat_f32_len, ssm_conv_concat_f32_data, "main", 6, sizeof(vk_op_ssm_conv_concat_push_constants), {64,  1, 1}, {64, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_concat_silu_f32,     "ssm_conv_concat_silu_f32",     ssm_conv_concat_f32_len, ssm_conv_concat_f32_data, "main", 6, sizeof(vk_op_ssm_conv_concat_push_constants), {64,  1, 1}, {64, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_concat_bias_silu_f32,"ssm_conv_concat_bias_silu_f32",ssm_conv_concat_f32_len, ssm_conv_concat_f32_data, "main", 6, sizeof(vk_op_ssm_conv_concat_push_constants), {64,  1, 1}, {64, 1, 1}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_hist_f32,            "ssm_conv_hist_f32",            ssm_conv_hist_f32_len,   ssm_conv_hist_f32_data,   "main", 6, sizeof(vk_op_ssm_conv_hist_push_constants),   {64,  1, 1}, {},         1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_hist_f32,            "ssm_conv_hist_f32",            ssm_conv_hist_f32_len,      ssm_conv_hist_f32_data,      "main", 6, sizeof(vk_op_ssm_conv_hist_push_constants),   {64,  1, 1}, {},         1);
     {
         const bool rms_gated_sg = device->subgroup_arithmetic && device->subgroup_size >= 16;
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_silu_f32,
@@ -14950,6 +14962,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     const uint32_t total_atom_splits = photon_atom_splits + kv_tail_splits;
     vk_pipeline kv_tail_attn_pipe = nullptr;
+    uint32_t kv_tail_tb = 1u;
     if (photon_active || kv_tail_split) {
         photon_atom_buf_sz = (HSV * (uint64_t)ne1 * sizeof(float) + (uint64_t)ne1 * sizeof(float) * 2ull) *
                              total_atom_splits * (uint64_t)ne2 * (uint64_t)ne3;
@@ -14957,9 +14970,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_photon_merge_reduce, 1);
     }
     if (kv_tail_split) {
-        if (HSK <= 128 && qk_ratio <= 8 && ctx->device->pipeline_kv_tail_attn_hd128 != nullptr) {
+        const bool tail_hd128 = HSK <= 128 && qk_ratio <= 8;
+        const bool tail_hd256 = HSK <= 256 && qk_ratio <= 8;
+        // ArifiLabs v1.2.5: only batch 4 query tokens per WG (q4) when total WGs >= 32 so small
+        // speculative verify batches (n=2..8 on GQA models with nek2=2) keep full CU occupancy
+        // and still benefit from BK_TILE=4 (4x fewer barriers) in the TB=1 kernel.
+        const bool use_tail_q4 = neq1 >= 16 &&
+            ((uint64_t)kv_tail_splits * (uint64_t)nek2 * CEIL_DIV((uint32_t)neq1, 4u) * (uint64_t)neq3 >= 32ull);
+        if (use_tail_q4 && tail_hd128 && ctx->device->pipeline_kv_tail_attn_q4_hd128 != nullptr) {
+            kv_tail_attn_pipe = ctx->device->pipeline_kv_tail_attn_q4_hd128;
+            kv_tail_tb = 4u;
+        } else if (use_tail_q4 && tail_hd256 && ctx->device->pipeline_kv_tail_attn_q4_hd256 != nullptr) {
+            kv_tail_attn_pipe = ctx->device->pipeline_kv_tail_attn_q4_hd256;
+            kv_tail_tb = 4u;
+        } else if (tail_hd128 && ctx->device->pipeline_kv_tail_attn_hd128 != nullptr) {
             kv_tail_attn_pipe = ctx->device->pipeline_kv_tail_attn_hd128;
-        } else if (HSK <= 256 && qk_ratio <= 8 && ctx->device->pipeline_kv_tail_attn_hd256 != nullptr) {
+        } else if (tail_hd256 && ctx->device->pipeline_kv_tail_attn_hd256 != nullptr) {
             kv_tail_attn_pipe = ctx->device->pipeline_kv_tail_attn_hd256;
         } else {
             kv_tail_attn_pipe = ctx->device->pipeline_kv_tail_attn;
@@ -15258,11 +15284,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     v_tail ? 0u : (uint32_t)(nbv3 / sizeof(ggml_fp16_t)),
                     tflags, scale,
                 };
+                const uint32_t tail_wg_z = CEIL_DIV((uint32_t)neq1, kv_tail_tb) * (uint32_t)neq3;
                 ggml_vk_dispatch_pipeline(ctx, subctx, kv_tail_attn_pipe,
                                           { q_buf, tk_buf, tv_buf,
                                             ggml_vk_subbuffer(ctx, ref_tail->cell_id, 0),
                                             orig_mask_buf, sel_buf, atom_buf },
-                                          tapc, { kv_tail_splits, (uint32_t)nek2, (uint32_t)(neq1 * neq3) });
+                                          tapc, { kv_tail_splits, (uint32_t)nek2, tail_wg_z });
             }
 
             ggml_vk_sync_buffers(ctx, subctx);
