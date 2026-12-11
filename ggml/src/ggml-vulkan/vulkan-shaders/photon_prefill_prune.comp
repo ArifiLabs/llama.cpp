@@ -9,7 +9,11 @@
 #define SG_SIZE 32u
 #endif
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifndef WG_SIZE
+#define WG_SIZE 256
+#endif
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer BUILT    { uint  data_built[]; };
 layout (binding = 1) readonly buffer HSCORE   { vec2  data_hscore[]; };
@@ -34,13 +38,15 @@ layout (push_constant) uniform parameter {
     float open_ratio;
 } p;
 
-const uint N_SG = 256u / SG_SIZE;
+const uint WG_U = uint(WG_SIZE);
+const uint N_SG = WG_U / SG_SIZE;
 
 shared float s_red_f[32];
 shared uint  s_red_u[32];
 shared float s_head_max[128];
 shared float s_head_hull_max[128];
 shared uint  s_hist[256];
+shared uint  s_mid_bits[512]; // 16,384 blocks (1M tokens) cached in 2 KiB LDS
 
 shared uint  s_k_req;
 shared uint  s_cut;
@@ -125,7 +131,7 @@ void main() {
 
     // Pass 1: Read causal mask_opt status + check atom build status for every 64-token block
     uint my_last_p1 = 0u;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
         const uint word  = data_mask_opt[mo_row_base + (blk / blks_per_dword)];
         const uint shift = (blk % blks_per_dword) * bits_per_blk;
         const uint sub   = (word >> shift) & block_mask;
@@ -151,14 +157,23 @@ void main() {
     }
     const uint last_active = last_p1 - 1u;
 
+    for (uint w = tid; w < 512u; w += WG_U) {
+        s_mid_bits[w] = 0u;
+    }
+    barrier();
+
     // Pass 2: Force-keep sink blocks [0..sink_blks) and local causal window [last_active - local_win_blks .. last_active]
+    const bool use_mid_cache = (p.n_blks <= 16384u);
     uint my_mid = 0u;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
         if (data_opened[om_base + blk] == 3u) {
             if (blk < p.sink_blks || blk + p.local_win_blks >= last_active) {
                 data_opened[om_base + blk] = 1u;
             } else {
                 data_opened[om_base + blk] = 0u;
+                if (use_mid_cache) {
+                    atomicOr(s_mid_bits[blk >> 5u], 1u << (blk & 31u));
+                }
                 my_mid += 1u;
             }
         }
@@ -190,7 +205,10 @@ void main() {
         float hm = -1.0e20;
         float um = -1.0e20;
         for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-            if (data_opened[om_base + blk] == 0u) {
+            const bool is_mid = use_mid_cache
+                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                : (data_opened[om_base + blk] == 0u);
+            if (is_mid) {
                 const vec2 hs = data_hscore[hb + blk];
                 hm = max(hm, hs.x);
                 um = max(um, hs.y);
@@ -201,7 +219,10 @@ void main() {
         float hsum = 0.0;
         float usum = 0.0;
         for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-            if (data_opened[om_base + blk] == 0u) {
+            const bool is_mid = use_mid_cache
+                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                : (data_opened[om_base + blk] == 0u);
+            if (is_mid) {
                 const vec2 hs = data_hscore[hb + blk];
                 hsum += exp(hs.x - hm);
                 usum += exp(hs.y - um);
@@ -219,14 +240,15 @@ void main() {
     // Pass 3b: Combine per-head attention mass log(sum_h max(P_hop, P_hull))
     float lmin =  1.0e30;
     float lmax = -1.0e30;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-        if (data_opened[om_base + blk] == 0u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+        const bool is_mid = use_mid_cache
+            ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+            : (data_opened[om_base + blk] == 0u);
+        if (is_mid) {
             float mass = 0.0;
             for (uint h = 0u; h < p.neq2; ++h) {
                 const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
-                const float p_hop  = exp(hs.x - s_head_max[h]);
-                const float p_hull = exp(hs.y - s_head_hull_max[h]);
-                mass += max(p_hop, p_hull);
+                mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
             }
             const float score = log(mass + 1.0e-12);
             data_bscore[om_base + blk] = score;
@@ -237,7 +259,9 @@ void main() {
     const float mn = wg_min_f32(lmin);
     const float mx = wg_max_f32(lmax);
 
-    s_hist[tid] = 0u;
+    if (tid < 256u) {
+        s_hist[tid] = 0u;
+    }
     if (tid == 0u) {
         s_lo       = mn;
         s_inv_span = (mx - mn > 1.0e-6) ? (255.0 / (mx - mn)) : 0.0;
@@ -248,8 +272,11 @@ void main() {
     // Pass 3c: O(N) 256-bin histogram top-K selection
     const float lo    = s_lo;
     const float ispan = s_inv_span;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-        if (data_opened[om_base + blk] == 0u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+        const bool is_mid = use_mid_cache
+            ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+            : (data_opened[om_base + blk] == 0u);
+        if (is_mid) {
             int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
             bin = clamp(bin, 0, 255);
             atomicAdd(s_hist[bin], 1u);
@@ -276,8 +303,11 @@ void main() {
     barrier();
 
     const uint cut = s_cut;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-        if (data_opened[om_base + blk] == 0u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+        const bool is_mid = use_mid_cache
+            ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+            : (data_opened[om_base + blk] == 0u);
+        if (is_mid) {
             int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
             bin = clamp(bin, 0, 255);
             if (uint(bin) > cut) {
@@ -288,7 +318,7 @@ void main() {
     barrier();
 
     // Deterministic ascending tie-break on cut via 2-barrier subgroup scan (zero atomics)
-    for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += 256u) {
+    for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += WG_U) {
         const uint blk = b0 + tid;
         uint is_tie = 0u;
         if (blk < p.n_blks && data_opened[om_base + blk] == 0u) {
@@ -325,7 +355,7 @@ void main() {
 
     // Pass 4: Punch MASK_OPT_ALL_NEG_INF into mask_opt_buf for all pruned middle blocks (state == 0u)
     // Zero atomics: each thread exclusively owns its mask_opt dword i0.
-    for (uint i0 = tid; i0 < p.mo_dwords; i0 += 256u) {
+    for (uint i0 = tid; i0 < p.mo_dwords; i0 += WG_U) {
         uint word = data_mask_opt[mo_row_base + i0];
         const uint blk_base = i0 * blks_per_dword;
         for (uint b = 0u; b < blks_per_dword; ++b) {

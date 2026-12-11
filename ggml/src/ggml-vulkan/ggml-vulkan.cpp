@@ -5737,7 +5737,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     // arifi v1.2.2-rc4: native Vulkan PHOTON-Hopfield pipelines (lazy-compiled; zero cost when disabled)
     device->photon_supported = device->subgroup_arithmetic && device->subgroup_require_full_support &&
-                               (device->subgroup_size == 16 || device->subgroup_size == 32 || device->subgroup_size == 64);
+                               (device->subgroup_size == 16 || device->subgroup_size == 32 ||
+                                (device->subgroup_size == 64 &&
+                                 device->properties.limits.maxComputeWorkGroupInvocations >= 512 &&
+                                 device->properties.limits.maxComputeWorkGroupSize[0] >= 512));
     if (device->photon_supported) {
         ggml_vk_create_pipeline(device, device->pipeline_photon_build_atoms, "photon_build_atoms",
                                 photon_build_atoms_len, photon_build_atoms_data, "main", 8,
@@ -5769,6 +5772,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_hd256, "photon_atom_attn_hd256_sg64",
                                     photon_atom_attn_hd256_sg64_len, photon_atom_attn_hd256_sg64_data, "main", 9,
+                                    sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q2, "photon_atom_attn_q2_sg64",
+                                    photon_atom_attn_q2_sg64_len, photon_atom_attn_q2_sg64_data, "main", 9,
+                                    sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q2_hd128, "photon_atom_attn_q2_hd128_sg64",
+                                    photon_atom_attn_q2_hd128_sg64_len, photon_atom_attn_q2_hd128_sg64_data, "main", 9,
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 64);
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q4, "photon_atom_attn_q4_sg64",
                                     photon_atom_attn_q4_sg64_len, photon_atom_attn_q4_sg64_data, "main", 9,
@@ -5809,6 +5818,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_hd256, "photon_atom_attn_hd256_sg32",
                                     photon_atom_attn_hd256_sg32_len, photon_atom_attn_hd256_sg32_data, "main", 9,
+                                    sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q2, "photon_atom_attn_q2_sg32",
+                                    photon_atom_attn_q2_sg32_len, photon_atom_attn_q2_sg32_data, "main", 9,
+                                    sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q2_hd128, "photon_atom_attn_q2_hd128_sg32",
+                                    photon_atom_attn_q2_hd128_sg32_len, photon_atom_attn_q2_hd128_sg32_data, "main", 9,
                                     sizeof(vk_op_photon_atom_attn_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
             ggml_vk_create_pipeline(device, device->pipeline_photon_atom_attn_q4, "photon_atom_attn_q4_sg32",
                                     photon_atom_attn_q4_sg32_len, photon_atom_attn_q4_sg32_data, "main", 9,
@@ -13399,11 +13414,16 @@ static void ggml_vk_photon_ensure_buf(ggml_backend_vk_context * ctx, vk_context 
     if (buf != nullptr && buf->size >= req_size) {
         return;
     }
-    if (buf != nullptr) {
+    size_t alloc_size = req_size;
+    if (buf != nullptr && buf->size > 0) {
+        // Geometric growth (up to +16 MiB headroom) avoids per-ubatch GPU sync + vkAllocateMemory stalls as KV grows.
+        const size_t doubled = buf->size * 2;
+        const size_t capped  = req_size + (size_t(16) << 20);
+        alloc_size = std::max(req_size, std::min(doubled, capped));
         ggml_vk_photon_sync_if_rebind(ctx, subctx);
         ggml_vk_destroy_buffer(buf);
     }
-    buf = ggml_vk_create_buffer_device(ctx->device, req_size);
+    buf = ggml_vk_create_buffer_device(ctx->device, alloc_size);
 }
 
 static vk_photon_bank * ggml_vk_photon_get_bank(
@@ -14364,13 +14384,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const char * s = getenv("GGML_ARIFI_PHOTON_Q4");
         return !(s && s[0] == '0');
     }();
-    const bool use_photon_q4 = photon_active && photon_q4_env &&
+    const bool use_photon_q2 = photon_active && photon_q4_env &&
+                               ctx->device->pipeline_photon_atom_attn_q2 != nullptr &&
+                               neq1 == 2 && HSK <= 256 && qk_ratio <= 8 &&
+                               (!photon_qsa || photon_qsa_i32);
+    const bool use_photon_q4 = photon_active && photon_q4_env && !use_photon_q2 &&
                                ctx->device->pipeline_photon_atom_attn_q4 != nullptr &&
                                neq1 >= 2 && HSK <= 256 && qk_ratio <= 8 &&
                                (!photon_qsa || photon_qsa_i32);
     vk_pipeline photon_atom_pipe = nullptr;
     if (photon_active) {
-        if (use_photon_q4) {
+        if (use_photon_q2) {
+            photon_atom_pipe = (HSK <= 128 && ctx->device->pipeline_photon_atom_attn_q2_hd128 != nullptr)
+                             ? ctx->device->pipeline_photon_atom_attn_q2_hd128
+                             : ctx->device->pipeline_photon_atom_attn_q2;
+        } else if (use_photon_q4) {
             photon_atom_pipe = (HSK <= 128 && ctx->device->pipeline_photon_atom_attn_q4_hd128 != nullptr)
                              ? ctx->device->pipeline_photon_atom_attn_q4_hd128
                              : ctx->device->pipeline_photon_atom_attn_q4;
@@ -14815,9 +14843,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 scale,
                 photon_qsa ? logf(photon_param) : 0.0f,
             };
-            const uint32_t atom_wg_z = use_photon_q4
-                                     ? (CEIL_DIV((uint32_t)neq1, 4u) * (uint32_t)neq3)
-                                     : (uint32_t)(neq1 * neq3);
+            const uint32_t atom_wg_z = use_photon_q2
+                                     ? (CEIL_DIV((uint32_t)neq1, 2u) * (uint32_t)neq3)
+                                     : (use_photon_q4
+                                        ? (CEIL_DIV((uint32_t)neq1, 4u) * (uint32_t)neq3)
+                                        : (uint32_t)(neq1 * neq3));
             ggml_vk_dispatch_pipeline(ctx, subctx,
                                       photon_atom_pipe,
                                       { q_buf,
@@ -20421,6 +20451,12 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
+        // Geometric growth (up to +16 MiB headroom) avoids per-ubatch GPU sync + vkAllocateMemory stalls for mask_opt_buf as KV grows.
+        if (ctx->prealloc_y != nullptr && ctx->prealloc_y->size > 0) {
+            const size_t doubled = ctx->prealloc_y->size * 2;
+            const size_t capped  = ctx->prealloc_size_y + (size_t(16) << 20);
+            ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, std::min(doubled, capped));
+        }
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
         // Resize buffer
         if (ctx->prealloc_y != nullptr) {

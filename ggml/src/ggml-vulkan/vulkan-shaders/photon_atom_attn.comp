@@ -12,7 +12,11 @@
 #define SG_SIZE 32u
 #endif
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifndef WG_SIZE
+#define WG_SIZE 256
+#endif
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
 layout (binding = 1) readonly  buffer AK     { float16_t data_ak[]; };
@@ -48,8 +52,12 @@ layout (push_constant) uniform parameter {
     float log_alpha;
 } p;
 
-const uint N_SG    = 256u / SG_SIZE;
-#ifdef TOK_BATCH_4
+const uint WG_U    = uint(WG_SIZE);
+const uint N_SG    = WG_U / SG_SIZE;
+#if defined(TOK_BATCH_4) && !defined(TOK_BATCH)
+#define TOK_BATCH 4
+#endif
+#if defined(TOK_BATCH)
 #ifndef MAX_HD
 #define MAX_HD 256
 #endif
@@ -58,7 +66,7 @@ const uint N_SG    = 256u / SG_SIZE;
 #endif
 const uint MAX_DPL = uint(MAX_HD) / SG_SIZE;
 const uint MAX_HPW = (uint(MAX_G) + N_SG - 1u) / N_SG;
-const uint TB      = 4u;
+const uint TB      = uint(TOK_BATCH);
 shared uint      s_red_u[32];
 shared float16_t s_ak[2][MAX_HD];
 shared float16_t s_av[2][MAX_HD];
@@ -104,11 +112,11 @@ void main() {
 
     const uint G = p.neq2 / p.nek2;
 
-#ifdef TOK_BATCH_4
-    const uint tok_groups = (p.neq1 + 3u) / 4u;
-    const uint tok0       = (row_z % tok_groups) * 4u;
+#if defined(TOK_BATCH)
+    const uint tok_groups = (p.neq1 + TB - 1u) / TB;
+    const uint tok0       = (row_z % tok_groups) * TB;
     const uint iq3        = row_z / tok_groups;
-    const uint t_cnt      = min(4u, p.neq1 - tok0);
+    const uint t_cnt      = min(TB, p.neq1 - tok0);
     const uint ik3        = iq3 / (p.neq3 / p.nek3);
 
     float q_reg[MAX_HPW][TB][MAX_DPL];
@@ -172,25 +180,23 @@ void main() {
             if (need_mask == 0u) {
                 continue;
             }
-            uint packed = 0u;
-            if (tid < 64u) {
-                const uint cell = blk * 64u + tid;
-                [[unroll]] for (uint t = 0u; t < TB; ++t) {
-                    if ((need_mask & (1u << t)) != 0u) {
-                        if ((data_fm[fm_b3 + (tok0 + t) * p.fm_s1 + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
-                            packed += (1u << (t * 8u));
-                        }
-                    }
+            // Parallel per-token visibility check: TB x 64 threads check all TB tokens simultaneously.
+            const uint t_chk = tid >> 6;
+            if (t_chk < TB) {
+                uint vis = 0u;
+                if ((need_mask & (1u << t_chk)) != 0u) {
+                    const uint cell = blk * 64u + (tid & 63u);
+                    vis = ((data_fm[fm_b3 + (tok0 + t_chk) * p.fm_s1 + cell] & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) ? 1u : 0u;
+                }
+                const uint sg_sum = subgroupAdd(vis);
+                if (lane == 0u) {
+                    s_red_u[sg] = sg_sum;
                 }
             }
-            const uint sg_sum = subgroupAdd(packed);
-            if (tid < 64u && lane == 0u) {
-                s_red_u[sg] = sg_sum;
-            }
             barrier();
-            const uint tot = (SG_SIZE >= 64u) ? s_red_u[0] : (s_red_u[0] + s_red_u[1]);
             [[unroll]] for (uint t = 0u; t < TB; ++t) {
-                if (((tot >> (t * 8u)) & 0xFFu) == 64u) {
+                const uint full_vis = (SG_SIZE >= 64u) ? s_red_u[t] : (s_red_u[t * 2u] + s_red_u[t * 2u + 1u]);
+                if (full_vis == 64u) {
                     vis_mask |= (1u << t);
                     const uint rem = 64u - cov[t];
                     log_adj[t] = p.log_alpha + (rem < 64u ? log(float(rem) * (1.0 / 64.0)) : 0.0);
@@ -203,7 +209,18 @@ void main() {
         }
 
         const uint abase = built_idx * 2u;
-#if MAX_HD == 128
+#if MAX_HD == 128 && WG_SIZE == 512
+        {
+            const uint d = tid & 127u;
+            if (d < p.HD) {
+                const uint q = tid >> 7;
+                if (q == 0u)      { s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d]; }
+                else if (q == 1u) { s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d]; }
+                else if (q == 2u) { s_av[0][d] = data_av[(abase + 0u) * p.HD + d]; }
+                else              { s_av[1][d] = data_av[(abase + 1u) * p.HD + d]; }
+            }
+        }
+#elif MAX_HD == 128
         {
             const uint d = tid & 127u;
             if (d < p.HD) {
@@ -216,8 +233,21 @@ void main() {
                 }
             }
         }
+#elif MAX_HD == 256 && WG_SIZE == 512
+        {
+            const uint d = tid & 255u;
+            if (d < p.HD) {
+                if (tid < 256u) {
+                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+                } else {
+                    s_av[0][d] = data_av[(abase + 0u) * p.HD + d];
+                    s_av[1][d] = data_av[(abase + 1u) * p.HD + d];
+                }
+            }
+        }
 #else
-        for (uint d = tid; d < p.HD; d += 256u) {
+        for (uint d = tid; d < p.HD; d += WG_U) {
             s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
             s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
             s_av[0][d] = data_av[(abase + 0u) * p.HD + d];
@@ -389,7 +419,18 @@ void main() {
         }
 
         const uint abase = built_idx * 2u;
-#if MAX_HD == 128
+#if MAX_HD == 128 && WG_SIZE == 512
+        {
+            const uint d = tid & 127u;
+            if (d < p.HD) {
+                const uint q = tid >> 7;
+                if (q == 0u)      { s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d]; }
+                else if (q == 1u) { s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d]; }
+                else if (q == 2u) { s_av[0][d] = data_av[(abase + 0u) * p.HD + d]; }
+                else              { s_av[1][d] = data_av[(abase + 1u) * p.HD + d]; }
+            }
+        }
+#elif MAX_HD == 128
         {
             const uint d = tid & 127u;
             if (d < p.HD) {
@@ -402,8 +443,21 @@ void main() {
                 }
             }
         }
+#elif MAX_HD == 256 && WG_SIZE == 512
+        {
+            const uint d = tid & 255u;
+            if (d < p.HD) {
+                if (tid < 256u) {
+                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+                } else {
+                    s_av[0][d] = data_av[(abase + 0u) * p.HD + d];
+                    s_av[1][d] = data_av[(abase + 1u) * p.HD + d];
+                }
+            }
+        }
 #else
-        for (uint d = tid; d < p.HD; d += 256u) {
+        for (uint d = tid; d < p.HD; d += WG_U) {
             s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
             s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
             s_av[0][d] = data_av[(abase + 0u) * p.HD + d];

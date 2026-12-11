@@ -1338,6 +1338,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_photon_atom_attn;
     vk_pipeline pipeline_photon_atom_attn_hd128;
     vk_pipeline pipeline_photon_atom_attn_hd256;
+    vk_pipeline pipeline_photon_atom_attn_q2;
+    vk_pipeline pipeline_photon_atom_attn_q2_hd128;
     vk_pipeline pipeline_photon_atom_attn_q4;
     vk_pipeline pipeline_photon_atom_attn_q4_hd128;
     vk_pipeline pipeline_photon_merge_reduce;

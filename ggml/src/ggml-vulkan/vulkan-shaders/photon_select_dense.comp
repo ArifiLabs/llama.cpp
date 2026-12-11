@@ -11,7 +11,11 @@
 #define SG_SIZE 32u
 #endif
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifndef WG_SIZE
+#define WG_SIZE 256
+#endif
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer FM     { uint16_t data_fm[]; };
 layout (binding = 1) readonly  buffer HSCORE { vec2     data_hscore[]; };
@@ -33,14 +37,16 @@ layout (push_constant) uniform parameter {
     float open_ratio;
 } p;
 
-const uint N_SG = 256u / SG_SIZE;
+const uint WG_U = uint(WG_SIZE);
+const uint N_SG = WG_U / SG_SIZE;
 
 shared float s_red_f[32];
 shared uint  s_red_u[32];
 shared float s_head_max[128];
 shared float s_head_hull_max[128];
 shared uint  s_hist[256];
-shared uint  s_open_list[256];
+shared uint  s_open_list[WG_SIZE];
+shared uint  s_mid_bits[512]; // 16,384 blocks (1M tokens) cached in 2 KiB LDS
 
 shared uint  s_first_full;
 shared uint  s_last_full;
@@ -173,7 +179,7 @@ void main() {
     // Find prev_full = highest full block strictly below last_full
     uint my_prev_p1 = 0u;
     if (last_full != 0xFFFFFFFFu) {
-        for (uint blk = tid; blk < last_full; blk += 256u) {
+        for (uint blk = tid; blk < last_full; blk += WG_U) {
             if (data_opened[om_base + blk] == 3u) {
                 my_prev_p1 = max(my_prev_p1, blk + 1u);
             }
@@ -182,18 +188,27 @@ void main() {
     const uint prev_p1   = wg_max_u32(my_prev_p1);
     const uint prev_full = (prev_p1 > 0u) ? (prev_p1 - 1u) : 0xFFFFFFFFu;
 
+    for (uint w = tid; w < 512u; w += WG_U) {
+        s_mid_bits[w] = 0u;
+    }
+    barrier();
+
     // Convert temporary state 3 (full) into final initial opened_mask:
     //   first_full, last_full, prev_full -> 1u (always opened raw: sink + 2 recent full blocks)
     //   all other full blocks -> 0u (middle candidates)
+    const bool use_mid_cache = (p.n_blks <= 16384u);
     uint my_mid = 0u;
     uint my_fixed_full = 0u;
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+    for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
         if (data_opened[om_base + blk] == 3u) {
             if (blk == first_full || blk == last_full || blk == prev_full) {
                 data_opened[om_base + blk] = 1u;
                 my_fixed_full += 1u;
             } else {
                 data_opened[om_base + blk] = 0u;
+                if (use_mid_cache) {
+                    atomicOr(s_mid_bits[blk >> 5u], 1u << (blk & 31u));
+                }
                 my_mid += 1u;
             }
         }
@@ -231,7 +246,7 @@ void main() {
 
     if (k_req > 0u && k_req >= n_mid) {
         // Open ALL middle blocks (e.g. --photon-open 1.0 or small n_mid)
-        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
+        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
             if (data_opened[om_base + blk] == 0u) {
                 data_opened[om_base + blk] = 1u;
             }
@@ -246,7 +261,10 @@ void main() {
             float hm = -1.0e20;
             float um = -1.0e20;
             for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-                if (data_opened[om_base + blk] == 0u) {
+                const bool is_mid = use_mid_cache
+                    ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                    : (data_opened[om_base + blk] == 0u);
+                if (is_mid) {
                     const vec2 hs = data_hscore[hb + blk];
                     hm = max(hm, hs.x);
                     um = max(um, hs.y);
@@ -257,7 +275,10 @@ void main() {
             float hsum = 0.0;
             float usum = 0.0;
             for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-                if (data_opened[om_base + blk] == 0u) {
+                const bool is_mid = use_mid_cache
+                    ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                    : (data_opened[om_base + blk] == 0u);
+                if (is_mid) {
                     const vec2 hs = data_hscore[hb + blk];
                     hsum += exp(hs.x - hm);
                     usum += exp(hs.y - um);
@@ -273,16 +294,18 @@ void main() {
         barrier();
 
         // Step B: Total combined attention mass log(sum_h max(P_hop(h, blk), P_hull(h, blk))) across heads
+        // Identity: max(exp(a), exp(b)) == exp(max(a, b)) halves transcendental exp() calls (bit-exact).
         float lmin = 1.0e30;
         float lmax = -1.0e30;
-        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-            if (data_opened[om_base + blk] == 0u) {
+        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+            const bool is_mid = use_mid_cache
+                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                : (data_opened[om_base + blk] == 0u);
+            if (is_mid) {
                 float mass = 0.0;
                 for (uint h = 0u; h < p.neq2; ++h) {
                     const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
-                    const float p_hop  = exp(hs.x - s_head_max[h]);
-                    const float p_hull = exp(hs.y - s_head_hull_max[h]);
-                    mass += max(p_hop, p_hull);
+                    mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
                 }
                 float score = log(mass + 1.0e-12);
                 data_bscore[om_base + blk] = score;
@@ -293,7 +316,9 @@ void main() {
         const float mn = wg_min_f32(lmin);
         const float mx = wg_max_f32(lmax);
 
-        s_hist[tid] = 0u;
+        if (tid < 256u) {
+            s_hist[tid] = 0u;
+        }
         if (tid == 0u) {
             s_lo       = mn;
             s_inv_span = (mx - mn > 1.0e-6) ? (255.0 / (mx - mn)) : 0.0;
@@ -304,8 +329,11 @@ void main() {
         // Step C: O(N) 256-bin histogram top-K
         const float lo = s_lo;
         const float ispan = s_inv_span;
-        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-            if (data_opened[om_base + blk] == 0u) {
+        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+            const bool is_mid = use_mid_cache
+                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                : (data_opened[om_base + blk] == 0u);
+            if (is_mid) {
                 int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
                 bin = clamp(bin, 0, 255);
                 atomicAdd(s_hist[bin], 1u);
@@ -333,8 +361,11 @@ void main() {
 
         const uint cut = s_cut;
         // Pass 3a: strictly above cut (above < k_req guaranteed by cut definition; zero atomics)
-        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-            if (data_opened[om_base + blk] == 0u) {
+        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+            const bool is_mid = use_mid_cache
+                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                : (data_opened[om_base + blk] == 0u);
+            if (is_mid) {
                 int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
                 bin = clamp(bin, 0, 255);
                 if (uint(bin) > cut) {
@@ -345,7 +376,7 @@ void main() {
         barrier();
 
         // Pass 3b: deterministic ascending tie-break on cut via 2-barrier subgroup scan (zero atomics)
-        for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += 256u) {
+        for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += WG_U) {
             const uint blk = b0 + tid;
             uint is_tie = 0u;
             if (blk < p.n_blks && data_opened[om_base + blk] == 0u) {
@@ -389,11 +420,12 @@ void main() {
     }
     barrier();
 
-    for (uint b0 = 0u; b0 < p.n_blks; b0 += 256u) {
+    const uint emit_blks = WG_U >> 6;
+    for (uint b0 = 0u; b0 < p.n_blks; b0 += WG_U) {
         const uint blk = b0 + tid;
         const uint is_open = (blk < p.n_blks && data_opened[om_base + blk] == 1u) ? 1u : 0u;
 
-        // Inclusive prefix sum across the 256 threads in this chunk (2-barrier subgroup scan)
+        // Inclusive prefix sum across the WG_SIZE threads in this chunk (2-barrier subgroup scan)
         const uint sg_inc = subgroupInclusiveAdd(is_open);
         if (lane == SG_SIZE - 1u) {
             s_red_u[sg] = sg_inc;
@@ -414,10 +446,10 @@ void main() {
         barrier();
 
         const uint base_ob = s_out_blk;
-        // Emit 4 opened blocks (256 cells) per iteration with coalesced writes
-        for (uint j = 0u; j < chunk_cnt; j += 4u) {
-            const uint loc_b = tid >> 6;     // 0..3
-            const uint c     = tid & 63u;    // 0..63
+        // Emit emit_blks opened blocks (WG_SIZE cells) per iteration with coalesced writes
+        for (uint j = 0u; j < chunk_cnt; j += emit_blks) {
+            const uint loc_b = tid >> 6;
+            const uint c     = tid & 63u;
             if (j + loc_b < chunk_cnt) {
                 const uint ob = base_ob + j + loc_b;
                 const uint dst_pos = ob * 64u + c;
@@ -439,7 +471,7 @@ void main() {
 
     // Pad remaining slots up to n_kv_max with -1
     const uint used_cells = min(s_out_blk * 64u, p.n_kv_max);
-    for (uint s = used_cells + tid; s < p.n_kv_max; s += 256u) {
+    for (uint s = used_cells + tid; s < p.n_kv_max; s += WG_U) {
         data_idx[out_idx_base + s] = -1;
     }
 }
