@@ -837,7 +837,7 @@ void main() {
     const uint num_warps      = BLOCK_SIZE / WARP;
     const uint warps_per_buf  = (BM * QPITCH) / stage_per_warp;
 #ifdef MUL_MAT_ID
-    const bool use_lds_stage  = (num_warps <= warps_per_buf) && ((WARP % TM) == 0u);
+    const bool use_lds_stage  = (warps_per_buf >= 1u) && ((WARP % TM) == 0u);
 #else
     const bool use_lds_stage  = (warps_per_buf >= 1u) && (WARP == 32u) && ((WARP % TM) == 0u);
 #endif
@@ -847,30 +847,91 @@ void main() {
         const uint store_c0 = gl_SubgroupInvocationID / TM;
         const uint col_step = WARP / TM;
 
-#ifdef MUL_MAT_ID
-        const uint wbase    = warp_i * stage_per_warp;
-        [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-            const uint row_g = dr + r * TM + store_r;
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                const uint tile_idx = r * cms_per_col + c;
-                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                    buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
-                }
-                memoryBarrierShared();
-                subgroupBarrier();
+#if defined(MUL_MAT_ID) && defined(ARIFI_GATE_UP_SWIGLU)
+        // Reuse both dead buf_a_qs and buf_a_up_qs for coalesced 16-lane stores (1 pass, 0 extra barriers on 64x32/64x64/64x128 BS<=256).
+        const uint pass_warps = 2u * warps_per_buf;
+        const uint n_passes   = (num_warps + pass_warps - 1u) / pass_warps;
 
-                if (row_g < p.M) {
-                    [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
-                        const uint local_c = store_c0 + k * col_step;
-                        const uint col_i = dc + c * TN + local_c;
-                        if (col_i < _ne1) {
-                            const u16vec2 row_idx = row_ids[col_i - ic * BN];
-                            const uint store_offset = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g;
-                            data_d[store_offset] = D_TYPE(uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]));
+        for (uint pass = 0u; pass < n_passes; pass++) {
+            const uint p0 = pass * pass_warps;
+            if (active_col_tile && warp_i >= p0 && warp_i < p0 + pass_warps) {
+                const uint local_w    = warp_i - p0;
+                const bool use_up_buf = (local_w >= warps_per_buf);
+                const uint wbase      = (use_up_buf ? (local_w - warps_per_buf) : local_w) * stage_per_warp;
+
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint row_g = dr + r * TM + store_r;
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        const uint tile_idx = r * cms_per_col + c;
+                        if (use_up_buf) {
+                            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                                buf_a_up_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                            }
+                        } else {
+                            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                                buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                            }
                         }
+                        memoryBarrierShared();
+                        subgroupBarrier();
+
+                        if (row_g < p.M) {
+                            [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                                const uint local_c = store_c0 + k * col_step;
+                                const uint col_i = dc + c * TN + local_c;
+                                if (col_i < _ne1) {
+                                    const u16vec2 row_idx = row_ids[col_i - ic * BN];
+                                    const uint store_offset = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g;
+                                    const uint bits = use_up_buf
+                                        ? buf_a_up_qs[wbase + local_c * stage_stride + store_r]
+                                        : buf_a_qs[wbase + local_c * stage_stride + store_r];
+                                    data_d[store_offset] = D_TYPE(uintBitsToFloat(bits));
+                                }
+                            }
+                        }
+                        subgroupBarrier();
                     }
                 }
-                subgroupBarrier();
+            }
+            if (n_passes > 1u) {
+                barrier();
+            }
+        }
+#elif defined(MUL_MAT_ID)
+        const uint n_passes = (num_warps + warps_per_buf - 1u) / warps_per_buf;
+
+        for (uint pass = 0u; pass < n_passes; pass++) {
+            const uint p0 = pass * warps_per_buf;
+            if (active_col_tile && warp_i >= p0 && warp_i < p0 + warps_per_buf) {
+                const uint wbase = (warp_i - p0) * stage_per_warp;
+
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint row_g = dr + r * TM + store_r;
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        const uint tile_idx = r * cms_per_col + c;
+                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                            buf_a_qs[wbase + elem_col0 * stage_stride + cm_elem_row(e)] = floatBitsToUint(float(sums[tile_idx * CM_ELEMS + e]));
+                        }
+                        memoryBarrierShared();
+                        subgroupBarrier();
+
+                        if (row_g < p.M) {
+                            [[unroll]] for (uint k = 0; k < CM_ELEMS; k++) {
+                                const uint local_c = store_c0 + k * col_step;
+                                const uint col_i = dc + c * TN + local_c;
+                                if (col_i < _ne1) {
+                                    const u16vec2 row_idx = row_ids[col_i - ic * BN];
+                                    const uint store_offset = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g;
+                                    data_d[store_offset] = D_TYPE(uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]));
+                                }
+                            }
+                        }
+                        subgroupBarrier();
+                    }
+                }
+            }
+            if (n_passes > 1u) {
+                barrier();
             }
         }
 #elif defined(ARIFI_GATE_UP_SWIGLU)
@@ -961,6 +1022,7 @@ void main() {
 #endif // MUL_MAT_ID
     } else {
 #ifdef MUL_MAT_ID
+        if (active_col_tile) {
         [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 const uint tile_idx = r * cms_per_col + c;
@@ -976,6 +1038,7 @@ void main() {
                     data_d[store_offset] = D_TYPE(sums[tile_idx * CM_ELEMS + e]);
                 }
             }
+        }
         }
 #else
         const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;

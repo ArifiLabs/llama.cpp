@@ -3993,6 +3993,29 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 wt[4] = 32u;
                 tc[0] = { wt, { 64u, 32u, 1u }, tc[0].align };
             }
+            if (key.mul_mat_id && !key.fused_gu && !tc.empty()) {
+                // ArifiLabs v1.2.5: cap unfused MUL_MAT_ID large tile at 64x128 BS=256 (matching tc_mmq_cm1_int_k)
+                // to eliminate RDNA3/3.5 BS=512 128-VGPR hardware ceiling spill on 128x128 tiles.
+                static const bool mmid_l_bs256 = [] {
+                    const char * e = getenv("GGML_ARIFI_MMID_L_BS256");
+                    return !(e != nullptr && e[0] == '0');
+                }();
+                if (mmid_l_bs256) {
+                    for (auto & cfg : tc) {
+                        if (cfg.warptile.size() <= WARP_SIZE_IDX || cfg.warptile[0] <= 256u) { continue; }
+                        if (cfg.warptile[1] == 128u && cfg.warptile[2] == 128u && cfg.warptile[5] == 32u) {
+                            auto wt = cfg.warptile;
+                            wt[0] = 256u;
+                            wt[1] = 64u;
+                            wt[4] = std::min(cm1_sg, 64u);
+                            if (ggml_vk_matmul_cm1_int_shmem_support(device, wt, true, key.type_a, false)) {
+                                cfg.warptile = wt;
+                                cfg.wg_denoms = { wt[1], wt[2], 1u };
+                            }
+                        }
+                    }
+                }
+            }
             if (key.fused_gu && !tc.empty()) {
                 // ArifiLabs v1.2.5: fused gate+up holds both sums & sums_up in VGPRs; halve WM per warp (16 on wave32,
                 // 32 on wave64) and cap BS <= 256 (8 wave32s / 4 wave64s) so RDNA3/3.5 never hits the BS=512 128-VGPR
@@ -12371,11 +12394,30 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    // hq145 Wave 5 + MoE-Prefill: select quantized MUL_MAT_ID tile by expected rows/expert avg_n = ceil(nei0 * nei1 / n_as)
-    // when avg_n <= 32 for BOTH FP16 coopmat1 and int8 Q8_1 mul_mmq_cm1 (eliminates 75% idle waves on IQ4_NL BM=128/BN=128!).
-    const uint32_t sel_n = (arifi_mmid_bn32_env() && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
-                            !qx_needs_dequant && ggml_is_quantized(src0->type) && avg_n <= 32u)
-                           ? avg_n : (uint32_t)nei1;
+    // hq145 Wave 5 + ArifiLabs v1.2.5 MoE-Prefill: select quantized MUL_MAT_ID tile by expected rows/expert avg_n.
+    // For INT8-CM1 fused gate+up+SwiGLU (2x weight matrices per expert + active_col_tile warp skip + 1-pass dual-LDS
+    // coalesced epilogue), skewed heavy experts split across multiple BN=32 tiles and re-read both gate+up from DRAM:
+    // promoting avg_n>=4 to BN=64 (+2-18%) and avg_n>=13 to BN=128 (+15-27%) eliminates redundant expert weight reads.
+    // Unfused MUL_MAT_ID (1x weight matrix, L2-resident) and FP16-WMMA keep avg_n <= 32 ? avg_n : nei1.
+    static const bool mmid_gu_wide = [] {
+        const char * e = getenv("GGML_ARIFI_MMID_GU_WIDE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    uint32_t sel_n = (uint32_t)nei1;
+    if (arifi_mmid_bn32_env() && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
+        !qx_needs_dequant && ggml_is_quantized(src0->type)) {
+        if (fused_gu && quantize_y && mmid_gu_wide) {
+            if (avg_n >= 13u) {
+                sel_n = (uint32_t)std::min<uint64_t>(nei1, 128u);
+            } else if (avg_n >= 4u) {
+                sel_n = (uint32_t)std::min<uint64_t>(nei1, 64u);
+            } else {
+                sel_n = avg_n;
+            }
+        } else if (avg_n <= 32u) {
+            sel_n = avg_n;
+        }
+    }
 
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, sel_n, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
