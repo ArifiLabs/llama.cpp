@@ -19451,9 +19451,11 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             moe_packed_allow_type(gate_w->type, gate_w->ne[2]) &&
             ctx->device->pipeline_count_experts != nullptr && arifi_mmid_indirect_env() &&
             ctx->device->pipeline_dequant_mul_mat_vec_idp_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type] != nullptr;
+        const bool f32_gather_gu_ok = !use_q8 && moe_gather_enabled() &&
+            ctx->device->pipeline_dequant_mul_mat_vec_idg_gu_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type] != nullptr;
         const uint32_t gu_id_max_t = (gu_id_max_t_env >= 1)
             ? (uint32_t) gu_id_max_t_env
-            : (packed_gu_ok ? moe_packed_maxn_env() : 1u);
+            : (packed_gu_ok ? moe_packed_maxn_env() : (f32_gather_gu_ok ? 8u : 1u));
         const uint32_t wide_maxn = std::max(moe_gather_q8_1_maxn_env(), moe_packed_maxn_env());
         if (nei1 <= gu_id_max_t && nei1 <= wide_maxn && nei0 * nei1 <= 0xffff) {
             if (use_q8) {
