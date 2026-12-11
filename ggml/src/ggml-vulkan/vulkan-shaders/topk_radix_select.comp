@@ -34,22 +34,50 @@ layout (push_constant) uniform parameter {
     uint n_stream; // QSA only
 } p;
 
-// 11-bit + 11-bit + 10-bit radix with early-exit and Pass-1 LDS candidate compaction:
-// cuts typical global reads from 5*ncols down to 2*ncols while staying <= 25 KiB LDS.
-#define RADIX_BITS_HI 11
-#define RADIX_SIZE    (1u << RADIX_BITS_HI) // 2048
-#define RADIX_BITS_LO 10
-#define RADIX_SIZE_LO (1u << RADIX_BITS_LO) // 1024
-#define UNROLL        4
+// Parameterized 11+11+10 (ncols < 16384: minimal zero/scan overhead) or 12+10+10
+// (ncols >= 16384: 2x finer Pass-0 buckets + 3,328-slot aliased LDS candidate compaction,
+// 3.25x higher 2-pass ceiling) radix-select with zero-DRAM LDS tie emission.
+#ifndef RADIX_BITS_HI
+#define RADIX_BITS_HI  11
+#endif
+#define RADIX_BITS_LO  10
+#define RADIX_SIZE_LO  (1u << RADIX_BITS_LO) // 1024
+#define UNROLL         4
+
+#if RADIX_BITS_HI == 12
+#define RADIX_SHIFT_HI 20u
+#define RADIX_SIZE_HI  4096u
+#define RADIX_SIZE_MID 1024u
 #if USE_SUBGROUPS
-#define CAND_CAP      2048u
+#define SH_MEM_SIZE    7680u
+#define CAND_CAP       3328u // (7680 - 1024) / 2
 #else
-#define CAND_CAP      1024u
+#define SH_MEM_SIZE    5632u
+#define CAND_CAP       2304u // (5632 - 1024) / 2, leaves room for tie_scan in 32 KiB
+#endif
+#else
+#define RADIX_SHIFT_HI 21u
+#define RADIX_SIZE_HI  2048u
+#define RADIX_SIZE_MID 2048u
+#if USE_SUBGROUPS
+#define SH_MEM_SIZE    6144u
+#define CAND_CAP       2048u // (6144 - 2048) / 2
+#else
+#define SH_MEM_SIZE    4096u
+#define CAND_CAP       1024u // (4096 - 2048) / 2, leaves room for tie_scan in 32 KiB
+#endif
 #endif
 
-shared uint histo[RADIX_SIZE];
-shared uint cand_key[CAND_CAP];
-shared uint cand_idx[CAND_CAP];
+#define CAND_KEY_OFF   RADIX_SIZE_MID
+#define CAND_IDX_OFF   (RADIX_SIZE_MID + CAND_CAP)
+
+// Aliased LDS layout:
+//   Pass 0:          sh_mem[0 .. RADIX_SIZE_HI-1]  = Pass-0 histogram
+//   Pass 1/2:        sh_mem[0 .. RADIX_SIZE_MID-1] = Pass-1/2 histogram
+//                    sh_mem[CAND_KEY_OFF .. +CAND_CAP-1] = cand_key
+//                    sh_mem[CAND_IDX_OFF .. +CAND_CAP-1] = cand_idx
+//   Tie/final sort:  sh_mem[0 .. 4095] = scratch index array (up to 4096 elements)
+shared uint sh_mem[SH_MEM_SIZE];
 shared uint sh_bucket;
 shared uint sh_above;
 shared uint sh_tied;
@@ -87,8 +115,6 @@ float load(uint row, uint i, bool first) {
     if (QSA == 0) {
         return data_a[row * p.ncols + i];
     }
-    // materialize the scattered gather on the first pass and reuse it after; each
-    // invocation only touches its own scratch entries, so no barrier is needed
     const uint off = row * p.ncols + i;
     if (first) {
         const float v = gather(row, i);
@@ -98,12 +124,12 @@ float load(uint row, uint i, bool first) {
     return scratch[off];
 }
 
-// top-down prefix scan over histo[0..nbuckets-1] (nbuckets is a multiple of BLOCK_SIZE: 1024 or 2048)
+// top-down prefix scan over sh_mem[0..nbuckets-1] (nbuckets is 4096, 2048, or 1024)
 void scan_top_down(const uint tid, const uint nbuckets, const uint desired) {
     uint running_above = 0u;
     for (uint c0 = 0u; c0 < nbuckets; c0 += uint(BLOCK_SIZE)) {
         const uint idx = c0 + tid;
-        const uint c = idx < nbuckets ? histo[nbuckets - 1u - idx] : 0u;
+        const uint c = idx < nbuckets ? sh_mem[nbuckets - 1u - idx] : 0u;
 #if USE_SUBGROUPS
         const uint sg = gl_SubgroupID;
         const uint lane = gl_SubgroupInvocationID;
@@ -156,6 +182,25 @@ void scan_top_down(const uint tid, const uint nbuckets, const uint desired) {
         }
         running_above += chunk_tot;
         barrier();
+    }
+}
+
+void bitonic_sort_asc_sh_mem(const uint tid, const uint n_pow2) {
+    const uint half_n = n_pow2 >> 1u;
+    for (uint size = 2u; size <= n_pow2; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+                const uint a   = sh_mem[pos];
+                const uint b   = sh_mem[pos + stride];
+                const bool asc = (pos & size) == 0u;
+                if (asc ? (a > b) : (a < b)) {
+                    sh_mem[pos]          = b;
+                    sh_mem[pos + stride] = a;
+                }
+            }
+            barrier();
+        }
     }
 }
 
@@ -229,35 +274,82 @@ void emit_ties_global(const uint row, const uint tid, const uint ncols, const ui
     }
 }
 
-// finish selection inside LDS candidates for the last 10 bits (histo[0..1023] already built)
+// finish selection inside LDS candidates for the last 10 bits (sh_mem[0..1023] already built)
 void finish_lo_lds(const uint row, const uint tid, const uint ncols, const uint row_out,
                    uint prefix, uint desired, const uint n_cand) {
     scan_top_down(tid, RADIX_SIZE_LO, desired);
     prefix  |= sh_bucket;
     desired -= sh_above;
     const uint threshold = prefix;
-    const bool all_ties  = sh_tied == desired;
+    const uint tied_cnt  = sh_tied;
+    const bool all_ties  = tied_cnt == desired;
     barrier();
 
     if (all_ties) {
         for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
-            if (cand_key[c] >= threshold) {
-                data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+            if (sh_mem[CAND_KEY_OFF + c] >= threshold) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(sh_mem[CAND_IDX_OFF + c]);
             }
         }
         return;
     }
 
+    // Zero-DRAM tie emission: all elements with key == threshold are ALREADY in LDS candidates.
+    // On standard BLOCK_SIZE=1024, each thread visits <= 4 candidates (CAND_CAP<=3328 <= 4096),
+    // so we buffer tied indices in 4 registers, sort in sh_mem[0..4095], and emit lowest indices.
+    if (uint(BLOCK_SIZE) >= 1024u) {
+        uint my_ties[4];
+        uint my_n = 0u;
+        for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
+            const uint ck = sh_mem[CAND_KEY_OFF + c];
+            if (ck > threshold) {
+                data_d[row_out + atomicAdd(out_count, 1u)] = int(sh_mem[CAND_IDX_OFF + c]);
+            } else if (ck == threshold) {
+                my_ties[my_n++] = sh_mem[CAND_IDX_OFF + c];
+            }
+        }
+        if (tid == 0u) {
+            cand_count = 0u;
+        }
+        barrier();
+
+        if (my_n > 0u) {
+            const uint base = atomicAdd(cand_count, my_n);
+            for (uint j = 0u; j < my_n; ++j) {
+                sh_mem[base + j] = my_ties[j];
+            }
+        }
+        barrier();
+
+        const uint n_ties = cand_count;
+        uint t_pow2 = 1u;
+        while (t_pow2 < n_ties) {
+            t_pow2 <<= 1u;
+        }
+        for (uint i = n_ties + tid; i < t_pow2; i += uint(BLOCK_SIZE)) {
+            sh_mem[i] = 0xFFFFFFFFu;
+        }
+        barrier();
+
+        bitonic_sort_asc_sh_mem(tid, t_pow2);
+
+        const uint tie_base = p.k - desired;
+        for (uint i = tid; i < desired; i += uint(BLOCK_SIZE)) {
+            data_d[row_out + tie_base + i] = int(sh_mem[i]);
+        }
+        return;
+    }
+
     for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
-        if (cand_key[c] > threshold) {
-            data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+        if (sh_mem[CAND_KEY_OFF + c] > threshold) {
+            data_d[row_out + atomicAdd(out_count, 1u)] = int(sh_mem[CAND_IDX_OFF + c]);
         }
     }
     barrier();
     emit_ties_global(row, tid, ncols, row_out, threshold, desired, false);
 }
 
-// one workgroup per row: 11+11+10 radix-select with early-exit + LDS candidate compaction
+// one workgroup per row: 11+11+10 or 12+10+10 radix-select with early-exit + LDS compaction
 void topk(const uint row) {
     const uint tid = gl_LocalInvocationID.x;
     const uint ncols = p.ncols;
@@ -270,13 +362,13 @@ void topk(const uint row) {
         return;
     }
 
-    // ---- Pass 0: bits [31:21] (11-bit = 2048 buckets) ----
-    for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
-        histo[i] = 0u;
+    // ---- Pass 0: top RADIX_BITS_HI bits ----
+    for (uint i = tid; i < RADIX_SIZE_HI; i += uint(BLOCK_SIZE)) {
+        sh_mem[i] = 0u;
     }
     barrier();
 
-    uint run_b = RADIX_SIZE;
+    uint run_b = RADIX_SIZE_HI;
     uint run_n = 0u;
     for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
         uint keys[UNROLL];
@@ -286,10 +378,10 @@ void topk(const uint row) {
         }
         [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
             if (i0 + u * uint(BLOCK_SIZE) < ncols) {
-                const uint b = keys[u] >> 21u;
+                const uint b = keys[u] >> RADIX_SHIFT_HI;
                 if (b != run_b) {
                     if (run_n != 0u) {
-                        atomicAdd(histo[run_b], run_n);
+                        atomicAdd(sh_mem[run_b], run_n);
                     }
                     run_b = b;
                     run_n = 0u;
@@ -299,25 +391,25 @@ void topk(const uint row) {
         }
     }
     if (run_n != 0u) {
-        atomicAdd(histo[run_b], run_n);
+        atomicAdd(sh_mem[run_b], run_n);
     }
     barrier();
 
-    scan_top_down(tid, RADIX_SIZE, p.k);
+    scan_top_down(tid, RADIX_SIZE_HI, p.k);
     const uint b0     = sh_bucket;
     const uint tied0  = sh_tied;
-    uint prefix       = b0 << 21u;
+    uint prefix       = b0 << RADIX_SHIFT_HI;
     uint desired      = p.k - sh_above;
     barrier();
 
-    // Fast exit 0: exact split after 11 bits (2 global reads total)
+    // Fast exit 0: exact split after Pass 0 (2 global reads total)
     if (tied0 == desired) {
         if (tid == 0u) {
             out_count = 0u;
         }
         barrier();
         for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
-            if ((f2ui(load(row, i, false)) >> 21u) >= b0) {
+            if ((f2ui(load(row, i, false)) >> RADIX_SHIFT_HI) >= b0) {
                 data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
             }
         }
@@ -327,8 +419,8 @@ void topk(const uint row) {
     // Fast path: compact Pass-0 boundary bucket into LDS while emitting strictly greater keys
     // AND building the Pass-1 histogram simultaneously -> ONLY 2 global reads total!
     if (tied0 <= CAND_CAP) {
-        for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
-            histo[i] = 0u;
+        for (uint i = tid; i < RADIX_SIZE_MID; i += uint(BLOCK_SIZE)) {
+            sh_mem[i] = 0u;
         }
         if (tid == 0u) {
             out_count  = 0u;
@@ -346,14 +438,14 @@ void topk(const uint row) {
                 const uint i = i0 + u * uint(BLOCK_SIZE);
                 if (i < ncols) {
                     const uint key = keys[u];
-                    const uint hi  = key >> 21u;
+                    const uint hi  = key >> RADIX_SHIFT_HI;
                     if (hi > b0) {
                         data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
                     } else if (hi == b0) {
                         const uint cpos = atomicAdd(cand_count, 1u);
-                        cand_key[cpos] = key;
-                        cand_idx[cpos] = i;
-                        atomicAdd(histo[(key >> 10u) & (RADIX_SIZE - 1u)], 1u);
+                        sh_mem[CAND_KEY_OFF + cpos] = key;
+                        sh_mem[CAND_IDX_OFF + cpos] = i;
+                        atomicAdd(sh_mem[(key >> 10u) & (RADIX_SIZE_MID - 1u)], 1u);
                     }
                 }
             }
@@ -361,7 +453,7 @@ void topk(const uint row) {
         barrier();
 
         const uint n_cand = cand_count;
-        scan_top_down(tid, RADIX_SIZE, desired);
+        scan_top_down(tid, RADIX_SIZE_MID, desired);
         const uint b1    = sh_bucket;
         const uint tied1 = sh_tied;
         prefix  |= b1 << 10u;
@@ -371,8 +463,8 @@ void topk(const uint row) {
         if (tied1 == desired) {
             const uint p1 = prefix >> 10u;
             for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
-                if ((cand_key[c] >> 10u) >= p1) {
-                    data_d[row_out + atomicAdd(out_count, 1u)] = int(cand_idx[c]);
+                if ((sh_mem[CAND_KEY_OFF + c] >> 10u) >= p1) {
+                    data_d[row_out + atomicAdd(out_count, 1u)] = int(sh_mem[CAND_IDX_OFF + c]);
                 }
             }
             return;
@@ -380,15 +472,15 @@ void topk(const uint row) {
 
         // Pass 2 entirely inside LDS (bits [9:0], 1024 buckets)
         for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
-            histo[i] = 0u;
+            sh_mem[i] = 0u;
         }
         barrier();
 
         const uint p1_hi = prefix & 0xFFFFFC00u;
         for (uint c = tid; c < n_cand; c += uint(BLOCK_SIZE)) {
-            const uint key = cand_key[c];
+            const uint key = sh_mem[CAND_KEY_OFF + c];
             if ((key & 0xFFFFFC00u) == p1_hi) {
-                atomicAdd(histo[key & (RADIX_SIZE_LO - 1u)], 1u);
+                atomicAdd(sh_mem[key & (RADIX_SIZE_LO - 1u)], 1u);
             }
         }
         barrier();
@@ -397,13 +489,13 @@ void topk(const uint row) {
         return;
     }
 
-    // ---- Fallback Pass 1: bits [20:10] over global memory (tied0 > CAND_CAP) ----
-    for (uint i = tid; i < RADIX_SIZE; i += uint(BLOCK_SIZE)) {
-        histo[i] = 0u;
+    // ---- Fallback Pass 1 over global memory (tied0 > CAND_CAP) ----
+    for (uint i = tid; i < RADIX_SIZE_MID; i += uint(BLOCK_SIZE)) {
+        sh_mem[i] = 0u;
     }
     barrier();
 
-    run_b = RADIX_SIZE;
+    run_b = RADIX_SIZE_MID;
     run_n = 0u;
     for (uint i0 = tid; i0 < ncols; i0 += uint(UNROLL * BLOCK_SIZE)) {
         uint keys[UNROLL];
@@ -412,11 +504,11 @@ void topk(const uint row) {
             keys[u] = f2ui(load(row, min(i, ncols - 1u), false));
         }
         [[unroll]] for (uint u = 0u; u < uint(UNROLL); ++u) {
-            if (i0 + u * uint(BLOCK_SIZE) < ncols && (keys[u] >> 21u) == b0) {
-                const uint b = (keys[u] >> 10u) & (RADIX_SIZE - 1u);
+            if (i0 + u * uint(BLOCK_SIZE) < ncols && (keys[u] >> RADIX_SHIFT_HI) == b0) {
+                const uint b = (keys[u] >> 10u) & (RADIX_SIZE_MID - 1u);
                 if (b != run_b) {
                     if (run_n != 0u) {
-                        atomicAdd(histo[run_b], run_n);
+                        atomicAdd(sh_mem[run_b], run_n);
                     }
                     run_b = b;
                     run_n = 0u;
@@ -426,11 +518,11 @@ void topk(const uint row) {
         }
     }
     if (run_n != 0u) {
-        atomicAdd(histo[run_b], run_n);
+        atomicAdd(sh_mem[run_b], run_n);
     }
     barrier();
 
-    scan_top_down(tid, RADIX_SIZE, desired);
+    scan_top_down(tid, RADIX_SIZE_MID, desired);
     const uint b1    = sh_bucket;
     const uint tied1 = sh_tied;
     prefix  |= b1 << 10u;
@@ -454,7 +546,7 @@ void topk(const uint row) {
     // Second-chance LDS compaction after 22 bits (3 global reads total)
     if (tied1 <= CAND_CAP) {
         for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
-            histo[i] = 0u;
+            sh_mem[i] = 0u;
         }
         if (tid == 0u) {
             out_count  = 0u;
@@ -477,9 +569,9 @@ void topk(const uint row) {
                         data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
                     } else if (hi == p1) {
                         const uint cpos = atomicAdd(cand_count, 1u);
-                        cand_key[cpos] = key;
-                        cand_idx[cpos] = i;
-                        atomicAdd(histo[key & (RADIX_SIZE_LO - 1u)], 1u);
+                        sh_mem[CAND_KEY_OFF + cpos] = key;
+                        sh_mem[CAND_IDX_OFF + cpos] = i;
+                        atomicAdd(sh_mem[key & (RADIX_SIZE_LO - 1u)], 1u);
                     }
                 }
             }
@@ -492,7 +584,7 @@ void topk(const uint row) {
 
     // ---- Fallback Pass 2: bits [9:0] over global memory (1024 buckets) ----
     for (uint i = tid; i < RADIX_SIZE_LO; i += uint(BLOCK_SIZE)) {
-        histo[i] = 0u;
+        sh_mem[i] = 0u;
     }
     barrier();
 
@@ -510,7 +602,7 @@ void topk(const uint row) {
                 const uint b = keys[u] & (RADIX_SIZE_LO - 1u);
                 if (b != run_b) {
                     if (run_n != 0u) {
-                        atomicAdd(histo[run_b], run_n);
+                        atomicAdd(sh_mem[run_b], run_n);
                     }
                     run_b = b;
                     run_n = 0u;
@@ -520,7 +612,7 @@ void topk(const uint row) {
         }
     }
     if (run_n != 0u) {
-        atomicAdd(histo[run_b], run_n);
+        atomicAdd(sh_mem[run_b], run_n);
     }
     barrier();
 
@@ -547,11 +639,11 @@ void topk(const uint row) {
     emit_ties_global(row, tid, ncols, row_out, threshold, desired, true);
 }
 
-// Deterministic ascending-index sort of the p.k emitted indices in LDS (reuses cand_idx,
+// Deterministic ascending-index sort of the p.k emitted indices in LDS (reuses sh_mem[0..4095],
 // 0 extra LDS bytes). Eliminates atomicAdd emission-order non-determinism across runs and
 // gives FlashAttention monotonically increasing KV block indices for better L2 locality.
 void sort_row_indices_lds(const uint row_out, const uint k, const uint ncols, const uint tid) {
-    if (ncols <= k || k <= 1u || k > CAND_CAP) {
+    if (ncols <= k || k <= 1u || k > 4096u) {
         return;
     }
     uint n_pow2 = 1u;
@@ -559,29 +651,14 @@ void sort_row_indices_lds(const uint row_out, const uint k, const uint ncols, co
         n_pow2 <<= 1u;
     }
     for (uint i = tid; i < n_pow2; i += uint(BLOCK_SIZE)) {
-        cand_idx[i] = (i < k) ? uint(data_d[row_out + i]) : 0xFFFFFFFFu;
+        sh_mem[i] = (i < k) ? uint(data_d[row_out + i]) : 0xFFFFFFFFu;
     }
     barrier();
 
-    const uint half_n = n_pow2 >> 1u;
-    for (uint size = 2u; size <= n_pow2; size <<= 1u) {
-        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
-            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
-                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
-                const uint a   = cand_idx[pos];
-                const uint b   = cand_idx[pos + stride];
-                const bool asc = (pos & size) == 0u;
-                if (asc ? (a > b) : (a < b)) {
-                    cand_idx[pos]          = b;
-                    cand_idx[pos + stride] = a;
-                }
-            }
-            barrier();
-        }
-    }
+    bitonic_sort_asc_sh_mem(tid, n_pow2);
 
     for (uint i = tid; i < k; i += uint(BLOCK_SIZE)) {
-        data_d[row_out + i] = int(cand_idx[i]);
+        data_d[row_out + i] = int(sh_mem[i]);
     }
 }
 

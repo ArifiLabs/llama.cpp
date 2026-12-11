@@ -1,0 +1,371 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#if USE_SUBGROUPS
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(constant_id = 0) const int BLOCK_SIZE = 256;
+#if USE_SUBGROUPS
+layout(constant_id = 1) const int SUBGROUP_SIZE = 64;
+#endif
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A { float data_a[]; };
+layout (binding = 1) writeonly buffer D { int data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint ncols;
+    uint k;
+    uint nrows;
+    uint n_tps;    // unused (shared push-constant struct with topk_radix)
+    uint n_blocks; // unused
+    uint n_stream; // unused
+} p;
+
+#ifndef MAX_K
+#define MAX_K 512
+#endif
+#ifndef BUF_CAP
+#define BUF_CAP 1024
+#endif
+
+const uint UNROLL       = 2u;
+const uint CHUNK        = uint(BLOCK_SIZE) * UNROLL; // 512
+const uint FLUSH_THRESH = uint(BUF_CAP) - CHUNK;     // 512 (guarantees cur_cnt <= BUF_CAP)
+
+shared uint top_key[MAX_K];
+shared uint top_idx[MAX_K];
+shared uint buf_key[BUF_CAP];
+shared uint buf_idx[BUF_CAP];
+shared uint sh_chunk_cnt[4];
+shared uint sh_kth_key;
+shared uint sh_kth_idx;
+
+// Order-preserving float -> uint mapping (exact match with topk_radix_select.comp)
+uint f2ui(float x) {
+    uint y = floatBitsToUint(x);
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu;
+    } else {
+        y |= 0x80000000u;
+    }
+    return y;
+}
+
+// Strict total order: higher key wins; ties break by smaller index (exact match with topk_radix_select.comp).
+// Sentinel (0u, 0xFFFFFFFFu) is strictly worse than every valid (f2ui(x), i < ncols).
+bool is_better(uint k1, uint i1, uint k2, uint i2) {
+    return (k1 > k2) || (k1 == k2 && i1 < i2);
+}
+
+uint next_pow2(uint v) {
+    uint n = 1u;
+    while (n < v) {
+        n <<= 1u;
+    }
+    return n;
+}
+
+void bitonic_sort_desc_top(const uint tid, const uint n_pow2) {
+    const uint half_n = n_pow2 >> 1u;
+    for (uint size = 2u; size <= n_pow2; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+                const uint ka = top_key[pos];
+                const uint ia = top_idx[pos];
+                const uint kb = top_key[pos + stride];
+                const uint ib = top_idx[pos + stride];
+                const bool desc = (pos & size) == 0u;
+                if (desc ? is_better(kb, ib, ka, ia) : is_better(ka, ia, kb, ib)) {
+                    top_key[pos]          = kb;
+                    top_idx[pos]          = ib;
+                    top_key[pos + stride] = ka;
+                    top_idx[pos + stride] = ia;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+void bitonic_sort_desc_buf(const uint tid, const uint n_pow2) {
+    const uint half_n = n_pow2 >> 1u;
+    for (uint size = 2u; size <= n_pow2; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+                const uint ka = buf_key[pos];
+                const uint ia = buf_idx[pos];
+                const uint kb = buf_key[pos + stride];
+                const uint ib = buf_idx[pos + stride];
+                const bool desc = (pos & size) == 0u;
+                if (desc ? is_better(kb, ib, ka, ia) : is_better(ka, ia, kb, ib)) {
+                    buf_key[pos]          = kb;
+                    buf_idx[pos]          = ib;
+                    buf_key[pos + stride] = ka;
+                    buf_idx[pos + stride] = ia;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+// Single O(log n_pow2) descending bitonic merge on a bitonic sequence in top[0..n_pow2-1].
+void bitonic_merge_desc_top(const uint tid, const uint n_pow2) {
+    const uint half_n = n_pow2 >> 1u;
+    for (uint stride = half_n; stride > 0u; stride >>= 1u) {
+        for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+            const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+            const uint ka = top_key[pos];
+            const uint ia = top_idx[pos];
+            const uint kb = top_key[pos + stride];
+            const uint ib = top_idx[pos + stride];
+            if (is_better(kb, ib, ka, ia)) {
+                top_key[pos]          = kb;
+                top_idx[pos]          = ib;
+                top_key[pos + stride] = ka;
+                top_idx[pos + stride] = ia;
+            }
+        }
+        barrier();
+    }
+}
+
+// Exact Bitonic Top-K Selection Merge: merges buf[0..cnt-1] into sorted descending top[0..k_pad-1].
+void merge_buf_into_top(const uint tid, const uint k_pad, const uint cnt) {
+    const uint m_pow2 = next_pow2(cnt);
+    for (uint i = cnt + tid; i < m_pow2; i += uint(BLOCK_SIZE)) {
+        buf_key[i] = 0u;
+        buf_idx[i] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    bitonic_sort_desc_buf(tid, m_pow2);
+
+    const uint cmp_n = min(k_pad, m_pow2);
+    for (uint j = tid; j < cmp_n; j += uint(BLOCK_SIZE)) {
+        const uint tpos = k_pad - 1u - j;
+        const uint bk = buf_key[j];
+        const uint bi = buf_idx[j];
+        if (is_better(bk, bi, top_key[tpos], top_idx[tpos])) {
+            top_key[tpos] = bk;
+            top_idx[tpos] = bi;
+        }
+    }
+    barrier();
+
+    bitonic_merge_desc_top(tid, k_pad);
+}
+
+// Deterministic ascending-index sort of top_idx[0..k-1] (matches topk_radix_select.comp bit-exact).
+void sort_top_indices_asc(const uint tid, const uint k, const uint k_pad) {
+    for (uint i = k + tid; i < k_pad; i += uint(BLOCK_SIZE)) {
+        top_idx[i] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    const uint half_n = k_pad >> 1u;
+    for (uint size = 2u; size <= k_pad; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint p_idx = tid; p_idx < half_n; p_idx += uint(BLOCK_SIZE)) {
+                const uint pos = ((p_idx & ~(stride - 1u)) << 1u) | (p_idx & (stride - 1u));
+                const uint a = top_idx[pos];
+                const uint b = top_idx[pos + stride];
+                const bool asc = (pos & size) == 0u;
+                if (asc ? (a > b) : (a < b)) {
+                    top_idx[pos]          = b;
+                    top_idx[pos + stride] = a;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+void topk_stream_row(const uint row) {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint ncols   = p.ncols;
+    const uint k       = p.k;
+    const uint row_in  = row * ncols;
+    const uint row_out = row * k;
+
+    if (k == 0u) {
+        return;
+    }
+    if (ncols <= k) {
+        for (uint i = tid; i < ncols; i += uint(BLOCK_SIZE)) {
+            data_d[row_out + i] = int(i);
+        }
+        return;
+    }
+
+    const uint k_pad = next_pow2(k);
+
+    if (ncols <= k_pad) {
+        for (uint i = tid; i < k_pad; i += uint(BLOCK_SIZE)) {
+            if (i < ncols) {
+                top_key[i] = f2ui(data_a[row_in + i]);
+                top_idx[i] = i;
+            } else {
+                top_key[i] = 0u;
+                top_idx[i] = 0xFFFFFFFFu;
+            }
+        }
+        barrier();
+        bitonic_sort_desc_top(tid, k_pad);
+        sort_top_indices_asc(tid, k, k_pad);
+        for (uint i = tid; i < k; i += uint(BLOCK_SIZE)) {
+            data_d[row_out + i] = int(top_idx[i]);
+        }
+        return;
+    }
+
+    // 512-element Head + Tail seed (for k_pad < 512): captures attention sinks (head),
+    // local recency window (tail), smallest-index ties (head), and sets a tight 75th+
+    // percentile cutoff before the streaming pass.
+    uint mid_start;
+    uint mid_end;
+    if (k_pad < 512u && ncols >= 512u) {
+        for (uint i = tid; i < 256u; i += uint(BLOCK_SIZE)) {
+            buf_key[i] = f2ui(data_a[row_in + i]);
+            buf_idx[i] = i;
+            const uint ti = ncols - 256u + i;
+            buf_key[256u + i] = f2ui(data_a[row_in + ti]);
+            buf_idx[256u + i] = ti;
+        }
+        barrier();
+        bitonic_sort_desc_buf(tid, 512u);
+        for (uint i = tid; i < k_pad; i += uint(BLOCK_SIZE)) {
+            top_key[i] = buf_key[i];
+            top_idx[i] = buf_idx[i];
+        }
+        barrier();
+        mid_start = 256u;
+        mid_end   = ncols - 256u;
+    } else {
+        const uint head_n = k_pad >> 1u;
+        const uint tail_n = k_pad - head_n;
+        for (uint i = tid; i < head_n; i += uint(BLOCK_SIZE)) {
+            top_key[i] = f2ui(data_a[row_in + i]);
+            top_idx[i] = i;
+        }
+        for (uint i = tid; i < tail_n; i += uint(BLOCK_SIZE)) {
+            const uint ti = ncols - tail_n + i;
+            top_key[head_n + i] = f2ui(data_a[row_in + ti]);
+            top_idx[head_n + i] = ti;
+        }
+        barrier();
+        bitonic_sort_desc_top(tid, k_pad);
+        mid_start = head_n;
+        mid_end   = ncols - tail_n;
+    }
+
+    if (tid < 4u) {
+        sh_chunk_cnt[tid] = 0u;
+    }
+    if (tid == 0u) {
+        sh_kth_key = top_key[k - 1u];
+        sh_kth_idx = top_idx[k - 1u];
+    }
+    barrier();
+
+    uint kth_k   = sh_kth_key;
+    uint kth_i   = sh_kth_idx;
+    uint cur_cnt = 0u;
+    uint iter    = 0u;
+
+    // Single coalesced forward pass over [mid_start .. mid_end - 1].
+    // 4-slot ping-pong sh_chunk_cnt[] needs only ONE barrier() per chunk (zero data race).
+    for (uint base = mid_start; base < mid_end; base += CHUNK) {
+        const uint slot = iter & 3u;
+        const uint i0 = base + tid;
+        const uint i1 = base + uint(BLOCK_SIZE) + tid;
+        uint k0 = 0u;
+        uint k1 = 0u;
+        bool p0 = false;
+        bool p1 = false;
+
+        if (i0 < mid_end) {
+            k0 = f2ui(data_a[row_in + i0]);
+            p0 = is_better(k0, i0, kth_k, kth_i);
+        }
+        if (i1 < mid_end) {
+            k1 = f2ui(data_a[row_in + i1]);
+            p1 = is_better(k1, i1, kth_k, kth_i);
+        }
+
+#if USE_SUBGROUPS
+        const uint c    = uint(p0) + uint(p1);
+        const uint sg_c = subgroupAdd(c);
+        if (sg_c > 0u) {
+            const uint sg_off = subgroupExclusiveAdd(c);
+            uint sg_base = 0u;
+            if (subgroupElect()) {
+                sg_base = atomicAdd(sh_chunk_cnt[slot], sg_c);
+            }
+            sg_base = subgroupMax(sg_base);
+            uint pos = cur_cnt + sg_base + sg_off;
+            if (p0) {
+                buf_key[pos] = k0;
+                buf_idx[pos] = i0;
+                pos++;
+            }
+            if (p1) {
+                buf_key[pos] = k1;
+                buf_idx[pos] = i1;
+            }
+        }
+#else
+        if (p0) {
+            const uint pos = cur_cnt + atomicAdd(sh_chunk_cnt[slot], 1u);
+            buf_key[pos] = k0;
+            buf_idx[pos] = i0;
+        }
+        if (p1) {
+            const uint pos = cur_cnt + atomicAdd(sh_chunk_cnt[slot], 1u);
+            buf_key[pos] = k1;
+            buf_idx[pos] = i1;
+        }
+#endif
+
+        if (tid == 0u) {
+            sh_chunk_cnt[(iter + 2u) & 3u] = 0u;
+        }
+        barrier();
+        cur_cnt += sh_chunk_cnt[slot];
+        iter++;
+
+        if (cur_cnt > FLUSH_THRESH) {
+            merge_buf_into_top(tid, k_pad, cur_cnt);
+            cur_cnt = 0u;
+            if (tid == 0u) {
+                sh_kth_key = top_key[k - 1u];
+                sh_kth_idx = top_idx[k - 1u];
+            }
+            barrier();
+            kth_k = sh_kth_key;
+            kth_i = sh_kth_idx;
+        }
+    }
+
+    if (cur_cnt > 0u) {
+        merge_buf_into_top(tid, k_pad, cur_cnt);
+    }
+
+    sort_top_indices_asc(tid, k, k_pad);
+    for (uint i = tid; i < k; i += uint(BLOCK_SIZE)) {
+        data_d[row_out + i] = int(top_idx[i]);
+    }
+}
+
+void main() {
+    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+        topk_stream_row(row);
+        barrier();
+    }
+}

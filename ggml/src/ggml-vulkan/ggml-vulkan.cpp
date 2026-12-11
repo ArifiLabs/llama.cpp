@@ -6333,10 +6333,36 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (BLOCK_SIZE >= 256) {
             if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                if (31488u <= device->properties.limits.maxComputeSharedMemorySize) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_topk_radix12_f32, "topk_radix12_f32", topk_radix12_select_f32_subgroup_len, topk_radix12_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                }
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
             } else {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+                if (31488u <= device->properties.limits.maxComputeSharedMemorySize) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_topk_radix12_f32, "topk_radix12_f32", topk_radix12_select_f32_len, topk_radix12_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+                }
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
+            }
+        }
+    }
+
+    // 1-pass streaming threshold-pruned Top-K for long-context k <= 512 (12 KiB LDS: 2 WGs/CU on
+    // 32 KiB AMDVLK, 5 WGs/CU on 64 KiB RADV). Used once rows spill L2 cache (ncols >= 32768,
+    // ~128K context with 4-tok blocks) where 2-pass radix must reread DRAM.
+    {
+        const uint32_t STREAM_BS = 256u;
+        const uint32_t max_wg = 1u << device->max_workgroup_size_log2;
+        if (max_wg >= STREAM_BS) {
+            const bool use_sg = device->subgroup_arithmetic && device->subgroup_require_full_support &&
+                                device->subgroup_size > 0 && (STREAM_BS % device->subgroup_size) == 0;
+            const uint32_t k512_lds = (512u + 1024u) * 8u + 128u; // ~12.1 KiB
+            if (k512_lds <= device->properties.limits.maxComputeSharedMemorySize) {
+                if (use_sg) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_topk_stream_k512_f32, "topk_stream_k512_f32", topk_stream_select_k512_f32_subgroup_len, topk_stream_select_k512_f32_subgroup_data, "main", 2, sizeof(vk_op_topk_radix_push_constants), {STREAM_BS, 1, 1}, {STREAM_BS, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                } else {
+                    ggml_vk_create_pipeline2(device, device->pipeline_topk_stream_k512_f32, "topk_stream_k512_f32", topk_stream_select_k512_f32_len, topk_stream_select_k512_f32_data, "main", 2, sizeof(vk_op_topk_radix_push_constants), {STREAM_BS, 1, 1}, {STREAM_BS}, 1, true);
+                }
             }
         }
     }
@@ -19067,11 +19093,48 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         const char * s = getenv("GGML_ARIFI_TOPK_RADIX_MIN_K");
         return (s && atoi(s) > 0) ? (uint32_t)atoi(s) : 64u;
     }();
+    static const bool topk_stream_enabled = [] {
+        const char * s = getenv("GGML_ARIFI_TOPK_STREAM");
+        return !(s && atoi(s) == 0);
+    }();
+    static const uint32_t topk_stream_min_ncols = [] {
+        const char * s = getenv("GGML_ARIFI_TOPK_STREAM_MIN_NCOLS");
+        return (s && atoi(s) > 0) ? (uint32_t)atoi(s) : 32768u;
+    }();
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     const bool use_radix_mid_k = ctx->device->pipeline_topk_radix_f32 != nullptr &&
                                  k >= topk_radix_min_k && ncols >= 2048 && (nrows >= 16 || ncols >= 16384);
     if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr || use_radix_mid_k) {
-        vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+        // 3-tier roofline selection:
+        //   1. Prefill (nrows >= 16), k <= 512, ncols >= 32768 (rows spill 2 MB L2): 1-pass streaming (66 GB/s wire speed)
+        //   2. ncols >= 16384 (or k > 512 with ncols >= 16384): 12+10+10 radix (CAND_CAP=3328, avoids 11-bit overflow cliff)
+        //   3. ncols < 16384: 11+11+10 radix (minimal histogram zero/scan overhead)
+        vk_pipeline stream_pipeline = nullptr;
+        if (topk_stream_enabled && nrows >= 16u && k <= 512u && ncols >= topk_stream_min_ncols &&
+            ctx->device->pipeline_topk_stream_k512_f32 != nullptr) {
+            stream_pipeline = ctx->device->pipeline_topk_stream_k512_f32;
+        }
+        if (stream_pipeline != nullptr) {
+            if (ctx->prealloc_x_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+
+            vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0 };
+            std::array<uint32_t, 3> elements {
+                stream_pipeline->wg_denoms[0],
+                std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                1,
+            };
+            vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+            vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+            ggml_pipeline_request_descriptor_sets(ctx, stream_pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, stream_pipeline, { src0_buf, dst_buf }, pc, elements);
+            return;
+        }
+
+        vk_pipeline pipeline = (ncols >= 16384u && ctx->device->pipeline_topk_radix12_f32 != nullptr)
+                             ? ctx->device->pipeline_topk_radix12_f32
+                             : ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
         if (ctx->prealloc_x_need_sync) {
