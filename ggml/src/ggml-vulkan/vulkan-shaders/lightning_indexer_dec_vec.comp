@@ -24,11 +24,11 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 #define WG_SIZE   256u
 #define BK        64u
 #define BT_VEC    8u
-#define BH_VEC    8u
+#define BH_VEC    4u
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 0) readonly buffer QBuf { vec4 q4[]; };
 layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
 layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
 layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
@@ -55,7 +55,7 @@ layout(push_constant) uniform PushConstants {
     uint k_off;
 };
 
-// 8 tokens x 8 heads x 32 f16vec4 (128 fp16) = 16,384 B + 256 B weights = 16,640 B <= 32 KiB
+// 8 tokens x 4 heads x 32 f16vec4 (128 fp16) = 8,192 B + 128 B weights = 8,320 B -> 3 WGs/CU on 32 KiB AMDVLK (3x occupancy!)
 shared f16vec4 q_sh[BT_VEC][BH_VEC][HEAD_SIZE / 4u];
 shared float   w_sh[BT_VEC][BH_VEC];
 
@@ -76,19 +76,21 @@ void main() {
     const uint k_block_elems = fa_block_elems(FaTypeK);
     const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
 
-    // Check whether this key is visible to at least one token in [t0, t0 + t_cnt).
-    // Uniform across all 4 lanes (b=0..3) of key ik; skips DRAM K loads on dead/padded keys!
-    bool any_live = false;
-    if (ik < n_kv) {
+    // Single-pass mask load on lane b==0 only (5x fewer mask loads vs 4-lane pre-check + writeout reload).
+    // Broadcasts any_live across the 4 lanes of key ik via subgroupShuffle.
+    float mv_reg[BT_VEC];
+    uint any_live_u = 0u;
+    const uint m_s = (s % n_masks) * m_nb3;
+    if (b == 0u && ik < n_kv) {
         for (uint t_off = 0u; t_off < t_cnt; ++t_off) {
-            const uint mask_offset = ik + (t0 + t_off) * m_nb1 + (s % n_masks) * m_nb3;
-            const float mv = float(mask[mask_offset]);
+            const float mv = float(mask[ik + (t0 + t_off) * m_nb1 + m_s]);
+            mv_reg[t_off] = mv;
             if (!(isinf(mv) && mv < 0.0)) {
-                any_live = true;
-                break;
+                any_live_u = 1u;
             }
         }
     }
+    const bool any_live = subgroupShuffle(any_live_u, gl_SubgroupInvocationID & ~3u) != 0u;
 
     // Ensure iq4_nl shmem table (if any) is visible before loading K; also overlaps with first Q staging below.
     if (fa_type_needs_shmem(FaTypeK)) {
@@ -134,8 +136,8 @@ void main() {
             const uint th    = i >> 5u;
             const uint h_off = th % h_cnt;
             const uint t_off = th / h_cnt;
-            const uint q_base = (h0 + h_off) * q_nb1 + (t0 + t_off) * q_nb2 + s * q_nb3 + c4 * 4u;
-            q_sh[t_off][h_off][c4] = f16vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+            const uint q_base4 = ((h0 + h_off) * q_nb1 + (t0 + t_off) * q_nb2 + s * q_nb3) >> 2u;
+            q_sh[t_off][h_off][c4] = f16vec4(q4[q_base4 + c4]);
         }
 
         const uint total_w = t_cnt * h_cnt;
@@ -165,11 +167,11 @@ void main() {
     }
 
     if (b == 0u && ik < n_kv) {
+        const uint d_s = s * d_nb3;
         for (uint t_off = 0u; t_off < t_cnt; ++t_off) {
             const uint t = t0 + t_off;
-            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
-            const float mv = float(mask[mask_offset]);
-            dst[ik + t * d_nb1 + s * d_nb3] = (isinf(mv) && mv < 0.0) ? mv : (score[t_off] + mv);
+            const float mv = mv_reg[t_off];
+            dst[ik + t * d_nb1 + d_s] = (isinf(mv) && mv < 0.0) ? mv : (score[t_off] + mv);
         }
     }
 }

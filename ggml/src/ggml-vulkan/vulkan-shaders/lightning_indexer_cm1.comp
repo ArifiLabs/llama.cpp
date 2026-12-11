@@ -41,7 +41,7 @@ layout(constant_id = 2) const uint FastWCol = 0;
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 0) readonly buffer QBuf { vec4 q4[]; };
 layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
 layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
 layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
@@ -167,14 +167,14 @@ void main() {
         }
 
         [[unroll]] for (uint i = tid; i < 32u * (HEAD_SIZE / 4u); i += WG_SIZE) {
-            const uint r  = i / (HEAD_SIZE / 4u);
-            const uint c4 = i % (HEAD_SIZE / 4u);
+            const uint r  = i >> 5u;
+            const uint c4 = i & 31u;
             const uint t  = t0 + r;
 
             vec4 v = vec4(0.0);
             if (t < n_tokens) {
-                const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4u;
-                v = vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+                const uint q_base4 = (h * q_nb1 + t * q_nb2 + s * q_nb3) >> 2u;
+                v = q4[q_base4 + c4];
             }
             const uint dst_off = r * LDP + c4 * 4u;
             sh_f16[dst_off + 0u] = float16_t(v.x);
@@ -230,9 +230,8 @@ void main() {
             if (FastWCol != 0u || (nonunif & 1u) == 0u) {
                 const float wc = (FastWCol != 0u) ? w_tile[0u + (lane & 15u)] : w_tile[0u];
                 [[unroll]] for (uint i = 0u; i < qk0.length(); ++i) {
-                    qk0[i] = max(qk0[i], 0.0) * wc;
+                    acc0[i] = fma(max(qk0[i], 0.0), wc, acc0[i]);
                 }
-                acc0 += qk0;
             } else {
                 coopMatStore(qk0, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -249,9 +248,8 @@ void main() {
                 if (FastWCol != 0u || (nonunif & 2u) == 0u) {
                     const float wc = (FastWCol != 0u) ? w_tile[16u + (lane & 15u)] : w_tile[16u];
                     [[unroll]] for (uint i = 0u; i < qk1.length(); ++i) {
-                        qk1[i] = max(qk1[i], 0.0) * wc;
+                        acc1[i] = fma(max(qk1[i], 0.0), wc, acc1[i]);
                     }
-                    acc1 += qk1;
                 } else {
                     coopMatStore(qk1, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -269,14 +267,14 @@ void main() {
         if (has_t2) {
             barrier();
             [[unroll]] for (uint i = tid; i < 32u * (HEAD_SIZE / 4u); i += WG_SIZE) {
-                const uint r  = i / (HEAD_SIZE / 4u);
-                const uint c4 = i % (HEAD_SIZE / 4u);
+                const uint r  = i >> 5u;
+                const uint c4 = i & 31u;
                 const uint t  = t0 + 32u + r;
 
                 vec4 v = vec4(0.0);
                 if (t < n_tokens) {
-                    const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4u;
-                    v = vec4(q[q_base], q[q_base + 1u], q[q_base + 2u], q[q_base + 3u]);
+                    const uint q_base4 = (h * q_nb1 + t * q_nb2 + s * q_nb3) >> 2u;
+                    v = q4[q_base4 + c4];
                 }
                 const uint dst_off = r * LDP + c4 * 4u;
                 sh_f16[dst_off + 0u] = float16_t(v.x);
@@ -312,9 +310,8 @@ void main() {
             if (FastWCol != 0u || (nonunif & 4u) == 0u) {
                 const float wc = (FastWCol != 0u) ? w_tile[32u + (lane & 15u)] : w_tile[32u];
                 [[unroll]] for (uint i = 0u; i < qk2.length(); ++i) {
-                    qk2[i] = max(qk2[i], 0.0) * wc;
+                    acc2[i] = fma(max(qk2[i], 0.0), wc, acc2[i]);
                 }
-                acc2 += qk2;
             } else {
                 coopMatStore(qk2, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -331,9 +328,8 @@ void main() {
                 if (FastWCol != 0u || (nonunif & 8u) == 0u) {
                     const float wc = (FastWCol != 0u) ? w_tile[48u + (lane & 15u)] : w_tile[48u];
                     [[unroll]] for (uint i = 0u; i < qk3.length(); ++i) {
-                        qk3[i] = max(qk3[i], 0.0) * wc;
+                        acc3[i] = fma(max(qk3[i], 0.0), wc, acc3[i]);
                     }
-                    acc3 += qk3;
                 } else {
                     coopMatStore(qk3, s_sh, s_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -349,7 +345,7 @@ void main() {
         }
     }
 
-    // Final writeout: one single coopMatStore per active 16-token tile through s_sh (coalesced across keys).
+    // Final writeout: one single coopMatStore per active 16-token tile through s_sh (zero workgroup barriers).
     const uint ik_sg = ik0 + sg * 16u;
     const uint m_s   = (s % n_masks) * m_nb3;
     const uint d_s   = s * d_nb3;
