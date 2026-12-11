@@ -1332,11 +1332,18 @@ struct vk_device_struct {
     vk_pipeline pipeline_photon_build_atoms;
     vk_pipeline pipeline_photon_qsa_cover;
     vk_pipeline pipeline_photon_score_dense;
+    vk_pipeline pipeline_photon_score_dense_hd128;
+    vk_pipeline pipeline_photon_score_dense_hd128_q4;
     vk_pipeline pipeline_photon_select_dense;
     vk_pipeline pipeline_photon_atom_attn;
+    vk_pipeline pipeline_photon_atom_attn_hd128;
+    vk_pipeline pipeline_photon_atom_attn_hd256;
     vk_pipeline pipeline_photon_atom_attn_q4;
+    vk_pipeline pipeline_photon_atom_attn_q4_hd128;
     vk_pipeline pipeline_photon_merge_reduce;
     vk_pipeline pipeline_photon_prefill_score;
+    vk_pipeline pipeline_photon_prefill_score_hd256_q2;
+    vk_pipeline pipeline_photon_prefill_score_hd128_q4;
     vk_pipeline pipeline_photon_prefill_prune;
     bool photon_supported = false;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;

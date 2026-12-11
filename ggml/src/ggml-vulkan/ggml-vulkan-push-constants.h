@@ -1170,6 +1170,7 @@ struct vk_op_photon_score_dense_push_constants {
     uint32_t HD;
     uint32_t n_blks;
     uint32_t cap_blks;
+    uint32_t score_splits;
     uint32_t neq1;
     uint32_t neq2;
     uint32_t neq3;
@@ -1201,6 +1202,7 @@ struct vk_op_photon_prefill_score_push_constants {
     uint32_t HD;
     uint32_t n_blks;
     uint32_t cap_blks;
+    uint32_t score_splits;
     uint32_t neq1;
     uint32_t neq2;
     uint32_t neq3;

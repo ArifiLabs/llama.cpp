@@ -1203,7 +1203,14 @@ void process_shaders() {
         string_to_spv("photon_select_dense_sg"   + sg, "photon_select_dense.comp",   {{"SG_SIZE", sg + "u"}});
         string_to_spv("photon_atom_attn_sg"      + sg, "photon_atom_attn.comp",      {{"SG_SIZE", sg + "u"}});
         if (sg == "32" || sg == "64") {
-            string_to_spv("photon_atom_attn_q4_sg" + sg, "photon_atom_attn.comp", {{"SG_SIZE", sg + "u"}, {"TOK_BATCH_4", "1"}});
+            string_to_spv("photon_score_dense_hd128_sg"     + sg, "photon_score_dense.comp",   {{"SG_SIZE", sg + "u"}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            string_to_spv("photon_score_dense_hd128_q4_sg"  + sg, "photon_score_dense.comp",   {{"SG_SIZE", sg + "u"}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH_4", "1"}});
+            string_to_spv("photon_atom_attn_hd128_sg"       + sg, "photon_atom_attn.comp",     {{"SG_SIZE", sg + "u"}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            string_to_spv("photon_atom_attn_hd256_sg"       + sg, "photon_atom_attn.comp",     {{"SG_SIZE", sg + "u"}, {"MAX_HD", "256"}, {"MAX_G", "8"}});
+            string_to_spv("photon_atom_attn_q4_sg"          + sg, "photon_atom_attn.comp",     {{"SG_SIZE", sg + "u"}, {"TOK_BATCH_4", "1"}});
+            string_to_spv("photon_atom_attn_q4_hd128_sg"    + sg, "photon_atom_attn.comp",     {{"SG_SIZE", sg + "u"}, {"TOK_BATCH_4", "1"}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            string_to_spv("photon_prefill_score_hd256_q2_sg" + sg, "photon_prefill_score.comp", {{"SG_SIZE", sg + "u"}, {"MAX_HD", "256"}, {"MAX_G", "8"}, {"QT_BATCH", "2"}});
+            string_to_spv("photon_prefill_score_hd128_q4_sg" + sg, "photon_prefill_score.comp", {{"SG_SIZE", sg + "u"}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"QT_BATCH", "4"}});
         }
         string_to_spv("photon_prefill_score_sg"  + sg, "photon_prefill_score.comp",  {{"SG_SIZE", sg + "u"}});
         string_to_spv("photon_prefill_prune_sg"  + sg, "photon_prefill_prune.comp",  {{"SG_SIZE", sg + "u"}});

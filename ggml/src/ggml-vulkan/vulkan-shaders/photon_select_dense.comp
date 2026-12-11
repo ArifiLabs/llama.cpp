@@ -41,7 +41,6 @@ shared float s_head_max[128];
 shared float s_head_hull_max[128];
 shared uint  s_hist[256];
 shared uint  s_open_list[256];
-shared uint  s_scan[256];
 
 shared uint  s_first_full;
 shared uint  s_last_full;
@@ -317,47 +316,69 @@ void main() {
         if (tid == 0u) {
             uint acc = 0u;
             uint cut = 0u;
+            uint above = 0u;
             for (int i = 255; i >= 0; --i) {
-                acc += s_hist[i];
-                if (acc >= k_req) {
+                uint h = s_hist[i];
+                if (acc + h >= k_req) {
                     cut = uint(i);
+                    above = acc;
                     break;
                 }
+                acc += h;
             }
             s_cut = cut;
+            s_cnt = above;
         }
         barrier();
 
         const uint cut = s_cut;
-        // Pass 3a: strictly above cut
+        // Pass 3a: strictly above cut (above < k_req guaranteed by cut definition; zero atomics)
         for (uint blk = tid; blk < p.n_blks; blk += 256u) {
             if (data_opened[om_base + blk] == 0u) {
                 int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
                 bin = clamp(bin, 0, 255);
                 if (uint(bin) > cut) {
-                    uint idx = atomicAdd(s_cnt, 1u);
-                    if (idx < k_req) {
-                        data_opened[om_base + blk] = 1u;
-                    }
+                    data_opened[om_base + blk] = 1u;
                 }
             }
         }
         barrier();
 
-        // Pass 3b: tie-break on cut
-        for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-            if (data_opened[om_base + blk] == 0u) {
+        // Pass 3b: deterministic ascending tie-break on cut via 2-barrier subgroup scan (zero atomics)
+        for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += 256u) {
+            const uint blk = b0 + tid;
+            uint is_tie = 0u;
+            if (blk < p.n_blks && data_opened[om_base + blk] == 0u) {
                 int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
                 bin = clamp(bin, 0, 255);
                 if (uint(bin) == cut) {
-                    uint idx = atomicAdd(s_cnt, 1u);
-                    if (idx < k_req) {
-                        data_opened[om_base + blk] = 1u;
-                    }
+                    is_tie = 1u;
                 }
             }
+            const uint sg_inc = subgroupInclusiveAdd(is_tie);
+            if (lane == SG_SIZE - 1u) {
+                s_red_u[sg] = sg_inc;
+            }
+            barrier();
+            uint sg_off = 0u;
+            uint chunk_cnt = 0u;
+            [[unroll]] for (uint s = 0u; s < N_SG; ++s) {
+                const uint sv = s_red_u[s];
+                if (s < sg) {
+                    sg_off += sv;
+                }
+                chunk_cnt += sv;
+            }
+            const uint base_cnt = s_cnt;
+            if (is_tie != 0u && base_cnt + sg_off + sg_inc - 1u < k_req) {
+                data_opened[om_base + blk] = 1u;
+            }
+            barrier();
+            if (tid == 0u) {
+                s_cnt = base_cnt + chunk_cnt;
+            }
+            barrier();
         }
-        barrier();
     }
 
     // Step D: Emit opened raw cells into indices_buf in STRICT ASCENDING KV ORDER
@@ -372,18 +393,23 @@ void main() {
         const uint blk = b0 + tid;
         const uint is_open = (blk < p.n_blks && data_opened[om_base + blk] == 1u) ? 1u : 0u;
 
-        // Inclusive prefix sum across the 256 threads in this chunk (Hillis-Steele)
-        s_scan[tid] = is_open;
-        barrier();
-        for (uint off = 1u; off < 256u; off <<= 1u) {
-            uint add = (tid >= off) ? s_scan[tid - off] : 0u;
-            barrier();
-            s_scan[tid] += add;
-            barrier();
+        // Inclusive prefix sum across the 256 threads in this chunk (2-barrier subgroup scan)
+        const uint sg_inc = subgroupInclusiveAdd(is_open);
+        if (lane == SG_SIZE - 1u) {
+            s_red_u[sg] = sg_inc;
         }
-        const uint chunk_cnt = s_scan[255];
+        barrier();
+        uint sg_off = 0u;
+        uint chunk_cnt = 0u;
+        [[unroll]] for (uint s = 0u; s < N_SG; ++s) {
+            const uint sv = s_red_u[s];
+            if (s < sg) {
+                sg_off += sv;
+            }
+            chunk_cnt += sv;
+        }
         if (is_open != 0u) {
-            s_open_list[s_scan[tid] - 1u] = blk;
+            s_open_list[sg_off + sg_inc - 1u] = blk;
         }
         barrier();
 

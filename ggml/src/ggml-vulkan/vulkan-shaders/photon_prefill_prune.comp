@@ -260,14 +260,18 @@ void main() {
     if (tid == 0u) {
         uint acc = 0u;
         uint cut = 0u;
+        uint above = 0u;
         for (int i = 255; i >= 0; --i) {
-            acc += s_hist[i];
-            if (acc >= k_req) {
+            uint h = s_hist[i];
+            if (acc + h >= k_req) {
                 cut = uint(i);
+                above = acc;
                 break;
             }
+            acc += h;
         }
         s_cut = cut;
+        s_cnt = above;
     }
     barrier();
 
@@ -277,26 +281,47 @@ void main() {
             int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
             bin = clamp(bin, 0, 255);
             if (uint(bin) > cut) {
-                if (atomicAdd(s_cnt, 1u) < k_req) {
-                    data_opened[om_base + blk] = 1u;
-                }
+                data_opened[om_base + blk] = 1u;
             }
         }
     }
     barrier();
 
-    for (uint blk = tid; blk < p.n_blks; blk += 256u) {
-        if (data_opened[om_base + blk] == 0u) {
+    // Deterministic ascending tie-break on cut via 2-barrier subgroup scan (zero atomics)
+    for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += 256u) {
+        const uint blk = b0 + tid;
+        uint is_tie = 0u;
+        if (blk < p.n_blks && data_opened[om_base + blk] == 0u) {
             int bin = (ispan > 0.0) ? int((data_bscore[om_base + blk] - lo) * ispan) : 255;
             bin = clamp(bin, 0, 255);
             if (uint(bin) == cut) {
-                if (atomicAdd(s_cnt, 1u) < k_req) {
-                    data_opened[om_base + blk] = 1u;
-                }
+                is_tie = 1u;
             }
         }
+        const uint sg_inc = subgroupInclusiveAdd(is_tie);
+        if (lane == SG_SIZE - 1u) {
+            s_red_u[sg] = sg_inc;
+        }
+        barrier();
+        uint sg_off = 0u;
+        uint chunk_cnt = 0u;
+        [[unroll]] for (uint s = 0u; s < N_SG; ++s) {
+            const uint sv = s_red_u[s];
+            if (s < sg) {
+                sg_off += sv;
+            }
+            chunk_cnt += sv;
+        }
+        const uint base_cnt = s_cnt;
+        if (is_tie != 0u && base_cnt + sg_off + sg_inc - 1u < k_req) {
+            data_opened[om_base + blk] = 1u;
+        }
+        barrier();
+        if (tid == 0u) {
+            s_cnt = base_cnt + chunk_cnt;
+        }
+        barrier();
     }
-    barrier();
 
     // Pass 4: Punch MASK_OPT_ALL_NEG_INF into mask_opt_buf for all pruned middle blocks (state == 0u)
     // Zero atomics: each thread exclusively owns its mask_opt dword i0.

@@ -11,6 +11,14 @@
 #define SG_SIZE 32u
 #endif
 
+#ifndef MAX_HD
+#define MAX_HD 512
+#endif
+
+#ifndef MAX_G
+#define MAX_G 16
+#endif
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly  buffer Q      { float     data_q[]; };
@@ -24,6 +32,7 @@ layout (push_constant) uniform parameter {
     uint HD;
     uint n_blks;
     uint cap_blks;
+    uint score_splits;
     uint neq1;
     uint neq2;
     uint neq3;
@@ -36,70 +45,295 @@ layout (push_constant) uniform parameter {
 } p;
 
 const uint N_SG    = 256u / SG_SIZE;
-const uint MAX_DPL = 512u / SG_SIZE;
+const uint MAX_DPL = uint(MAX_HD) / SG_SIZE;
+const uint MAX_HPW = (uint(MAX_G) + N_SG - 1u) / N_SG;
+
+shared float16_t s_ak[2][MAX_HD];
+shared float16_t s_hull[2][MAX_HD];
+shared float     s_alw[2];
 
 void main() {
-    const uint h   = gl_WorkGroupID.x;
-    const uint tok = gl_WorkGroupID.y;
-    const uint iq3 = gl_WorkGroupID.z;
+    const uint split = gl_WorkGroupID.x;
+    const uint kvh   = gl_WorkGroupID.y;
+    const uint row_z = gl_WorkGroupID.z;
 
+    const uint tid  = gl_LocalInvocationID.x;
     const uint sg   = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint qk_ratio = p.neq2 / p.nek2;
-    const uint kvh      = h / qk_ratio;
-    const uint ik3      = iq3 / (p.neq3 / p.nek3);
-    const uint row_z    = iq3 * p.neq1 + tok;
+    const uint G = p.neq2 / p.nek2;
 
-    // Load scaled query vector for head h into registers (HD <= 512)
-    const uint q_base = iq3 * p.q_s3 + h * p.q_s2 + tok * p.q_s1;
-    float q_reg[MAX_DPL];
-    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-        const uint d = lane + e * SG_SIZE;
-        q_reg[e] = (d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
-    }
+#ifdef TOK_BATCH_4
+    const uint TB = 4u;
+    const uint tok_groups = (p.neq1 + 3u) / 4u;
+    const uint tok0       = (row_z % tok_groups) * 4u;
+    const uint iq3        = row_z / tok_groups;
+    const uint t_cnt      = min(4u, p.neq1 - tok0);
+    const uint ik3        = iq3 / (p.neq3 / p.nek3);
 
-    const uint out_base = (row_z * p.neq2 + h) * p.n_blks;
-
-    for (uint blk = sg; blk < p.n_blks; blk += N_SG) {
-        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
-        float best_hop  = -1.0e20;
-        float best_hull = -1.0e20;
-        if (data_built[built_idx] != 0u) {
-            const uint abase = built_idx * 2u;
-            [[unroll]] for (uint a = 0u; a < 2u; ++a) {
-                const float lw = data_alw[abase + a];
-                if (lw <= -1.0e10) {
-                    continue;
-                }
-                const uint k_off = (abase + a) * p.HD;
-                float dot = 0.0;
-                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                    const uint d = lane + e * SG_SIZE;
-                    if (d < p.HD) {
-                        dot = fma(q_reg[e], float(data_ak[k_off + d]), dot);
-                    }
-                }
-                float sc = subgroupAdd(dot) + lw;
-                best_hop = max(best_hop, sc);
-            }
-
-            // Lux Post-RoPE Convex Hull Zero-Breaker upper bound: max_{t in blk} (q . k_t) <= q . k_mid + |q| . k_rad
-            const uint mid_off = (abase + 0u) * p.HD;
-            const uint rad_off = (abase + 1u) * p.HD;
-            float hull_dot = 0.0;
+    float q_reg[MAX_HPW][TB][MAX_DPL];
+    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+        const uint h_loc  = sg + hi * N_SG;
+        const uint h_glob = kvh * G + h_loc;
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            const uint tok    = min(tok0 + t, p.neq1 - 1u);
+            const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
             [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
                 const uint d = lane + e * SG_SIZE;
-                if (d < p.HD) {
-                    const float qv = q_reg[e];
-                    hull_dot = fma(qv, float(data_hull[mid_off + d]), hull_dot);
-                    hull_dot = fma(abs(qv), float(data_hull[rad_off + d]), hull_dot);
-                }
+                q_reg[hi][t][e] = (t < t_cnt && h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
             }
-            best_hull = subgroupAdd(hull_dot);
-        }
-        if (lane == 0u) {
-            data_hscore[out_base + blk] = vec2(best_hop, best_hull);
         }
     }
+
+    for (uint blk = split; blk < p.n_blks; blk += p.score_splits) {
+        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+        if (data_built[built_idx] == 0u) {
+            if (lane == 0u) {
+                [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                    const uint h_loc = sg + hi * N_SG;
+                    if (h_loc < G) {
+                        const uint h_glob = kvh * G + h_loc;
+                        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                            if (t < t_cnt) {
+                                const uint rz = iq3 * p.neq1 + tok0 + t;
+                                data_hscore[(rz * p.neq2 + h_glob) * p.n_blks + blk] = vec2(-1.0e20, -1.0e20);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        const uint abase = built_idx * 2u;
+#if MAX_HD == 128
+        {
+            const uint d = tid & 127u;
+            if (d < p.HD) {
+                if (tid < 128u) {
+                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+                } else {
+                    s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
+                    s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
+                }
+            }
+        }
+#else
+        for (uint d = tid; d < p.HD; d += 256u) {
+            s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d];
+            s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d];
+            s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
+            s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
+        }
+#endif
+        if (tid < 2u) {
+            s_alw[tid] = data_alw[abase + tid];
+        }
+        barrier();
+
+        const float lw0 = s_alw[0];
+        const float lw1 = s_alw[1];
+        float k0_r[MAX_DPL];
+        float k1_r[MAX_DPL];
+        float hm_r[MAX_DPL];
+        float hr_r[MAX_DPL];
+        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+            if (e * SG_SIZE >= p.HD) {
+                break;
+            }
+            const uint d = lane + e * SG_SIZE;
+            const bool v = d < p.HD;
+            k0_r[e] = (v && lw0 > -1.0e10) ? float(s_ak[0][d]) : 0.0;
+            k1_r[e] = (v && lw1 > -1.0e10) ? float(s_ak[1][d]) : 0.0;
+            hm_r[e] = v ? float(s_hull[0][d]) : 0.0;
+            hr_r[e] = v ? float(s_hull[1][d]) : 0.0;
+        }
+
+        [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+            const uint h_loc = sg + hi * N_SG;
+            if (h_loc >= G) {
+                continue;
+            }
+            const uint h_glob = kvh * G + h_loc;
+            [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                if (t >= t_cnt) {
+                    break;
+                }
+                float best_hop = -1.0e20;
+                if (lw0 > -1.0e10) {
+                    float dot = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        if (e * SG_SIZE >= p.HD) { break; }
+                        if (lane + e * SG_SIZE < p.HD) {
+                            dot = fma(q_reg[hi][t][e], k0_r[e], dot);
+                        }
+                    }
+                    best_hop = max(best_hop, subgroupAdd(dot) + lw0);
+                }
+                if (lw1 > -1.0e10) {
+                    float dot = 0.0;
+                    [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                        if (e * SG_SIZE >= p.HD) { break; }
+                        if (lane + e * SG_SIZE < p.HD) {
+                            dot = fma(q_reg[hi][t][e], k1_r[e], dot);
+                        }
+                    }
+                    best_hop = max(best_hop, subgroupAdd(dot) + lw1);
+                }
+                float hull_dot = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    if (e * SG_SIZE >= p.HD) { break; }
+                    if (lane + e * SG_SIZE < p.HD) {
+                        const float qv = q_reg[hi][t][e];
+                        hull_dot = fma(qv, hm_r[e], hull_dot);
+                        hull_dot = fma(abs(qv), hr_r[e], hull_dot);
+                    }
+                }
+                const float best_hull = subgroupAdd(hull_dot);
+                if (lane == 0u) {
+                    const uint rz = iq3 * p.neq1 + tok0 + t;
+                    data_hscore[(rz * p.neq2 + h_glob) * p.n_blks + blk] = vec2(best_hop, best_hull);
+                }
+            }
+        }
+        barrier();
+    }
+#else
+    const uint tok = row_z % p.neq1;
+    const uint iq3 = row_z / p.neq1;
+    const uint ik3 = iq3 / (p.neq3 / p.nek3);
+
+    // Load G query heads for this KV head into registers once (GQA-grouped -> Gx fewer DRAM reads of ak+hull)
+    float q_reg[MAX_HPW][MAX_DPL];
+    [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+        const uint h_loc  = sg + hi * N_SG;
+        const uint h_glob = kvh * G + h_loc;
+        const uint q_base = iq3 * p.q_s3 + h_glob * p.q_s2 + tok * p.q_s1;
+        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+            const uint d = lane + e * SG_SIZE;
+            q_reg[hi][e] = (h_loc < G && d < p.HD) ? (data_q[q_base + d] * p.scale) : 0.0;
+        }
+    }
+
+    for (uint blk = split; blk < p.n_blks; blk += p.score_splits) {
+        const uint built_idx = (ik3 * p.cap_blks + blk) * p.nek2 + kvh;
+        if (data_built[built_idx] == 0u) {
+            if (lane == 0u) {
+                [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                    const uint h_loc = sg + hi * N_SG;
+                    if (h_loc < G) {
+                        const uint h_glob = kvh * G + h_loc;
+                        data_hscore[(row_z * p.neq2 + h_glob) * p.n_blks + blk] = vec2(-1.0e20, -1.0e20);
+                    }
+                }
+            }
+            continue;
+        }
+
+        const uint abase = built_idx * 2u;
+#if MAX_HD == 128
+        {
+            const uint d = tid & 127u;
+            if (d < p.HD) {
+                if (tid < 128u) {
+                    s_ak[0][d] = data_ak[(abase + 0u) * p.HD + d];
+                    s_ak[1][d] = data_ak[(abase + 1u) * p.HD + d];
+                } else {
+                    s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
+                    s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
+                }
+            }
+        }
+#else
+        for (uint d = tid; d < p.HD; d += 256u) {
+            s_ak[0][d]   = data_ak[(abase + 0u) * p.HD + d];
+            s_ak[1][d]   = data_ak[(abase + 1u) * p.HD + d];
+            s_hull[0][d] = data_hull[(abase + 0u) * p.HD + d];
+            s_hull[1][d] = data_hull[(abase + 1u) * p.HD + d];
+        }
+#endif
+        if (tid < 2u) {
+            s_alw[tid] = data_alw[abase + tid];
+        }
+        barrier();
+
+        const float lw0 = s_alw[0];
+        const float lw1 = s_alw[1];
+        float k_r[MAX_DPL];
+        float h_r[MAX_DPL];
+
+        float best_hop[MAX_HPW];
+        [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+            best_hop[hi] = -1.0e20;
+        }
+
+        if (lw0 > -1.0e10) {
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                if (e * SG_SIZE >= p.HD) { break; }
+                const uint d = lane + e * SG_SIZE;
+                k_r[e] = (d < p.HD) ? float(s_ak[0][d]) : 0.0;
+            }
+            [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                const uint h_loc = sg + hi * N_SG;
+                if (h_loc >= G) { continue; }
+                float dot = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    if (e * SG_SIZE >= p.HD) { break; }
+                    if (lane + e * SG_SIZE < p.HD) {
+                        dot = fma(q_reg[hi][e], k_r[e], dot);
+                    }
+                }
+                best_hop[hi] = max(best_hop[hi], subgroupAdd(dot) + lw0);
+            }
+        }
+
+        if (lw1 > -1.0e10) {
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                if (e * SG_SIZE >= p.HD) { break; }
+                const uint d = lane + e * SG_SIZE;
+                k_r[e] = (d < p.HD) ? float(s_ak[1][d]) : 0.0;
+            }
+            [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                const uint h_loc = sg + hi * N_SG;
+                if (h_loc >= G) { continue; }
+                float dot = 0.0;
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    if (e * SG_SIZE >= p.HD) { break; }
+                    if (lane + e * SG_SIZE < p.HD) {
+                        dot = fma(q_reg[hi][e], k_r[e], dot);
+                    }
+                }
+                best_hop[hi] = max(best_hop[hi], subgroupAdd(dot) + lw1);
+            }
+        }
+
+        // Lux Post-RoPE Convex Hull Zero-Breaker upper bound: max_{t in blk} (q . k_t) <= q . k_mid + |q| . k_rad
+        [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+            if (e * SG_SIZE >= p.HD) { break; }
+            const uint d = lane + e * SG_SIZE;
+            k_r[e] = (d < p.HD) ? float(s_hull[0][d]) : 0.0;
+            h_r[e] = (d < p.HD) ? float(s_hull[1][d]) : 0.0;
+        }
+        [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+            const uint h_loc = sg + hi * N_SG;
+            if (h_loc >= G) { continue; }
+            float hull_dot = 0.0;
+            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                if (e * SG_SIZE >= p.HD) { break; }
+                if (lane + e * SG_SIZE < p.HD) {
+                    const float qv = q_reg[hi][e];
+                    hull_dot = fma(qv, k_r[e], hull_dot);
+                    hull_dot = fma(abs(qv), h_r[e], hull_dot);
+                }
+            }
+            const float best_hull = subgroupAdd(hull_dot);
+            if (lane == 0u) {
+                const uint h_glob = kvh * G + h_loc;
+                data_hscore[(row_z * p.neq2 + h_glob) * p.n_blks + blk] = vec2(best_hop[hi], best_hull);
+            }
+        }
+        barrier();
+    }
+#endif
 }
