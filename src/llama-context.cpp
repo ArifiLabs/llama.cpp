@@ -391,6 +391,7 @@ llama_context::llama_context(
     cparams.qsa_photon_topk   = params.qsa_photon_topk;
     cparams.photon_open       = params.photon_open;
     cparams.kv_size_init      = params.kv_size_init;
+    cparams.kv_tail           = params.kv_tail;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -453,7 +454,7 @@ llama_context::llama_context(
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
-        if (!LLAMA_KV_ROWS_DISABLE && !cparams.qsa_photon && cparams.photon_open < 0.0f) {
+        if (!LLAMA_KV_ROWS_DISABLE && !cparams.qsa_photon && cparams.photon_open < 0.0f && cparams.kv_tail == 0) {
             cparams.auto_fkvr = cparams.kv_unified;
         } else {
             if (LLAMA_KV_ROWS_DISABLE) {
@@ -526,6 +527,9 @@ llama_context::llama_context(
     }
     if (cparams.kv_size_init > 0) {
         LLAMA_LOG_INFO("%s: kv_size_init          = %u\n", __func__, cparams.kv_size_init);
+    }
+    if (cparams.kv_tail > 0) {
+        LLAMA_LOG_INFO("%s: kv_tail               = %u\n", __func__, cparams.kv_tail);
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -631,6 +635,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory && cparams.kv_tail > 0) {
+            memory->enable_kv_tail(cparams.kv_tail);
+        }
     }
 
     // init backends
@@ -5057,6 +5064,7 @@ llama_context_params llama_context_default_params() {
         /*.qsa_photon_topk             =*/ 0,
         /*.photon_open                 =*/ -1.0f,
         /*.kv_size_init                =*/ 0,
+        /*.kv_tail                     =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

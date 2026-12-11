@@ -86,6 +86,10 @@ public:
     void set_kv_size_max(uint32_t kv_size_max) override;
     bool grow_if_needed(uint32_t min_extra) override;
     bool consume_needs_reserve() override;
+    void enable_kv_tail(uint32_t kv_tail) override {
+        if (kv_base) kv_base->enable_kv_tail(kv_tail);
+        if (kv_swa)  kv_swa->enable_kv_tail(kv_tail);
+    }
 
     //
     // llama_kv_cache_iswa specific API

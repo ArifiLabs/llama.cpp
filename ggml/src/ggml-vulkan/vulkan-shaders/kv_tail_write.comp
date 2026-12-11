@@ -1,0 +1,96 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#ifndef PICK_PASS
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef PICK_PASS
+
+layout (binding = 0) readonly buffer I   { uint data_i[]; };
+layout (binding = 1) buffer          WIN { uint data_win[]; };
+
+#else
+
+layout (binding = 0) readonly  buffer S     { float     data_s[]; };
+layout (binding = 1) readonly  buffer I     { uint      data_i[]; };
+layout (binding = 2) readonly  buffer WIN   { uint      data_win[]; };
+layout (binding = 3) writeonly buffer TAIL  { float16_t data_tail[]; };
+layout (binding = 4) writeonly buffer TCELL { uint      data_tcell[]; };
+
+#endif
+
+layout (push_constant) uniform parameter {
+    uint n_tok;
+    uint row_elems;
+    uint kv_size;
+    uint n_stream;
+    uint tail_n;
+    uint tail_mask;
+    uint src0_s1;
+    uint is_i64;
+    uint direct_mode;
+} p;
+
+void main() {
+    const uint SINK_N    = 8u;
+    const uint tot_slots = p.tail_n + SINK_N;
+#ifdef PICK_PASS
+    const uint r = gl_GlobalInvocationID.x;
+    if (r >= p.n_tok) {
+        return;
+    }
+    const uint gcell = data_i[r * (1u + p.is_i64)];
+    const uint strm  = gcell / p.kv_size;
+    const uint cell  = gcell % p.kv_size;
+    if (strm < p.n_stream) {
+        const uint slot  = (cell < SINK_N) ? (p.tail_n + cell) : (cell & p.tail_mask);
+        const uint gslot = strm * tot_slots + slot;
+        atomicMax(data_win[gslot], r + 1u);
+    }
+#else
+    const uint tid = gl_LocalInvocationID.x;
+    uint r     = 0u;
+    uint gslot = 0u;
+    uint cell  = 0u;
+
+    if (p.direct_mode != 0u) {
+        r = gl_WorkGroupID.x;
+        if (r >= p.n_tok) {
+            return;
+        }
+        const uint gcell = data_i[r * (1u + p.is_i64)];
+        const uint strm  = gcell / p.kv_size;
+        if (strm >= p.n_stream) {
+            return;
+        }
+        cell = gcell % p.kv_size;
+        const uint slot = (cell < SINK_N) ? (p.tail_n + cell) : (cell & p.tail_mask);
+        gslot = strm * tot_slots + slot;
+    } else {
+        gslot = gl_WorkGroupID.x;
+        if (gslot >= p.n_stream * tot_slots) {
+            return;
+        }
+        const uint w = data_win[gslot];
+        if (w == 0u) {
+            return;
+        }
+        r = w - 1u;
+        const uint gcell = data_i[r * (1u + p.is_i64)];
+        cell = gcell % p.kv_size;
+    }
+
+    const uint s_base = r * p.src0_s1;
+    const uint d_base = gslot * p.row_elems;
+    for (uint d = tid; d < p.row_elems; d += 256u) {
+        data_tail[d_base + d] = float16_t(data_s[s_base + d]);
+    }
+    if (tid == 0u) {
+        data_tcell[gslot] = cell;
+    }
+#endif
+}

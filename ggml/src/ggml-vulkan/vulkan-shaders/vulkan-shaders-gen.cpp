@@ -1219,6 +1219,22 @@ void process_shaders() {
         string_to_spv("photon_prefill_prune_sg"  + sg, "photon_prefill_prune.comp",  {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
     }
 
+    // arifi v1.2.5: standalone FP16 KV precision tail (--kv-tail N)
+    string_to_spv("kv_tail_inval",       "kv_tail_inval.comp",       {});
+    string_to_spv("kv_tail_write_pick",  "kv_tail_write.comp",       {{"PICK_PASS", "1"}});
+    string_to_spv("kv_tail_write_copy",  "kv_tail_write.comp",       {});
+    string_to_spv("kv_tail_scatter_f16", "kv_tail_scatter_f16.comp", {});
+    string_to_spv("kv_tail_mask_patch",  "kv_tail_mask_split.comp",  {});
+    for (const std::string sg : {"16", "32", "64"}) {
+        const std::string wg = (sg == "64") ? "512" : "256";
+        string_to_spv("kv_tail_filter_idx_sg" + sg, "kv_tail_mask_split.comp", {{"SPARSE_IDX", "1"}, {"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
+        string_to_spv("kv_tail_attn_sg"       + sg, "kv_tail_attn.comp",       {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
+        if (sg == "32" || sg == "64") {
+            string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            string_to_spv("kv_tail_attn_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}});
+        }
+    }
+
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 

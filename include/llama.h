@@ -469,6 +469,7 @@ extern "C" {
         int32_t qsa_photon_topk;  // clamp QSA raw top-k selection budget (0 = model default)
         float   photon_open;      // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio in [0.0, 1.0] (< 0 = disabled)
         uint32_t kv_size_init;    // initial KV cache allocation per sequence when growing dynamically (0 = disabled, allocate full n_ctx)
+        uint32_t kv_tail;         // opt-in native Vulkan FP16 KV precision tail size (tokens, power-of-2 in [64, 2048], 0 = disabled)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

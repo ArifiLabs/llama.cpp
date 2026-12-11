@@ -64,6 +64,10 @@ public:
 
     // llama_kv_cache_msa specific API
 
+    void enable_kv_tail(uint32_t kv_tail) override {
+        if (kv_base) kv_base->enable_kv_tail(kv_tail);
+    }
+
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_idx () const;
 

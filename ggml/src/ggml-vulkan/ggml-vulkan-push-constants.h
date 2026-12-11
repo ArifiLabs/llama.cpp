@@ -1269,10 +1269,87 @@ struct vk_op_photon_atom_attn_push_constants {
     uint32_t sm_s1;
     uint32_t sm_s3;
     uint32_t mode;
+    uint32_t out_splits;
     float    scale;
     float    log_alpha;
 };
 static_assert(sizeof(vk_op_photon_atom_attn_push_constants) <= 128, "photon_atom_attn pc > 128B");
+
+struct vk_op_kv_tail_inval_push_constants {
+    uint32_t count;
+    uint32_t min_cell;
+    uint32_t max_cell;
+};
+static_assert(sizeof(vk_op_kv_tail_inval_push_constants) <= 128, "kv_tail_inval pc > 128B");
+
+struct vk_op_kv_tail_write_push_constants {
+    uint32_t n_tok;
+    uint32_t row_elems;
+    uint32_t kv_size;
+    uint32_t n_stream;
+    uint32_t tail_n;
+    uint32_t tail_mask;
+    uint32_t src0_s1;
+    uint32_t is_i64;
+    uint32_t direct_mode;
+};
+static_assert(sizeof(vk_op_kv_tail_write_push_constants) <= 128, "kv_tail_write pc > 128B");
+
+struct vk_op_kv_tail_scatter_push_constants {
+    uint32_t HS;
+    uint32_t nh;
+    uint32_t KV;
+    uint32_t tail_n;
+    uint32_t stream0;
+    uint32_t row_elems;
+};
+static_assert(sizeof(vk_op_kv_tail_scatter_push_constants) <= 128, "kv_tail_scatter pc > 128B");
+
+struct vk_op_kv_tail_mask_split_push_constants {
+    uint32_t KV;
+    uint32_t nem1;
+    uint32_t neq3;
+    uint32_t nek3;
+    uint32_t tail_n;
+    uint32_t tail_mask;
+    uint32_t stream0;
+    uint32_t nbm1;
+    uint32_t nbm3;
+    uint32_t n_kv_max;
+    uint32_t in_s1;
+    uint32_t in_s3;
+    uint32_t tail_words;
+};
+static_assert(sizeof(vk_op_kv_tail_mask_split_push_constants) <= 128, "kv_tail_mask_split pc > 128B");
+
+struct vk_op_kv_tail_attn_push_constants {
+    uint32_t HD;
+    uint32_t KV;
+    uint32_t tail_n;
+    uint32_t tail_splits;
+    uint32_t tail_split_base;
+    uint32_t out_splits;
+    uint32_t neq1;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t stream0;
+    uint32_t q_s1;
+    uint32_t q_s2;
+    uint32_t q_s3;
+    uint32_t m_s1;
+    uint32_t m_s3;
+    uint32_t k_s1;
+    uint32_t k_s2;
+    uint32_t k_s3;
+    uint32_t v_s1;
+    uint32_t v_s2;
+    uint32_t v_s3;
+    uint32_t flags;
+    float    scale;
+};
+static_assert(sizeof(vk_op_kv_tail_attn_push_constants) <= 128, "kv_tail_attn pc > 128B");
 
 struct vk_op_photon_merge_reduce_push_constants {
     uint32_t D;

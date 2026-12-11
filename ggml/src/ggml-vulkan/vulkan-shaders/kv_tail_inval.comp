@@ -1,0 +1,22 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) buffer TCELL { uint data_tcell[]; };
+
+layout (push_constant) uniform parameter {
+    uint count;
+    uint min_cell;
+    uint max_cell;
+} p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    const uint c = data_tcell[i];
+    if (c != 0xFFFFFFFFu && c >= p.min_cell && c <= p.max_cell) {
+        data_tcell[i] = 0xFFFFFFFFu;
+    }
+}

@@ -71,6 +71,7 @@ struct llama_cparams {
     int32_t qsa_photon_topk  = 0;     // clamp QSA raw selection budget (0 = model default)
     float   photon_open      = -1.0f; // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio (< 0 = disabled)
     uint32_t kv_size_init    = 0;     // initial KV cells per sequence for dynamic KV growth (0 = disabled)
+    uint32_t kv_tail         = 0;     // opt-in native Vulkan FP16 KV precision tail size (0 = disabled)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

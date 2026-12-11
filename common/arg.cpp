@@ -1854,6 +1854,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PHOTON_OPEN"));
     add_opt(common_arg(
+        {"--kv-tail"}, "N",
+        "keep the 8 attention-sink tokens (cells 0..7) and most recent N KV tokens per stream in an exact FP16 shadow ring when KV cache is quantized (rounded up to power-of-2 in [64, 2048]; default: 0 = disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: --kv-tail must be >= 0 (got %d)\n", value));
+            }
+            params.kv_tail = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_TAIL"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

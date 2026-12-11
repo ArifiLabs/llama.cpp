@@ -67,6 +67,10 @@ public:
     // llama_kv_cache_dsa_iswa specific API
     //
 
+    void enable_kv_tail(uint32_t kv_tail) override {
+        if (kv_swa) kv_swa->enable_kv_tail(kv_tail);
+    }
+
     llama_kv_cache_dsa * get_dsa() const;
     llama_kv_cache     * get_swa() const;
 

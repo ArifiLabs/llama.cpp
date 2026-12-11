@@ -1,0 +1,156 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#ifdef SPARSE_IDX
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#ifndef SG_SIZE
+#define SG_SIZE 32u
+#endif
+#ifndef WG_SIZE
+#define WG_SIZE 256
+#endif
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer I_IN     { int32_t data_i_in[]; };
+layout (binding = 1) readonly  buffer TCELL    { uint    data_tcell[]; };
+layout (binding = 2) writeonly buffer I_OUT    { int32_t data_i_out[]; };
+layout (binding = 3) writeonly buffer SEL_BITS { uint    data_sel_bits[]; };
+
+const uint WG_U = uint(WG_SIZE);
+const uint N_SG = WG_U / SG_SIZE;
+
+shared uint s_bits[68];
+shared uint s_counts[32];
+
+#else
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer M_IN  { uint16_t data_m_in[]; };
+layout (binding = 1) readonly  buffer TCELL { uint     data_tcell[]; };
+layout (binding = 2) writeonly buffer M_OUT { uint16_t data_m_out[]; };
+
+#endif
+
+layout (push_constant) uniform parameter {
+    uint KV;
+    uint nem1;
+    uint neq3;
+    uint nek3;
+    uint tail_n;
+    uint tail_mask;
+    uint stream0;
+    uint nbm1;
+    uint nbm3;
+    uint n_kv_max;
+    uint in_s1;
+    uint in_s3;
+    uint tail_words;
+} p;
+
+void main() {
+    const uint SINK_N    = 8u;
+    const uint tot_slots = p.tail_n + SINK_N;
+#ifdef SPARSE_IDX
+    const uint i1   = gl_WorkGroupID.x;
+    const uint i3   = gl_WorkGroupID.z;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint ik3  = i3 / (p.neq3 / p.nek3);
+    const uint strm = p.stream0 + ik3;
+
+    if (tid < p.tail_words) {
+        s_bits[tid] = 0u;
+    }
+    barrier();
+
+    const uint in_base  = i3 * p.in_s3 + i1 * p.in_s1;
+    const uint out_base = (i3 * p.nem1 + i1) * p.n_kv_max;
+
+    const uint seg       = (p.n_kv_max + N_SG - 1u) / N_SG;
+    const uint seg_begin = min(sg * seg, p.n_kv_max);
+    const uint seg_end   = min(seg_begin + seg, p.n_kv_max);
+
+    uint count = 0u;
+    for (uint k0 = seg_begin; k0 < seg_end; k0 += SG_SIZE) {
+        const uint k = k0 + lane;
+        bool keep = false;
+        if (k < seg_end) {
+            const int c = data_i_in[in_base + k];
+            if (c >= 0 && uint(c) < p.KV) {
+                const uint uc   = uint(c);
+                const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
+                if (data_tcell[strm * tot_slots + slot] == uc) {
+                    atomicOr(s_bits[slot >> 5], 1u << (slot & 31u));
+                } else {
+                    keep = true;
+                }
+            }
+        }
+        count += subgroupBallotBitCount(subgroupBallot(keep));
+    }
+
+    if (lane == 0u) {
+        s_counts[sg] = count;
+    }
+    barrier();
+
+    uint out_slot = 0u;
+    uint total    = 0u;
+    for (uint s = 0u; s < N_SG; ++s) {
+        out_slot += (s < sg) ? s_counts[s] : 0u;
+        total    += s_counts[s];
+    }
+
+    if (count > 0u) {
+        for (uint k0 = seg_begin; k0 < seg_end; k0 += SG_SIZE) {
+            const uint k = k0 + lane;
+            int  c    = -1;
+            bool keep = false;
+            if (k < seg_end) {
+                c = data_i_in[in_base + k];
+                if (c >= 0 && uint(c) < p.KV) {
+                    const uint uc   = uint(c);
+                    const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
+                    keep = (data_tcell[strm * tot_slots + slot] != uc);
+                }
+            }
+            const uvec4 b = subgroupBallot(keep);
+            if (keep) {
+                data_i_out[out_base + out_slot + subgroupBallotExclusiveBitCount(b)] = c;
+            }
+            out_slot += subgroupBallotBitCount(b);
+        }
+    }
+
+    for (uint k = total + tid; k < p.n_kv_max; k += WG_U) {
+        data_i_out[out_base + k] = -1;
+    }
+
+    if (tid < p.tail_words) {
+        data_sel_bits[(i3 * p.nem1 + i1) * p.tail_words + tid] = s_bits[tid];
+    }
+#else
+    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= p.KV) {
+        return;
+    }
+    const uint i1   = gl_WorkGroupID.y;
+    const uint i3   = gl_WorkGroupID.z;
+    const uint ik3  = i3 / (p.neq3 / p.nek3);
+    const uint strm = p.stream0 + ik3;
+
+    const uint slot  = (c < SINK_N) ? (p.tail_n + c) : (c & p.tail_mask);
+    const uint tcell = data_tcell[strm * tot_slots + slot];
+    const uint16_t v = (tcell == c) ? uint16_t(0xFC00u) : data_m_in[i3 * p.nbm3 + i1 * p.nbm1 + c];
+    data_m_out[(i3 * p.nem1 + i1) * p.KV + c] = v;
+#endif
+}

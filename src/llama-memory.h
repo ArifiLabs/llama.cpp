@@ -164,6 +164,9 @@ struct llama_memory_i {
     virtual void set_kv_size_max(uint32_t kv_size_max) { GGML_UNUSED(kv_size_max); }
     virtual bool grow_if_needed(uint32_t min_extra) { GGML_UNUSED(min_extra); return false; }
     virtual bool consume_needs_reserve() { return false; }
+
+    // standalone FP16 KV precision tail (opt-in via --kv-tail N)
+    virtual void enable_kv_tail(uint32_t kv_tail) { GGML_UNUSED(kv_tail); }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

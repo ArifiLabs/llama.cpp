@@ -1,0 +1,41 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer TAIL  { float16_t data_tail[]; };
+layout (binding = 1) readonly  buffer TCELL { uint      data_tcell[]; };
+layout (binding = 2) writeonly buffer DST   { float16_t data_dst[]; };
+
+layout (push_constant) uniform parameter {
+    uint HS;
+    uint nh;
+    uint KV;
+    uint tail_n;
+    uint stream0;
+    uint row_elems;
+} p;
+
+void main() {
+    const uint slot  = gl_WorkGroupID.x;
+    const uint s     = gl_WorkGroupID.y;
+    const uint strm  = p.stream0 + s;
+    const uint gslot = strm * p.tail_n + slot;
+    const uint cell  = data_tcell[gslot];
+    if (cell >= p.KV) {
+        return;
+    }
+
+    const uint tid      = gl_LocalInvocationID.x;
+    const uint src_base = gslot * p.row_elems;
+    const uint s_stride = p.HS * p.KV * p.nh;
+    const uint h_stride = p.HS * p.KV;
+
+    for (uint idx = tid; idx < p.row_elems; idx += 256u) {
+        const uint h = idx / p.HS;
+        const uint d = idx % p.HS;
+        data_dst[s * s_stride + h * h_stride + cell * p.HS + d] = data_tail[src_base + idx];
+    }
+}

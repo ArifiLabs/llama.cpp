@@ -48,6 +48,7 @@ layout (push_constant) uniform parameter {
     uint sm_s1;
     uint sm_s3;
     uint mode;       // 0 = QSA Hopfield Residual F16 mask (#8511), 1 = Dense PHOTON (#8510), 2 = QSA Residual I32 coverage
+    uint out_splits; // total splits in data_atom (>= atom_splits; > atom_splits when KV tail splits follow)
     float scale;
     float log_alpha;
 } p;
@@ -314,8 +315,8 @@ void main() {
             break;
         }
         const uint tok          = tok0 + t;
-        const uint o_slot_base  = D * ne1 * (split + p.atom_splits * (tok + ne2 * iq3));
-        const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.atom_splits + ne1 * 2u * (split + p.atom_splits * (tok + ne2 * iq3));
+        const uint o_slot_base  = D * ne1 * (split + p.out_splits * (tok + ne2 * iq3));
+        const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.out_splits + ne1 * 2u * (split + p.out_splits * (tok + ne2 * iq3));
         [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
             const uint h_loc = sg + hi * N_SG;
             if (h_loc >= G) {
@@ -514,8 +515,8 @@ void main() {
     const uint ne2 = p.neq1;
     const uint ne3 = p.neq3;
     const uint D   = p.HD;
-    const uint o_slot_base  = D * ne1 * (split + p.atom_splits * (tok + ne2 * iq3));
-    const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.atom_splits + ne1 * 2u * (split + p.atom_splits * (tok + ne2 * iq3));
+    const uint o_slot_base  = D * ne1 * (split + p.out_splits * (tok + ne2 * iq3));
+    const uint lm_slot_base = D * ne1 * ne2 * ne3 * p.out_splits + ne1 * 2u * (split + p.out_splits * (tok + ne2 * iq3));
 
     [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
         const uint h_loc = sg + hi * N_SG;

@@ -852,6 +852,23 @@ struct vk_photon_bank {
     std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
 };
 
+struct vk_kv_tail_bank {
+    const vk_buffer_struct * dev_buf = nullptr;
+    uint64_t base_offset         = 0;
+    uint64_t stream_stride_bytes = 0;
+    uint64_t total_bytes         = 0;
+    uint32_t row_elems           = 0;
+    uint32_t kv_size             = 0;
+    uint32_t n_stream            = 1;
+    uint32_t tail_n              = 0;
+    uint32_t tot_slots           = 0; // tail_n + 8 pinned attention-sink slots (cells 0..7)
+    vk_buffer data;
+    vk_buffer cell_id;
+    vk_buffer win;
+    bool     need_full_clear     = true;
+    std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -1347,6 +1364,15 @@ struct vk_device_struct {
     vk_pipeline pipeline_photon_prefill_score_hd256_q2;
     vk_pipeline pipeline_photon_prefill_score_hd128_q4;
     vk_pipeline pipeline_photon_prefill_prune;
+    vk_pipeline pipeline_kv_tail_inval;
+    vk_pipeline pipeline_kv_tail_write_pick;
+    vk_pipeline pipeline_kv_tail_write_copy;
+    vk_pipeline pipeline_kv_tail_scatter_f16;
+    vk_pipeline pipeline_kv_tail_mask_patch;
+    vk_pipeline pipeline_kv_tail_filter_idx;
+    vk_pipeline pipeline_kv_tail_attn;
+    vk_pipeline pipeline_kv_tail_attn_hd128;
+    vk_pipeline pipeline_kv_tail_attn_hd256;
     bool photon_supported = false;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
@@ -1364,6 +1390,10 @@ struct vk_device_struct {
 
     std::mutex photon_mutex;
     std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_photon_bank> photon_banks;
+
+    std::mutex kv_tail_mutex;
+    std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_kv_tail_bank> kv_tail_banks;
+    std::atomic<uint32_t> kv_tail_count { 0 };
 
     ggml_backend_buffer_type buffer_type;
 
@@ -1644,6 +1674,7 @@ struct ggml_backend_vk_context {
     size_t add_rms_partials_logical_offset {};
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, small_upload_buf;
     vk_buffer photon_atom_buf, photon_hscore_buf, photon_opened_buf, photon_bscore_buf;
+    vk_buffer kv_tail_mask_buf, kv_tail_idx_buf, kv_tail_sel_buf;
     size_t small_upload_off = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

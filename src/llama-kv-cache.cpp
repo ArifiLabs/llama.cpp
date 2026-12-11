@@ -489,18 +489,69 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::enable_kv_tail(uint32_t kv_tail) {
+    m_kv_tail = kv_tail;
+    register_kv_tail();
+}
+
+void llama_kv_cache::register_kv_tail() const {
+    if (m_kv_tail == 0 || is_indexer || v_trans || ctxs_bufs.no_alloc || layers.empty()) {
+        return;
+    }
+    if (!ggml_is_quantized(m_type_k) && !ggml_is_quantized(m_type_v)) {
+        return;
+    }
+    using reg_fn_t = void (*)(const ggml_tensor *, uint32_t);
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    reg_fn_t fn = reg ? (reg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_kv_tail_register") : nullptr;
+    if (!fn) {
+        return;
+    }
+    uint32_t tn = 64u;
+    while (tn < m_kv_tail && tn < 2048u) {
+        tn <<= 1;
+    }
+    uint32_t n_reg = 0;
+    size_t tail_bytes = 0;
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v) {
+            continue;
+        }
+        if (ggml_is_quantized(layer.k->type) && layer.k->buffer) {
+            fn(layer.k, tn);
+            n_reg++;
+            tail_bytes += (size_t) std::max<int64_t>(1, layer.k->ne[2]) * tn * (size_t) layer.k->ne[0] * sizeof(ggml_fp16_t);
+        }
+        if (ggml_is_quantized(layer.v->type) && layer.v->buffer) {
+            fn(layer.v, tn);
+            n_reg++;
+            tail_bytes += (size_t) std::max<int64_t>(1, layer.v->ne[2]) * tn * (size_t) layer.v->ne[0] * sizeof(ggml_fp16_t);
+        }
+    }
+    if (n_reg > 0) {
+        LLAMA_LOG_INFO("%s: %sVulkan FP16 KV precision tail enabled (%u tokens + 8 sinks/stream, %u quantized tensors, %.2f MiB)\n",
+                __func__, m_name_tag.c_str(), tn, n_reg, (double) tail_bytes / (1024.0 * 1024.0));
+    }
+}
+
 void llama_kv_cache::invalidate_photon(int32_t min_cell, int32_t max_cell) const {
     using fn_t = void (*)(ggml_backend_buffer_t, int32_t, int32_t);
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
-    fn_t fn = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_photon_invalidate") : nullptr;
-    if (!fn) {
+    fn_t fn_photon = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_photon_invalidate") : nullptr;
+    fn_t fn_tail   = (reg && m_kv_tail > 0) ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_kv_tail_invalidate") : nullptr;
+    if (!fn_photon && !fn_tail) {
         return;
     }
     ggml_backend_buffer_t last_buf = nullptr;
     for (const auto & layer : layers) {
         if (layer.k && layer.k->buffer && layer.k->buffer != last_buf) {
             last_buf = layer.k->buffer;
-            fn(last_buf, min_cell, max_cell);
+            if (fn_photon) fn_photon(last_buf, min_cell, max_cell);
+            if (fn_tail)   fn_tail(last_buf, min_cell, max_cell);
+        }
+        if (fn_tail && layer.v && layer.v->buffer && layer.v->buffer != last_buf) {
+            last_buf = layer.v->buffer;
+            fn_tail(last_buf, min_cell, max_cell);
         }
     }
 }
@@ -1596,6 +1647,7 @@ bool llama_kv_cache::grow(uint32_t new_size) {
     }
 
     invalidate_photon(0, -1);
+    register_kv_tail();
     needs_reserve = true;
 
     const size_t new_bytes = total_size();

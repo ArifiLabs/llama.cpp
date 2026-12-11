@@ -158,6 +158,7 @@ public:
     void set_kv_size_max(uint32_t kv_size_max) override;
     bool grow_if_needed(uint32_t min_extra) override;
     bool consume_needs_reserve() override;
+    void enable_kv_tail(uint32_t kv_tail) override;
 
     uint32_t get_kv_size_max() const { return kv_size_max; }
     uint32_t compute_grow_target(uint32_t min_extra) const;
@@ -283,6 +284,7 @@ public:
 
 private:
     void invalidate_photon(int32_t min_cell = 0, int32_t max_cell = -1) const;
+    void register_kv_tail() const;
 
     const llama_model & model;
     const llama_hparams & hparams;
@@ -312,6 +314,7 @@ private:
     bool        m_offload = true;
     std::string m_name_tag;
     uint32_t    kv_size_max = 0;
+    uint32_t    m_kv_tail   = 0;
     bool        needs_reserve = false;
 
     const uint32_t n_seq_max = 1;
