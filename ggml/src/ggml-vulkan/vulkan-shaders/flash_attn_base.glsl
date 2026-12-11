@@ -100,6 +100,7 @@ uint32_t fa_gp = 0;
 uint32_t fa_kgroup() { const uint32_t g = (p.mask_n_head_log2 >> 25) & 0x3Fu; return g > 1u ? g : 1u; }
 bool fa_kgroup_plant() { return (p.mask_n_head_log2 & 0x80000000u) != 0u; }
 
+#define PARTIAL_OUT_BIT (1<<23)
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
 

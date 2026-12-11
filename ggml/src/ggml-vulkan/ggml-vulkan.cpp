@@ -5761,6 +5761,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
+    if (device->subgroup_arithmetic && device->subgroup_require_full_support &&
+        device->subgroup_size <= 64u &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256u &&
+        device->properties.limits.maxComputeSharedMemorySize >= 17408u) {
+        ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_union, "fa_sparse_union",
+                                fa_sparse_union_len, fa_sparse_union_data, "main", 2,
+                                sizeof(vk_op_fa_sparse_union_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
+    }
 
     // arifi v1.2.2-rc4: native Vulkan PHOTON-Hopfield pipelines (lazy-compiled; zero cost when disabled)
     device->photon_supported = device->subgroup_arithmetic && device->subgroup_require_full_support &&
@@ -5774,7 +5783,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 sizeof(vk_op_photon_build_atoms_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_photon_merge_reduce, "photon_merge_reduce",
                                 photon_merge_reduce_len, photon_merge_reduce_data, "main", 4,
-                                sizeof(vk_op_photon_merge_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
+                                sizeof(vk_op_photon_merge_reduce_push_constants), {1, 1, 1}, {device->subgroup_size}, 1, true, true, device->subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_photon_qsa_cover, "photon_qsa_cover",
                                 photon_qsa_cover_len, photon_qsa_cover_data, "main", 3,
                                 sizeof(vk_op_photon_qsa_cover_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
@@ -13413,7 +13422,8 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t sfsh = Bc * sfshstride * acctype;
 
     const uint32_t kvshstride = (params.shmem_staging ? std::max(hsk_pad, hsv_pad) : MatBr) / 4 + 2;
-    const uint32_t vsh_stride = MatBc / 4 * row_split;
+    const uint32_t v_cols = MatBc / 4 * row_split;
+    const uint32_t vsh_stride = (hsk >= 512 || hsv >= 512) ? v_cols : (v_cols + 2u);
     const uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
 
     const uint32_t slope = Br * acctype;
@@ -13421,7 +13431,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t col_live = (Bc + 1) * sizeof(uint32_t); // lane-300 colLiveSh + lane-309 deadTileSh
 
     const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16) ? 16u : f16vec4;
-    const bool pv_in_sfsh = (Br > MatBr) || (hsk >= 512);
+    const bool pv_in_sfsh = (Br > MatBr) || (hsk >= 512) || (hsk >= 256 && Bc >= 64);
     const uint32_t osh_stride = params.row_split * MatBr / 4;
     const uint32_t pvsh = (pv_in_sfsh ? 2u : Br * osh_stride) * pvsh_elem_size;
 
@@ -14025,7 +14035,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                           (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_IQ4_NL || k->type == GGML_TYPE_IQ2_NL) &&
                                           (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_F8_E4M3 || v->type == GGML_TYPE_IQ4_NL || v->type == GGML_TYPE_IQ2_NL))) &&
                                         fa_n_kv_max_hint > 0 && skip_dequant_ratio_eff > 0 &&
-                                        (int64_t)KV >= std::max<int64_t>(4096, skip_dequant_ratio_eff * (int64_t)fa_n_kv_max_hint) &&
+                                        (int64_t)KV >= std::max<int64_t>(mask_is_i32_idx ? 2048 : 4096, skip_dequant_ratio_eff * (int64_t)fa_n_kv_max_hint) &&
                                         ggml_vk_fa_sparse_prefill_gqa(dst, mask, k, v, k->type, v->type, KV, nem0, ctx->device->coopmat2);
     // arifi v1.2.2-rc4 / v1.2.5: PHOTON-Hopfield precheck (evaluated before use_dequant_kv so prefill can optionally skip full-KV FP16 dequant)
     const int32_t photon_mode_req = ggml_get_op_params_i32(dst, 5);
@@ -14267,7 +14277,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
+    bool sparse_union = false;
+    uint32_t sparse_union_groups = 0;
+    uint32_t sparse_union_stride = 0;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
+    static const int sparse_union_env = [] {
+        const char * s = getenv("GGML_ARIFI_FA_SPARSE_UNION");
+        return (s != nullptr && *s) ? atoi(s) : 1;
+    }();
     if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && !photon_active) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
@@ -14289,6 +14306,40 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             gqa_tok = tuning_params.block_rows / gqa_ratio;
             N = gqa_tok * gqa_ratio;
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
+        }
+    } else if (sparse_union_env != 0 && !disable_qtok_fold &&
+               use_sparse && mask_is_i32_idx && !photon_active && !bias_indexed && !per_query_sink &&
+               ctx->device->pipeline_fa_sparse_union != nullptr &&
+               tuning_params.path == FA_COOPMAT1 &&
+               gqa_ratio > 1 && neq1 >= 32 && nem2 == 1 &&
+               KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
+        // ArifiLabs v1.2.5: Exact Union-Sparse GQA Prefill.
+        // Deduplicates gqa_tok consecutive tokens' I32 sparse index lists with 4-bit per-token masks
+        // in bits 24..27 so 100% of Br=16/32 WMMA tiles are filled and K/V dequants are shared across tokens.
+        vk_fa_tuning_params u_tp = get_fa_tuning_params(ctx->device, HSK, HSV, std::min<uint32_t>(64u, (uint32_t)(gqa_ratio * neq1)), KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, /*allow_flip=*/false);
+        if (u_tp.path == FA_COOPMAT1 && u_tp.block_rows >= 2 * gqa_ratio) {
+            uint32_t cand = std::min<uint32_t>(4u, u_tp.block_rows / gqa_ratio);
+            if (sparse_union_env > 1) {
+                cand = std::min<uint32_t>(cand, (uint32_t)sparse_union_env);
+            }
+            while (cand >= 2u && (uint64_t)cand * (uint64_t)n_kv_max > 3072ull) {
+                --cand;
+            }
+            if (cand >= 2u) {
+                const uint32_t u_groups = (uint32_t)CEIL_DIV(neq1, cand);
+                const uint32_t u_stride = cand * (uint32_t)n_kv_max;
+                const uint64_t u_bytes  = (uint64_t)u_groups * u_stride * nem3 * sizeof(int32_t);
+                if (u_bytes <= ctx->device->properties.limits.maxStorageBufferRange &&
+                    u_bytes <= ctx->device->max_buffer_size) {
+                    tuning_params       = u_tp;
+                    gqa_tok             = cand;
+                    N                   = gqa_tok * gqa_ratio;
+                    workgroups_x        = u_groups;
+                    sparse_union        = true;
+                    sparse_union_groups = u_groups;
+                    sparse_union_stride = u_stride;
+                }
+            }
         }
     }
 
@@ -14523,9 +14574,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Try to use split_k when KV is large enough to be worth the overhead.
     // Sparse: split_kv carries n_kv_max, split_k partitions its blocks for occupancy.
+    // ArifiLabs v1.2.5: photon_active / kv_tail_split no longer force split_k >= 2; when split_k == 1,
+    // PARTIAL_OUT_BIT (bit 23) emits raw (O, L, M) with 2x fewer WGs and 2x smaller split_k_buf.
+    const bool force_partial_out = (photon_active || kv_tail_split);
     if (use_sparse) {
-        split_kv = (uint32_t)n_kv_max;
-        const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
+        split_kv = sparse_union ? sparse_union_stride : (uint32_t)n_kv_max;
+        const uint32_t total_blocks = CEIL_DIV(split_kv, Bc);
         const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x : Tr) * workgroups_y * workgroups_z;
         if (base_wgs < shader_core_count * 2) {
             split_k = shader_core_count * 2 / base_wgs;
@@ -14534,22 +14588,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
-        if ((photon_active || kv_tail_split) && split_k < 2u) {
-            split_k = 2u;
-        }
     } else if (gqa_ratio > 1) {
         const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * 2;
         split_k = std::max(1u, target_wgs / ((fa_split_n1 ? 1u : workgroups_x) * workgroups_y * workgroups_z));
-        if ((photon_active || kv_tail_split) && split_k < 2u) {
-            split_k = 2u;
-        }
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = (fa_split_n1 ? 1u : Tr) * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
-        }
-        if ((photon_active || kv_tail_split) && split_k < 2u) {
-            split_k = 2u;
         }
     }
 
@@ -14623,9 +14668,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
-        if ((photon_active || kv_tail_split) && split_k < 2u) {
-            split_k = 2u;
-        }
         // lane-304 D1097: GGML_ARIFI_FA_SPLIT_N1=2 = W1 + the D927 pass loop: a workgroup walks G of its token's 1-token partitions
         // (partials and reduce unchanged), so the workgroup count returns to the ~2 x cores budget (c217a: W1 alone = n x 32 workgroups).
         static const bool fa_split_n1_group = [] { const char * s = getenv("GGML_ARIFI_FA_SPLIT_N1"); return s != nullptr && atoi(s) == 2; }();
@@ -14659,7 +14701,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
     // For matrices, the order is (inner to outer) [HSV, ne1, k, ne2, ne3].
     // For L/M, the order is (inner to outer) [ne1, k, ne2, ne3].
-    const uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+    const bool use_split_k_buf = (split_k > 1) || force_partial_out;
+    const uint64_t split_k_size = use_split_k_buf ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
     if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
         GGML_ABORT("Requested preallocation size is too large");
     }
@@ -14697,15 +14740,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
     // Direct I32 index mask already provides the index buffer in mask itself -> zero scratch, zero compact pass!
-    const bool sparse_uses_prealloc_y = use_sparse && !mask_is_i32_idx;
-    const uint64_t sparse_idx_size = sparse_uses_prealloc_y
-        ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
-        : 0;
+    // When sparse_union is active, prealloc_y holds the packed union indices [sparse_union_stride, sparse_union_groups, 1, nem3].
+    const bool sparse_uses_prealloc_y = (use_sparse && !mask_is_i32_idx) || sparse_union;
+    const uint64_t sparse_idx_size = sparse_union
+        ? sizeof(int32_t) * (uint64_t)sparse_union_stride * sparse_union_groups * nem3
+        : (sparse_uses_prealloc_y ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3 : 0);
     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
     if (sparse_uses_prealloc_y) {
-        if (!photon_dense) {
+        if (sparse_union) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_union, 1);
+        } else if (!photon_dense) {
             ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
         }
         if (ctx->prealloc_size_y < sparse_idx_size) {
@@ -14811,7 +14857,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t kv_tail_splits = 0;
     if (kv_tail_split) {
         const uint32_t ts = ref_tail->tot_slots;
-        if (ts <= 80u)       kv_tail_splits = 1u;
+        if (ts <= 80u || (ts <= 272u && neq1 >= 64)) kv_tail_splits = 1u;
         else if (ts <= 144u) kv_tail_splits = (neq1 <= 4) ? 2u : 1u;
         else if (ts <= 272u) kv_tail_splits = (neq1 <= 4) ? 4u : 2u;
         else                 kv_tail_splits = CEIL_DIV(ts, (neq1 <= 4) ? 128u : 256u);
@@ -15087,7 +15133,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         mask_buf = ggml_vk_subbuffer(ctx, ctx->kv_tail_mask_buf, 0);
     }
 
-    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
+    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | ((force_partial_out && split_k == 1) ? (1u << 23) : 0u) | n_head_log2;
     // lane-304 D932: grouped split-k G rides in bits 25-30, its planted arm in bit 31 (the 128-byte push block is full)
     mask_n_head_log2 |= ((fa_k_group & 0x3Fu) << 25) | (fa_k_group & 0x80000000u);
 
@@ -15198,12 +15244,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         indices_buf = ggml_vk_subbuffer(ctx, ctx->kv_tail_idx_buf, 0);
     }
 
+    if (sparse_union) {
+        const uint32_t u_in_s1 = (kv_tail_split && use_sparse) ? (uint32_t)n_kv_max : (uint32_t)(mask->nb[1] / sizeof(int32_t));
+        const uint32_t u_in_s3 = (kv_tail_split && use_sparse) ? (uint32_t)(nem1 * n_kv_max) : (uint32_t)(mask->nb[3] / sizeof(int32_t));
+        const vk_op_fa_sparse_union_push_constants upc = {
+            (uint32_t)nek1, (uint32_t)neq1, (uint32_t)n_kv_max, gqa_tok,
+            sparse_union_groups, sparse_union_stride, u_in_s1, u_in_s3,
+        };
+        vk_subbuffer union_out_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_union,
+                                  { indices_buf, union_out_buf }, upc,
+                                  { sparse_union_groups, 1u, nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        indices_buf = union_out_buf;
+    }
+
+    const uint32_t nem1_eff = sparse_union ? sparse_union_groups : nem1;
     const vk_flash_attn_push_constants pc = { N, KV,
                                               (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3,
                                               (uint32_t)neq2, (uint32_t)nek1,
                                               (uint32_t)nek2, (uint32_t)(compact_kv ? neq3 : nek3),
                                               (uint32_t)nev2, (uint32_t)(compact_kv ? neq3 : nev3),
-                                              nem1, nem2, nem3,
+                                              nem1_eff, nem2, nem3,
                                               q_stride, (uint32_t)nbq2, (uint32_t)nbq3,
                                               k_stride, nbk2_eff, nbk3_eff,
                                               v_stride, nbv2_eff, nbv3_eff,
@@ -15276,7 +15338,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, bias_buf, bias_idxs_buf },
                 pc_xe_fa, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
         }
-    } else if (split_k > 1) {
+    } else if (use_split_k_buf) {
         if (!photon_active && !kv_tail_split) {
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
         }
@@ -15374,7 +15436,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_merge_reduce,
                                       { split_k_buf, atom_buf, sinks_buf, dst_buf },
-                                      merge_pc, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
+                                      merge_pc, { (uint32_t)ne1, 1u, (uint32_t)(ne2 * ne3) });
         } else {
             ggml_vk_sync_buffers(ctx, subctx);
             const uint32_t sinks_mode = per_query_sink ? 2u : (sinks != nullptr ? 1u : 0u);

@@ -181,6 +181,33 @@ void main() {
         barrier();
     }
 
+    // ArifiLabs v1.2.5: fast empty-slice early-out (75% of 1024-token prefill WGs have n_active==0).
+    // photon_merge_reduce checks (l > 0.0) before reading O, so writing only (L=0, M=-1e38) skips all O writes.
+    if (n_active == 0u) {
+        const uint out_split = p.tail_split_base + tail_split;
+        const uint ne1       = p.neq2;
+        const uint ne2       = p.neq1;
+        const uint ne3       = p.neq3;
+        const uint lm_off0   = p.HD * ne1 * ne2 * ne3 * p.out_splits;
+        if (lane == 0u) {
+            [[unroll]] for (uint t = 0u; t < TB; ++t) {
+                if (t >= t_cnt) {
+                    break;
+                }
+                const uint lm_slot_base = lm_off0 + ne1 * 2u * (out_split + p.out_splits * (tok0 + t + ne2 * iq3));
+                [[unroll]] for (uint hi = 0u; hi < MAX_HPW; ++hi) {
+                    const uint h_loc = sg + hi * N_SG;
+                    if (h_loc < G) {
+                        const uint h_glob = kvh * G + h_loc;
+                        data_atom[lm_slot_base + h_glob]       = 0.0;
+                        data_atom[lm_slot_base + ne1 + h_glob] = -1.0e38;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     float q_reg[MAX_HPW][TB][MAX_DPL];
     float acc_reg[MAX_HPW][TB][MAX_DPL];
     float m_run[MAX_HPW][TB];
@@ -338,10 +365,12 @@ void main() {
                 continue;
             }
             const uint h_glob = kvh * G + h_loc;
-            [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
-                const uint d = lane + e * SG_SIZE;
-                if (d < D) {
-                    data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][t][e];
+            if (l_run[hi][t] > 0.0) {
+                [[unroll]] for (uint e = 0u; e < MAX_DPL; ++e) {
+                    const uint d = lane + e * SG_SIZE;
+                    if (d < D) {
+                        data_atom[o_slot_base + h_glob * D + d] = acc_reg[hi][t][e];
+                    }
                 }
             }
             if (lane == 0u) {

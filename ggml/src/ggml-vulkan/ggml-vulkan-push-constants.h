@@ -1146,6 +1146,17 @@ struct vk_op_flash_attn_sparse_compact_push_constants {
     uint32_t n_kv_max;
 };
 
+struct vk_op_fa_sparse_union_push_constants {
+    uint32_t n_kv_cache;
+    uint32_t neq1;
+    uint32_t n_sel;
+    uint32_t gqa_tok;
+    uint32_t n_groups;
+    uint32_t out_stride;
+    uint32_t in_s1;
+    uint32_t in_s3;
+};
+
 struct vk_op_photon_build_atoms_push_constants {
     uint32_t HD;
     uint32_t KV;

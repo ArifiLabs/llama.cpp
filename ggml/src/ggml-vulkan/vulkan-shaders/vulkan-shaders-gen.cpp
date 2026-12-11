@@ -1192,6 +1192,7 @@ void process_shaders() {
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
+    string_to_spv("fa_sparse_union", "fa_sparse_union.comp", {});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
     // arifi v1.2.2-rc4 + v1.2.5: native Vulkan PHOTON-Hopfield (QSA Zero-Drop Residual #8511 + Dense Hierarchical KV #8510)

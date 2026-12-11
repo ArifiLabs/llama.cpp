@@ -61,7 +61,8 @@ shared ACC_TYPEV4 sfsh[Bc * sfshstride];
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2;
 const uint v_cols = MatBc / 4 * row_split; // total cols, 4 vec4s per MatBc * number of subgroups
-const uint vsh_stride = v_cols;
+// ArifiLabs v1.2.5: +2 vec4 (+16B) padding eliminates 16-way LDS bank conflicts on V coopMatLoad (unpadded at HSK/HSV>=512 for 32KB LDS).
+const uint vsh_stride = ((HSK >= 512 ? 1u : 0u) + (HSV >= 512 ? 1u : 0u) != 0u) ? v_cols : (v_cols + 2u);
 shared FLOAT_TYPEV4 kvsh[(kvsh_stride >= vsh_stride) ? (Bc * kvsh_stride) : (Bc * vsh_stride)];
 
 shared ACC_TYPE slope[Br];
@@ -79,7 +80,7 @@ const bool K_DBUF = K_DBUF_U != 0;
 bool fa_tile_kv(const uint32_t j, const uint32_t c, out uint32_t kcol) {
     if (USE_SPARSE) {
         const int idx = sparseColSh[c];
-        kcol = idx >= 0 ? uint32_t(idx) : 0;
+        kcol = idx >= 0 ? ((GQA_TOK > 1 && !MASK_ENABLE) ? (uint32_t(idx) & 0x00FFFFFFu) : uint32_t(idx)) : 0;
         return idx >= 0;
     }
     return fa_kv_index(j * Bc + c, kcol);
@@ -103,9 +104,9 @@ FLOAT_TYPEV4 k_slice_load(const bool kv_active, const uint32_t kcol, const uint3
     return K_Tf;
 }
 
-// row-tiled builds (and HSK >= 512 so 32KB LDS GPUs fit coopmat1) stage the PV result through sfsh.
+// row-tiled builds (and HSK >= 256 with Bc >= 64 so 32KB LDS GPUs fit padded vsh_stride with lower LDS) stage PV through sfsh.
 // Avoid a spec-constant || chain (glslang OpPhi bug) by using integer arithmetic.
-const uint32_t pv_in_sfsh_u = (q_tiles > 1 ? 1u : 0u) + (HSK >= 512 ? 1u : 0u);
+const uint32_t pv_in_sfsh_u = (q_tiles > 1 ? 1u : 0u) + (HSK >= 512 ? 1u : 0u) + ((HSK >= 256 ? 1u : 0u) * (Bc >= 64 ? 1u : 0u));
 const bool pv_in_sfsh = pv_in_sfsh_u != 0u;
 const uint32_t osh_stride = row_split * MatBr / 4;
 shared O_TYPEV4 pvsh[pv_in_sfsh ? 2 : Br * osh_stride];
@@ -182,7 +183,13 @@ void fa_main() {
                     uint32_t d = dbase * 4 + dvec;
                     FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
                     if (d < HSK / 4 && i * Br + r < N) {
-                        val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        if (GQA_TOK > 1) {
+                            if (row_valid(r)) {
+                                val = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
+                            }
+                        } else {
+                            val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+                        }
                     }
                     Psh[r * qchunk_stride + dvec] = val;
                 }
@@ -214,6 +221,8 @@ void fa_main() {
                 if (GQA_TOK > 1) {
                     if (row_valid(r)) {
                         Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
+                    } else {
+                        Qf[r * qstride + d] = FLOAT_TYPEV4(0);
                     }
                 } else {
                     Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
@@ -300,8 +309,13 @@ void fa_main() {
             // previous tile's readers finished at its closing barrier (or at the mask-skip barrier)
             [[unroll]] for (uint32_t c = 0; c < Bc; c += gl_WorkGroupSize.x) {
                 if (c + tid < Bc) {
-                    uint32_t kc;
-                    sparseColSh[c + tid] = fa_kv_index(j * Bc + c + tid, kc) ? int(kc) : -1;
+                    if (GQA_TOK > 1 && !MASK_ENABLE) {
+                        const uint32_t lin = j * Bc + c + tid;
+                        sparseColSh[c + tid] = (lin < p.split_kv) ? data_kv_indices[kv_indices_base + lin] : -1;
+                    } else {
+                        uint32_t kc;
+                        sparseColSh[c + tid] = fa_kv_index(j * Bc + c + tid, kc) ? int(kc) : -1;
+                    }
                 }
             }
             barrier();
@@ -623,9 +637,39 @@ void fa_main() {
         }
 
         if (USE_SPARSE && !MASK_ENABLE) {
-            // Workgroup-uniform fast path: 97%+ of tiles have all Bc indices live (sparseColSh[Bc - 1] >= 0) -> zero work.
-            // Only the partial tail tile masks inactive columns in sfsh once, keeping rowmaxf/Psh loops 100% branch-free.
-            if (sparseColSh[Bc - 1] < 0) {
+            if (GQA_TOK > 1) {
+                // Packed union-sparse indices: bits 24..27 carry per-token membership bitmask.
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                    uint32_t c = (idx + tid) / (Br / 4);
+                    uint32_t r = (idx + tid) % (Br / 4);
+                    if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
+                        const int entry = sparseColSh[c];
+                        if (entry < 0) {
+                            sfsh[c * sfshstride + r] = ACC_TYPEV4(NEG_FLT_MAX_OVER_2);
+                        } else {
+                            const uint tmask = uint(entry) >> 24u;
+                            if ((p.gqa_ratio & 3u) == 0u) {
+                                const uint tok = (r * 4u) / p.gqa_ratio;
+                                if ((tmask & (1u << tok)) == 0u) {
+                                    sfsh[c * sfshstride + r] = ACC_TYPEV4(NEG_FLT_MAX_OVER_2);
+                                }
+                            } else {
+                                ACC_TYPEV4 s = sfsh[c * sfshstride + r];
+                                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                                    const uint tok = (r * 4u + k) / p.gqa_ratio;
+                                    if ((tmask & (1u << tok)) == 0u) {
+                                        s[k] = ACC_TYPE(NEG_FLT_MAX_OVER_2);
+                                    }
+                                }
+                                sfsh[c * sfshstride + r] = s;
+                            }
+                        }
+                    }
+                }
+                barrier();
+            } else if (sparseColSh[Bc - 1] < 0) {
+                // Workgroup-uniform fast path: 97%+ of tiles have all Bc indices live (sparseColSh[Bc - 1] >= 0) -> zero work.
+                // Only the partial tail tile masks inactive columns in sfsh once, keeping rowmaxf/Psh loops 100% branch-free.
                 [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                     uint32_t c = (idx + tid) / (Br / 4);
                     uint32_t r = (idx + tid) % (Br / 4);
@@ -660,24 +704,36 @@ void fa_main() {
 
             float rowmaxf = NEG_FLT_MAX_OVER_2;
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
-                if (KV_bounds_check && j * Bc + c * cols_per_iter + col_tid >= KV) {
+                if (KV_bounds_check && !USE_SPARSE && j * Bc + c * cols_per_iter + col_tid >= KV) {
                     continue;
                 }
                 rowmaxf = max(rowmaxf, float(sfsh[r_vec + (c * cols_per_iter + col_tid) * sfshstride][r_comp]));
             }
-            rowmaxf += FATTN_KQ_MAX_OFFSET;
             float Moldf = Mf[r];
 
             // Compute max across the row
             rowmaxf = subgroupMax(rowmaxf);
 
-            // M = max(rowmax, Mold)
-            // P = e^(S - M)
-            // eM = e^(Mold - M)
-            Mf[r] = max(rowmaxf, Moldf);
-            eMf[r] = exp(Moldf - Mf[r]);
+            if (USE_SPARSE && !MASK_ENABLE && GQA_TOK > 1) {
+                if (rowmaxf <= -1.0e30) {
+                    eMf[r] = 1.0;
+                } else {
+                    rowmaxf += FATTN_KQ_MAX_OFFSET;
+                    Mf[r] = max(rowmaxf, Moldf);
+                    eMf[r] = (Moldf <= -1.0e30) ? 0.0 : exp(Moldf - Mf[r]);
+                    Lf[r] = eMf[r] * Lf[r];
+                }
+            } else {
+                rowmaxf += FATTN_KQ_MAX_OFFSET;
 
-            Lf[r] = eMf[r]*Lf[r];
+                // M = max(rowmax, Mold)
+                // P = e^(S - M)
+                // eM = e^(Mold - M)
+                Mf[r] = max(rowmaxf, Moldf);
+                eMf[r] = exp(Moldf - Mf[r]);
+
+                Lf[r] = eMf[r]*Lf[r];
+            }
         }
 
         [[unroll]] for (uint32_t d0 = 0; d0 < HSV / 4; d0 += threads_per_rowgroup) {
@@ -693,11 +749,15 @@ void fa_main() {
 
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 4) {
                 const uint row = tile_row(r);
-                if (KV_bounds_check && j * Bc + col >= KV) {
+                if (KV_bounds_check && !USE_SPARSE && j * Bc + col >= KV) {
                     Psh[col * psh_stride + row / 4] = FLOAT_TYPEV4(0.0f);
                 } else {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
-                    const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
+                    const vec4 sv = vec4(sfsh[row / 4 + col * sfshstride]);
+                    const vec4 pf_f = (USE_SPARSE && !MASK_ENABLE && GQA_TOK > 1)
+                        ? mix(exp(sv - mfvec), vec4(0.0), lessThanEqual(sv, vec4(-1.0e30)))
+                        : exp(sv - mfvec);
+                    const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(pf_f);
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
                         Lf[r + vec_idx] += Pf[vec_idx];
                     }
@@ -816,7 +876,7 @@ void fa_main() {
                         const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;
                         coopMatLoad(QMat, data_vv4, v_tile_offset, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
                     } else {
-                        const uint v_tile_offset = bc_chunk * MatBr * v_cols + gl_SubgroupID * (MatBc / 4);
+                        const uint v_tile_offset = bc_chunk * MatBr * vsh_stride + gl_SubgroupID * (MatBc / 4);
                         coopMatLoad(QMat, kvsh, v_tile_offset, vsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                     }
                     } else {
@@ -873,9 +933,9 @@ void fa_main() {
         Lf[r] = subgroupAdd(Lf[r]);
     }
 
-    // If there is split_k, then the split_k resolve shader does the final
+    // If there is split_k (or PARTIAL_OUT_BIT for PHOTON / KV-tail merge), then the resolve shader does the final
     // division by L. Store the intermediate O value and per-row m and L values.
-    if (p.k_num > 1) {
+    if (p.k_num > 1 || (p.mask_n_head_log2 & PARTIAL_OUT_BIT) != 0) {
         if (p.gqa_ratio > 1 && GQA_TOK == 1) {
             // note: O and Q have swapped coord 1,2.
             uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3)) / 4;

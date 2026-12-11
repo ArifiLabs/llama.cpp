@@ -11430,6 +11430,96 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with compact I32 sparse index mask (QSA / Union-Sparse GQA prefill)
+struct test_flash_attn_ext_i32_sparse : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_sel;
+    const int64_t n_slices;
+    const ggml_type type_K;
+    const ggml_type type_V;
+    const int overlap_mode; // 0 = disjoint pairs, 1 = ~75% adjacent overlap, 2 = includes empty token
+
+    std::string vars() override {
+        return "i32_sparse=1," + VARS_TO_STR10(hs, nh, gqa, kv, nb, n_sel, n_slices, type_K, type_V, overlap_mode);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_i32_sparse(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t kv = 2048,
+                                   int64_t nb = 64, int64_t n_sel = 515, int64_t n_slices = 1,
+                                   ggml_type type_K = GGML_TYPE_IQ4_NL, ggml_type type_V = GGML_TYPE_IQ2_NL,
+                                   int overlap_mode = 1)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_sel(n_sel), n_slices(n_slices),
+          type_K(type_K), type_V(type_V), overlap_mode(overlap_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K,        hs, kv, nh,     n_slices);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_V,        hs, kv, nh,     n_slices);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_sel, nb, 1,   n_slices);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float)hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(out, n_sel);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x51A2 + (uint32_t)overlap_mode * 97u);
+        std::vector<int32_t> idxs((size_t)n_sel * nb * n_slices, -1);
+        std::vector<int32_t> pool(kv);
+        std::iota(pool.begin(), pool.end(), 0);
+
+        for (int64_t s = 0; s < n_slices; ++s) {
+            std::shuffle(pool.begin(), pool.end(), gen);
+            for (int64_t q = 0; q < nb; ++q) {
+                int32_t * row = idxs.data() + (s * nb + q) * n_sel;
+                if (overlap_mode == 2 && (q % 5 == 0)) {
+                    // empty token (all -1)
+                    continue;
+                }
+                const int64_t live = std::min<int64_t>(kv, std::max<int64_t>(1, n_sel - ((q * 7 + s * 13) % std::max<int64_t>(1, n_sel / 4))));
+                if (overlap_mode == 0) {
+                    // adjacent tokens pick disjoint regions so union creates all-masked tiles per token
+                    const int64_t half = kv / 2;
+                    const int64_t base = (q & 1) ? half : 0;
+                    const int64_t span = std::max<int64_t>(1, half);
+                    const int64_t cnt  = std::min<int64_t>(live, span);
+                    std::vector<int32_t> sub(span);
+                    for (int64_t i = 0; i < span; ++i) sub[i] = (int32_t)(base + i);
+                    std::shuffle(sub.begin(), sub.end(), gen);
+                    for (int64_t i = 0; i < cnt; ++i) row[i] = sub[i];
+                } else {
+                    // ~75% overlap between consecutive tokens (realistic QSA Top-K order, unsorted)
+                    const int64_t shift = (q * std::max<int64_t>(1, n_sel / 4)) % kv;
+                    for (int64_t i = 0; i < live; ++i) {
+                        row[i] = pool[(shift + i) % kv];
+                    }
+                }
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                ggml_backend_tensor_set(t, idxs.data(), 0, idxs.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -16132,6 +16222,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
+    }
+
+    // compact I32 sparse index mask (QSA + Exact Union-Sparse GQA prefill)
+    for (int overlap_mode : {0, 1, 2}) {
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, 64, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, 65, 515, 2, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 4096, 64, 515, 1, GGML_TYPE_F16,    GGML_TYPE_F16,    overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2050, 65, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 2, 4, 2048, 65, 256, 2, GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0,   overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 2, 3, 2048, 65, 256, 1, GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0,   overlap_mode));
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)

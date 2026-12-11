@@ -1,0 +1,161 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// ArifiLabs v1.2.5: Deterministic Exact Union-Sparse GQA Prefill index merger.
+// Merges GQA_TOK (2..4) consecutive tokens' I32 sparse KV index lists into one deduplicated,
+// strictly ascending (by KV cell) packed list per group:
+//   bits  0..23 : exact KV cell index (< 16,777,215)
+//   bits 24..27 : GQA_TOK-bit per-token membership mask (bit g = 1 iff token g selected cell)
+//   -1          : end-of-list padding (triggers sparseColSh[0] < 0 early exit in FA)
+//
+// In-place compaction + bitonic sort in 16 KiB LDS guarantees 100% bit-deterministic ordering
+// across runs (independent of atomic hash-probe schedule) AND monotonically increasing DRAM/L2
+// KV access order inside flash_attn_cm1.
+// Capacity contract: gqa_tok * n_sel <= 3072 (load factor <= 75% even with zero overlap).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint WG_SIZE = 256u;
+const uint HT_SIZE = 4096u;
+const uint HT_MASK = HT_SIZE - 1u;
+
+layout(push_constant) uniform parameter {
+    uint n_kv_cache;
+    uint neq1;
+    uint n_sel;
+    uint gqa_tok;
+    uint n_groups;
+    uint out_stride;
+    uint in_s1;
+    uint in_s3;
+} p;
+
+layout(binding = 0, std430) readonly  buffer IN_IDX  { int data_in[]; };
+layout(binding = 1, std430) writeonly buffer OUT_IDX { int data_out[]; };
+
+shared uint s_ht[HT_SIZE];
+shared uint s_sg_tot[32];
+
+uint wg_prefix_sum(const uint val, out uint total_out) {
+    const uint sg      = gl_SubgroupID;
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint num_sgs = gl_NumSubgroups;
+
+    const uint sg_excl = subgroupExclusiveAdd(val);
+    const uint sg_sum  = subgroupAdd(val);
+    if (lane == 0u) {
+        s_sg_tot[sg] = sg_sum;
+    }
+    barrier();
+
+    uint sg_off = 0u;
+    uint tot    = 0u;
+    for (uint s = 0u; s < num_sgs; ++s) {
+        sg_off += (s < sg) ? s_sg_tot[s] : 0u;
+        tot    += s_sg_tot[s];
+    }
+    barrier();
+
+    total_out = tot;
+    return sg_off + sg_excl;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint grp = gl_WorkGroupID.x;
+    const uint iq3 = gl_WorkGroupID.z;
+
+    if (grp >= p.n_groups) {
+        return;
+    }
+
+    // 1. Clear 4096-slot LDS hash table
+    [[unroll]] for (uint i = 0u; i < HT_SIZE; i += WG_SIZE) {
+        s_ht[i + tid] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    // 2. Lock-free insert of all live indices across the gqa_tok tokens in this group
+    const uint tok0     = grp * p.gqa_tok;
+    const uint t_cnt    = min(p.gqa_tok, p.neq1 - tok0);
+    const uint total_in = t_cnt * p.n_sel;
+
+    for (uint idx = tid; idx < total_in; idx += WG_SIZE) {
+        const uint g   = idx / p.n_sel;
+        const uint col = idx - g * p.n_sel;
+        const int  raw = data_in[iq3 * p.in_s3 + (tok0 + g) * p.in_s1 + col];
+        if (raw >= 0 && uint(raw) < p.n_kv_cache) {
+            const uint cell = uint(raw);
+            const uint bit  = 1u << (24u + g);
+            uint slot = ((((cell >> 2u) * 2654435761u) << 2u) | (cell & 3u)) & HT_MASK;
+            for (uint probe = 0u; probe < HT_SIZE; ++probe) {
+                const uint prev = atomicCompSwap(s_ht[slot], 0xFFFFFFFFu, cell | bit);
+                if (prev == 0xFFFFFFFFu) {
+                    break;
+                }
+                if ((prev & 0x00FFFFFFu) == cell) {
+                    atomicOr(s_ht[slot], bit);
+                    break;
+                }
+                slot = (slot + 1u) & HT_MASK;
+            }
+        }
+    }
+    barrier();
+
+    // 3. In-place compaction into s_ht[0 .. n_unique - 1] (invariant: out_pos <= i0 always)
+    uint n_unique = 0u;
+    [[unroll]] for (uint i0 = 0u; i0 < HT_SIZE; i0 += WG_SIZE) {
+        const uint entry = s_ht[i0 + tid];
+        const uint live  = (entry != 0xFFFFFFFFu) ? 1u : 0u;
+        uint chunk_tot = 0u;
+        const uint off = wg_prefix_sum(live, chunk_tot);
+        if (live != 0u) {
+            s_ht[n_unique + off] = entry;
+        }
+        n_unique += chunk_tot;
+    }
+    barrier();
+
+    // 4. Deterministic ascending bitonic sort by cell (bits 0..23; 0xFFFFFFFFu sentinel has key 0x00FFFFFFu > max cell)
+    uint n_pow2 = 512u;
+    if (n_unique > 2048u)      { n_pow2 = 4096u; }
+    else if (n_unique > 1024u) { n_pow2 = 2048u; }
+    else if (n_unique > 512u)  { n_pow2 = 1024u; }
+
+    for (uint i = n_unique + tid; i < n_pow2; i += WG_SIZE) {
+        s_ht[i] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    for (uint k = 2u; k <= n_pow2; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint idx = tid; idx < (n_pow2 >> 1u); idx += WG_SIZE) {
+                const uint p0 = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
+                const uint p1 = p0 | j;
+                const uint a = s_ht[p0];
+                const uint b = s_ht[p1];
+                const bool asc = ((p0 & k) == 0u);
+                const bool gt  = (a & 0x00FFFFFFu) > (b & 0x00FFFFFFu);
+                if (asc ? gt : !gt) {
+                    s_ht[p0] = b;
+                    s_ht[p1] = a;
+                }
+            }
+            barrier();
+        }
+    }
+
+    // 5. Write strictly ascending packed output + -1 padding
+    const uint out_base_row = (iq3 * p.n_groups + grp) * p.out_stride;
+    const uint written = min(n_unique, p.out_stride);
+    for (uint i = tid; i < written; i += WG_SIZE) {
+        data_out[out_base_row + i] = int(s_ht[i]);
+    }
+    for (uint i = written + tid; i < p.out_stride; i += WG_SIZE) {
+        data_out[out_base_row + i] = -1;
+    }
+}
