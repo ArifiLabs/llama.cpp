@@ -3276,6 +3276,81 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 };
 
+// RMS_NORM_MUL -> Q8_1_X4 fused activation quantization (single MUL_MAT, consecutive Q/K/V,
+// fused GATE_UP_SWIGLU, ADD_RMS_NORM_PARTIALS, and 4-byte-aligned non-16-byte-aligned views).
+struct test_rms_norm_mul_q8 : public test_case {
+    const int64_t ne0;
+    const int64_t ne1;
+    const int64_t m_out;
+    const ggml_type qtype;
+    const int pattern; // 0 = single MUL_MAT, 1 = Q/K/V, 2 = GATE_UP_SWIGLU, 3 = ADD + RMS_NORM_MUL + MUL_MAT
+    const bool unaligned;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_Q8";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(ne0, ne1, m_out, qtype, pattern, unaligned);
+    }
+
+    test_rms_norm_mul_q8(int64_t ne0, int64_t ne1, int64_t m_out, ggml_type qtype, int pattern, bool unaligned = false)
+        : ne0(ne0), ne1(ne1), m_out(m_out), qtype(qtype), pattern(pattern), unaligned(unaligned) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = nullptr;
+        if (unaligned) {
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 + 2);
+            x = ggml_view_2d(ctx, base, ne0, ne1, ne0 * sizeof(float), 2 * sizeof(float));
+            if (gf) {
+                ggml_build_forward_expand(gf, x);
+            }
+        } else {
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        }
+        if (pattern == 3) {
+            ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            x = ggml_add(ctx, x, res);
+        }
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
+        ggml_tensor * h = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+
+        ggml_tensor * out = nullptr;
+        if (pattern == 1) {
+            ggml_tensor * wq = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * wv = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * q  = ggml_mul_mat(ctx, wq, h);
+            ggml_tensor * k  = ggml_mul_mat(ctx, wk, h);
+            ggml_tensor * v  = ggml_mul_mat(ctx, wv, h);
+            out = ggml_add(ctx, ggml_add(ctx, q, k), v);
+        } else if (pattern == 2) {
+            ggml_tensor * wg = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * wu = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * mg = ggml_mul_mat(ctx, wg, h);
+            ggml_tensor * mu = ggml_mul_mat(ctx, wu, h);
+            out = ggml_swiglu_split(ctx, mg, mu);
+        } else if (pattern == 4) {
+            ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            ggml_tensor * mm = ggml_mul_mat(ctx, wm, h);
+            ggml_tensor * z  = ggml_scale(ctx, ggml_view_1d(ctx, mm, 1, 0), 0.0f);
+            out = ggml_add(ctx, h, z);
+        } else {
+            ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
+            out = ggml_mul_mat(ctx, wm, h);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return pattern == 4 ? 1e-7 : 5e-4;
+    }
+};
+
 // GGML_OP_ARGMAX
 struct test_argmax : public test_case {
     const ggml_type type;
@@ -14482,6 +14557,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
             test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, true,  true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
         }
+    }
+
+    // RMS_NORM_MUL -> Q8_1_X4 fused activation quantization coverage
+    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096, 8192}) {
+        for (int64_t ne1 : {1, 8, 64}) {
+            test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, ne1, 256, GGML_TYPE_Q5_K, 0, false));
+        }
+    }
+    for (int64_t ne1 : {1, 64, 512}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 1, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_0, 2, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, ne1, 256, GGML_TYPE_Q5_0, 2, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q8_0, 0, true));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, true));
+    }
+    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, 256, GGML_TYPE_Q5_K, 3, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, 256, GGML_TYPE_Q5_K, 3, true));
     }
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {

@@ -1,0 +1,196 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint WRITE_F32  = 1;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Scalar float[] bindings guarantee valid Vulkan alignment for ANY 4-byte aligned F32 tensor offset
+// (e.g. attn_norm-0 at offset 16392), while 4-wide consecutive loads still vectorize on RDNA/NVIDIA.
+layout(binding = 0, std430) readonly  buffer A  { float data_a[]; };
+layout(binding = 1, std430) readonly  buffer B  { float data_b[]; };
+layout(binding = 2, std430) writeonly buffer D  { float data_d[]; };
+layout(binding = 3, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint  ncols4;       // ne0 / 4 (always multiple of 32 -> ne0 % 128 == 0)
+    uint  nrows;        // ne1
+    uint  a_off;        // misalign_bytes(src0) / 4
+    uint  b_off;        // misalign_bytes(src1) / 4
+    uint  d_off;        // misalign_bytes(dst)  / 4
+    uint  num_partials; // unused here
+    float eps;
+    uint  _pad;
+} p;
+
+shared float sumsh[32];
+
+vec4 load_a4(uint base_f, uint col4) {
+    const uint i = base_f + (col4 << 2u);
+    return vec4(data_a[i], data_a[i + 1u], data_a[i + 2u], data_a[i + 3u]);
+}
+
+vec4 load_b4(uint col4) {
+    const uint i = p.b_off + (col4 << 2u);
+    return vec4(data_b[i], data_b[i + 1u], data_b[i + 2u], data_b[i + 3u]);
+}
+
+void store_d4(uint base_f, uint col4, vec4 v) {
+    const uint i = base_f + (col4 << 2u);
+    data_d[i]      = v.x;
+    data_d[i + 1u] = v.y;
+    data_d[i + 2u] = v.z;
+    data_d[i + 3u] = v.w;
+}
+
+float reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return v;
+    }
+    if (subgroupElect()) {
+        sumsh[gl_SubgroupID] = v;
+    }
+    barrier();
+    float tot = 0.0f;
+    if (gl_NumSubgroups <= 8u) {
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tot += sumsh[s];
+        }
+    } else {
+        for (uint s = gl_SubgroupInvocationID; s < gl_NumSubgroups; s += gl_SubgroupSize) {
+            tot += sumsh[s];
+        }
+        tot = subgroupAdd(tot);
+    }
+    return tot;
+}
+
+// Uniform-wave Q8_1_X4 quantize + optional F32 write.
+// Caller guarantees ncols4 % 32 == 0 and BLOCK_SIZE % 32 == 0, so every 8-lane cluster is uniform.
+void emit_q8_vec4(vec4 x, uint col4, uint d_base, uint ibx4_row, float scale) {
+    const bool valid = col4 < p.ncols4;
+    const vec4 vals  = valid ? (scale * x * load_b4(col4)) : vec4(0.0f);
+    if (WRITE_F32 != 0u && valid) {
+        store_d4(d_base, col4, vals);
+    }
+    const vec4  av    = abs(vals);
+    const float tmax  = max(max(av.x, av.y), max(av.z, av.w));
+    const float amax  = subgroupClusteredMax(tmax, 8);
+    const float d     = amax / 127.0f;
+    const float d_inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const vec4  qv    = round(vals * d_inv);
+    const float tsum  = qv.x + qv.y + qv.z + qv.w;
+    const float qsum  = subgroupClusteredAdd(tsum, 8);
+    if (valid) {
+        const uint ibx4_outer = ibx4_row + (col4 >> 5u);
+        const uint ibx4_inner = (col4 >> 3u) & 3u;
+        const uint iqs        = col4 & 7u;
+        data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(qv));
+        if (iqs == 0u) {
+            data_q8[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, qsum * d));
+        }
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= p.nrows) {
+        return;
+    }
+    const uint tid      = gl_LocalInvocationID.x;
+    const uint ncols    = p.ncols4 << 2u;
+    const uint a_base   = p.a_off + row * ncols;
+    const uint d_base   = p.d_off + row * ncols;
+    const uint ibx4_row = row * (p.ncols4 >> 5u);
+
+    if (p.ncols4 == 256u) {
+        // n_embd == 1024 (OmniVoice, Reverb-TTS, Qwen3-0.6B): single vec4 load per thread
+        const vec4 x0 = load_a4(a_base, tid);
+        const float sum   = reduce_sum(dot(x0, x0));
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        emit_q8_vec4(x0, tid, d_base, ibx4_row, scale);
+    } else if (p.ncols4 == 512u) {
+        // n_embd == 2048 (Qwen4-35B, Flint, Ornith, Inkling, Qwen3-1.7B): 2 vec4 loads
+        const vec4 x0 = load_a4(a_base, tid);
+        const vec4 x1 = load_a4(a_base, tid + 256u);
+        const float sum   = reduce_sum(dot(x0, x0) + dot(x1, x1));
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        emit_q8_vec4(x0, tid,        d_base, ibx4_row, scale);
+        emit_q8_vec4(x1, tid + 256u, d_base, ibx4_row, scale);
+    } else if (p.ncols4 == 640u) {
+        // n_embd == 2560 (Qwen3.5-4B, Qwen3-4B): 3 unrolled vec4 loads, zero scratch array spill
+        const vec4 x0 = load_a4(a_base, tid);
+        const vec4 x1 = load_a4(a_base, tid + 256u);
+        const vec4 x2 = (tid < 128u) ? load_a4(a_base, tid + 512u) : vec4(0.0f);
+        const float sum   = reduce_sum(dot(x0, x0) + dot(x1, x1) + dot(x2, x2));
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        emit_q8_vec4(x0, tid,        d_base, ibx4_row, scale);
+        emit_q8_vec4(x1, tid + 256u, d_base, ibx4_row, scale);
+        emit_q8_vec4(x2, tid + 512u, d_base, ibx4_row, scale);
+    } else if (p.ncols4 == 768u) {
+        // n_embd == 3072 (Nanbeige4.3-3B, Llama-3.2-3B): 3 vec4 loads
+        const vec4 x0 = load_a4(a_base, tid);
+        const vec4 x1 = load_a4(a_base, tid + 256u);
+        const vec4 x2 = load_a4(a_base, tid + 512u);
+        const float sum   = reduce_sum(dot(x0, x0) + dot(x1, x1) + dot(x2, x2));
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        emit_q8_vec4(x0, tid,        d_base, ibx4_row, scale);
+        emit_q8_vec4(x1, tid + 256u, d_base, ibx4_row, scale);
+        emit_q8_vec4(x2, tid + 512u, d_base, ibx4_row, scale);
+    } else if (p.ncols4 == 1024u) {
+        // n_embd == 4096 (Qwen3-8B, Llama-3-8B, Mistral-7B): 4 vec4 loads
+        const vec4 x0 = load_a4(a_base, tid);
+        const vec4 x1 = load_a4(a_base, tid + 256u);
+        const vec4 x2 = load_a4(a_base, tid + 512u);
+        const vec4 x3 = load_a4(a_base, tid + 768u);
+        const float sum   = reduce_sum(dot(x0, x0) + dot(x1, x1) + dot(x2, x2) + dot(x3, x3));
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        emit_q8_vec4(x0, tid,        d_base, ibx4_row, scale);
+        emit_q8_vec4(x1, tid + 256u, d_base, ibx4_row, scale);
+        emit_q8_vec4(x2, tid + 512u, d_base, ibx4_row, scale);
+        emit_q8_vec4(x3, tid + 768u, d_base, ibx4_row, scale);
+    } else if (p.ncols4 <= 1536u) {
+        // General register-cached path for n_embd <= 6144 (128..6144 step 128, e.g. 1536, 2560, 5120)
+        vec4 xr[6];
+        const uint n_it = (p.ncols4 + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+        float partial = 0.0f;
+        for (uint it = 0u; it < n_it; ++it) {
+            const uint c = it * BLOCK_SIZE + tid;
+            const vec4 x = (c < p.ncols4) ? load_a4(a_base, c) : vec4(0.0f);
+            xr[it] = x;
+            partial += dot(x, x);
+        }
+        const float sum   = reduce_sum(partial);
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        for (uint it = 0u; it < n_it; ++it) {
+            emit_q8_vec4(xr[it], it * BLOCK_SIZE + tid, d_base, ibx4_row, scale);
+        }
+    } else {
+        // General 2-pass path for n_embd > 6144 (e.g. 8192+)
+        const uint n_it = (p.ncols4 + BLOCK_SIZE - 1u) / BLOCK_SIZE;
+        float partial = 0.0f;
+        for (uint it = 0u; it < n_it; ++it) {
+            const uint c = it * BLOCK_SIZE + tid;
+            if (c < p.ncols4) {
+                const vec4 x = load_a4(a_base, c);
+                partial += dot(x, x);
+            }
+        }
+        const float sum   = reduce_sum(partial);
+        const float scale = inversesqrt(sum / float(ncols) + p.eps);
+        for (uint it = 0u; it < n_it; ++it) {
+            const uint c = it * BLOCK_SIZE + tid;
+            const vec4 x = (c < p.ncols4) ? load_a4(a_base, c) : vec4(0.0f);
+            emit_q8_vec4(x, c, d_base, ibx4_row, scale);
+        }
+    }
+}

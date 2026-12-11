@@ -1326,6 +1326,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_silu_q8_only_f32;
     vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_f32;
     vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_only_f32;
+    vk_pipeline pipeline_rms_norm_mul_q8_f32;
+    vk_pipeline pipeline_rms_norm_mul_q8_only_f32;
+    vk_pipeline pipeline_rms_norm_mul_partials_q8_f32;
+    vk_pipeline pipeline_rms_norm_mul_partials_q8_only_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1828,6 +1832,9 @@ struct ggml_backend_vk_context {
     std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion> rms_norm_gated;
     std::set<const ggml_tensor *> rms_norm_gated_skip;
 
+    // RMS_NORM_MUL -> Q8_1_X4: per graph, keyed by MUL dst tensor; value = q8_only (WRITE_F32=0 dead-F32 elision).
+    std::unordered_map<const ggml_tensor *, bool> rms_norm_mul_q8;
+
     // DFLASH2_CONV: per graph, build_dflash2_conv causal dynamic grouped conv fused into one pass
     // (dataflow prepass immune to ggml_vk_graph_optimize node reordering).
     struct dflash2_conv_fusion {
@@ -1901,6 +1908,7 @@ struct ggml_backend_vk_context {
         std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
         std::unordered_map<const ggml_tensor *, ssm_conv_hist_fusion>   ssm_conv_hist;
         std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion>  rms_norm_gated;
+        std::unordered_map<const ggml_tensor *, bool>                   rms_norm_mul_q8;
         std::unordered_map<const ggml_tensor *, dflash2_conv_fusion>    dflash2_conv;
         std::unordered_map<const ggml_tensor *, moe_wsum_shexp_fusion>  moe_wsum_shexp;
         std::vector<uint16_t>            node_flags;

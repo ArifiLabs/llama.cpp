@@ -973,6 +973,18 @@ struct vk_op_rms_norm_mul_gated_push_constants {
 };
 static_assert(sizeof(vk_op_rms_norm_mul_gated_push_constants) <= 128, "rms_norm_mul_gated pc > 128B");
 
+struct vk_op_rms_norm_mul_q8_push_constants {
+    uint32_t ncols4;
+    uint32_t nrows;
+    uint32_t a_off;
+    uint32_t b_off;
+    uint32_t d_off;
+    uint32_t num_partials;
+    float eps;
+    uint32_t _pad;
+};
+static_assert(sizeof(vk_op_rms_norm_mul_q8_push_constants) <= 128, "rms_norm_mul_q8 pc > 128B");
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;
