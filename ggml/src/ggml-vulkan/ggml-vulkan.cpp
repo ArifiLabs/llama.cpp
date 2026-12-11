@@ -16747,7 +16747,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_CONV_TRANSPOSE_1D:
         {
-            const uint32_t groups_x = CEIL_DIV(uint32_t(dst->ne[0]), 64u);
+            const uint32_t groups_x = CEIL_DIV(uint32_t(dst->ne[0]), 128u);
             const uint32_t groups_y = CEIL_DIV(uint32_t(src0->ne[1]), 32u);
             const uint32_t max_gx   = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
             if (groups_x > max_gx) {

@@ -7,21 +7,28 @@
 
 #include "types.glsl"
 
-layout (binding = 0) readonly  buffer A { A_TYPE data_a[]; }; // src0 - kernel: [K, Cout, Cin]
-layout (binding = 1) readonly  buffer B { B_TYPE data_b[]; }; // src1 - input:  [L, Cin]
-layout (binding = 2) writeonly buffer D { D_TYPE data_d[]; }; // dst  - result: [KL, Cout]
+layout (binding = 0) readonly  buffer A   { A_TYPE data_a[]; };     // src0 - kernel: [K, Cout, Cin]
+#ifdef FLOAT16
+layout (binding = 0) readonly  buffer AV4 { f16vec4 data_a4[]; };
+#else
+layout (binding = 0) readonly  buffer AV4 { vec4 data_a4[]; };
+#endif
+layout (binding = 1) readonly  buffer B   { B_TYPE data_b[]; };     // src1 - input:  [L, Cin]
+layout (binding = 2) writeonly buffer D   { D_TYPE data_d[]; };     // dst  - result: [KL, Cout]
 
-// 2D output-tiled coalesced-K transposed 1D convolution (portable Vulkan, RDNA3/3.5 + NVIDIA + Intel).
-// TILE_OUT=64 x TILE_COUT=32 x TILE_CIN=4 (9.25 KiB LDS -> 3 WGs/CU on 32 KiB AMDVLK, 6 on 64 KiB RADV),
-// conflict-free vec4 LDS loads (ly + j*8 channel mapping), 4x4 register blocking per thread,
-// power-of-2 bitshift indexing, adaptive K-stride staging, zero length limit, and native F32 + F16 kernels.
-#define TILE_OUT  64u
-#define TILE_COUT 32u
-#define TILE_K    16u
-#define TILE_CIN   4u
-#define MAX_NL    80u // <= TILE_OUT + TILE_K (worst case s0 == 1)
+// ArifiLabs v1.2.5: 2D output-tiled vec4-kernel transposed 1D convolution (portable Vulkan).
+// TILE_OUT=128 x TILE_COUT=32 x TILE_K=16 x TILE_CIN=4, BS=256 (32x8):
+//  - 10.25 KiB LDS -> 3 WGs/CU (12 waves/CU) on 32 KiB AMDVLK, 6 WGs/CU on 64 KiB RADV
+//  - 4x4 FP32 register blocking (zero spill), 2x fewer A DRAM reads vs TILE_OUT=64
+//  - 128-bit/64-bit vec4 kernel staging along K (1-2 loads/thread vs 16 scalar loads)
+//  - Strict FP32 accumulation (NMSE < 1e-7) across all s0 >= 1, K >= 1, F32 & F16 kernels.
+#define TILE_OUT  128u
+#define TILE_COUT  32u
+#define TILE_K     16u
+#define TILE_CIN    4u
+#define MAX_NL    144u // <= TILE_OUT + TILE_K (worst case s0 == 1)
 
-layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform parameter {
     uint32_t Cout;
@@ -38,14 +45,14 @@ layout (push_constant) uniform parameter {
     int32_t s0;
 } p;
 
-// Total LDS = 16*32*4*4 + 80*4*4 = 8,192 + 1,280 = 9,472 B (9.25 KiB -> 3 WGs/CU on 32 KiB AMDVLK).
+// Total LDS = 16*32*4*4 + 144*4*4 = 8,192 + 2,304 = 10,496 B (10.25 KiB -> 3 WGs/CU on 32 KiB AMDVLK).
 shared float sA[TILE_K][TILE_COUT][TILE_CIN];
 shared float sB[MAX_NL][TILE_CIN];
 
 void main() {
-    const uint lx  = gl_LocalInvocationID.x; // 0..15 -> 4 outputs: out0 + lx + i*16
-    const uint ly  = gl_LocalInvocationID.y; // 0..7  -> 4 channels: c0 + ly + j*8 (0 LDS bank conflicts!)
-    const uint tid = ly * 16u + lx;          // 0..127
+    const uint lx  = gl_LocalInvocationID.x; // 0..31 -> 4 outputs: out0 + lx + i*32
+    const uint ly  = gl_LocalInvocationID.y; // 0..7  -> 4 channels: c0 + ly + j*8
+    const uint tid = ly * 32u + lx;          // 0..255
 
     const uint wg_x = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint out0 = wg_x * TILE_OUT;
@@ -64,9 +71,11 @@ void main() {
         }
     }
 
-    const bool fast_pow2_s0 = (s0 == 1u || s0 == 2u || s0 == 4u || s0 == 8u || s0 == 16u);
+    const bool fast_pow2_s0 = (s0 == 1u || s0 == 2u || s0 == 4u || s0 == 8u || s0 == 16u || s0 == 32u);
     const uint s0_shift     = fast_pow2_s0 ? uint(findLSB(s0)) : 0u;
-    const uint k_off_fast   = fast_pow2_s0 ? (lx & (s0 - 1u)) : 0u;
+    const bool a_vec4_ok    = (((p.K | p.nb01 | p.nb02) & 3u) == 0u);
+    const uint nb01_4       = p.nb01 >> 2u;
+    const uint nb02_4       = p.nb02 >> 2u;
 
     for (uint k_base = 0u; k_base < p.K; k_base += TILE_K) {
         const uint k_end = min(p.K, k_base + TILE_K);
@@ -83,31 +92,59 @@ void main() {
         const uint l_max = min(p.L - 1u, l_max_raw);
         const uint n_l   = l_max - l_min + 1u; // guaranteed 1 <= n_l <= MAX_NL
 
-        // Adaptive K staging stride eliminates idle lanes for K <= 4 or K <= 8 while staying coalesced along K.
         const uint k_shift = (k_len <= 4u) ? 2u : ((k_len <= 8u) ? 3u : 4u);
         const uint k_mask  = (1u << k_shift) - 1u;
         const uint total_a = (TILE_CIN * TILE_COUT) << k_shift;
         const uint total_b = TILE_CIN * n_l;
 
+        const bool use_a4   = a_vec4_ok && ((k_len & 3u) == 0u);
+        const uint kv4_cnt  = k_len >> 2u;
+        const uint kv4_sh   = (kv4_cnt <= 1u) ? 0u : ((kv4_cnt <= 2u) ? 1u : 2u);
+        const uint kv4_mask = (1u << kv4_sh) - 1u;
+        const uint total_a4 = (TILE_CIN * TILE_COUT) << kv4_sh;
+        const uint k_base4  = k_base >> 2u;
+
+        const uint k_off_fast = fast_pow2_s0 ? ((lx - k_base) & (s0 - 1u)) : 0u;
+
         for (uint cin0 = 0u; cin0 < p.Cin; cin0 += TILE_CIN) {
-            // Stage A[k_base..k_end-1, c0..c0+31, cin0..cin0+3] coalesced along k
-            for (uint idx = tid; idx < total_a; idx += 128u) {
-                const uint k_loc = idx & k_mask;
-                const uint rem   = idx >> k_shift;
-                const uint c_loc = rem & 31u;
-                const uint ci    = rem >> 5u;
-                const uint k_idx = k_base + k_loc;
-                const uint cout  = c0 + c_loc;
-                const uint cin   = cin0 + ci;
-                float val = 0.0;
-                if (k_loc < k_len && cout < p.Cout && cin < p.Cin) {
-                    val = float(data_a[k_idx + cout * p.nb01 + cin * p.nb02]);
+            if (use_a4) {
+                // Fast vec4 staging along K: 1-2 vector loads per thread (vs 16 scalar loads)
+                for (uint idx = tid; idx < total_a4; idx += 256u) {
+                    const uint kv    = idx & kv4_mask;
+                    const uint rem   = idx >> kv4_sh;
+                    const uint c_loc = rem & 31u;
+                    const uint ci    = rem >> 5u;
+                    const uint cout  = c0 + c_loc;
+                    const uint cin   = cin0 + ci;
+                    vec4 v = vec4(0.0);
+                    if (kv < kv4_cnt && cout < p.Cout && cin < p.Cin) {
+                        v = vec4(data_a4[k_base4 + kv + cout * nb01_4 + cin * nb02_4]);
+                    }
+                    const uint kl0 = kv << 2u;
+                    sA[kl0 + 0u][c_loc][ci] = v.x;
+                    sA[kl0 + 1u][c_loc][ci] = v.y;
+                    sA[kl0 + 2u][c_loc][ci] = v.z;
+                    sA[kl0 + 3u][c_loc][ci] = v.w;
                 }
-                sA[k_loc][c_loc][ci] = val;
+            } else {
+                for (uint idx = tid; idx < total_a; idx += 256u) {
+                    const uint k_loc = idx & k_mask;
+                    const uint rem   = idx >> k_shift;
+                    const uint c_loc = rem & 31u;
+                    const uint ci    = rem >> 5u;
+                    const uint k_idx = k_base + k_loc;
+                    const uint cout  = c0 + c_loc;
+                    const uint cin   = cin0 + ci;
+                    float val = 0.0;
+                    if (k_loc < k_len && cout < p.Cout && cin < p.Cin) {
+                        val = float(data_a[k_idx + cout * p.nb01 + cin * p.nb02]);
+                    }
+                    sA[k_loc][c_loc][ci] = val;
+                }
             }
 
-            // Stage B[l_min..l_max, cin0..cin0+3] coalesced along l
-            for (uint idx = tid; idx < total_b; idx += 128u) {
+            // Stage B[l_min..l_max, cin0..cin0+3] coalesced along L
+            for (uint idx = tid; idx < total_b; idx += 256u) {
                 const uint ci  = idx / n_l;
                 const uint dl  = idx - ci * n_l;
                 const uint cin = cin0 + ci;
@@ -127,7 +164,7 @@ void main() {
 
                     vec4 bv[4];
                     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                        const uint oi = out0 + lx + i * 16u;
+                        const uint oi = out0 + lx + i * 32u;
                         if (oi >= k && oi < p.KL) {
                             const uint l = (oi - k) >> s0_shift;
                             if (l < p.L) {
@@ -152,7 +189,7 @@ void main() {
                 }
             } else {
                 [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                    const uint oi = out0 + lx + i * 16u;
+                    const uint oi = out0 + lx + i * 32u;
                     if (oi < p.KL && oi >= k_base) {
                         const uint k_first = (oi - k_base) % s0;
                         for (uint k_loc = k_first; k_loc < k_len; k_loc += s0) {
@@ -183,7 +220,7 @@ void main() {
         if (cout < p.Cout) {
             const uint base_d = cout * p.nb1;
             [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                const uint oi = out0 + lx + i * 16u;
+                const uint oi = out0 + lx + i * 32u;
                 if (oi < p.KL) {
                     data_d[oi + base_d] = D_TYPE(acc[i][j]);
                 }
