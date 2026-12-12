@@ -47,6 +47,8 @@ void llama_moe_pool_fill();
 void llama_moe_pool_note_ctx_bytes(const llama_model * model, size_t ctx_device_bytes);
 // The pool's device buffer type once an owner is named (null otherwise).
 ggml_backend_buffer_type_t llama_moe_pool_buft();
+// The pool device's host-visible (staging/UMA) buffer type once an owner is named (null otherwise).
+ggml_backend_buffer_type_t llama_moe_pool_host_buft();
 
 // Before another model loads or a context is created: free the pool's device memory so that allocation is placed
 // first (a draft model, its context, an MTP context); the pool re-forms at its model's next ensure (lane-308 D73).

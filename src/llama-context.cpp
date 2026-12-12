@@ -998,8 +998,12 @@ void llama_context::sched_reserve() {
         std::vector<size_t> sizes(backend_ptrs.size(), 0);
         if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, sizes.data())) {
             size_t need = 0;
+            const auto pool_buft      = llama_moe_pool_buft();
+            const auto pool_host_buft = llama_moe_pool_host_buft();
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                if (backend_buft[i] == llama_moe_pool_buft()) { need += sizes[i]; }
+                if (backend_buft[i] == pool_buft || (pool_host_buft && backend_buft[i] == pool_host_buft)) {
+                    need += sizes[i];
+                }
             }
             llama_moe_pool_fit(need);
         }

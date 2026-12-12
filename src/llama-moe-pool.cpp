@@ -192,6 +192,7 @@ struct pool_state {
     bool unfilled = false;     // allocated, warm fill not run yet
     size_t min_reserve = 0;    // reserve floor, raised by fit() to a later context's measured compute need + slack
     size_t reserve_kept = 0;   // the reserve the last form kept out of what the device fit
+    size_t avail_last = 0;     // available device memory seen by the last form
     std::map<int, std::vector<uint64_t>> prof; // the last form's profile ranking (the warm fill's order)
     // lane-308 D293 lookahead (lane switch GGML_ARIFI_MOE_POOL_AHEAD=K, A/B only): the next layer's router on this layer's
     // FFN input names K experts; the non-resident ones are read early into `ahead_buf` while the GPU runs; the next remap
@@ -1933,8 +1934,10 @@ static void pool_form() {
     size_t reserve = size_t(env_int("GGML_ARIFI_MOE_POOL_RESERVE_MIB", k_default_reserve_mib)) << 20; // compute + KV + scratch
     if (!reserve_set && s.ctx_bytes > 0) {
         // The pool forms after the owner's KV is on the device, so `free` already excludes it; keep only the rest of
-        // the reserve (compute), floor 1 GiB. Lane-308 D95: the full reserve cost 0.65 GiB of pool, +2.8 ms/token.
-        reserve = std::max<size_t>(size_t(1) << 30, reserve > s.ctx_bytes ? reserve - s.ctx_bytes : 0);
+        // the reserve (compute), floor 2 GiB on >= 32 GiB hosts (1 GiB on small budgets) so long-context + drafter
+        // decode retains WDDM/runtime headroom. Lane-308 D95: the full reserve cost 0.65 GiB of pool, +2.8 ms/token.
+        const size_t min_floor = free >= (size_t(32) << 30) ? (size_t(2) << 30) : (size_t(1) << 30);
+        reserve = std::max<size_t>(min_floor, reserve > s.ctx_bytes ? reserve - s.ctx_bytes : 0);
     }
     size_t avail = free;
     if (cap_gb > 0) {
@@ -2202,6 +2205,7 @@ static void pool_form() {
     // until lane-308's budget cell (16/32/48 GiB caps) reads
     if (prof_builtin && !sized_ranked) { prof.clear(); }
     s.reserve_kept = reserve;
+    s.avail_last   = avail;
     int32_t min_slots = INT32_MAX, max_slots = 0;
     for (auto n : nslots) { min_slots = std::min(min_slots, n); max_slots = std::max(max_slots, n); }
     LLAMA_LOG_INFO("[moe-pool] device %s free=%.2f GiB total=%.2f GiB cap=%.1f GiB reserve=%.2f GiB -> pool %.2f GiB, "
@@ -2234,6 +2238,8 @@ static void pool_form() {
     }
     s.buf = buf;
     ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    size_t free_before_stage = 0, total_stage_tmp = 0;
+    ggml_backend_dev_memory(dev, &free_before_stage, &total_stage_tmp);
     if (!s.pin) {
         // NVMe misses stage in the device's host (pinned) buffer when it has one (lane-308 pin cells: upload 20.8 ->
         // 13.3 ms/token, ids exact); one copy step = <= 64 experts of one tensor. Host RAM, not the device pool.
@@ -2292,6 +2298,17 @@ static void pool_form() {
         LLAMA_LOG_INFO("[moe-pool] prompt ahead (engine default): stage %.1f MiB, host free %.2f GiB%s%s\n", cap / 1048576.0,
                 host_free / 1073741824.0, pb ? "" : " NOT allocated: prompt ahead reads nothing",
                 s.ahead_plant == 2 ? " AHEAD_PLANT=2 (test-only, prompt reads)" : "");
+    }
+    // On UMA hosts (e.g. Windows WDDM iGPU), Vulkan_Host staging buffers (s.pin + s.ahead_buf + s.pa_buf, up to ~1.3 GiB)
+    // share the device memory pool with s.buf. Subtract the measured device-memory delta caused by staging allocation
+    // (zero on discrete GPUs where host-pinned RAM is separate from VRAM) so llama_moe_pool_fit() sees exact headroom.
+    {
+        size_t free_after_stage = 0, total_after_stage = 0;
+        ggml_backend_dev_memory(dev, &free_after_stage, &total_after_stage);
+        const size_t stage_dev_cost = free_before_stage > free_after_stage ? free_before_stage - free_after_stage : 0;
+        if (stage_dev_cost > 0) {
+            s.reserve_kept = s.reserve_kept > stage_dev_cost ? s.reserve_kept - stage_dev_cost : 0;
+        }
     }
 
     // v8z stage 2 RAM tier (lane switch GGML_ARIFI_MOE_POOL_RAM_GB): pinned pieces of at most 1 GiB, whole experts each.
@@ -2491,9 +2508,9 @@ void llama_moe_pool_fit(size_t need_bytes) {
     std::lock_guard<std::mutex> lock(s.mu);
     // A context whose measured need fits the reserve kept sizes exactly as before (lane-310 glmadc A2 / R1 / R2: MTP pp
     // buffer 1177.42 MiB in 1.25-1.39 GiB kept). Only a need over it (A3: 1177.42 MiB > 1.10 GiB kept) re-sizes the pool.
-    // ponytail: fixed 512 MiB slack on a re-size for what the pp measurement does not see (per-width verify scheduler
-    // buffers made at decode, driver objects); a measured per-width sum is the upgrade if a context ever needs more
-    const size_t slack = size_t(512) << 20;
+    // ponytail: fixed slack on a re-size for what the pp measurement does not see (per-width verify scheduler
+    // buffers made at decode, WDDM driver objects & staging headroom); 1.25 GiB on >= 32 GiB hosts, 512 MiB on smaller.
+    const size_t slack = s.avail_last >= (size_t(32) << 30) ? (size_t(1280) << 20) : (size_t(512) << 20);
     const size_t want = need_bytes + slack;
     if (want <= s.reserve_kept) {
         LLAMA_LOG_INFO("[moe-pool] new context compute need %.2f GiB (+ %.2f GiB slack) <= reserve kept %.2f GiB: pool unchanged\n",
@@ -2502,6 +2519,7 @@ void llama_moe_pool_fit(size_t need_bytes) {
     }
     LLAMA_LOG_WARN("[moe-pool] new context compute need %.2f GiB (+ %.2f GiB slack) > reserve kept %.2f GiB: pool re-sized before its fill, reserve %.2f GiB\n",
             need_bytes / 1073741824.0, slack / 1073741824.0, s.reserve_kept / 1073741824.0, want / 1073741824.0);
+    const size_t prev_min = s.min_reserve;
     s.min_reserve = std::max(s.min_reserve, want);
     tier_wait();
     ahead_wait_drain();
@@ -2512,6 +2530,7 @@ void llama_moe_pool_fit(size_t need_bytes) {
     s.defer_fill = true;
     pool_form();
     s.defer_fill = false;
+    s.min_reserve = prev_min;
 }
 
 void llama_moe_pool_fill() {
@@ -2549,6 +2568,16 @@ ggml_backend_buffer_type_t llama_moe_pool_buft() {
     for (int il = 0; il < (int) s.owner->layers.size(); ++il) {
         const auto * t = s.owner->layers[il].ffn_up_exps;
         if (t && ggml_moe_disk_contains(t->data)) { return ggml_backend_dev_buffer_type(s.owner->dev_layer(il)); }
+    }
+    return nullptr;
+}
+
+ggml_backend_buffer_type_t llama_moe_pool_host_buft() {
+    auto & s = S();
+    if (!s.owner) { return nullptr; }
+    for (int il = 0; il < (int) s.owner->layers.size(); ++il) {
+        const auto * t = s.owner->layers[il].ffn_up_exps;
+        if (t && ggml_moe_disk_contains(t->data)) { return ggml_backend_dev_host_buffer_type(s.owner->dev_layer(il)); }
     }
     return nullptr;
 }
