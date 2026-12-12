@@ -1,0 +1,1204 @@
+{
+  "schema_version": 2,
+  "generated_utc": "2026-12-12T03:17:10Z",
+  "release_status": "published_v1.2.5-b13109",
+  "companion_release": {
+    "product": "ArifiLabs/llama-voice.cpp",
+    "version": "v0.6.0",
+    "status": "published",
+    "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.6.0",
+    "shared_vulkan_wins": "28.4x cumulative HiFi-GAN CONV_TRANSPOSE_1D speedup (110.58 -> 3.94 ms on 890M, 5.49 ms on 780M RADV), 3.5x-28.8x COL2IM_1D, and 2.31x OmniVoice Q5_0 layer speedup (-14.7% full 12-step synthesis, bit-exact)."
+  },
+  "release_entry": {
+    "version": "v1.2.5",
+    "date": "2026-12-11",
+    "commit": "03557e8be7",
+    "commits_ahead_prev": 80,
+    "headline": "Half-a-thousand tok/s prefill at 1M context, FP16 KV precision tail, instant cold-expert sleep, and 28.4x faster shared Vulkan voice kernels",
+    "summary": "80 gated commits past v1.2.4 with zero manual environment variables across Windows RDNA 3.5 (10,812/10,812 Vulkan tests) and Linux Mesa RADV (4,477/4,477 Vulkan tests). Pushes Qwen4-35B 944K (~1M) real-text prefill from 395.8 to 499.7 tok/s and decode to 22.00 tok/s (5/5 + 7747 exact recall in 22.48 GiB total VRAM), adds standalone --kv-tail FP16 precision ring (+45% to +52% 31K decode on 780M for +8-16 MiB), cold-expert idle sleep/wake (1.68 s Windows wake), confidence-gated adaptive thinking with live SSE voice hooks, load-time LoRA merging, and full 12-family 2K to 1M verified coverage.",
+    "hero_jumps": [
+      {
+        "label": "Qwen4-35B ~1M (944K) Prefill",
+        "before": "357.2 tok/s (v1.2.3)",
+        "after": "499.7 tok/s (v1.2.5)",
+        "badge": "+40.0% · 5/5+7747 · 22.5 GiB"
+      },
+      {
+        "label": "Qwen4-35B ~1M (944K) Decode",
+        "before": "8.75 tok/s (v1.2.3)",
+        "after": "22.00 tok/s (v1.2.5)",
+        "badge": "2.51x · 5.32 GiB 1M KV"
+      },
+      {
+        "label": "780M Linux 31K Decode (--kv-tail)",
+        "before": "24.92 tok/s (--kv-tail 0)",
+        "after": "37.82 tok/s (--kv-tail 128)",
+        "badge": "+51.8% · +8.1 MiB RAM"
+      },
+      {
+        "label": "Shared Audio HiFi-GAN Vocoder",
+        "before": "110.58 ms (v1.2.4)",
+        "after": "3.94 ms (v1.2.5)",
+        "badge": "28.4x faster · Bit-Exact"
+      }
+    ],
+    "verification": {
+      "x1_win_890m_tbo": "10,812/10,812 PASS (0 resets, 0 env vars)",
+      "ser7_linux_780m_tbo": "4,477/4,477 PASS + 582/582 GCC build (0 resets, 0 env vars)",
+      "ser7_ha_assist_mini": "191/196 (97.4%, tied #1 all-time, 0/199 Turn-2 false escalations)",
+      "families_verified": 12,
+      "configs_verified": 71
+    }
+  },
+  "models": [
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4-35B-A3B",
+      "category": "Flagship Daily Driver (35B Sparse Hybrid MoE)",
+      "recommended": true,
+      "quality_tier": "Exact Recall",
+      "quality_note": "5/5 needles + 7747 exact across 32K, 64K, 128K, 234K, 472K, and 944K (~1M); --kv-tail 256 cuts 6.5K WikiText-2 NLL in half (0.834 -> 0.465).",
+      "setup_label": "Dondon D-Q3_K_S (Plain Native 1M vs. +DFlash2 Q8_0) + IQ4_NL/IQ2_NL + --kv-tail 256",
+      "rigs": {
+        "win_890m": {
+          "coverage": "7/7 ctx",
+          "series": [
+            {
+              "name": "Plain Native Sparse (Dondon D-Q3_K_S)",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 654.76,
+                  "decode_tps": 25.75,
+                  "kv_mib": 110.3,
+                  "quality_tier": "Quality Improved",
+                  "quality_note": "PPL 5.7615 with IQ4_NL/IQ2_NL + --kv-tail 256",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 608.5,
+                  "decode_tps": 25.68,
+                  "kv_mib": 236.4,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 671.5,
+                  "decode_tps": 25.66,
+                  "kv_mib": 404.5,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact (PHOTON-512)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 580.15,
+                  "decode_tps": 25.64,
+                  "kv_mib": 740.8,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 234,
+                  "prefill_tps": 566.85,
+                  "decode_tps": 24.87,
+                  "kv_mib": 1413.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 472,
+                  "prefill_tps": 542.55,
+                  "decode_tps": 23.72,
+                  "kv_mib": 2758.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact (19.01 GiB total VRAM)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 944,
+                  "prefill_tps": 499.71,
+                  "decode_tps": 22.0,
+                  "kv_mib": 5448.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact (~1M real tokens in 22.48 GiB total VRAM)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "+DFlash2 Q8_0 (Dondon D-Q3_K_S, Recommended)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 656.81,
+                  "decode_tps": 82.8,
+                  "kv_mib": 138.8,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "82.80 tok/s n7 peak (85.27 n15), 42.72 coding; UD-IQ3_S hits 86.40 peak / 52.04 coding",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 16,
+                  "prefill_tps": 682.23,
+                  "decode_tps": 60.78,
+                  "kv_mib": 152.2,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "16K Voice-tier: 16.41 GiB VRAM, 5/5 + 7747",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 597.75,
+                  "decode_tps": 44.2,
+                  "kv_mib": 264.9,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact (+16.4% vs prior)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 671.5,
+                  "decode_tps": 36.81,
+                  "kv_mib": 433.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "55.98 sustained coding, 5/5 + 7747",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 578.75,
+                  "decode_tps": 34.14,
+                  "kv_mib": 769.2,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "40.45 tok/s w/ PHOTON-512; UD-IQ3_S hits 45.21 tok/s (+49.0%), 5/5 + 7747",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 234,
+                  "prefill_tps": 573.82,
+                  "decode_tps": 40.13,
+                  "kv_mib": 1441.8,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "First >40 tok/s at 234K on built-in iGPU, 5/5 + 7747",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 472,
+                  "prefill_tps": null,
+                  "decode_tps": null,
+                  "kv_mib": null,
+                  "quality_tier": "Gap",
+                  "quality_note": "DFlash2 472K scheduled for v1.2.6 long-ctx flat-curve pass",
+                  "provenance": null
+                },
+                {
+                  "ctx_k": 944,
+                  "prefill_tps": null,
+                  "decode_tps": null,
+                  "kv_mib": null,
+                  "quality_tier": "Gap",
+                  "quality_note": "DFlash2 1M scheduled for v1.2.6 long-ctx flat-curve pass",
+                  "provenance": null
+                }
+              ]
+            }
+          ]
+        },
+        "linux_780m": {
+          "coverage": "2/4 ctx",
+          "series": [
+            {
+              "name": "Dondon D-Q3_K_S + DFlash2 + --kv-tail 128/256 (Live Jarvis)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 11,
+                  "prefill_tps": 405.1,
+                  "decode_tps": 33.86,
+                  "kv_mib": 150.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "191/196 (97.4%) HA assist-mini, +17.2% warm decode vs 73a273",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 31,
+                  "prefill_tps": 390.4,
+                  "decode_tps": 37.82,
+                  "kv_mib": 260.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+51.8% decode vs --kv-tail 0 (24.92 -> 37.82 tok/s), 21.90 GiB combined w/ live voice",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": null,
+                  "decode_tps": null,
+                  "kv_mib": null,
+                  "quality_tier": "Gap",
+                  "quality_note": "64K Linux RADV sweep queued",
+                  "provenance": null
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": null,
+                  "decode_tps": null,
+                  "kv_mib": null,
+                  "quality_tier": "Gap",
+                  "quality_note": "128K Linux RADV sweep queued",
+                  "provenance": null
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "flint-v11",
+      "name": "Flint-v1.1",
+      "category": "Zero-Drafter Native NVFP4 MoE (39.8B / 2.5B active)",
+      "recommended": true,
+      "quality_tier": "Bit-Exact",
+      "quality_note": "100% token-for-token Vulkan0 == CPU parity verified on chat completions; 5/5 + 7747 exact recall across 32K, 64K, 128K, and 221K.",
+      "setup_label": "Plain NVFP4 + PHOTON v2 + IQ4_NL/IQ2_NL + --kv-tail 256",
+      "rigs": {
+        "win_890m": {
+          "coverage": "5/5 ctx",
+          "series": [
+            {
+              "name": "Plain NVFP4 (Zero Drafter)",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 866.32,
+                  "decode_tps": 39.73,
+                  "kv_mib": 93.3,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+20.1% prefill vs v1.2.3; 100% exact Vulkan0 == CPU match",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 697.99,
+                  "decode_tps": 34.71,
+                  "kv_mib": 240.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+9.8% decode, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 601.84,
+                  "decode_tps": 31.35,
+                  "kv_mib": 436.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+13.1% decode, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 433.2,
+                  "decode_tps": 26.94,
+                  "kv_mib": 828.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+23.6% decode, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 221,
+                  "prefill_tps": 196.76,
+                  "decode_tps": 18.22,
+                  "kv_mib": 1612.3,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+40.2% decode vs v1.2.4, 5/5 + 7747 exact (max_tokens=1024)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ornith-15-35b",
+      "name": "Ornith-1.5-35B-A3B",
+      "category": "Fast Hybrid MoE (35B / 3B active)",
+      "recommended": false,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact greedy at 2K; 5/5 + 7747 exact recall verified at 32K, 64K, and 128K.",
+      "setup_label": "Q4_K_M Plain vs. +DFlash2 Q4_K_M (+IQ2_XXS Plain 46.13 tok/s)",
+      "rigs": {
+        "win_890m": {
+          "coverage": "4/4 ctx",
+          "series": [
+            {
+              "name": "Plain Q4_K_M + PHOTON v2",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 971.46,
+                  "decode_tps": 32.89,
+                  "kv_mib": 102.8,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+19.5% prefill vs v1.2.3; IQ2_XXS hits 46.13 tok/s coding",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 680.1,
+                  "decode_tps": 30.17,
+                  "kv_mib": 250.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+34.7% prefill vs v1.2.3, 5/5 + 7747 exact (DFlash2 + PHOTON v2)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 601.6,
+                  "decode_tps": 26.79,
+                  "kv_mib": 481.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 426.89,
+                  "decode_tps": 25.52,
+                  "kv_mib": 627.8,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+21.7% decode vs prior, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "+DFlash2 Q4_K_M",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 912.08,
+                  "decode_tps": 109.42,
+                  "kv_mib": 236.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+22.2% prefill, 109.42 peak / 30.85 coding",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 680.1,
+                  "decode_tps": 30.17,
+                  "kv_mib": 360.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 601.6,
+                  "decode_tps": 26.79,
+                  "kv_mib": 481.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nanbeige43-3b",
+      "name": "Nanbeige4.3-3B",
+      "category": "Ultra-Compact 2x-Looped Dense (3B / 44 eff. layers)",
+      "recommended": true,
+      "quality_tier": "Exact Recall",
+      "quality_note": "--kv-tail 256 fixes 2-bit V collapse; 5/5 + 7747 exact recall through 128K in just 7.53 GiB total VRAM.",
+      "setup_label": "Q4_K_M Plain vs. +DFlash2 Q8_0 + --kv-grow + --kv-tail 256",
+      "rigs": {
+        "win_890m": {
+          "coverage": "4/4 ctx",
+          "series": [
+            {
+              "name": "Plain Q4_K_M (2x-Looped 44L)",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 566.14,
+                  "decode_tps": 16.95,
+                  "kv_mib": 352.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "2.82 GiB total VRAM",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 246.6,
+                  "decode_tps": 10.78,
+                  "kv_mib": 2508.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5.12 GiB total VRAM, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 128.8,
+                  "decode_tps": 8.41,
+                  "kv_mib": 4972.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "7.53 GiB total VRAM, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "+DFlash2 Q8_0 (Recommended)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 556.59,
+                  "decode_tps": 70.36,
+                  "kv_mib": 512.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "70.36 n7 peak (76.70 n15, 4.6x vs plain), 35.38 coding in 4.23 GiB VRAM",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 340.0,
+                  "decode_tps": 23.63,
+                  "kv_mib": 1276.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5.05 GiB total VRAM, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 244.5,
+                  "decode_tps": 15.56,
+                  "kv_mib": 2508.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "6.26 GiB total VRAM, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "inkling-2-mini",
+      "name": "Inkling-2-Mini",
+      "category": "Looped MoE (26B / 2.8B active)",
+      "recommended": false,
+      "quality_tier": "Exact Recall",
+      "quality_note": "NVFP4 WikiText-2 PPL 7.1185 4-decimal identical across all v1.2.5 kernels; 5/5 + 7747 exact recall through 246K.",
+      "setup_label": "GSQ-RCO IQ3_S + DFlash2 Q8_0 (2K -> 246K) & NVFP4 + DFlash2 (2K -> 32K)",
+      "rigs": {
+        "win_890m": {
+          "coverage": "4/4 ctx",
+          "series": [
+            {
+              "name": "GSQ-RCO IQ3_S + DFlash2 Q8_0",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 409.72,
+                  "decode_tps": 47.76,
+                  "kv_mib": 255.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+39.3% coding (40.12 tok/s), +8.5% prefill",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 344.6,
+                  "decode_tps": 29.05,
+                  "kv_mib": 423.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "NVFP4 + DF2 +7.9% decode, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 128,
+                  "prefill_tps": 213.59,
+                  "decode_tps": 12.01,
+                  "kv_mib": 980.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "GSQ-RCO IQ3_S + --kv-tail 256, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 246,
+                  "prefill_tps": 146.81,
+                  "decode_tps": 8.75,
+                  "kv_mib": 1960.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+5.1% prefill vs v1.2.3, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen38-27b",
+      "name": "Qwen3.8-27B Dense",
+      "category": "Frontier Dense Reasoning (27B)",
+      "recommended": false,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact greedy at 2K; 5/5 + 7747 exact recall at 32K and 64K.",
+      "setup_label": "UD-Q4_K_XL Plain (64K) vs. ISTA IQ3_S + DFlash2 / DSpine",
+      "rigs": {
+        "win_890m": {
+          "coverage": "3/3 ctx",
+          "series": [
+            {
+              "name": "UD-Q4_K_XL Plain + PHOTON v2",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 186.05,
+                  "decode_tps": 4.64,
+                  "kv_mib": 180.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+24.9% prefill vs v1.2.3",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 136.26,
+                  "decode_tps": 4.37,
+                  "kv_mib": 1020.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact at 64K",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "UD-Q4_K_XL + DFlash2 Q8_0 (ISTA IQ3_S hits 27.94 / DSpine 42.46)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 186.72,
+                  "decode_tps": 24.08,
+                  "kv_mib": 365.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+35.0% prefill, +33.8% coding (21.77), +20.4% peak",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 150.0,
+                  "decode_tps": 11.56,
+                  "kv_mib": 701.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen35-4b",
+      "name": "Qwen3.5-4B",
+      "category": "Fast Small Dense (4B)",
+      "recommended": false,
+      "quality_tier": "Quality Improved",
+      "quality_note": "--kv-tail 256 cuts 30% of IQ4_NL/IQ2_NL WikiText-2 PPL gap at 0.0 s overhead; 5/5 + 7747 exact at 64K.",
+      "setup_label": "Q5_K_M Plain / PHOTON v2 vs. MTP n3",
+      "rigs": {
+        "win_890m": {
+          "coverage": "2/2 ctx",
+          "series": [
+            {
+              "name": "Plain Q5_K_M + PHOTON v2",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 1031.27,
+                  "decode_tps": 22.95,
+                  "kv_mib": 114.0,
+                  "quality_tier": "Quality Improved",
+                  "quality_note": "+19.5% prefill vs v1.2.3 (breaks 1,000 tok/s)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 707.06,
+                  "decode_tps": 20.41,
+                  "kv_mib": 506.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "+7.3% decode, 3.67 GiB VRAM, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "MTP n3",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 970.44,
+                  "decode_tps": 48.17,
+                  "kv_mib": 114.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+33.5% prefill, +14.8% short decode",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "nemotron-35-bolt-e4b",
+      "name": "Nemotron-3.5-Bolt-E4B",
+      "category": "Hybrid Mamba Edge (4B)",
+      "recommended": false,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact greedy at 2K; 5/5 + 7747 exact recall at 32K.",
+      "setup_label": "IQ4_NL Plain vs. +DFlash",
+      "rigs": {
+        "win_890m": {
+          "coverage": "2/2 ctx",
+          "series": [
+            {
+              "name": "Plain IQ4_NL",
+              "kind": "Plain",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 1396.34,
+                  "decode_tps": 24.68,
+                  "kv_mib": 91.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "Highest 2K prefill on 890M (+0.9% vs v1.2.3)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "IQ4_NL + DFlash",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 1299.59,
+                  "decode_tps": 62.93,
+                  "kv_mib": 91.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "52.03 coding (54.49 w/ kv-tail), 93.37 n3 peak",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 1014.38,
+                  "decode_tps": 14.82,
+                  "kv_mib": 175.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "1,000+ tok/s 32K prefill, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen38-flash-next-125b",
+      "name": "Qwen3.8-Flash-Next (125B / 176B)",
+      "category": "Frontier Giant MoE (Fits in 96 GB UMA)",
+      "recommended": true,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact at 2K; 5/5 + 7747 exact recall verified at 32K and 64K.",
+      "setup_label": "GSQ-RCO IQ3_S + DFlash2 Q8_0 (2K -> 64K) & Looped T=2",
+      "rigs": {
+        "win_890m": {
+          "coverage": "3/3 ctx",
+          "series": [
+            {
+              "name": "+DFlash2 Q8_0 (Recommended)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 255.17,
+                  "decode_tps": 35.11,
+                  "kv_mib": 250.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+14.7% prefill, +20.3% short decode (40.65 peak w/ kv-tail); Looped T=2 hits all-time records on all 5 metrics",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 262.5,
+                  "decode_tps": 27.06,
+                  "kv_mib": 401.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 64,
+                  "prefill_tps": 261.89,
+                  "decode_tps": 21.89,
+                  "kv_mib": 640.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "58.3% draft acceptance at 64K, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "tencent-hy4-flash-220b",
+      "name": "Tencent Hy4-Flash (220B MoE)",
+      "category": "Frontier Giant NVMe MoE (220B)",
+      "recommended": false,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact at 2K; 5/5 + 7747 exact recall verified at 32K.",
+      "setup_label": "0-KV DFly2 Q8_0 (NVMe MoE-Pool)",
+      "rigs": {
+        "win_890m": {
+          "coverage": "2/2 ctx",
+          "series": [
+            {
+              "name": "0-KV DFly2 Q8_0",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 102.0,
+                  "decode_tps": 11.23,
+                  "kv_mib": 210.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "+4.5% prefill (Plain 102.14 +5.1%)",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 54.24,
+                  "decode_tps": 6.82,
+                  "kv_mib": 420.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "52.2% draft acceptance at 32K, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "glm-53-flash-460b",
+      "name": "GLM-5.3-Flash (460B MoE)",
+      "category": "Frontier Giant NVMe MoE (460B)",
+      "recommended": true,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact at 2K; 5/5 + 7747 exact recall verified at 32K (84.1% DFly2 acceptance).",
+      "setup_label": "Maya IQ2_XXS + DFlash2 r0831 / DSpine2 / 0-KV DFly2 (NVMe MoE-Pool)",
+      "rigs": {
+        "win_890m": {
+          "coverage": "2/2 ctx",
+          "series": [
+            {
+              "name": "0-KV DFly2 IQ3_S (DFlash2 r0831 hits 9.63 coding / DSpine2 13.75 peak)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 76.05,
+                  "decode_tps": 9.63,
+                  "kv_mib": 280.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "NEW REC 9.63 coding (+5.8% DFlash2 r0831), 13.75 peak (DSpine2), 79.81 prefill (MTP n2), GSQ 3-bit +15% to +17%",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 45.75,
+                  "decode_tps": 6.55,
+                  "kv_mib": 620.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "84.1% draft acceptance at 32K, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "deepseek-v41-flash-763b",
+      "name": "DeepSeek-V4.1-Flash (763B MoE)",
+      "category": "Frontier Giant NVMe MoE (763B on a Mini-PC)",
+      "recommended": true,
+      "quality_tier": "Exact Recall",
+      "quality_note": "Bit-exact at 2K; 5/5 + 7747 exact recall verified at 32K (89.3% DFly2 acceptance).",
+      "setup_label": "GSQ-RCO IQ2_XXS (128.7 GiB NVMe) + 0-KV DFly2-B6",
+      "rigs": {
+        "win_890m": {
+          "coverage": "2/2 ctx",
+          "series": [
+            {
+              "name": "0-KV DFly2-B6 (Recommended)",
+              "kind": "Drafted",
+              "points": [
+                {
+                  "ctx_k": 2,
+                  "prefill_tps": 74.33,
+                  "decode_tps": 15.79,
+                  "kv_mib": 320.0,
+                  "quality_tier": "Bit-Exact",
+                  "quality_note": "NEW REC 8.66 coding / 15.79 peak (Plain 76.50 prefill +3.4% / 7.39 peak +8.4%); Looped 52L +18.2% coding",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                },
+                {
+                  "ctx_k": 32,
+                  "prefill_tps": 27.86,
+                  "decode_tps": 7.07,
+                  "kv_mib": 740.0,
+                  "quality_tier": "Exact Recall",
+                  "quality_note": "89.3% draft acceptance at 32K on a 763B model running on a mini-PC iGPU, 5/5 + 7747 exact",
+                  "provenance": {
+                    "version": "v1.2.5",
+                    "date": "2026-12-11",
+                    "build": "03557e8be7"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "new_v125_tricks": [
+    {
+      "id": "kv-tail-fp16-ring",
+      "name": "FP16 KV Precision Tail with Pinned Attention Sinks (--kv-tail)",
+      "provenance_tier": "ArifiLabs Exclusive",
+      "quality_tier": "Quality Improved",
+      "headline": "Exact FP16 recent-token shadow ring on top of 2-bit/4-bit KV caches for +8 to +16 MiB",
+      "before_after": "24.92 -> 37.82 tok/s (+51.8%) at 31K on 780M; 0.834 -> 0.465 Qwen4 6.5K NLL",
+      "cli_flag": "--kv-tail 128 or --kv-tail 256",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-1"
+    },
+    {
+      "id": "union-sparse-gqa-fa-and-3tier-topk",
+      "name": "Union-Sparse GQA FlashAttention + 3-Tier Roofline TOP_K + Zero-Barrier PHOTON v2",
+      "provenance_tier": "ArifiLabs Exclusive",
+      "quality_tier": "Exact Recall",
+      "headline": "Deduplicated GQA KV loads across 4-8 query heads + zero-DRAM radix top-k push 1M prefill to ~500 tok/s",
+      "before_after": "357.2 -> 499.7 tok/s (+40.0%) prefill and 8.75 -> 22.00 tok/s (2.51x) decode at 944K (~1M)",
+      "cli_flag": "Enabled automatically (0 manual env vars)",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-2"
+    },
+    {
+      "id": "cold-expert-idle-sleep",
+      "name": "Hot Core / Cold MoE Experts Idle Sleep & Fast Wake",
+      "provenance_tier": "ArifiLabs Exclusive",
+      "quality_tier": "Bit-Exact",
+      "headline": "Reclaims 11.5 to 13.4 GiB of MoE weights in 60-205 ms when idle while keeping KV warm; wakes in 1.68 s on Windows",
+      "before_after": "9.7 s cold reload -> 1.68 s wake (5.8x faster, 100% bit-exact SHA, KV intact)",
+      "cli_flag": "--sleep-cold-experts --sleep-idle-seconds 60",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-3"
+    },
+    {
+      "id": "reasoning-auto-voice-bridge",
+      "name": "Confidence-Gated Adaptive Thinking + Sub-Second Voice Telemetry",
+      "provenance_tier": "ArifiLabs Exclusive",
+      "quality_tier": "Quality Improved",
+      "headline": "Skips wasted thinking on fast commands/chat while escalating hard prompts; emits chunk-0 SSE state for voice bridges",
+      "before_after": "191/196 (97.4%) HA assist-mini, 0/199 Turn-2 false escalations, 950 -> 908 ms Turn-2 median",
+      "cli_flag": "--reasoning-auto tools",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-3"
+    },
+    {
+      "id": "shared-vulkan-vocoder-and-cm1-gu",
+      "name": "Shared Vulkan Audio Vocoder Kernels + Zero-Spill Wide-BN INT8 CoopMat1",
+      "provenance_tier": "Shipped First in Vulkan",
+      "quality_tier": "Bit-Exact",
+      "headline": "Accelerates both LLM MoE prefill and llama-voice.cpp v0.6.0 speech synthesis in one unified Vulkan engine",
+      "before_after": "110.58 -> 3.94 ms (28.4x HiFi-GAN vocoder on 890M); 844 -> 720 ms (-14.7% OmniVoice Q5_0 on 780M)",
+      "cli_flag": "Enabled automatically (0 manual env vars)",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-4"
+    },
+    {
+      "id": "dynamic-kv-grow-and-lora-merge",
+      "name": "Dynamic Growable KV (--kv-grow) & Load-Time Quant-Aware LoRA Merge (--lora-merge)",
+      "provenance_tier": "Shipped First in Vulkan",
+      "quality_tier": "Quality Improved",
+      "headline": "Cuts startup KV RAM 83% to 91% across main + drafter contexts, and eliminates runtime LoRA dispatch tax",
+      "before_after": "-83.4% Qwen4 startup KV, -90.7% Nanbeige startup KV; +38% to +43% faster LoRA prefill on 780M",
+      "cli_flag": "--kv-grow --lora-merge",
+      "arxiv_url": null,
+      "video_url": null,
+      "diagram_id": "v125-how-it-works.png#panel-1"
+    }
+  ]
+}
