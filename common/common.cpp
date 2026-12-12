@@ -1396,10 +1396,18 @@ static void arifi_auto_moe_pool(common_params & params) {
         LOG_WRN("%s: --moe-cache ignored: the expert pool owns every routed expert\n", __func__);
         params.moe_cache_size = 0;
     }
+    // Under NVMe MoE pooling, the expert pool + model weights already fill host RAM; default --cache-ram 8192
+    // accumulates multi-GiB prompt state checkpoints across requests and triggers commit OOM on 460B-763B models.
+    bool cache_ram_disabled = false;
+    if (!params.cache_ram_explicit && params.cache_ram_mib != 0) {
+        params.cache_ram_mib = 0;
+        cache_ram_disabled = true;
+    }
     LOG_INF("%s: MoE pool ON by itself: model %.2f GiB (experts %.2f GiB) + reserve %.2f GiB > device %.2f GiB (%s); "
-            "fit off, mmap load%s. GGML_ARIFI_MOE_NVME=0 turns this off\n", __func__,
+            "fit off, mmap load%s%s. GGML_ARIFI_MOE_NVME=0 turns this off\n", __func__,
             total / 1073741824.0, expert / 1073741824.0, reserve / 1073741824.0, fit / 1073741824.0, fit_how,
-            ctx_pinned ? ", context 8192 (set -c for another)" : "");
+            ctx_pinned ? ", context 8192 (set -c for another)" : "",
+            cache_ram_disabled ? ", cache-ram 0 (set --cache-ram to override)" : "");
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

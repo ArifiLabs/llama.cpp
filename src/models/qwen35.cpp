@@ -814,16 +814,27 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    // A ubatch with no output row (prefill / catch-up) is only read later through its K/V cache.
+    const bool kv_only = n_outputs == 0 && cparams.embeddings_nextn_masked;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
     // chained drafting (llm_graph_context::build_mtp_chain, row 67): this arch supplies its block
-    if (mtp_chain_active()) {
+    if (!kv_only && mtp_chain_active()) {
         const float kq_scale = hparams.f_attention_scale == 0.0f
                 ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
+
+        int64_t n_lead_kv = 0;
+        if (cparams.embeddings_nextn_masked && ubatch.output &&
+                inp_attn->self_k_rot[il] == nullptr && inp_attn->self_v_rot[il] == nullptr) {
+            while (n_lead_kv < n_tokens && ubatch.output[n_lead_kv] == 0) {
+                n_lead_kv++;
+            }
+        }
 
         llm_mtp_chain_arch chain;
         chain.tok_embd_w = tok_embd_w;
@@ -840,6 +851,35 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             ggml_tensor * inpSA_b = cur_b;
 
             cur_b = build_norm(cur_b, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+
+            ggml_tensor * pos_b = build_pos_rows(inp_pos, row0, width);
+
+            if (row0 + width <= n_lead_kv) {
+                ggml_tensor * K_b, * V_b;
+                if (layer.wqkv && (!loras || loras->empty())) {
+                    const int64_t n_q = n_embd_head * 2 * n_head;
+                    const int64_t n_k = n_embd_head * n_head_kv;
+                    ggml_tensor * wkv = ggml_view_2d(ctx0, layer.wqkv, layer.wqkv->ne[0], n_k * 2,
+                            layer.wqkv->nb[1], (size_t) n_q * layer.wqkv->nb[1]);
+                    ggml_tensor * kv_b = build_lora_mm(wkv, cur_b);
+                    if (layer.wqkv_b) {
+                        ggml_tensor * wkv_b = ggml_view_1d(ctx0, layer.wqkv_b, n_k * 2,
+                                (size_t) n_q * layer.wqkv_b->nb[0]);
+                        kv_b = ggml_add(ctx0, kv_b, wkv_b);
+                    }
+                    K_b = ggml_cont(ctx0, ggml_view_2d(ctx0, kv_b, n_k, width, kv_b->nb[1], 0));
+                    V_b = ggml_cont(ctx0, ggml_view_2d(ctx0, kv_b, n_k, width, kv_b->nb[1], ggml_row_size(kv_b->type, n_k)));
+                } else {
+                    K_b = build_lora_mm(layer.wk, cur_b);
+                    V_b = build_lora_mm(layer.wv, cur_b);
+                }
+                K_b = ggml_reshape_3d(ctx0, K_b, n_embd_head, n_head_kv, width);
+                K_b = build_norm(K_b, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+                K_b = build_rope(K_b, pos_b, il);
+                V_b = ggml_reshape_3d(ctx0, V_b, n_embd_head, n_head_kv, width);
+                build_attn_store(inp_attn, K_b, V_b, il, row0, width);
+                return nullptr;
+            }
 
             // fused-QKV GGUF (create_tensor_qkv) leaves wq/wk/wv null; slice over `width` rows
             ggml_tensor * Qfull_b, * K_b, * V_b;
@@ -878,7 +918,6 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
             V_b = ggml_reshape_3d(ctx0, V_b, n_embd_head, n_head_kv, width);
 
-            ggml_tensor * pos_b = build_pos_rows(inp_pos, row0, width);
             Q_b = build_rope(Q_b, pos_b, il);
             K_b = build_rope(K_b, pos_b, il);
 
@@ -941,6 +980,44 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
 
+    if (kv_only) {
+        // Q, attention, FFN and head have no reader on output-free prefill ubatches: store K/V and stop.
+        ggml_tensor * Kcur, * Vcur;
+        if (layer.wqkv && (!loras || loras->empty())) {
+            const int64_t n_q = n_embd_head * 2 * n_head;
+            const int64_t n_k = n_embd_head * n_head_kv;
+            ggml_tensor * wkv = ggml_view_2d(ctx0, layer.wqkv, layer.wqkv->ne[0], n_k * 2,
+                    layer.wqkv->nb[1], (size_t) n_q * layer.wqkv->nb[1]);
+            ggml_tensor * kv = build_lora_mm(wkv, cur);
+            if (layer.wqkv_b) {
+                ggml_tensor * wkv_b = ggml_view_1d(ctx0, layer.wqkv_b, n_k * 2,
+                        (size_t) n_q * layer.wqkv_b->nb[0]);
+                kv = ggml_add(ctx0, kv, wkv_b);
+            } else if (layer.wk_b && layer.wv_b) {
+                kv = ggml_add(ctx0, kv, ggml_concat(ctx0, layer.wk_b, layer.wv_b, 0));
+            }
+            Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_k, n_tokens, kv->nb[1], 0));
+            Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_k, n_tokens, kv->nb[1], ggml_row_size(kv->type, n_k)));
+        } else if (!layer.wqkv) {
+            Kcur = build_lora_mm(layer.wk, cur);
+            if (layer.wk_b) { Kcur = ggml_add(ctx0, Kcur, layer.wk_b); }
+            Vcur = build_lora_mm(layer.wv, cur);
+            if (layer.wv_b) { Vcur = ggml_add(ctx0, Vcur, layer.wv_b); }
+        } else {
+            auto [Qcur_unused, Kcur_tmp, Vcur_tmp] = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head, n_embd_head, n_head_kv, n_embd_head, n_head_kv, il, false);
+            (void) Qcur_unused;
+            Kcur = Kcur_tmp;
+            Vcur = Vcur_tmp;
+        }
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        build_attn_store(inp_attn, Kcur, Vcur, il);
+        return;
+    }
+
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
             n_embd_head,     n_head_kv,
@@ -986,6 +1063,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
 
+    const bool crop_out = crop_before_nextn(inp_out_ids);
+    if (crop_out) {
+        cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+        inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+    }
+
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
 
@@ -1013,7 +1096,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (!crop_out && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;

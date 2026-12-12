@@ -391,7 +391,8 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
     const int32_t n_draft = is_reserve
         ? std::max<int32_t>(0, (int32_t) n_tokens - 1)
         : std::min<int32_t>(dfly_step->n_draft, std::max<int32_t>(0, (int32_t) n_tokens - 1));
-    const int32_t topk_lm = is_reserve ? 0 : dfly_step->topk_lm_head;
+    const int32_t topk_lm    = is_reserve ? 0 : dfly_step->topk_lm_head;
+    const bool    need_probs = is_reserve || dfly_step->need_probs;
 
     // =========================================================================
     // SINGLE-GRAPH FUSED DFly2: Backbone + Unrolled Correction Slots + GPU Argmax
@@ -608,16 +609,16 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
         top_cand_ids = ggml_top_k(ctx0, base_logits, topk_lm); // [topk_lm, n_draft] I32
     }
 
+    ggml_tensor * e_anchor_norm = build_norm(e_anchor, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
+
     // Slot 0: anchor block key blk_k[0]
     ggml_tensor * blk_all = nullptr;
     if (model.dfly_hc_attn_kv_in) {
         ggml_tensor * h0_norm = ggml_cont(ctx0, ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], 0));
-        ggml_tensor * e0_norm = build_norm(e_anchor, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
-        ggml_tensor * inp0    = ggml_concat(ctx0, h0_norm, e0_norm, 0);
+        ggml_tensor * inp0    = ggml_concat(ctx0, h0_norm, e_anchor_norm, 0);
         blk_all = build_norm(build_lora_mm(model.dfly_hc_attn_kv_in, inp0), model.dfly_hc_attn_kv_a_norm, nullptr, LLM_NORM_RMS, -1); // [kv_lora, 1]
     }
 
-    ggml_tensor * e_anchor_norm = build_norm(e_anchor, model.dfly_hc_enorm, nullptr, LLM_NORM_RMS, -1);
     ggml_tensor * prev_tok_t  = nullptr;
     ggml_tensor * draft_toks  = nullptr;
     ggml_tensor * draft_probs = nullptr;
@@ -716,13 +717,15 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
         ggml_tensor * tok_j  = nullptr;
         ggml_tensor * prob_j = nullptr;
         if (top_cand_ids != nullptr) {
-            // Fast top-K candidate rerank: gather only `topk_lm` rows of lm_head -> dot with h_corr -> GPU argmax + top-1 prob
+            // Fast top-K candidate rerank: gather only `topk_lm` rows of lm_head -> dot with h_corr -> GPU argmax (+ optional top-1 prob)
             ggml_tensor * cand_ids   = ggml_cont(ctx0, ggml_view_1d(ctx0, top_cand_ids, topk_lm, (size_t) (j - 1) * top_cand_ids->nb[1]));
             ggml_tensor * w_sub      = ggml_get_rows(ctx0, lm_head, cand_ids); // [n_embd, topk_lm] F32
             ggml_tensor * sub_logits = ggml_mul_mat(ctx0, w_sub, h_corr);      // [topk_lm, 1] F32
             ggml_tensor * best_local = ggml_argmax(ctx0, sub_logits);          // [1] I32
-            ggml_tensor * sub_probs  = ggml_soft_max(ctx0, sub_logits);        // [topk_lm, 1] F32
-            prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, sub_probs, 1, topk_lm), best_local), 1);
+            if (need_probs) {
+                ggml_tensor * sub_probs = ggml_soft_max(ctx0, sub_logits);     // [topk_lm, 1] F32
+                prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, sub_probs, 1, topk_lm), best_local), 1);
+            }
             ggml_tensor * cand_f32   = ggml_cast(ctx0, ggml_reshape_2d(ctx0, cand_ids, 1, topk_lm), GGML_TYPE_F32);
             tok_j = ggml_reshape_1d(ctx0, ggml_cast(ctx0, ggml_get_rows(ctx0, cand_f32, best_local), GGML_TYPE_I32), 1);
         } else {
@@ -731,13 +734,17 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
                 logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, n_vocab, 1, logits->nb[1], 0));
             }
             tok_j = ggml_argmax(ctx0, logits); // [1] I32
-            ggml_tensor * probs = ggml_soft_max(ctx0, logits);
-            prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, probs->ne[0]), tok_j), 1);
+            if (need_probs) {
+                ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+                prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, probs->ne[0]), tok_j), 1);
+            }
         }
 
         prev_tok_t  = tok_j;
         draft_toks  = draft_toks  ? ggml_concat(ctx0, draft_toks,  tok_j,  0) : tok_j;
-        draft_probs = draft_probs ? ggml_concat(ctx0, draft_probs, prob_j, 0) : prob_j;
+        if (prob_j) {
+            draft_probs = draft_probs ? ggml_concat(ctx0, draft_probs, prob_j, 0) : prob_j;
+        }
     }
 
     cb(draft_toks, "dfly_draft_toks", -1);

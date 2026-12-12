@@ -1599,6 +1599,11 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_dspark_greedy(bool value) {
+    // Greedy DSpark graph is a strict subset of the reserved probabilistic draw graph, so no re-reserve needed.
+    cparams.dspark_greedy = value;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -5378,6 +5383,12 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
 }
 
+void llama_set_dspark_greedy(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_dspark_greedy(value);
+    }
+}
+
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
 }
@@ -5947,6 +5958,7 @@ int32_t llama_context::dfly_draft(
     st.topk_lm_head = dfly_topk_eff;
     st.anchor_pos   = anchor_pos;
     st.has_h_prev   = (h_prev != nullptr);
+    st.need_probs   = (draft_probs_out != nullptr);
     st.h_prev       = h_prev;
     st.k_tgt_storage.assign((size_t) n_layer, nullptr);
     st.ctx_cells.resize((size_t) n_layer);

@@ -905,6 +905,7 @@ struct llm_dfly_step_state {
     int32_t   topk_lm_head = 0;      // 0 = full-vocab lm_head per slot; >0 = batched base lm_head + top-K candidate rerank
     llama_pos anchor_pos = 0;        // position of slot 0 (anchor token); draft slots use anchor_pos + 1..n_draft
     bool      has_h_prev = false;
+    bool      need_probs = false;    // compute per-slot top-1 probability via softmax only when caller requests it
     const float * h_prev = nullptr;                  // [n_embd] target post-norm h_{a-1}
     std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
     std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] gathered cell indices into k_tgt_storage
@@ -1029,6 +1030,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.dspark_greedy           == other.cparams.dspark_greedy           &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
             cparams.mtp_chain_sub           == other.cparams.mtp_chain_sub           &&

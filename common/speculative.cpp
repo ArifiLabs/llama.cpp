@@ -1737,6 +1737,17 @@ public:
             return;
         }
 
+        if (has_markov_context) {
+            bool any_sampled = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0 && sampled[seq_id]) {
+                    any_sampled = true;
+                    break;
+                }
+            }
+            llama_set_dspark_greedy(ctx_dft, !any_sampled);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
@@ -2172,6 +2183,79 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 //   2. DFlash2 HC draft (ctx_dft) takes [A, T1, M1..M6] with mtp_t1_hidden conditioned onto slot 1 (T1) only,
 //      runs 5 GatedResidual HC layers + grouped conv + top-k candidate selector on scored_query_slots=[1..6] -> T2..T7.
 //   3. Combined 7-token proposal [T1, T2..T7] is verified in one target forward pass (100% lossless / TOKENS_EXACT).
+// ArifiLabs v1.2.6: Size-aware drafter/MTP KV cache quantization (when -ctkd/-ctvd were not explicitly passed).
+// Tiny / SWA drafter KV caches (<= 128 MiB at F16, e.g. Qwen4 DFlash2 SWA ~30 MiB or 1-layer MTP <= 64K) keep
+// lossless F16 to avoid acceptance drops; medium caches (128..512 MiB) cap at lossless Q8_0 (2x savings);
+// large caches (> 512 MiB, e.g. Nanbeige/Ornith 64K-256K or Qwen4 1M MTP) inherit target -ctk/-ctv with V >= IQ4_NL.
+static void arifi_apply_draft_kv_tier(
+        const llama_model * model,
+        llama_context_params & cparams,
+        bool k_explicit,
+        bool v_explicit,
+        bool is_mtp,
+        const char * tag) {
+    static const bool dft_kv_inherit = [] {
+        const char * s = std::getenv("LLAMA_ARIFI_DFT_KV_INHERIT");
+        return !(s && *s && std::atoi(s) == 0);
+    }();
+    if (!dft_kv_inherit || (k_explicit && v_explicit) || !model) {
+        return;
+    }
+    if (!v_explicit) {
+        if (cparams.type_v == GGML_TYPE_IQ2_NL || cparams.type_v == GGML_TYPE_Q2_K ||
+            cparams.type_v == GGML_TYPE_IQ2_XXS || cparams.type_v == GGML_TYPE_IQ2_XS ||
+            cparams.type_v == GGML_TYPE_IQ2_S || cparams.type_v == GGML_TYPE_IQ1_S ||
+            cparams.type_v == GGML_TYPE_IQ1_M) {
+            cparams.type_v = GGML_TYPE_IQ4_NL;
+        }
+    }
+    const bool effective_mtp = is_mtp || (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && llama_model_n_layer_nextn(model) > 0);
+    const int64_t n_layer   = effective_mtp
+        ? std::max<int64_t>(1, (int64_t) llama_model_n_layer_nextn(model))
+        : std::max<int64_t>(1, (int64_t) llama_model_n_layer(model));
+    const int64_t n_head    = std::max<int64_t>(1, (int64_t) llama_model_n_head(model));
+    const int64_t n_head_kv = std::max<int64_t>(1, (int64_t) llama_model_n_head_kv(model));
+    const int64_t n_embd    = std::max<int64_t>(1, (int64_t) llama_model_n_embd(model));
+    const int64_t head_dim  = std::max<int64_t>(64, n_embd / n_head);
+    int64_t swa = 0;
+    if (!effective_mtp) {
+        swa = llama_model_n_swa(model);
+        if (swa <= 0) {
+            swa = llama_model_dflash_swa_window(model);
+        }
+    }
+    bool is_qsa_mtp = false;
+    if (effective_mtp) {
+        char arch[64] = {};
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0) {
+            is_qsa_mtp = (std::strcmp(arch, "qwen4exp") == 0 ||
+                          std::strcmp(arch, "deepseek41") == 0 ||
+                          std::strcmp(arch, "deepseek4") == 0);
+        }
+    }
+    const int64_t eff_ctx = (swa > 0 && swa < (int64_t) cparams.n_ctx)
+        ? std::min<int64_t>(cparams.n_ctx, swa + (int64_t) cparams.n_ubatch + 256)
+        : (int64_t) cparams.n_ctx;
+    const double f16_kv_mib = (double)(n_layer * n_head_kv * head_dim * eff_ctx * 4LL) / (1024.0 * 1024.0);
+    auto is_sub_q8 = [](ggml_type t) {
+        return ggml_is_quantized(t) && t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q8_1 && t != GGML_TYPE_Q8_K;
+    };
+    // Dense full-attention MTP layers at > 16K context read the entire KV cache on every draft step;
+    // keep inherited quantized KV (with V >= IQ4_NL floor above) so 32K-256K MTP decode stays bandwidth-lean.
+    const bool dense_long_mtp = effective_mtp && !is_qsa_mtp && cparams.n_ctx > 16384u;
+    if (!dense_long_mtp) {
+        if (f16_kv_mib <= 128.0) {
+            if (!k_explicit) cparams.type_k = GGML_TYPE_F16;
+            if (!v_explicit) cparams.type_v = GGML_TYPE_F16;
+        } else if (f16_kv_mib <= 512.0) {
+            if (!k_explicit && is_sub_q8(cparams.type_k)) cparams.type_k = GGML_TYPE_Q8_0;
+            if (!v_explicit && is_sub_q8(cparams.type_v)) cparams.type_v = GGML_TYPE_Q8_0;
+        }
+    }
+    LOG_INF("%s: %s KV auto-tier: est_f16 = %.1f MiB (n_layer = %" PRId64 ", eff_ctx = %" PRId64 ", dense_long_mtp = %d) -> type_k = %s, type_v = %s\n",
+            __func__, tag, f16_kv_mib, n_layer, eff_ctx, (int) dense_long_mtp, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v));
+}
+
 struct common_speculative_impl_draft_dmtp final : public common_speculative_impl_draft_dflash {
     llama_context_ptr ctx_mtp;
     common_batch      batch_mtp;
@@ -2321,6 +2405,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         mtp_cparams.kv_size_init    = this->params.kv_size_init;
         mtp_cparams.type_k          = this->params.cache_type_k_explicit ? this->params.cache_type_k : this->params.tgt_cache_type_k;
         mtp_cparams.type_v          = this->params.cache_type_v_explicit ? this->params.cache_type_v : this->params.tgt_cache_type_v;
+        arifi_apply_draft_kv_tier(model_tgt, mtp_cparams,
+                this->params.cache_type_k_explicit, this->params.cache_type_v_explicit,
+                /*is_mtp=*/ true, "d-mtp");
         mtp_cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         mtp_cparams.embeddings      = true; // exports head_mix.cur (mtp_t1_hidden) via res->t_embd
         mtp_cparams.n_rs_seq        = 0;
@@ -5402,41 +5489,10 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
-        // ArifiLabs v1.2.6: Size-aware drafter KV cache quantization (when -ctkd/-ctvd were not explicitly passed).
-        // Tiny / SWA drafter KV caches (<= 128 MiB at F16, e.g. Qwen4 DFlash2 SWA ~30 MiB even at 1M ctx) keep lossless F16
-        // to avoid -12% acceptance drops; medium caches (128..512 MiB) cap at lossless Q8_0 (2x savings); large full-attention
-        // drafter caches (> 512 MiB, e.g. Nanbeige/Ornith 64K-128K) inherit target -ctk/-ctv with V >= IQ4_NL (3.5x savings).
-        static const bool dft_kv_inherit = [] {
-            const char * s = std::getenv("LLAMA_ARIFI_DFT_KV_INHERIT");
-            return !(s && *s && std::atoi(s) == 0);
-        }();
-        if (dft_kv_inherit && (!params.speculative.draft.cache_type_k_explicit || !params.speculative.draft.cache_type_v_explicit)) {
-            const int64_t n_layer   = std::max<int64_t>(1, llama_model_n_layer(model_dft));
-            const int64_t n_head    = std::max<int64_t>(1, llama_model_n_head(model_dft));
-            const int64_t n_head_kv = std::max<int64_t>(1, llama_model_n_head_kv(model_dft));
-            const int64_t n_embd    = std::max<int64_t>(1, llama_model_n_embd(model_dft));
-            const int64_t head_dim  = std::max<int64_t>(64, n_embd / n_head);
-            int64_t swa = llama_model_n_swa(model_dft);
-            if (swa <= 0) {
-                swa = llama_model_dflash_swa_window(model_dft);
-            }
-            const int64_t eff_ctx = (swa > 0 && swa < (int64_t) cparams.n_ctx)
-                ? std::min<int64_t>(cparams.n_ctx, swa + (int64_t) cparams.n_ubatch + 256)
-                : (int64_t) cparams.n_ctx;
-            const double f16_kv_mib = (double)(n_layer * n_head_kv * head_dim * eff_ctx * 4LL) / (1024.0 * 1024.0);
-            auto is_sub_q8 = [](ggml_type t) {
-                return ggml_is_quantized(t) && t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q8_1 && t != GGML_TYPE_Q8_K;
-            };
-            if (f16_kv_mib <= 128.0) {
-                if (!params.speculative.draft.cache_type_k_explicit) cparams.type_k = GGML_TYPE_F16;
-                if (!params.speculative.draft.cache_type_v_explicit) cparams.type_v = GGML_TYPE_F16;
-            } else if (f16_kv_mib <= 512.0) {
-                if (!params.speculative.draft.cache_type_k_explicit && is_sub_q8(cparams.type_k)) cparams.type_k = GGML_TYPE_Q8_0;
-                if (!params.speculative.draft.cache_type_v_explicit && is_sub_q8(cparams.type_v)) cparams.type_v = GGML_TYPE_Q8_0;
-            }
-            LOG_INF("%s: draft KV auto-tier: est_f16 = %.1f MiB (eff_ctx = %" PRId64 ") -> type_k = %s, type_v = %s\n",
-                    __func__, f16_kv_mib, eff_ctx, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v));
-        }
+        arifi_apply_draft_kv_tier(model_dft, cparams,
+                params.speculative.draft.cache_type_k_explicit,
+                params.speculative.draft.cache_type_v_explicit,
+                /*is_mtp=*/ false, "draft");
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
@@ -5449,6 +5505,11 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+
+        arifi_apply_draft_kv_tier(model_tgt, cparams,
+                params.speculative.draft.cache_type_k_explicit,
+                params.speculative.draft.cache_type_v_explicit,
+                /*is_mtp=*/ true, "mtp");
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {

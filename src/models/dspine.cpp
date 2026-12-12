@@ -109,7 +109,7 @@ ggml_tensor * llama_model_dflash::build_dspine_write(llm_graph_context & g, cons
 // DSpine serial refinement: redo the last bridge write once per exact predecessor candidate and score the top-k
 // candidates of every row, packed like the DFlash2 lattice: [cand (k), scores (k x k, predecessor-major)]
 static void build_dspine_lattice(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
-        ggml_tensor * output, const llama_model_dflash::dspine_stash & stash) {
+        ggml_tensor * output, const llama_model_dflash::dspine_stash & stash, bool logits_scored_only) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -134,8 +134,13 @@ static void build_dspine_lattice(llm_graph_context & g, const llama_model & mode
         return ggml_reshape_4d(ctx0, t3, t->ne[0], 1, n_pos, n_blocks);
     };
 
-    ggml_tensor * cand = ggml_reshape_3d(ctx0, ggml_top_k(ctx0, res->t_logits, top_k), top_k, block, n_blocks);
-    ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand, top_k, n_pos, n_blocks, cand->nb[1], cand->nb[2], cand->nb[1]));
+    ggml_tensor * cand_run;
+    if (logits_scored_only) {
+        cand_run = ggml_reshape_3d(ctx0, ggml_top_k(ctx0, res->t_logits, top_k), top_k, n_pos, n_blocks);
+    } else {
+        ggml_tensor * cand = ggml_reshape_3d(ctx0, ggml_top_k(ctx0, res->t_logits, top_k), top_k, block, n_blocks);
+        cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand, top_k, n_pos, n_blocks, cand->nb[1], cand->nb[2], cand->nb[1]));
+    }
 
     // exact predecessor codes: the anchor for row 1, the candidates of row t-1 for row t
     ggml_tensor * pred = ggml_get_rows(ctx0, model.dspine_codebook, dspine_anchor_ids(g, tokens, block, n_blocks));
@@ -191,7 +196,19 @@ llama_model_dflash::graph_dspine::graph_dspine(const llm_graph_params & params) 
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens, &dspine);
 
+    // Slice to scored draft positions 1..block-1 before lm_head + top_k, skipping the discarded anchor row 0.
+    const int64_t n_blocks = ubatch.n_seqs_unq;
+    const int64_t block    = (n_blocks > 0 && n_tokens % n_blocks == 0) ? (n_tokens / n_blocks) : 0;
+    const int64_t n_pos    = block - 1;
+    const bool slice_scored = block >= 2 && block <= (int64_t) hparams.dflash_block_size &&
+            dspine.raw != nullptr && (int64_t) n_outputs <= n_pos * n_blocks;
+    if (slice_scored) {
+        ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, block, n_blocks);
+        cur3 = ggml_cont(ctx0, ggml_view_3d(ctx0, cur3, n_embd, n_pos, n_blocks, cur3->nb[1], cur3->nb[2], cur3->nb[1]));
+        cur  = ggml_reshape_2d(ctx0, cur3, n_embd, n_pos * n_blocks);
+    }
+
     build_logits(cur);
 
-    build_dspine_lattice(*this, model, inp_tokens, get_lm_head(*this, model), dspine);
+    build_dspine_lattice(*this, model, inp_tokens, get_lm_head(*this, model), dspine, slice_scored);
 }

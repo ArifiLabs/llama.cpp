@@ -175,6 +175,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     const int out_norm_flags = (backbone == BACKBONE_QWEN4_HC) ? TENSOR_NOT_REQUIRED : 0;
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+    if (fc) {
+        // fc projects raw un-normed target residual streams (which can exceed FP16_MAX = 65504 on DeepSeek-V4.1 sink tokens).
+        // Mark GGML_PREC_F32 so Vulkan routes quantized fc via Q8_1 (range +/-8.3M) instead of FP16-B CoopMat1 (+/-65504 -> Inf/NaN).
+        prec_policy.set_acc(fc, GGML_PREC_F32);
+    }
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, out_norm_flags); // decoder final norm
 
@@ -629,8 +634,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // During sched_reserve()'s worst-case n_ubatch graph, cap logits projection at n_outputs
     // (n_seq_max * block_size) instead of n_ubatch (1024), avoiding 1-2.1 GiB of dead VRAM on large vocabs.
-    // DFlash2/D-MTP selector variants already slice to block_size in slice_dflash2_scored().
-    if (!model.dflash_selector_hidden && n_outputs > 0 && cur->ne[1] > (int64_t) n_outputs) {
+    // Guard with max_draft_rows so small probes (e.g. common_context_can_seq_rm n_tokens=2, n_outputs=1)
+    // keep all block rows intact for DSpark Markov head and DSpine lattice reshapes.
+    const int64_t max_draft_rows = std::max<int64_t>(1,
+            (int64_t) ubatch.n_seqs_unq * std::max<int64_t>(1, (int64_t) hparams.dflash_block_size));
+    if (!model.dflash_selector_hidden && n_outputs > 0 && cur->ne[1] > max_draft_rows && cur->ne[1] > (int64_t) n_outputs) {
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
     }
     auto * output = get_lm_head(*this, model);

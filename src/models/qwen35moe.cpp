@@ -581,8 +581,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    // A ubatch with no output row (prefill / catch-up) is only read later through its K/V cache.
+    const bool kv_only = n_outputs == 0 && cparams.embeddings_nextn_masked;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -602,6 +605,44 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+
+    if (kv_only) {
+        // Q, attention, 256-expert MoE FFN and head have no reader on output-free prefill ubatches: store K/V and stop.
+        ggml_tensor * Kcur, * Vcur;
+        if (layer.wqkv && (!loras || loras->empty())) {
+            const int64_t n_q = n_embd_head * 2 * n_head;
+            const int64_t n_k = n_embd_head * n_head_kv;
+            ggml_tensor * wkv = ggml_view_2d(ctx0, layer.wqkv, layer.wqkv->ne[0], n_k * 2,
+                    layer.wqkv->nb[1], (size_t) n_q * layer.wqkv->nb[1]);
+            ggml_tensor * kv = build_lora_mm(wkv, cur);
+            if (layer.wqkv_b) {
+                ggml_tensor * wkv_b = ggml_view_1d(ctx0, layer.wqkv_b, n_k * 2,
+                        (size_t) n_q * layer.wqkv_b->nb[0]);
+                kv = ggml_add(ctx0, kv, wkv_b);
+            } else if (layer.wk_b && layer.wv_b) {
+                kv = ggml_add(ctx0, kv, ggml_concat(ctx0, layer.wk_b, layer.wv_b, 0));
+            }
+            Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_k, n_tokens, kv->nb[1], 0));
+            Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_k, n_tokens, kv->nb[1], ggml_row_size(kv->type, n_k)));
+        } else if (!layer.wqkv) {
+            Kcur = build_lora_mm(layer.wk, cur);
+            if (layer.wk_b) { Kcur = ggml_add(ctx0, Kcur, layer.wk_b); }
+            Vcur = build_lora_mm(layer.wv, cur);
+            if (layer.wv_b) { Vcur = ggml_add(ctx0, Vcur, layer.wv_b); }
+        } else {
+            auto [Qcur_unused, Kcur_tmp, Vcur_tmp] = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head, n_embd_head, n_head_kv, n_embd_head, n_head_kv, il, false);
+            (void) Qcur_unused;
+            Kcur = Kcur_tmp;
+            Vcur = Vcur_tmp;
+        }
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        build_attn_store(inp_attn, Kcur, Vcur, il);
+        return;
+    }
 
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
@@ -647,6 +688,12 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
+
+    const bool crop_out = crop_before_nextn(inp_out_ids);
+    if (crop_out) {
+        cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+        inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+    }
 
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
@@ -705,7 +752,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "h_nextn", -1);
     res->t_h_nextn= cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (!crop_out && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;

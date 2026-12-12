@@ -10255,7 +10255,7 @@ static bool arifi_hc_pre_fuse_env() {
     return enabled;
 }
 
-static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_type src0_type, uint64_t ne01, uint64_t ne10, uint64_t ne11) {
+static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_type src0_type, uint64_t ne01, uint64_t ne10, uint64_t ne11, bool force_f32_acc = false) {
     // arifi lane-296 N12 (row 38): int8 coopmat1 MMQ wins prefill (n >= 48) but loses small-tile widths
     // (n=9..32, served -ub 32). Below cm1_int_min_n, take the f32-B coopmat1 quant kernel instead.
     // arifi v1.1.6: on RDNA3, IQ4_XS narrow-N (n=9..47) FP16-WMMA stalls at ~854 GFLOPS on wide-M/short-K
@@ -10304,6 +10304,7 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
                               (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q6_K) && ne10 >= 2 * ne01;
     return !iq4xs_prefill_skip &&
            (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
+            (force_f32_acc && ne11 >= 2) ||
             ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || iq3s_verify_cm1);
 }
 
@@ -10361,8 +10362,9 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                               !ctx->device->coopmat_bf16_support && ctx->device->coopmat_acc_f32_support && arifi_bf16_f16_cm1_env();
     ggml_type f16_type = (src0->type == GGML_TYPE_BF16 && !bf16_f16_cm1) ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
+    const bool force_f32_acc = ggml_prec_get_acc(prec_dst) == GGML_PREC_F32;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool cm1_int_width_ok = arifi_mm_cm1_int_width_ok(ctx, src0->type, ne01, ne10, ne11);
+    const bool cm1_int_width_ok = arifi_mm_cm1_int_width_ok(ctx, src0->type, ne01, ne10, ne11, force_f32_acc);
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 cm1_int_width_ok &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(prec_dst);
@@ -10372,7 +10374,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool cm1_f16b_ok = ctx->device->coopmat2 ||
                              ctx->device->cm1_f16b_mode == 1u ||
                              (ctx->device->cm1_f16b_mode == 0u && ne11 >= ctx->device->cm1_int_min_n);
-    const bool prefer_f16_b = is_coopmat && cm1_f16b_ok && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+    const bool prefer_f16_b = !force_f32_acc && is_coopmat && cm1_f16b_ok && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = (fused_gu && !fused_gu_wmma)
         ? GGML_TYPE_Q8_1
@@ -10607,7 +10609,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     // column stride in bytes of the B buffer: raw src1 keeps its own stride, staging buffers are tightly packed
     const uint64_t b_col_bytes = (y_needs_reformat || qy_needs_dequant || quantize_y)
-        ? (quantize_y ? (uint64_t)(ne10 / ggml_blck_size(GGML_TYPE_Q8_1)) * ggml_type_size(GGML_TYPE_Q8_1) : (uint64_t)ne10 * sizeof(ggml_fp16_t))
+        ? (quantize_y ? (uint64_t)(ne10 / ggml_blck_size(GGML_TYPE_Q8_1)) * ggml_type_size(GGML_TYPE_Q8_1)
+                      : (uint64_t)ne10 * (y_f32_kernel ? sizeof(float) : sizeof(ggml_fp16_t)))
         : (uint64_t)src1->nb[1];
 
     // arifi v1.2.4 / v1.2.5: fold NVFP4/F8_E4M3 weight_scale (src[2]) into mul_mm store epilogue (including fused FP16-WMMA GATE_UP_SWIGLU).
@@ -14354,7 +14357,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
     } else if (sparse_union_env != 0 && !disable_qtok_fold &&
-               use_sparse && mask_is_i32_idx && !photon_dense && !bias_indexed && !per_query_sink &&
+               use_sparse && mask_is_i32_idx && !photon_active && !photon_dense && !bias_indexed && !per_query_sink &&
                ctx->device->pipeline_fa_sparse_union != nullptr &&
                (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
                gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
@@ -15343,6 +15346,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { indices_buf, union_out_buf }, upc,
                                   { sparse_union_groups, 1u, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        ctx->prealloc_y_last_tensor_used   = nullptr;
+        ctx->prealloc_y_last_k_padded      = false;
+        ctx->prealloc_y_need_sync          = true;
         indices_buf = union_out_buf;
     }
 

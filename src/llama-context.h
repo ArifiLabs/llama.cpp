@@ -139,6 +139,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_dspark_greedy(bool value);
     void set_mtp_chain(bool value);
     void set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
             const llama_token * hist, int32_t n_hist, bool check);

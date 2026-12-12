@@ -442,6 +442,7 @@ llama_model_dflash::graph_dfly2_dsv41::graph_dfly2_dsv41(const llm_graph_params 
         ? std::max<int32_t>(0, (int32_t) n_tokens - 1)
         : std::min<int32_t>(dfly_step->n_draft, std::max<int32_t>(0, (int32_t) n_tokens - 1));
     const int32_t topk_lm    = is_reserve ? 0 : dfly_step->topk_lm_head;
+    const bool    need_probs = is_reserve || dfly_step->need_probs;
     const int32_t anchor_pos = is_reserve ? 0 : (int32_t) dfly_step->anchor_pos;
 
     // Input tokens & positions for the draft block [anchor, MASK x n_draft]
@@ -795,8 +796,10 @@ llama_model_dflash::graph_dfly2_dsv41::graph_dfly2_dsv41(const llm_graph_params 
             ggml_tensor * w_sub      = ggml_get_rows(ctx0, lm_head, cand_ids);
             ggml_tensor * sub_logits = ggml_mul_mat(ctx0, w_sub, h_corr);
             ggml_tensor * best_local = ggml_argmax(ctx0, sub_logits);
-            ggml_tensor * sub_probs  = ggml_soft_max(ctx0, sub_logits);
-            prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, sub_probs, 1, topk_lm), best_local), 1);
+            if (need_probs) {
+                ggml_tensor * sub_probs = ggml_soft_max(ctx0, sub_logits);
+                prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, sub_probs, 1, topk_lm), best_local), 1);
+            }
             ggml_tensor * cand_f32   = ggml_cast(ctx0, ggml_reshape_2d(ctx0, cand_ids, 1, topk_lm), GGML_TYPE_F32);
             tok_j = ggml_reshape_1d(ctx0, ggml_cast(ctx0, ggml_get_rows(ctx0, cand_f32, best_local), GGML_TYPE_I32), 1);
         } else {
@@ -805,13 +808,17 @@ llama_model_dflash::graph_dfly2_dsv41::graph_dfly2_dsv41(const llm_graph_params 
                 logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, n_vocab, 1, logits->nb[1], 0));
             }
             tok_j = ggml_argmax(ctx0, logits);
-            ggml_tensor * probs = ggml_soft_max(ctx0, logits);
-            prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, probs->ne[0]), tok_j), 1);
+            if (need_probs) {
+                ggml_tensor * probs = ggml_soft_max(ctx0, logits);
+                prob_j = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, probs, 1, probs->ne[0]), tok_j), 1);
+            }
         }
 
         prev_tok_t  = tok_j;
         draft_toks  = draft_toks  ? ggml_concat(ctx0, draft_toks,  tok_j,  0) : tok_j;
-        draft_probs = draft_probs ? ggml_concat(ctx0, draft_probs, prob_j, 0) : prob_j;
+        if (prob_j) {
+            draft_probs = draft_probs ? ggml_concat(ctx0, draft_probs, prob_j, 0) : prob_j;
+        }
     }
 
     cb(draft_toks, "dfly_draft_toks", -1);

@@ -1286,6 +1286,10 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // For DSpark RNN Markov heads, skip the per-position top-K probabilistic draw subgraph
+    // when all active draft sequences are greedy (bit-exact argmax chain only).
+    LLAMA_API void llama_set_dspark_greedy(struct llama_context * ctx, bool value);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

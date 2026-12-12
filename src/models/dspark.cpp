@@ -148,6 +148,7 @@ void llama_model_dflash::load_tensors_layers_dsv4() {
         layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, 0);
 
         layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+        prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
         layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
 
@@ -281,6 +282,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
                 i*rnn_state->nb[1] + off*ggml_element_size(rnn_state)));
     };
 
+    const bool do_draw = rnn_state != nullptr && !g.cparams.dspark_greedy;
+
     ggml_tensor * f_rnn     = nullptr; // [n_embd, n_blocks]
     ggml_tensor * inv_temp  = nullptr; // [1, n_blocks]
     ggml_tensor * is_greedy = nullptr; // [1, n_blocks], 1 when inv_temp is 0
@@ -288,7 +291,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         // the anchor row holds f_rnn, so it cannot be a draft row
         GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
-        if (block_drafts > i_draft_beg) {
+        if (do_draw && block_drafts > i_draft_beg) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
         }
@@ -340,7 +343,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
-        if (rnn_state) {
+        if (do_draw) {
             cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
@@ -417,7 +420,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (rnn_state) {
+        if (do_draw) {
             ggml_tensor * packed = draw(col, i, prev);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
@@ -627,6 +630,15 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
+    // During sched_reserve()'s worst-case n_ubatch graph, cap logits projection at n_outputs
+    // instead of n_ubatch (1024), reclaiming ~2.5 GiB of dead compute VRAM on 200K vocab models.
+    const int64_t max_draft_rows = std::max<int64_t>(1,
+            (int64_t) ubatch.n_seqs_unq * std::max<int64_t>(1, (int64_t) hparams.dflash_block_size));
+    if (n_outputs > 0 && cur->ne[1] > max_draft_rows && cur->ne[1] > (int64_t) n_outputs) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
+        res->t_embd = ggml_view_2d(ctx0, res->t_embd, res->t_embd->ne[0], n_outputs, res->t_embd->nb[1], 0);
+    }
+
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
     cb(cur, "result_output", -1);
@@ -832,6 +844,15 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
+    // During sched_reserve()'s worst-case n_ubatch graph, cap logits projection at n_outputs
+    // instead of n_ubatch (1024), reclaiming ~2.5 GiB of dead compute VRAM on 200K vocab models.
+    const int64_t max_draft_rows = std::max<int64_t>(1,
+            (int64_t) ubatch.n_seqs_unq * std::max<int64_t>(1, (int64_t) hparams.dflash_block_size));
+    if (n_outputs > 0 && cur->ne[1] > max_draft_rows && cur->ne[1] > (int64_t) n_outputs) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
+        res->t_embd = ggml_view_2d(ctx0, res->t_embd, res->t_embd->ne[0], n_outputs, res->t_embd->nb[1], 0);
+    }
+
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
     cb(cur, "result_output", -1);
@@ -992,6 +1013,13 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    const int64_t max_draft_rows = std::max<int64_t>(1,
+            (int64_t) ubatch.n_seqs_unq * std::max<int64_t>(1, (int64_t) hparams.dflash_block_size));
+    if (n_outputs > 0 && cur->ne[1] > max_draft_rows && cur->ne[1] > (int64_t) n_outputs) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
+        res->t_embd = cur;
+    }
 
     auto * output = get_lm_head(*this, model);
     ggml_tensor * logits = build_lora_mm(output, cur);
