@@ -1035,6 +1035,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool    draft_win_auto = false;
     std::vector<llama_pos> win_floor;
 
+    // ArifiLabs v1.2.6: online EMA AutoConf chain-confidence pruning for draft-dflash (v1)
+    bool                 dflash_auto_conf = false;
+    std::vector<double>  dflash_dyn_conf;
+    std::vector<double>  dflash_ema_acc;
+    std::vector<int32_t> dflash_last_len;
+    std::vector<int32_t> dflash_last_cap;
+
     void set_draft_window(llama_seq_id seq_id, int32_t n_prompt) override {
         if (draft_win > 0 && seq_id >= 0 && seq_id < (llama_seq_id) win_floor.size()) {
             int32_t floor = std::max(0, n_prompt - draft_win);
@@ -1054,6 +1061,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
+        if (this->params.p_min <= 0.0f) {
+            const char * s = std::getenv("LLAMA_DFLASH_AUTOCONF");
+            dflash_auto_conf = !(s && *s && std::atoi(s) == 0);
+        }
+        dflash_dyn_conf.assign(n_seq, 0.0);
+        dflash_ema_acc.assign(n_seq, 0.70);
+        dflash_last_len.assign(n_seq, 0);
+        dflash_last_cap.assign(n_seq, 0);
+        if (dflash_auto_conf) {
+            LOG_INF("%s: DFlash AutoConf online pruning enabled (LLAMA_DFLASH_AUTOCONF=0 to disable)\n", __func__);
+        }
+
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most block_size-1 draft tokens
         init({
             /* .n_draft_max      = */ block_size - 1,
@@ -1273,6 +1292,12 @@ public:
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        if (dflash_auto_conf && seq_id < (llama_seq_id) dflash_dyn_conf.size()) {
+            dflash_dyn_conf[seq_id] = 0.0;
+            dflash_ema_acc[seq_id]  = 0.70;
+            dflash_last_len[seq_id] = 0;
+            dflash_last_cap[seq_id] = 0;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -1468,6 +1493,8 @@ public:
             auto & result = *dp.result;
 
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
+            const double cur_conf = (dflash_auto_conf && seq_id < (llama_seq_id) dflash_dyn_conf.size()) ? dflash_dyn_conf[seq_id] : 0.0;
+            double chain = 1.0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
 
@@ -1480,8 +1507,12 @@ public:
                 }
 
                 const llama_token id = cur_p->data[0].id;
+                const float p0 = cur_p->data[0].p;
 
-                if (cur_p->data[0].p < params.p_min) {
+                if (p0 < params.p_min) {
+                    break;
+                }
+                if (cur_conf > 0.0 && (chain *= (double) p0) < cur_conf) {
                     break;
                 }
 
@@ -1493,11 +1524,33 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            if (dflash_auto_conf && seq_id < (llama_seq_id) dflash_last_len.size()) {
+                dflash_last_len[seq_id] = (int32_t) result.size();
+                dflash_last_cap[seq_id] = std::max(0, n_block_tokens - 1);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (dflash_auto_conf && seq_id >= 0 && seq_id < (llama_seq_id) dflash_last_len.size()) {
+            const int32_t dlen = dflash_last_len[seq_id];
+            if (dlen == 0) {
+                if (dflash_dyn_conf[seq_id] > 0.0) {
+                    dflash_dyn_conf[seq_id] = (dflash_dyn_conf[seq_id] <= 0.08) ? 0.0 : dflash_dyn_conf[seq_id] * 0.5;
+                }
+            } else {
+                const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
+                dflash_ema_acc[seq_id] = 0.70 * dflash_ema_acc[seq_id] + 0.30 * step_acc;
+                if (dflash_ema_acc[seq_id] < 0.50 && dlen >= 3) {
+                    dflash_dyn_conf[seq_id] = std::min(0.50, std::max(dflash_dyn_conf[seq_id] + 0.06, 0.12));
+                } else if (dflash_ema_acc[seq_id] > 0.85 && dlen < dflash_last_cap[seq_id]) {
+                    dflash_dyn_conf[seq_id] = std::max(0.0, dflash_dyn_conf[seq_id] - 0.06);
+                } else if (dlen <= 1 && dflash_dyn_conf[seq_id] > 0.08 && dflash_ema_acc[seq_id] >= 0.65) {
+                    dflash_dyn_conf[seq_id] *= 0.6;
+                }
+            }
+            dflash_last_len[seq_id] = 0;
+        }
     }
 };
 
@@ -2246,6 +2299,8 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         mtp_cparams.n_batch         = llama_n_batch(ctx_tgt);
         mtp_cparams.n_ubatch        = llama_n_ubatch(ctx_tgt);
         mtp_cparams.n_seq_max       = llama_n_seq_max(ctx_tgt);
+        mtp_cparams.n_outputs_max   = mtp_cparams.n_seq_max;
+        mtp_cparams.n_outputs_max_per_seq = 1;
         mtp_cparams.kv_unified      = tgt_unified;
         mtp_cparams.n_threads       = llama_n_threads(ctx_tgt);
         mtp_cparams.n_threads_batch = llama_n_threads_batch(ctx_tgt);

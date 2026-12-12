@@ -151,6 +151,19 @@ ggml_tensor * llama_model_dflash::slice_dflash2_scored(
                 cur_3d->nb[1], cur_3d->nb[2], cur_3d->nb[1]);
         return ggml_reshape_2d(g.ctx0, ggml_cont(g.ctx0, view), cur->ne[0], n_scored * n_blocks);
     }
+    // During sched_reserve()'s worst-case n_ubatch pass, tokens_per_block >> block_size:
+    // keep only block_size scored rows per sequence so lm_head/selector reserve block_size rows instead of n_ubatch.
+    if (g.n_outputs > 0 && n_blocks > 0 && block_size > 0 && tokens_per_block > block_size) {
+        out_slot_beg = 0;
+        out_n_scored = block_size;
+        if (n_blocks == 1) {
+            return ggml_view_2d(g.ctx0, cur, cur->ne[0], block_size, cur->nb[1], 0);
+        }
+        ggml_tensor * cur_3d = ggml_reshape_3d(g.ctx0, cur, cur->ne[0], tokens_per_block, n_blocks);
+        ggml_tensor * view   = ggml_view_3d(g.ctx0, cur_3d, cur->ne[0], block_size, n_blocks,
+                cur_3d->nb[1], cur_3d->nb[2], 0);
+        return ggml_reshape_2d(g.ctx0, ggml_cont(g.ctx0, view), cur->ne[0], block_size * n_blocks);
+    }
     out_slot_beg = 0;
     out_n_scored = tokens_per_block;
     return cur;

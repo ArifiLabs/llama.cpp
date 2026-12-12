@@ -357,7 +357,14 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // LLM_ARCH_DFLASH never runs an encoder pass with per-token logit outputs; it injects target
+    // features with logits=false and only decodes up to n_seq_max * block_size (or params.n_outputs_max) tokens.
+    const bool force_enc_outputs = llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH;
+    cparams.n_outputs_max = params.n_outputs_max == 0 || force_enc_outputs ? cparams.n_batch : params.n_outputs_max;
+    if (model.arch == LLM_ARCH_DFLASH && params.n_outputs_max > 0) {
+        const uint32_t dflash_min = std::max<uint32_t>(1u, params.n_seq_max * std::max<uint32_t>(1u, model.hparams.dflash_block_size));
+        cparams.n_outputs_max = std::min<uint32_t>(cparams.n_batch, std::max<uint32_t>(cparams.n_outputs_max, dflash_min));
+    }
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 

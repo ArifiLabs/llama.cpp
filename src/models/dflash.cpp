@@ -627,6 +627,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+    // During sched_reserve()'s worst-case n_ubatch graph, cap logits projection at n_outputs
+    // (n_seq_max * block_size) instead of n_ubatch (1024), avoiding 1-2.1 GiB of dead VRAM on large vocabs.
+    // DFlash2/D-MTP selector variants already slice to block_size in slice_dflash2_scored().
+    if (!model.dflash_selector_hidden && n_outputs > 0 && cur->ne[1] > (int64_t) n_outputs) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
+    }
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
 
