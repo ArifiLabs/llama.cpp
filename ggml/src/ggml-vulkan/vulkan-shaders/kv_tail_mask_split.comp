@@ -25,7 +25,7 @@ layout (binding = 3) writeonly buffer SEL_BITS { uint    data_sel_bits[]; };
 const uint WG_U = uint(WG_SIZE);
 const uint N_SG = WG_U / SG_SIZE;
 
-shared uint s_bits[68];
+shared uint s_bits[4][68];
 shared uint s_counts[32];
 
 #else
@@ -52,6 +52,8 @@ layout (push_constant) uniform parameter {
     uint in_s1;
     uint in_s3;
     uint tail_words;
+    uint gqa_tok;
+    uint n_groups;
 } p;
 
 void main() {
@@ -66,14 +68,20 @@ void main() {
 
     const uint ik3  = i3 / (p.neq3 / p.nek3);
     const uint strm = p.stream0 + ik3;
+    const uint gtok = max(p.gqa_tok, 1u);
+    const uint tok0 = i1 * gtok;
+    const uint t_cnt = (gtok > 1u) ? min(gtok, (tok0 < p.nem1) ? (p.nem1 - tok0) : 0u) : 1u;
 
     if (tid < p.tail_words) {
-        s_bits[tid] = 0u;
+        for (uint g = 0u; g < t_cnt; ++g) {
+            s_bits[g][tid] = 0u;
+        }
     }
     barrier();
 
     const uint in_base  = i3 * p.in_s3 + i1 * p.in_s1;
-    const uint out_base = (i3 * p.nem1 + i1) * p.n_kv_max;
+    const uint out_rows = (gtok > 1u) ? p.n_groups : p.nem1;
+    const uint out_base = (i3 * out_rows + i1) * p.n_kv_max;
 
     const uint seg       = (p.n_kv_max + N_SG - 1u) / N_SG;
     const uint seg_begin = min(sg * seg, p.n_kv_max);
@@ -85,13 +93,24 @@ void main() {
         bool keep = false;
         if (k < seg_end) {
             const int c = data_i_in[in_base + k];
-            if (c >= 0 && uint(c) < p.KV) {
-                const uint uc   = uint(c);
-                const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
-                if (data_tcell[strm * tot_slots + slot] == uc) {
-                    atomicOr(s_bits[slot >> 5], 1u << (slot & 31u));
-                } else {
-                    keep = true;
+            if (c >= 0) {
+                const uint uc = (gtok > 1u) ? (uint(c) & 0x00FFFFFFu) : uint(c);
+                if (uc < p.KV) {
+                    const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
+                    if (data_tcell[strm * tot_slots + slot] == uc) {
+                        if (gtok > 1u) {
+                            const uint tmask = uint(c) >> 24u;
+                            for (uint g = 0u; g < t_cnt; ++g) {
+                                if ((tmask & (1u << g)) != 0u) {
+                                    atomicOr(s_bits[g][slot >> 5], 1u << (slot & 31u));
+                                }
+                            }
+                        } else {
+                            atomicOr(s_bits[0][slot >> 5], 1u << (slot & 31u));
+                        }
+                    } else {
+                        keep = true;
+                    }
                 }
             }
         }
@@ -117,10 +136,12 @@ void main() {
             bool keep = false;
             if (k < seg_end) {
                 c = data_i_in[in_base + k];
-                if (c >= 0 && uint(c) < p.KV) {
-                    const uint uc   = uint(c);
-                    const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
-                    keep = (data_tcell[strm * tot_slots + slot] != uc);
+                if (c >= 0) {
+                    const uint uc = (gtok > 1u) ? (uint(c) & 0x00FFFFFFu) : uint(c);
+                    if (uc < p.KV) {
+                        const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
+                        keep = (data_tcell[strm * tot_slots + slot] != uc);
+                    }
                 }
             }
             const uvec4 b = subgroupBallot(keep);
@@ -136,7 +157,9 @@ void main() {
     }
 
     if (tid < p.tail_words) {
-        data_sel_bits[(i3 * p.nem1 + i1) * p.tail_words + tid] = s_bits[tid];
+        for (uint g = 0u; g < t_cnt; ++g) {
+            data_sel_bits[(i3 * p.nem1 + (tok0 + g)) * p.tail_words + tid] = s_bits[g][tid];
+        }
     }
 #else
     const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;

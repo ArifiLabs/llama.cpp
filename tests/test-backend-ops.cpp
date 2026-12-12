@@ -11595,6 +11595,85 @@ struct test_flash_attn_ext_i32_sparse : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with dense PHOTON v2 shared-group verify (open_ratio=1.0 -> exact CPU match)
+struct test_flash_attn_ext_photon_dense : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_slices;
+    const ggml_type type_K;
+    const ggml_type type_V;
+    const int mask_mode; // 0 = causal with partial tail block, 1 = partial tail block with leading masked hole
+
+    std::string vars() override {
+        return "photon_dense=1," + VARS_TO_STR9(hs, nh, gqa, kv, nb, n_slices, type_K, type_V, mask_mode);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_photon_dense(int64_t hs = 128, int64_t nh = 4, int64_t gqa = 6, int64_t kv = 2048,
+                                     int64_t nb = 8, int64_t n_slices = 1,
+                                     ggml_type type_K = GGML_TYPE_IQ4_NL, ggml_type type_V = GGML_TYPE_IQ2_NL,
+                                     int mask_mode = 0)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_slices(n_slices),
+          type_K(type_K), type_V(type_V), mask_mode(mask_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K,        hs, kv, nh,     n_slices);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_V,        hs, kv, nh,     n_slices);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1,      n_slices);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float)hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_photon(out, 2, 1.0f, nullptr);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const ggml_fp16_t f0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t finf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask_vals((size_t)kv * nb * n_slices, finf);
+        const int64_t tail_blk0 = (kv / 64 - 1) * 64;
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t q = 0; q < nb; ++q) {
+                ggml_fp16_t * row = mask_vals.data() + (s * nb + q) * kv;
+                if (mask_mode == 0) {
+                    const int64_t vis_end = std::min<int64_t>(kv, tail_blk0 + 13 + q);
+                    for (int64_t c = 0; c < vis_end; ++c) {
+                        row[c] = f0;
+                    }
+                } else {
+                    // Full prefix up to tail_blk0, then hole [tail_blk0..tail_blk0+15], then causal tail [tail_blk0+16..tail_blk0+16+q]
+                    for (int64_t c = 0; c < tail_blk0; ++c) {
+                        row[c] = f0;
+                    }
+                    const int64_t vis_end = std::min<int64_t>(kv, tail_blk0 + 17 + q);
+                    for (int64_t c = tail_blk0 + 16; c < vis_end; ++c) {
+                        row[c] = f0;
+                    }
+                }
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                ggml_backend_tensor_set(t, mask_vals.data(), 0, mask_vals.size() * sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -16318,7 +16397,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // compact I32 sparse index mask (QSA + Exact Union-Sparse GQA prefill)
+    // compact I32 sparse index mask (QSA + Exact Union-Sparse GQA prefill & speculative verify)
     for (int overlap_mode : {0, 1, 2}) {
         test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, 64, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
         test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, 65, 515, 2, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
@@ -16326,6 +16405,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2050, 65, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
         test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 2, 4, 2048, 65, 256, 2, GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0,   overlap_mode));
         test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 2, 3, 2048, 65, 256, 1, GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0,   overlap_mode));
+        // Speculative verify batches (n=2, 5, 8, 16)
+        for (int64_t nb : {2, 5, 8, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, nb, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+            test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 4, 6, 2048, nb, 256, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+        }
+    }
+
+    // dense PHOTON v2 shared-group verify (open_ratio=1.0 -> exact CPU parity across GQA_TOK=2..4 & partial tail holes)
+    for (int mask_mode : {0, 1}) {
+        for (int64_t nb : {2, 5, 8, 16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 4, 6, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
+            test_cases.emplace_back(new test_flash_attn_ext_photon_dense(256, 2, 8, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
+            test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 2048, nb, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode));
+        }
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)

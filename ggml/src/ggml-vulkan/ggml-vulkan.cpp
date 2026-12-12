@@ -14299,9 +14299,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool sparse_union = false;
     uint32_t sparse_union_groups = 0;
     uint32_t sparse_union_stride = 0;
+    bool photon_dense_union = false;
+    uint32_t photon_union_groups = 0;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
     static const int sparse_union_env = [] {
         const char * s = getenv("GGML_ARIFI_FA_SPARSE_UNION");
+        return (s != nullptr && *s) ? atoi(s) : 1;
+    }();
+    static const int photon_verify_union_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_VERIFY_UNION");
         return (s != nullptr && *s) ? atoi(s) : 1;
     }();
     if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && !photon_active) {
@@ -14327,24 +14333,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
     } else if (sparse_union_env != 0 && !disable_qtok_fold &&
-               use_sparse && mask_is_i32_idx && !photon_active && !bias_indexed && !per_query_sink &&
+               use_sparse && mask_is_i32_idx && !photon_dense && !bias_indexed && !per_query_sink &&
                ctx->device->pipeline_fa_sparse_union != nullptr &&
                tuning_params.path == FA_COOPMAT1 &&
-               gqa_ratio > 1 && neq1 >= 32 && nem2 == 1 &&
+               gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
                KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
-        // ArifiLabs v1.2.5: Exact Union-Sparse GQA Prefill.
+        // ArifiLabs v1.2.5/v1.2.6: Exact Union-Sparse GQA Prefill & Speculative Verify (including PHOTON-QSA).
         // Deduplicates gqa_tok consecutive tokens' I32 sparse index lists with 4-bit per-token masks
         // in bits 24..27 so 100% of Br=16/32 WMMA tiles are filled and K/V dequants are shared across tokens.
-        vk_fa_tuning_params u_tp = get_fa_tuning_params(ctx->device, HSK, HSV, std::min<uint32_t>(64u, (uint32_t)(gqa_ratio * neq1)), KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, /*allow_flip=*/false);
+        const uint32_t u_rows = ((uint64_t)gqa_ratio * (uint64_t)neq1 > 16ull) ? 64u : (uint32_t)(gqa_ratio * neq1);
+        vk_fa_tuning_params u_tp = get_fa_tuning_params(ctx->device, HSK, HSV, u_rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, /*allow_flip=*/false);
         if (u_tp.path == FA_COOPMAT1 && u_tp.block_rows >= 2 * gqa_ratio) {
-            uint32_t cand = std::min<uint32_t>(4u, u_tp.block_rows / gqa_ratio);
+            uint32_t cand = std::min<uint32_t>({ 4u, (uint32_t)neq1, u_tp.block_rows / gqa_ratio });
             if (sparse_union_env > 1) {
                 cand = std::min<uint32_t>(cand, (uint32_t)sparse_union_env);
             }
             while (cand >= 2u && (uint64_t)cand * (uint64_t)n_kv_max > 3072ull) {
                 --cand;
             }
-            if (cand >= 2u) {
+            // For small verify batches (neq1 < 12) with compact n_kv_max (e.g. QSA-512), fa_sparse_union
+            // hash+bitonic sort only pays when folding >= 3 tokens per tile (e.g. RADV 64 KiB LDS or HSK<=128).
+            const bool union_pays = (neq1 >= 12) || (cand >= 3u) || (sparse_union_env > 1);
+            if (cand >= 2u && union_pays) {
                 const uint32_t u_groups = (uint32_t)CEIL_DIV(neq1, cand);
                 const uint32_t u_stride = cand * (uint32_t)n_kv_max;
                 const uint64_t u_bytes  = (uint64_t)u_groups * u_stride * nem3 * sizeof(int32_t);
@@ -14358,6 +14368,35 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     sparse_union_groups = u_groups;
                     sparse_union_stride = u_stride;
                 }
+            }
+        }
+    } else if (photon_verify_union_env != 0 && !disable_qtok_fold &&
+               photon_dense && !bias_indexed && !per_query_sink &&
+               tuning_params.path == FA_COOPMAT1 &&
+               gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
+               KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
+        // ArifiLabs v1.2.6: Shared-Group Dense PHOTON v2 Verify (GQA_TOK = 2..4).
+        // Pools block attention scores across gqa_tok consecutive verify tokens inside photon_select_dense,
+        // mirrors the exact opened/unopened block mask for photon_atom_attn, and packs 4-bit per-token
+        // causal visibility directly into bits 24..27 of indices_buf -> 2x-4x fewer K/V reads + zero mask loads.
+        const uint32_t u_rows = ((uint64_t)gqa_ratio * (uint64_t)neq1 > 16ull) ? 64u : (uint32_t)(gqa_ratio * neq1);
+        vk_fa_tuning_params u_tp = get_fa_tuning_params(ctx->device, HSK, HSV, u_rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, /*allow_flip=*/false);
+        if (u_tp.path == FA_COOPMAT1 && u_tp.block_rows >= 2 * gqa_ratio) {
+            uint32_t cand = std::min<uint32_t>({ 4u, (uint32_t)neq1, u_tp.block_rows / gqa_ratio });
+            if (photon_verify_union_env > 1) {
+                cand = std::min<uint32_t>(cand, (uint32_t)photon_verify_union_env);
+            } else {
+                // Keep >= 4 x-workgroups for RDNA CU occupancy and tighter per-group block selection on small verify batches
+                cand = std::min<uint32_t>(cand, std::max<uint32_t>(2u, (uint32_t)neq1 / 4u));
+            }
+            if (cand >= 2u) {
+                const uint32_t u_groups = (uint32_t)CEIL_DIV(neq1, cand);
+                tuning_params       = u_tp;
+                gqa_tok             = cand;
+                N                   = gqa_tok * gqa_ratio;
+                workgroups_x        = u_groups;
+                photon_dense_union  = true;
+                photon_union_groups = u_groups;
             }
         }
     }
@@ -14425,7 +14464,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool use_mask_opt = mask && !use_sparse && !photon_active && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr && !mask_is_i32_idx, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
+                                                                   mask != nullptr && !mask_is_i32_idx && !photon_dense_union, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok);
     if (bias_banded) {
         fa_pipeline_state.flags |= FA_FLAG_BIAS_BANDED;
@@ -14763,7 +14802,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool sparse_uses_prealloc_y = (use_sparse && !mask_is_i32_idx) || sparse_union;
     const uint64_t sparse_idx_size = sparse_union
         ? sizeof(int32_t) * (uint64_t)sparse_union_stride * sparse_union_groups * nem3
-        : (sparse_uses_prealloc_y ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3 : 0);
+        : (photon_dense_union
+            ? sizeof(int32_t) * (uint64_t)n_kv_max * photon_union_groups * nem2 * nem3
+            : (sparse_uses_prealloc_y ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3 : 0));
     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
@@ -15007,12 +15048,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                       score_pc, { score_splits, (uint32_t)nek2, score_wg_z });
             ggml_vk_sync_buffers(ctx, subctx);
 
+            const uint32_t sel_groups = photon_dense_union ? photon_union_groups : (uint32_t)neq1;
             const vk_op_photon_select_dense_push_constants sel_pc = {
                 photon_n_blks, (uint32_t)neq1, (uint32_t)neq2,
                 nem1, nem2, (uint32_t)photon_full_mask->ne[3],
                 (uint32_t)(photon_full_mask->nb[1] / sizeof(ggml_fp16_t)),
                 (uint32_t)(photon_full_mask->nb[3] / sizeof(ggml_fp16_t)),
                 (uint32_t)n_kv_max, photon_max_open_blks, photon_param,
+                photon_dense_union ? gqa_tok : 1u,
+                sel_groups,
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_select_dense,
                                       { photon_fm_buf,
@@ -15020,7 +15064,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                         ggml_vk_subbuffer(ctx, ctx->photon_opened_buf, 0),
                                         ggml_vk_subbuffer(ctx, ctx->photon_bscore_buf, 0),
                                         indices_buf },
-                                      sel_pc, { (uint32_t)neq1, 1u, (uint32_t)neq3 });
+                                      sel_pc, { sel_groups, 1u, (uint32_t)neq3 });
             ggml_vk_sync_buffers(ctx, subctx);
         }
     }
@@ -15142,7 +15186,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ref_tail->tail_n, ref_tail->tail_n - 1u, kv_tail_s0,
             (uint32_t)(mask->nb[1] / sizeof(ggml_fp16_t)),
             (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
-            0u, 0u, 0u, 0u,
+            0u, 0u, 0u, 0u, 1u, nem1,
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_tail_mask_patch,
                                   { orig_mask_buf, ggml_vk_subbuffer(ctx, ref_tail->cell_id, 0),
@@ -15241,24 +15285,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (kv_tail_split && use_sparse) {
         const uint32_t tail_words = CEIL_DIV(ref_tail->tot_slots, 32u);
-        const size_t idx_out_bytes  = (size_t)n_kv_max * nem1 * nem3 * sizeof(int32_t);
+        const uint32_t f_rows = photon_dense_union ? photon_union_groups : nem1;
+        const size_t idx_out_bytes  = (size_t)n_kv_max * f_rows * nem3 * sizeof(int32_t);
         const size_t sel_bits_bytes = (size_t)nem1 * nem3 * tail_words * sizeof(uint32_t);
         ggml_vk_photon_ensure_buf(ctx, subctx, ctx->kv_tail_idx_buf, idx_out_bytes);
         ggml_vk_photon_ensure_buf(ctx, subctx, ctx->kv_tail_sel_buf, sel_bits_bytes);
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_kv_tail_filter_idx, 1);
         const uint32_t in_s1 = mask_is_i32_idx ? (uint32_t)(mask->nb[1] / sizeof(int32_t)) : (uint32_t)n_kv_max;
-        const uint32_t in_s3 = mask_is_i32_idx ? (uint32_t)(mask->nb[3] / sizeof(int32_t)) : (uint32_t)(nem1 * n_kv_max);
+        const uint32_t in_s3 = mask_is_i32_idx ? (uint32_t)(mask->nb[3] / sizeof(int32_t)) : (uint32_t)(f_rows * n_kv_max);
         const vk_op_kv_tail_mask_split_push_constants fpc = {
             KV, nem1, (uint32_t)neq3, (uint32_t)nek3,
             ref_tail->tail_n, ref_tail->tail_n - 1u, kv_tail_s0,
             0u, 0u,
             (uint32_t)n_kv_max, in_s1, in_s3, tail_words,
+            photon_dense_union ? gqa_tok : 1u,
+            f_rows,
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_tail_filter_idx,
                                   { indices_buf, ggml_vk_subbuffer(ctx, ref_tail->cell_id, 0),
                                     ggml_vk_subbuffer(ctx, ctx->kv_tail_idx_buf, 0),
                                     ggml_vk_subbuffer(ctx, ctx->kv_tail_sel_buf, 0) },
-                                  fpc, { nem1, 1u, nem3 });
+                                  fpc, { f_rows, 1u, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
         indices_buf = ggml_vk_subbuffer(ctx, ctx->kv_tail_idx_buf, 0);
     }
@@ -15278,7 +15325,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         indices_buf = union_out_buf;
     }
 
-    const uint32_t nem1_eff = sparse_union ? sparse_union_groups : nem1;
+    const uint32_t nem1_eff = sparse_union ? sparse_union_groups : (photon_dense_union ? photon_union_groups : nem1);
     const vk_flash_attn_push_constants pc = { N, KV,
                                               (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3,
                                               (uint32_t)neq2, (uint32_t)nek1,

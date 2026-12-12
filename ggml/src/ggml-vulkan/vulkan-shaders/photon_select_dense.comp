@@ -35,6 +35,8 @@ layout (push_constant) uniform parameter {
     uint n_kv_max;
     uint max_open_blks;
     float open_ratio;
+    uint gqa_tok;
+    uint n_groups;
 } p;
 
 const uint WG_U = uint(WG_SIZE);
@@ -59,6 +61,7 @@ shared uint  s_cnt;
 shared float s_lo;
 shared float s_inv_span;
 shared uint  s_out_blk;
+shared uint  s_out_cell;
 
 uint wg_sum_u32(uint v) {
     v = subgroupAdd(v);
@@ -131,37 +134,56 @@ float wg_max_f32(float v) {
 }
 
 void main() {
-    const uint tok   = gl_WorkGroupID.x;
+    const uint grp   = gl_WorkGroupID.x;
     const uint iq3   = gl_WorkGroupID.z;
     const uint tid   = gl_LocalInvocationID.x;
     const uint sg    = gl_SubgroupID;
     const uint lane  = gl_SubgroupInvocationID;
-    const uint row_z = iq3 * p.neq1 + tok;
+    const uint gtok  = max(p.gqa_tok, 1u);
+    const uint tok0  = grp * gtok;
+    const uint t_cnt = min(gtok, p.neq1 - tok0);
+    const uint row_z = iq3 * p.neq1 + tok0;
 
-    const uint fm_row  = (iq3 % p.fm_ne3) * p.fm_s3 + tok * p.fm_s1;
+    const uint fm_row  = (iq3 % p.fm_ne3) * p.fm_s3 + tok0 * p.fm_s1;
     const uint om_base = row_z * p.n_blks;
 
-    // Pass 1: Classify every 64-token block from full_mask (0=invisible, 1=partial, 2=full)
-    // Temporarily store vis in data_opened[om_base + blk]: 2=invisible, 1=partial, 3=full
+    // Pass 1: Classify every 64-token block from full_mask across all t_cnt tokens in this group
+    // Temporarily store vis in data_opened[om_base + blk]: 2=invisible, 1=partial, 3=full (all 64 cells finite for all t_cnt tokens)
     uint my_first = 0xFFFFFFFFu;
     uint my_last_p1 = 0u;
     uint my_partial = 0u;
 
     for (uint blk = sg; blk < p.n_blks; blk += N_SG) {
-        uint c_vis = 0u;
+        uint c_all = 0u;
+        uint c_any = 0u;
         for (uint c = lane; c < 64u; c += SG_SIZE) {
-            uint16_t m = data_fm[fm_row + blk * 64u + c];
-            if ((m & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
-                c_vis += 1u;
+            if (t_cnt == 1u) {
+                uint16_t m = data_fm[fm_row + blk * 64u + c];
+                if ((m & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                    c_all += 1u;
+                    c_any += 1u;
+                }
+            } else {
+                bool all_f = true;
+                bool any_f = false;
+                for (uint g = 0u; g < t_cnt; ++g) {
+                    uint16_t m = data_fm[fm_row + g * p.fm_s1 + blk * 64u + c];
+                    bool fin = (m & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
+                    all_f = all_f && fin;
+                    any_f = any_f || fin;
+                }
+                if (all_f) { c_all += 1u; }
+                if (any_f) { c_any += 1u; }
             }
         }
-        uint tot_vis = subgroupAdd(c_vis);
+        uint tot_all = subgroupAdd(c_all);
+        uint tot_any = (t_cnt == 1u) ? tot_all : subgroupAdd(c_any);
         if (lane == 0u) {
-            if (tot_vis == 64u) {
+            if (tot_all == 64u) {
                 data_opened[om_base + blk] = 3u;
                 my_first = min(my_first, blk);
                 my_last_p1 = max(my_last_p1, blk + 1u);
-            } else if (tot_vis > 0u) {
+            } else if (tot_any > 0u) {
                 data_opened[om_base + blk] = 1u;
                 my_partial += 1u;
             } else {
@@ -242,7 +264,6 @@ void main() {
     barrier();
 
     const uint k_req = s_k_req;
-    const uint hscore_row_base = (row_z * p.neq2) * p.n_blks;
 
     if (k_req > 0u && k_req >= n_mid) {
         // Open ALL middle blocks (e.g. --photon-open 1.0 or small n_mid)
@@ -253,64 +274,74 @@ void main() {
         }
         barrier();
     } else if (k_req > 0u) {
-        // Step A: Per-head log-sum-exp over middle candidate blocks for BOTH Hopfield mass (.x)
-        // and Lux Post-RoPE Convex Hull Zero-Breaker upper bound (.y) so sharp single-token needle heads
-        // lock onto buried needle blocks even when 63/64 tokens in the block are unrelated filler.
-        for (uint h = sg; h < p.neq2; h += N_SG) {
-            const uint hb = hscore_row_base + h * p.n_blks;
-            float hm = -1.0e20;
-            float um = -1.0e20;
-            for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-                const bool is_mid = use_mid_cache
-                    ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
-                    : (data_opened[om_base + blk] == 0u);
-                if (is_mid) {
-                    const vec2 hs = data_hscore[hb + blk];
-                    hm = max(hm, hs.x);
-                    um = max(um, hs.y);
-                }
-            }
-            hm = subgroupMax(hm);
-            um = subgroupMax(um);
-            float hsum = 0.0;
-            float usum = 0.0;
-            for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
-                const bool is_mid = use_mid_cache
-                    ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
-                    : (data_opened[om_base + blk] == 0u);
-                if (is_mid) {
-                    const vec2 hs = data_hscore[hb + blk];
-                    hsum += exp(hs.x - hm);
-                    usum += exp(hs.y - um);
-                }
-            }
-            hsum = subgroupAdd(hsum);
-            usum = subgroupAdd(usum);
-            if (lane == 0u) {
-                s_head_max[h]      = hm + log(max(hsum, 1.0e-20));
-                s_head_hull_max[h] = um + log(max(usum, 1.0e-20));
-            }
-        }
-        barrier();
-
-        // Step B: Total combined attention mass log(sum_h max(P_hop(h, blk), P_hull(h, blk))) across heads
-        // Identity: max(exp(a), exp(b)) == exp(max(a, b)) halves transcendental exp() calls (bit-exact).
+        // Step A & B: Equal-weight max-pool of per-block normalized attention mass across all t_cnt tokens
+        // in this group. Max-pooling prevents generic filler blocks from inflating across tokens while
+        // guaranteeing that a sharp needle block required by ANY token g=0..t_cnt-1 (including non-causal
+        // DFlash2 mask tokens or late verify tokens) keeps 100% of its peak retrieval mass.
         float lmin = 1.0e30;
         float lmax = -1.0e30;
-        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
-            const bool is_mid = use_mid_cache
-                ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
-                : (data_opened[om_base + blk] == 0u);
-            if (is_mid) {
-                float mass = 0.0;
-                for (uint h = 0u; h < p.neq2; ++h) {
-                    const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
-                    mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+        for (uint g = 0u; g < t_cnt; ++g) {
+            const uint hscore_row_base = ((row_z + g) * p.neq2) * p.n_blks;
+            for (uint h = sg; h < p.neq2; h += N_SG) {
+                const uint hb = hscore_row_base + h * p.n_blks;
+                float hm = -1.0e20;
+                float um = -1.0e20;
+                for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
+                    const bool is_mid = use_mid_cache
+                        ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                        : (data_opened[om_base + blk] == 0u);
+                    if (is_mid) {
+                        const vec2 hs = data_hscore[hb + blk];
+                        hm = max(hm, hs.x);
+                        um = max(um, hs.y);
+                    }
                 }
-                float score = log(mass + 1.0e-12);
-                data_bscore[om_base + blk] = score;
-                lmin = min(lmin, score);
-                lmax = max(lmax, score);
+                hm = subgroupMax(hm);
+                um = subgroupMax(um);
+                float hsum = 0.0;
+                float usum = 0.0;
+                for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
+                    const bool is_mid = use_mid_cache
+                        ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                        : (data_opened[om_base + blk] == 0u);
+                    if (is_mid) {
+                        const vec2 hs = data_hscore[hb + blk];
+                        hsum += exp(hs.x - hm);
+                        usum += exp(hs.y - um);
+                    }
+                }
+                hsum = subgroupAdd(hsum);
+                usum = subgroupAdd(usum);
+                if (lane == 0u) {
+                    s_head_max[h]      = hm + log(max(hsum, 1.0e-20));
+                    s_head_hull_max[h] = um + log(max(usum, 1.0e-20));
+                }
+            }
+            barrier();
+
+            for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+                const bool is_mid = use_mid_cache
+                    ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
+                    : (data_opened[om_base + blk] == 0u);
+                if (is_mid) {
+                    float mass = 0.0;
+                    for (uint h = 0u; h < p.neq2; ++h) {
+                        const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
+                        mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+                    }
+                    const float acc_mass = (g == 0u) ? mass : max(data_bscore[om_base + blk], mass);
+                    if (g + 1u == t_cnt) {
+                        const float score = log(acc_mass + 1.0e-12);
+                        data_bscore[om_base + blk] = score;
+                        lmin = min(lmin, score);
+                        lmax = max(lmax, score);
+                    } else {
+                        data_bscore[om_base + blk] = acc_mass;
+                    }
+                }
+            }
+            if (g + 1u < t_cnt) {
+                barrier();
             }
         }
         const float mn = wg_min_f32(lmin);
@@ -412,11 +443,28 @@ void main() {
         }
     }
 
+    // Mirror shared opened mask to tokens tok0 + 1 .. tok0 + t_cnt - 1 so photon_atom_attn
+    // sees the exact same opened/unopened block partition for every token in the group.
+    if (t_cnt > 1u) {
+        for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
+            const uint st = data_opened[om_base + blk];
+            for (uint g = 1u; g < t_cnt; ++g) {
+                data_opened[(row_z + g) * p.n_blks + blk] = st;
+            }
+        }
+        barrier();
+    }
+
     // Step D: Emit opened raw cells into indices_buf in STRICT ASCENDING KV ORDER
-    // Layout matches flash_attn_sparse_compact.comp (nem2 == 1): ((iq3 * nem2 + 0) * nem1 + tok) * n_kv_max
-    const uint out_idx_base = ((iq3 * p.nem2) * p.nem1 + tok) * p.n_kv_max;
+    // gtok == 1: per-token layout ((iq3 * nem2) * nem1 + tok0) * n_kv_max
+    // gtok > 1:  packed union layout ((iq3 * nem2) * n_groups + grp) * n_kv_max with bits 24..27
+    //            carrying exact per-token causal visibility and zero -1 holes before end-of-list.
+    const uint out_idx_base = (gtok > 1u)
+        ? (((iq3 * p.nem2) * p.n_groups + grp) * p.n_kv_max)
+        : (((iq3 * p.nem2) * p.nem1 + tok0) * p.n_kv_max);
     if (tid == 0u) {
-        s_out_blk = 0u;
+        s_out_blk  = 0u;
+        s_out_cell = 0u;
     }
     barrier();
 
@@ -445,32 +493,79 @@ void main() {
         }
         barrier();
 
-        const uint base_ob = s_out_blk;
-        // Emit emit_blks opened blocks (WG_SIZE cells) per iteration with coalesced writes
-        for (uint j = 0u; j < chunk_cnt; j += emit_blks) {
-            const uint loc_b = tid >> 6;
-            const uint c     = tid & 63u;
-            if (j + loc_b < chunk_cnt) {
-                const uint ob = base_ob + j + loc_b;
-                const uint dst_pos = ob * 64u + c;
-                if (dst_pos < p.n_kv_max) {
+        if (gtok > 1u) {
+            for (uint j = 0u; j < chunk_cnt; j += emit_blks) {
+                const uint loc_b = tid >> 6;
+                const uint c     = tid & 63u;
+                uint cell  = 0u;
+                uint tmask = 0u;
+                uint valid = 0u;
+                if (j + loc_b < chunk_cnt) {
                     const uint b_id = s_open_list[j + loc_b];
-                    const uint cell = b_id * 64u + c;
-                    uint16_t m = data_fm[fm_row + cell];
-                    bool finite_m = (m & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
-                    data_idx[out_idx_base + dst_pos] = finite_m ? int(cell) : -1;
+                    cell = b_id * 64u + c;
+                    for (uint g = 0u; g < t_cnt; ++g) {
+                        uint16_t m = data_fm[fm_row + g * p.fm_s1 + cell];
+                        if ((m & uint16_t(0x7c00u)) != uint16_t(0x7c00u)) {
+                            tmask |= (1u << (24u + g));
+                        }
+                    }
+                    valid = (tmask != 0u) ? 1u : 0u;
+                }
+                const uint v_inc = subgroupInclusiveAdd(valid);
+                if (lane == SG_SIZE - 1u) {
+                    s_red_u[sg] = v_inc;
+                }
+                barrier();
+                uint v_off = 0u;
+                uint v_tot = 0u;
+                [[unroll]] for (uint s = 0u; s < N_SG; ++s) {
+                    const uint sv = s_red_u[s];
+                    if (s < sg) {
+                        v_off += sv;
+                    }
+                    v_tot += sv;
+                }
+                const uint base_cell = s_out_cell;
+                if (valid != 0u) {
+                    const uint dst_pos = base_cell + v_off + v_inc - 1u;
+                    if (dst_pos < p.n_kv_max) {
+                        data_idx[out_idx_base + dst_pos] = int(cell | tmask);
+                    }
+                }
+                barrier();
+                if (tid == 0u) {
+                    s_out_cell = base_cell + v_tot;
+                }
+                barrier();
+            }
+        } else {
+            const uint base_ob = s_out_blk;
+            // Emit emit_blks opened blocks (WG_SIZE cells) per iteration with coalesced writes
+            for (uint j = 0u; j < chunk_cnt; j += emit_blks) {
+                const uint loc_b = tid >> 6;
+                const uint c     = tid & 63u;
+                if (j + loc_b < chunk_cnt) {
+                    const uint ob = base_ob + j + loc_b;
+                    const uint dst_pos = ob * 64u + c;
+                    if (dst_pos < p.n_kv_max) {
+                        const uint b_id = s_open_list[j + loc_b];
+                        const uint cell = b_id * 64u + c;
+                        uint16_t m = data_fm[fm_row + cell];
+                        bool finite_m = (m & uint16_t(0x7c00u)) != uint16_t(0x7c00u);
+                        data_idx[out_idx_base + dst_pos] = finite_m ? int(cell) : -1;
+                    }
                 }
             }
+            barrier();
+            if (tid == 0u) {
+                s_out_blk = base_ob + chunk_cnt;
+            }
+            barrier();
         }
-        barrier();
-        if (tid == 0u) {
-            s_out_blk = base_ob + chunk_cnt;
-        }
-        barrier();
     }
 
     // Pad remaining slots up to n_kv_max with -1
-    const uint used_cells = min(s_out_blk * 64u, p.n_kv_max);
+    const uint used_cells = (gtok > 1u) ? min(s_out_cell, p.n_kv_max) : min(s_out_blk * 64u, p.n_kv_max);
     for (uint s = used_cells + tid; s < p.n_kv_max; s += WG_U) {
         data_idx[out_idx_base + s] = -1;
     }

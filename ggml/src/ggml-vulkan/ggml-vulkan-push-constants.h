@@ -1218,6 +1218,8 @@ struct vk_op_photon_select_dense_push_constants {
     uint32_t n_kv_max;
     uint32_t max_open_blks;
     float    open_ratio;
+    uint32_t gqa_tok;
+    uint32_t n_groups;
 };
 static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
 
@@ -1342,6 +1344,8 @@ struct vk_op_kv_tail_mask_split_push_constants {
     uint32_t in_s1;
     uint32_t in_s3;
     uint32_t tail_words;
+    uint32_t gqa_tok;
+    uint32_t n_groups;
 };
 static_assert(sizeof(vk_op_kv_tail_mask_split_push_constants) <= 128, "kv_tail_mask_split pc > 128B");
 
