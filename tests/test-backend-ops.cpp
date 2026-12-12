@@ -16418,7 +16418,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 4, 6, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(256, 2, 8, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 2048, nb, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode));
+            test_cases.emplace_back(new test_flash_attn_ext_photon_dense(512, 2, 4, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
         }
+    }
+    // HSK=512 dense GQA verify (Gemma4/Nemotron-3.5-Bolt FA_COOPMAT1 gqa_tok=4 promotion)
+    for (int64_t nb : {2, 5, 8, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL));
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 2048, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,    GGML_TYPE_F16));
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)

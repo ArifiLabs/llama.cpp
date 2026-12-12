@@ -14310,32 +14310,47 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const char * s = getenv("GGML_ARIFI_PHOTON_VERIFY_UNION");
         return (s != nullptr && *s) ? atoi(s) : 1;
     }();
+    static const bool fa_hsk512_fold_env = [] {
+        const char * s = getenv("GGML_ARIFI_FA_HSK512_FOLD");
+        return !(s != nullptr && atoi(s) == 0);
+    }();
+    const bool hsk512_can_promote_cm1 = fa_hsk512_fold_env && !fa_force_scalar && HSK >= 512 && tuning_params.path == FA_SCALAR;
     if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && !photon_active) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
+        bool promote_hsk512_cm1 = false;
         if (tuning_params.path == FA_SCALAR) {
             // the scalar tile size depends on the row count, so size it for all folded rows
             fold_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-            // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
-            const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
-            const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
-            const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
-            const uint32_t split_blocks = ROUNDUP_POW2(std::max(1u, KV / fold_split), fold_params.block_cols) / fold_params.block_cols;
-            fold_pays = neq1 > tuning_params.block_rows ||
-                        (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
-            fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            // HSK>=512 with gqa_ratio<16 fell back to FA_SCALAR for single-token GQA; once multi-token
+            // folding fills a full Br>=16 WMMA tile (e.g. Gemma4/Nemotron HSK=512 gqa=4 neq1=8 -> 32 rows),
+            // promote to FA_COOPMAT1 to avoid catastrophic scalar VGPR spilling and share K/V loads 4x.
+            if (hsk512_can_promote_cm1 && fold_params.path == FA_COOPMAT1 && fold_params.block_rows >= 2 * gqa_ratio) {
+                promote_hsk512_cm1 = true;
+                fold_pays = true;
+            } else {
+                // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
+                const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
+                const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
+                const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
+                const uint32_t split_blocks = ROUNDUP_POW2(std::max(1u, KV / fold_split), fold_params.block_cols) / fold_params.block_cols;
+                fold_pays = neq1 > tuning_params.block_rows ||
+                            (CEIL_DIV(neq1, fold_tok) * fold_params.block_rows <= neq1 * tuning_params.block_rows && split_blocks >= 16);
+                fold_pays = fold_pays && ggml_vk_flash_attn_scalar_shmem_support(ctx->device, fold_params, HSK, HSV, f32acc, k_type_eff, v_type_eff);
+            }
         }
-        // the mask opt bits are read for row block 0, so it has to hold every token
-        if (fold_pays && fold_params.path == tuning_params.path && fold_params.block_rows >= 2 * gqa_ratio && fold_params.block_rows >= neq1) {
+        // the mask opt bits are read for row block 0, so it has to hold every token (only needed when nem1 >= 32)
+        if (fold_pays && (fold_params.path == tuning_params.path || promote_hsk512_cm1) &&
+            fold_params.block_rows >= 2 * gqa_ratio && (fold_params.block_rows >= neq1 || nem1 < 32)) {
             tuning_params = fold_params;
-            gqa_tok = tuning_params.block_rows / gqa_ratio;
+            gqa_tok = std::min<uint32_t>(tuning_params.block_rows / gqa_ratio, (uint32_t)neq1);
             N = gqa_tok * gqa_ratio;
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
     } else if (sparse_union_env != 0 && !disable_qtok_fold &&
                use_sparse && mask_is_i32_idx && !photon_dense && !bias_indexed && !per_query_sink &&
                ctx->device->pipeline_fa_sparse_union != nullptr &&
-               tuning_params.path == FA_COOPMAT1 &&
+               (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
                gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
                KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
         // ArifiLabs v1.2.5/v1.2.6: Exact Union-Sparse GQA Prefill & Speculative Verify (including PHOTON-QSA).
@@ -14372,7 +14387,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     } else if (photon_verify_union_env != 0 && !disable_qtok_fold &&
                photon_dense && !bias_indexed && !per_query_sink &&
-               tuning_params.path == FA_COOPMAT1 &&
+               (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
                gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
                KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
         // ArifiLabs v1.2.6: Shared-Group Dense PHOTON v2 Verify (GQA_TOK = 2..4).
@@ -14385,7 +14400,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             uint32_t cand = std::min<uint32_t>({ 4u, (uint32_t)neq1, u_tp.block_rows / gqa_ratio });
             if (photon_verify_union_env > 1) {
                 cand = std::min<uint32_t>(cand, (uint32_t)photon_verify_union_env);
-            } else {
+            } else if (!(HSK >= 512 && gqa_ratio <= 4)) {
                 // Keep >= 4 x-workgroups for RDNA CU occupancy and tighter per-group block selection on small verify batches
                 cand = std::min<uint32_t>(cand, std::max<uint32_t>(2u, (uint32_t)neq1 / 4u));
             }
