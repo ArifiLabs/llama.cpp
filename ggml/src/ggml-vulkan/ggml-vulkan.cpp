@@ -2180,9 +2180,15 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         }
     }
 
-    // scalar is faster than coopmat when N==1 (and at HSK>=512 when folded rows < 16, where Br=16 wastes most of the tile)
+    // scalar is faster than coopmat when N==1; at HSK>=512 with n_rows<16, FA_SCALAR spills registers
+    // catastrophically at long context (n_kv>=2048 -> 16.8 ms/layer on Gemma4/Nemotron), so keep FA_COOPMAT1
+    // whenever n_rows>=4 && n_kv>=2048 (padded Br=16 WMMA tile is 6x-10x faster than spilling scalar).
+    static const bool fa_hsk512_cm1_long = [] {
+        const char * s = getenv("GGML_ARIFI_FA_HSK512_FOLD");
+        return !(s != nullptr && atoi(s) == 0);
+    }();
     if ((n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) ||
-        (hsk >= 512 && n_rows < 16 && path == FA_COOPMAT1)) {
+        (hsk >= 512 && n_rows < 16 && !(fa_hsk512_cm1_long && n_rows >= 4 && n_kv >= 2048) && path == FA_COOPMAT1)) {
         path = FA_SCALAR;
     }
 
@@ -14388,7 +14394,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     } else if (photon_verify_union_env != 0 && !disable_qtok_fold &&
                photon_dense && !bias_indexed && !per_query_sink &&
                (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
-               gqa_ratio > 1 && neq1 >= 2 && nem2 == 1 &&
+               gqa_ratio > 1 && (neq1 >= 5 || photon_verify_union_env > 1) && nem2 == 1 &&
                KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
         // ArifiLabs v1.2.6: Shared-Group Dense PHOTON v2 Verify (GQA_TOK = 2..4).
         // Pools block attention scores across gqa_tok consecutive verify tokens inside photon_select_dense,

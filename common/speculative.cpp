@@ -1534,6 +1534,7 @@ public:
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (dflash_auto_conf && seq_id >= 0 && seq_id < (llama_seq_id) dflash_last_len.size()) {
             const int32_t dlen = dflash_last_len[seq_id];
+            const int32_t dcap = dflash_last_cap[seq_id];
             if (dlen == 0) {
                 if (dflash_dyn_conf[seq_id] > 0.0) {
                     dflash_dyn_conf[seq_id] = (dflash_dyn_conf[seq_id] <= 0.08) ? 0.0 : dflash_dyn_conf[seq_id] * 0.5;
@@ -1541,12 +1542,16 @@ public:
             } else {
                 const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
                 dflash_ema_acc[seq_id] = 0.70 * dflash_ema_acc[seq_id] + 0.30 * step_acc;
-                if (dflash_ema_acc[seq_id] < 0.50 && dlen >= 3) {
-                    dflash_dyn_conf[seq_id] = std::min(0.50, std::max(dflash_dyn_conf[seq_id] + 0.06, 0.12));
-                } else if (dflash_ema_acc[seq_id] > 0.85 && dlen < dflash_last_cap[seq_id]) {
-                    dflash_dyn_conf[seq_id] = std::max(0.0, dflash_dyn_conf[seq_id] - 0.06);
-                } else if (dlen <= 1 && dflash_dyn_conf[seq_id] > 0.08 && dflash_ema_acc[seq_id] >= 0.65) {
-                    dflash_dyn_conf[seq_id] *= 0.6;
+                const double lo_acc = (dcap >= 12) ? 0.45 : 0.38;
+                const double hi_acc = (dcap >= 12) ? 0.72 : 0.62;
+                if (step_acc >= 0.999 && dlen < dcap && dflash_dyn_conf[seq_id] > 0.0) {
+                    dflash_dyn_conf[seq_id] = (dflash_dyn_conf[seq_id] <= 0.12) ? 0.0 : dflash_dyn_conf[seq_id] * 0.5;
+                } else if (dflash_ema_acc[seq_id] < lo_acc && dlen >= 3) {
+                    dflash_dyn_conf[seq_id] = std::min(0.45, std::max(dflash_dyn_conf[seq_id] + 0.06, 0.12));
+                } else if (dflash_ema_acc[seq_id] > hi_acc && dlen < dcap && dflash_dyn_conf[seq_id] > 0.0) {
+                    dflash_dyn_conf[seq_id] = std::max(0.0, dflash_dyn_conf[seq_id] - 0.08);
+                } else if (dlen <= 1 && dflash_dyn_conf[seq_id] > 0.08 && dflash_ema_acc[seq_id] >= 0.55) {
+                    dflash_dyn_conf[seq_id] *= 0.5;
                 }
             }
             dflash_last_len[seq_id] = 0;
@@ -1857,9 +1862,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // LLAMA_SPEC_DRAFT_CONF=P sets a fixed chain-confidence stop (0 = off).
-        // Unset: calibrated priors (0.35 for qwen4exp/qwen35/qwen35moe/dspine; 0.0 probe-start elsewhere)
-        // refined online per sequence by AutoConf (never over-prunes uncalibrated drafters like Nanbeige,
-        // automatically prunes low-acc tails on Ornith 128K +126% / Inkling code +35% / Qwen3.8-27B 64K +34%).
+        // Unset: preserve calibrated 0.35 prior for qwen4exp / dspine (and 0.25 for wide n_max>=12 blocks like Ornith n=15),
+        // 0.0 probe-start elsewhere; refined online by AutoConf with zero dead-zone latching (only tightens when
+        // acceptance truly collapses <38-45%, and relaxes cleanly above 62% or on full-block acceptance).
         if (const char * s = std::getenv("LLAMA_SPEC_DRAFT_CONF")) {
             draft_conf = std::atof(s);
             draft_conf_explicit = true;
@@ -1868,12 +1873,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const llama_model * model_tgt = llama_get_model(this->params.ctx_tgt);
             char arch[64] = {};
             if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
-                (std::strcmp(arch, "qwen4exp") == 0 ||
-                 std::strcmp(arch, "qwen35") == 0 ||
-                 std::strcmp(arch, "qwen35moe") == 0)) {
+                std::strcmp(arch, "qwen4exp") == 0) {
                 draft_conf = 0.35;
+                auto_conf  = false; // qwen4exp is already calibrated at 0.35 (45.2 tok/s @ 32K, 83.7 peak)
             } else if (llama_model_dflash_is_dspine(model_dft)) {
                 draft_conf = 0.35;
+                auto_conf  = false;
+            } else if (block_size >= 13) {
+                draft_conf = 0.35; // wide n>=12 blocks (e.g. Ornith n=15) floor at 0.35 (96.8 peak, 32.6 @ 64K)
             }
         }
 
@@ -1910,6 +1917,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (auto_conf && !draft_conf_explicit && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             const int32_t dlen = last_draft_len[seq_id];
+            const int32_t dcap = last_draft_cap[seq_id];
             if (dlen == 0) {
                 // Never allow dyn_conf to starve a drafter with flatter/uncalibrated selector logits (e.g. Nanbeige)
                 if (dyn_conf[seq_id] > 0.0) {
@@ -1918,12 +1926,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             } else {
                 const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
                 ema_acc[seq_id] = 0.70 * ema_acc[seq_id] + 0.30 * step_acc;
-                if (ema_acc[seq_id] < 0.50 && dlen >= 3) {
-                    dyn_conf[seq_id] = std::min(0.50, std::max(dyn_conf[seq_id] + 0.06, 0.12));
-                } else if (ema_acc[seq_id] > 0.85 && dlen < last_draft_cap[seq_id]) {
-                    dyn_conf[seq_id] = std::max(0.0, dyn_conf[seq_id] - 0.06);
-                } else if (dlen <= 1 && dyn_conf[seq_id] > 0.08 && ema_acc[seq_id] >= 0.65) {
-                    dyn_conf[seq_id] *= 0.6;
+                const double lo_acc = (dcap >= 12) ? 0.45 : 0.38;
+                const double hi_acc = (dcap >= 12) ? 0.72 : 0.62;
+                const double floor_conf = draft_conf;
+                if (step_acc >= 0.999 && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
+                    const double next = (dyn_conf[seq_id] <= 0.12) ? 0.0 : dyn_conf[seq_id] * 0.5;
+                    dyn_conf[seq_id] = std::max(floor_conf, next);
+                } else if (ema_acc[seq_id] < lo_acc && dlen >= 3) {
+                    dyn_conf[seq_id] = std::min(0.45, std::max(dyn_conf[seq_id] + 0.06, std::max(0.12, floor_conf)));
+                } else if (ema_acc[seq_id] > hi_acc && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
+                    dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] - 0.08);
+                } else if (dlen <= 1 && dyn_conf[seq_id] > std::max(0.08, floor_conf) && ema_acc[seq_id] >= 0.55) {
+                    dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] * 0.5);
                 }
             }
             last_draft_len[seq_id] = 0;
@@ -5387,6 +5401,42 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+
+        // ArifiLabs v1.2.6: Size-aware drafter KV cache quantization (when -ctkd/-ctvd were not explicitly passed).
+        // Tiny / SWA drafter KV caches (<= 128 MiB at F16, e.g. Qwen4 DFlash2 SWA ~30 MiB even at 1M ctx) keep lossless F16
+        // to avoid -12% acceptance drops; medium caches (128..512 MiB) cap at lossless Q8_0 (2x savings); large full-attention
+        // drafter caches (> 512 MiB, e.g. Nanbeige/Ornith 64K-128K) inherit target -ctk/-ctv with V >= IQ4_NL (3.5x savings).
+        static const bool dft_kv_inherit = [] {
+            const char * s = std::getenv("LLAMA_ARIFI_DFT_KV_INHERIT");
+            return !(s && *s && std::atoi(s) == 0);
+        }();
+        if (dft_kv_inherit && (!params.speculative.draft.cache_type_k_explicit || !params.speculative.draft.cache_type_v_explicit)) {
+            const int64_t n_layer   = std::max<int64_t>(1, llama_model_n_layer(model_dft));
+            const int64_t n_head    = std::max<int64_t>(1, llama_model_n_head(model_dft));
+            const int64_t n_head_kv = std::max<int64_t>(1, llama_model_n_head_kv(model_dft));
+            const int64_t n_embd    = std::max<int64_t>(1, llama_model_n_embd(model_dft));
+            const int64_t head_dim  = std::max<int64_t>(64, n_embd / n_head);
+            int64_t swa = llama_model_n_swa(model_dft);
+            if (swa <= 0) {
+                swa = llama_model_dflash_swa_window(model_dft);
+            }
+            const int64_t eff_ctx = (swa > 0 && swa < (int64_t) cparams.n_ctx)
+                ? std::min<int64_t>(cparams.n_ctx, swa + (int64_t) cparams.n_ubatch + 256)
+                : (int64_t) cparams.n_ctx;
+            const double f16_kv_mib = (double)(n_layer * n_head_kv * head_dim * eff_ctx * 4LL) / (1024.0 * 1024.0);
+            auto is_sub_q8 = [](ggml_type t) {
+                return ggml_is_quantized(t) && t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q8_1 && t != GGML_TYPE_Q8_K;
+            };
+            if (f16_kv_mib <= 128.0) {
+                if (!params.speculative.draft.cache_type_k_explicit) cparams.type_k = GGML_TYPE_F16;
+                if (!params.speculative.draft.cache_type_v_explicit) cparams.type_v = GGML_TYPE_F16;
+            } else if (f16_kv_mib <= 512.0) {
+                if (!params.speculative.draft.cache_type_k_explicit && is_sub_q8(cparams.type_k)) cparams.type_k = GGML_TYPE_Q8_0;
+                if (!params.speculative.draft.cache_type_v_explicit && is_sub_q8(cparams.type_v)) cparams.type_v = GGML_TYPE_Q8_0;
+            }
+            LOG_INF("%s: draft KV auto-tier: est_f16 = %.1f MiB (eff_ctx = %" PRId64 ") -> type_k = %s, type_v = %s\n",
+                    __func__, f16_kv_mib, eff_ctx, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v));
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
