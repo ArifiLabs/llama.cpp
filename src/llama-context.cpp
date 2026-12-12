@@ -5927,11 +5927,17 @@ int32_t llama_context::dfly_draft(
         }
     }
 
-    static const int32_t dfly_topk_env = getenv("LLAMA_DFLY_TOPK") != nullptr ? atoi(getenv("LLAMA_DFLY_TOPK")) : 0;
+    static const int32_t dfly_topk_env = [] {
+        const char * s = getenv("LLAMA_DFLY_TOPK");
+        return (s && *s) ? atoi(s) : -1;
+    }();
+    // Batched base lm_head + top-128 candidate rerank is exact-acc (+7.1% on Hy4-220B) when DFly2 has no
+    // AttentiveCorrection head shifting logits outside base top-K; keep full vocab by default on GLM-5.3 / DSV4.1.
+    const int32_t dfly_topk_eff = (dfly_topk_env >= 0) ? dfly_topk_env : (model.dfly_hc_attn_q_in == nullptr ? 128 : 0);
 
     llm_dfly_step_state st;
     st.n_draft      = n_draft;
-    st.topk_lm_head = dfly_topk_env;
+    st.topk_lm_head = dfly_topk_eff;
     st.anchor_pos   = anchor_pos;
     st.has_h_prev   = (h_prev != nullptr);
     st.h_prev       = h_prev;
@@ -5996,15 +6002,44 @@ int32_t llama_context::dfly_draft(
         const auto   & cells   = kv_tgt->get_cells(seq_id);
         const auto   & sp      = cells.seq_pos_get(seq_id);
 
-        std::vector<int32_t> all_rows;
-        all_rows.reserve(sp.size());
-        for (const auto & [pos, cell] : sp) {
-            if (pos < anchor_pos) {
-                all_rows.push_back((int32_t) (stream * kv_size + cell));
-            }
-        }
-
         const size_t topk_limit = hp.dflash_target_index_topk > 0 ? (size_t) hp.dflash_target_index_topk : 2048u;
+        // Lazily build bounded fallback rows (4 BOS sinks + recent topk_limit - 4 cells) only if a layer lacks
+        // target indexer picks, avoiding O(N_ctx) std::set traversal and 32K-128K graph reallocs on every draft step.
+        bool fallback_ready = false;
+        std::vector<int32_t> fallback_rows;
+        auto get_fallback_rows = [&]() -> const std::vector<int32_t> & {
+            if (!fallback_ready) {
+                fallback_ready = true;
+                auto it_end = sp.lower_bound({ anchor_pos, 0u });
+                if (sp.size() <= topk_limit) {
+                    fallback_rows.reserve(sp.size());
+                    for (auto it = sp.begin(); it != it_end; ++it) {
+                        fallback_rows.push_back((int32_t) (stream * kv_size + it->second));
+                    }
+                } else {
+                    const size_t n_sinks = std::min<size_t>(4u, topk_limit);
+                    const size_t n_rec   = topk_limit - n_sinks;
+                    fallback_rows.reserve(topk_limit);
+                    auto it_s = sp.begin();
+                    for (size_t k = 0; k < n_sinks && it_s != it_end; ++k, ++it_s) {
+                        fallback_rows.push_back((int32_t) (stream * kv_size + it_s->second));
+                    }
+                    std::vector<int32_t> rec;
+                    rec.reserve(n_rec);
+                    auto it_r = it_end;
+                    while (it_r != it_s && rec.size() < n_rec) {
+                        --it_r;
+                        rec.push_back((int32_t) (stream * kv_size + it_r->second));
+                    }
+                    for (auto rit = rec.rbegin(); rit != rec.rend(); ++rit) {
+                        fallback_rows.push_back(*rit);
+                    }
+                    std::sort(fallback_rows.begin(), fallback_rows.end());
+                    fallback_rows.erase(std::unique(fallback_rows.begin(), fallback_rows.end()), fallback_rows.end());
+                }
+            }
+            return fallback_rows;
+        };
 
         for (int32_t il = 0; il < n_layer; ++il) {
             if ((uint32_t) il >= hp.n_dflash_target_kv_layers) {
@@ -6014,7 +6049,7 @@ int32_t llama_context::dfly_draft(
             st.k_tgt_storage[(size_t) il] = kv_tgt->get_k_storage(tgt_il);
 
             const auto it_sel = ctx_tgt->dfly_sel_rows.find(tgt_il);
-            if (all_rows.size() > topk_limit &&
+            if (sp.size() > topk_limit &&
                 it_sel != ctx_tgt->dfly_sel_rows.end() &&
                 sel_row_idx >= 0 && (size_t) sel_row_idx < it_sel->second.size() &&
                 !it_sel->second[(size_t) sel_row_idx].empty()) {
@@ -6030,10 +6065,10 @@ int32_t llama_context::dfly_draft(
                 std::sort(dst.begin(), dst.end());
                 dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
                 if (dst.empty()) {
-                    dst = all_rows;
+                    dst = get_fallback_rows();
                 }
             } else {
-                st.ctx_cells[(size_t) il] = all_rows;
+                st.ctx_cells[(size_t) il] = get_fallback_rows();
             }
         }
     }

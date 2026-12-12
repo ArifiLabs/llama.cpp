@@ -642,10 +642,10 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
             blk_all = ggml_concat(ctx0, blk_all, blk_k_j, 1);
         }
 
-        // 1. TreeFlash SwiGLU correction delta
-        ggml_tensor * g = ggml_silu(ctx0, build_lora_mm(model.dfly_hc_gate, inp));
-        ggml_tensor * u = build_lora_mm(model.dfly_hc_up, inp);
-        ggml_tensor * delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, g, u)); // [n_embd, 1]
+        // 1. TreeFlash SwiGLU correction delta (contiguous gate + up -> swiglu_split unlocks fused MUL_MAT_GATE_UP_SWIGLU)
+        ggml_tensor * g_raw = build_lora_mm(model.dfly_hc_gate, inp);
+        ggml_tensor * u_raw = build_lora_mm(model.dfly_hc_up, inp);
+        ggml_tensor * delta = build_lora_mm(model.dfly_hc_down, ggml_swiglu_split(ctx0, g_raw, u_raw)); // [n_embd, 1]
 
         // 2. AttentiveCorrection (shared context MLA + gated causal block prefix)
         if (model.dfly_hc_attn_q_in) {

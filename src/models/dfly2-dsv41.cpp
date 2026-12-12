@@ -705,10 +705,10 @@ llama_model_dflash::graph_dfly2_dsv41::graph_dfly2_dsv41(const llm_graph_params 
             blk_all = ggml_concat(ctx0, blk_all, ggml_reshape_2d(ctx0, blk_k_j, n_embd_head, 1), 1);
         }
 
-        // 1. SwiGLU hidden states correction delta
-        ggml_tensor * g = ggml_silu(ctx0, build_lora_mm(model.dfly_hc_gate, inp));
-        ggml_tensor * u = build_lora_mm(model.dfly_hc_up, inp);
-        ggml_tensor * delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, g, u)); // [n_embd, 1]
+        // 1. SwiGLU hidden states correction delta (contiguous gate + up -> swiglu_split unlocks fused MUL_MAT_GATE_UP_SWIGLU)
+        ggml_tensor * g_raw = build_lora_mm(model.dfly_hc_gate, inp);
+        ggml_tensor * u_raw = build_lora_mm(model.dfly_hc_up, inp);
+        ggml_tensor * delta = build_lora_mm(model.dfly_hc_down, ggml_swiglu_split(ctx0, g_raw, u_raw)); // [n_embd, 1]
 
         // 2. DSV41AttentiveCorrection (RoPE Q -> context latent attn + gated causal block prefix -> inverse RoPE -> grouped wo_a -> wo_b)
         if (model.dfly_hc_attn_q_in) {

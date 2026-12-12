@@ -485,9 +485,9 @@ llama_model_dflash::graph_dfly2_hy4::graph_dfly2_hy4(const llm_graph_params & pa
         // H first, then E (exact match to dfly.cu lines 755-756)
         ggml_tensor * c_in = ggml_concat(ctx0, h_j_norm, e_j_norm, 0); // [2*n_embd, 1]
 
-        ggml_tensor * cg      = ggml_silu(ctx0, build_lora_mm(model.dfly_hc_gate, c_in));
-        ggml_tensor * cu      = build_lora_mm(model.dfly_hc_up, c_in);
-        ggml_tensor * c_delta = build_lora_mm(model.dfly_hc_down, ggml_mul(ctx0, cg, cu));
+        ggml_tensor * cg_raw  = build_lora_mm(model.dfly_hc_gate, c_in);
+        ggml_tensor * cu_raw  = build_lora_mm(model.dfly_hc_up, c_in);
+        ggml_tensor * c_delta = build_lora_mm(model.dfly_hc_down, ggml_swiglu_split(ctx0, cg_raw, cu_raw));
         ggml_tensor * h_corr  = ggml_add(ctx0, h_j, c_delta); // [n_embd, 1]
 
         ggml_tensor * tok_j  = nullptr;
