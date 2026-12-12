@@ -1,102 +1,86 @@
-# ArifiLabs `llama.cpp` Verified Settled Performance (`v1.2.4`)
+# ArifiLabs `llama.cpp` Verified Settled Performance (`v1.2.5`)
 
 **Primary Windows Rig:** Minisforum AI X1 Pro-470 · **AMD Ryzen AI 9 HX 470** · **AMD Radeon 890M integrated GPU** · 96 GB DDR5-5600 UMA (72 GB VRAM carve) · Samsung 9100 PRO NVMe · **Without a discrete GPU**
-**Primary Linux Rig:** Beelink SER7 Pro · **AMD Radeon 780M integrated GPU** · 48 GB DDR5 · CachyOS Linux · Mesa `26.3.1` RADV `wave64`
-**Backend:** 100% Portable `ggml-vulkan` (`Vulkan0` — Windows AMDVLK & Linux Mesa RADV, zero CUDA/ROCm lock-in, **zero manual env vars**)
-**Method:** **100% end-to-end `llama-server`** (no synthetic `llama-bench` cherry-picking), quiet settled hardware, `temperature=0`, `seed=42`, exact output verification (`TOKENS_EXACT`). Five workloads always separated — **never mixed**: Real Coding, Short Chat, Long Prose, Max Ceiling, and 2k Prefill (`2K prefill`).
+**Primary Linux Rig:** Beelink SER7 Pro · **AMD Radeon 780M integrated GPU** · 48 GB DDR5 · CachyOS Linux · Mesa `26.3.2-1` RADV `wave64`
+**Backend:** 100% Portable `ggml-vulkan` (`Vulkan0`: Windows AMDVLK & Linux Mesa RADV, zero CUDA or ROCm lock-in, **zero manual environment variables**)
+**Method:** **100% end-to-end `llama-server`** (no synthetic `llama-bench` cherry-picking), quiet settled hardware, `temperature=0`, `seed=42`, exact output verification (`TOKENS_EXACT` + Vulkan0 == Pure CPU parity + `5/5 + 7747` multi-needle recall). Five workloads are always separated and never mixed: Real Coding, Short Chat, Long Prose, Max Ceiling, and 2K Prefill.
 
 ---
 
-## 1. Complete 11-Family Scoreboard: X1 `890M` Windows (`v1.2.4`, `eccb8e21b9`)
+## 1. Complete 12-Family Scoreboard: X1 `890M` Windows (`v1.2.5`, `03557e8be7`)
 
-| Model & Quant | Best Mode / Drafter | Real Coding | Short Chat | Long Prose | Max Ceiling | 2k Prefill (`2K prefill`) | Verification / Dual-Rig Notes |
+| Model & Quant | Best Mode / Drafter | Real Coding (`tok/s`) | Short Chat (`tok/s`) | Long Prose (`tok/s`) | Max Ceiling (`tok/s`) | 2K Prefill (`tok/s`) | Verification & High-Context Notes |
 |---|---|---:|---:|---:|---:|---:|---|
-| **DeepSeek-V4.1-Flash-1017 763B** (`GSQ-RCO IQ2_XXS`, 231.7 GiB NVMe) | Auto NVMe + Hyperflare + 0-KV `DFly2-B6` / `DSpark` | **8.52** *(8.49 swp)* | **14.32** *(DSpark)* | **8.35** | **15.51** *(15.34 swp)* · **16.13** *(DSpark)* | **73.95** *(plain REC, +12.5%)* · **73.34** *(DFly2 REC)* | **`+12.5%` plain / `+7.9%` DFly2 2K prefill records**, `0` env vars |
-| **GLM-5.3-Flash 460B** (`Maya-S-v2 IQ2_XXS`, 85.4 GB NVMe) | `DFlash2 r0831` / `DSpine2 Q8_0` / 0-KV `DFly2` / `MTP` | **9.14** *(DF2)* · **9.13** *(DSpine2)* | **9.51** *(DSpine2 REC)* · **10.81** *(MTP)* | **8.42** *(DSpine2)* | **15.43** *(DF2)* · **13.66** *(DFly2)* | **77.3** *(76.1 plain / 72.2 DF2)* | New `DSpine2` short record (`9.51`), `4/4` exact |
-| **Tencent Hy4-Flash 220B** (`Maya-S IQ2_S`, 49.3 GiB + 59 GiB Engram) | Native Vulkan `hy_v4_next_dfly` `Q8_0` (0-KV) | **13.57** | **9.81** | **10.85** *(REC)* | **21.26** | **115.0** | World-first Vulkan 0-KV `DFly2`, new long record |
-| **Qwen3.8-Flash-Next 125B** (`GSQ-RCO IQ3_S`) | `DFlash2 Q8_0` (`Looped T=2`: **`22.96` code**) | **31.48** *(DF2 REC)* | **27.68** | **23.43** | **35.37** *(34.67 swp)* | **264.1** | New `DFlash2` coding record (`31.48`) |
-| **Qwen4-35B-A3B** (`UD-IQ3_S`, `--lazy-mode on`) | `DFlash2 Q8_0 n7` · `D-MTP Q8_0` · **PHOTON-512** · **NVMe Cache** | **44.59** *(DF2)* · **41.13** *(D-MTP)* | **25.63** *(plain)* | **48.40** *(DF2 REC, +10.2%)* · **42.62** *(D-MTP REC)* | **83.24** *(DF2)* · **72.87** *(D-MTP REC)* | **627.55** *(plain REC)* · **573.52** *(DF2 REC)* · **554.59** *(D-MTP REC)* | **`547.5 tok/s prefill @ 50K` (`3/3`)** · **`51.4 tok/s decode @ 128K`** · **`41.4 tok/s decode / 547 tok/s prefill @ 234K`** · **`481 tok/s prefill @ 472K`** · **`357 tok/s prefill @ 944K (~1M)`** |
-| **Qwen4-35B-A3B** (`GSQ-RCO IQ3_XXS`, `--lazy-mode on`, `18.1 GiB`) | `DFlash2 Q8_0` / `D-MTP Q8_0` / **PHOTON-512 + K8V4** | **41.92** *(DF2)* · **35.76** *(D-MTP)* | **26.82** *(plain)* | **38.24** *(D-MTP)* | **80.00** *(DF2 REC, +4.8%)* · **71.13** *(D-MTP REC, +7.7%)* | **580.10** *(plain REC, +11.2%)* · **555.94** *(DF2 REC)* · **507.23** *(D-MTP REC, +24.3%)* | **SER7 780M: `387.2 tok/s prefill @ 32K PHOTON+K8V4`, `332.9 tok/s prefill @ 63.5K`, `192/196 (98.0%)` HA `assist-mini`** |
-| **Looped-Qwen4-35B-A3B `v4` & `Loop4-HC v3.0`** (`T=3` / `72L`) | Native Vulkan + `DFlash2 Q8_0` · `--loop-think-only` | **32.30** *(REC)* | **20.20** *(LTO exact)* | **28.71** *(REC, +11.1%)* | **52.36** *(REC)* | **303.87** *(v4 REC)* · **308.5** *(v3 split)* | New all-time records on coding, long, ceiling & 2K prefill |
-| **Flint-v1.1 39.8B** (`Native NVFP4` / `Q4_K_M`, 21.1 GiB) | Plain (`MUL_MAT_ID_PACKED` + `BM128` + `FA_MMQ` + `AMAX_SCALE`) | **39.81** *(NVFP4)* · **30.33** *(Q4 REC)* | **40.23** *(NVFP4)* · **30.52** *(Q4)* | **39.55** *(NVFP4)* · **30.27** *(Q4)* | **40.88** *(NVFP4)* · **30.55** *(Q4 REC)* | **721.05** *(NVFP4 REC)* · **810.01** *(Q4 REC)* | **`36K` `405.3 tok/s prefill / 26.0 tok/s decode` (`3/3`)** · **`221K` `111.6 tok/s prefill / 13.1 tok/s decode` (`5/5 + 7747`)** · **Hadamard `IQ4_NL` beats `F16` PPL** |
-| **Ornith-1.5-35B-A3B** (`Q4_K_M` / `IQ2_XXS`) | `DFlash2 Q4_K_M` · `MTP3` (`42.30` code) · `IQ2_XXS` `44.5` plain | **49.08** | **41.16** | **38.30** | **109.84** *(108.64 swp)* | **812.70** *(Q4 REC, +4.6%)* · **838.78** *(IQ2 REC, +6.7%)* | **`32K` `504.8 tok/s prefill` (`3/3`, smashed 500+!)** · SER7 `58.41` ceil / `333.8` 2K prefill |
-| **Inkling-2-Mini 26B** (`ISTA GSQ-RCO IQ3_S` / `Ora-2.6bpw` / `NVFP4`) | `IncoAI DFlash2 Q8_0` · **`REL_BIAS` Fusion** · `LoopCD` | **36.61** *(IQ3_S)* · **32.41** *(NVFP4 REC)* | **36.14** *(Ora)* · **23.20** *(Ora plain REC)* | **35.14** *(Ora)* | **51.31** *(Ora)* · **48.35** *(IQ3_S REC, +9.0%)* | **392.97** *(Ora REC)* · **385.90** *(IQ3_S REC)* · **352.02** *(NVFP4 REC)* | **`32K` `327.0 tok/s prefill` (`3/3`)** · **`246K` `139.8 tok/s prefill / 9.25 tok/s decode` (`5/5 + 7747`)** · `2.05×` faster `REL_BIAS` |
-| **Qwen3.8-27B Dense** (`ISTA IQ3_S` / `UD-Q4_K_XL` / `Huihui IQ3_S`) | Native Vulkan `DSpine-b16` / `DFlash2` / `Looped T=2` | **22.49** *(IQ3_S)* · **21.24** *(Q4)* | **16.94** | **19.18** | **44.02** *(IQ3_S REC, +8.9%)* · **41.97** *(Huihui REC)* · **33.89** *(Q4 REC, +7.7%)* | **170.0** *(154.1 plain REC, +5.2%)* | New all-time `DSpine-b16` records across all 3 quants |
-| **Nemotron-3.5-Bolt-E4B** (`IQ4_NL` / `Q4_K_M`) | `DFlash Q8_0` / `MTP4` (`HSK=512 FA_COOPMAT1`) | **53.30** | **38.73** *(24.9 plain)* | **37.49** | **63.43** *(REC)* | **1,383.80** *(plain REC)* · **1,302.43** *(DF REC)* | SER7 780M `30.26` code / `27.23` short / `982.0` 2K prefill |
-| **Qwen3.5-4B** (`Q5_K_M`) | Built-in `MTP n3` / Plain (`GDN_PROLOGUE` + `CM1` Prefetch) | **40.50** *(MTP3 REC)* | **23.37** *(plain)* | **32.96** | **48.69** | **863.12** *(plain REC, +14.7%!)* · **726.87** *(MTP3 REC)* | **`+14.7%` plain `2K prefill` record** + **`+12.2%` CPU GQA FA** |
+| **DeepSeek-V4.1-Flash-1017 763B** (`GSQ-RCO IQ2_XXS`, 231.7 GiB NVMe) | Auto NVMe + Hyperflare + 0-KV `DFly2-B6` / `DSpark` / `Looped 52L` | **8.66** *(DFly2 REC)* · **6.90** *(Loop +18.2%)* | **14.32** *(DSpark)* | **8.35** | **15.79** *(DFly2 REC)* · **7.39** *(plain +8.4%)* | **76.50** *(plain +3.4%)* · **74.33** *(DFly2)* | **`32K` `7.07 tok/s` decode (`89.3%` acc, `5/5+7747`)**, `0` env vars |
+| **GLM-5.3-Flash 460B** (`Maya-S-v2 IQ2_XXS`, 85.4 GB NVMe) | `DFlash2 r0831` / `DSpine2` / 0-KV `DFly2` / `MTP n2` | **9.63** *(DF2 REC)* · **9.49** *(DSpine2)* | **10.81** *(MTP)* | **8.73** *(DSpine2 REC)* · **8.40** *(MTP +11.6%)* | **13.75** *(DSpine2 REC)* | **79.81** *(MTP +6.4%)* · **78.47** *(plain)* | **`32K` `6.55 tok/s` decode (`84.1%` acc, `5/5+7747`)** · GSQ 3-bit `+15% to +17%` |
+| **Tencent Hy4-Flash 220B** (`Maya-S IQ2_S`, 49.3 GiB + 59 GiB Engram) | Native Vulkan `hy_v4_next_dfly` `Q8_0` (0-KV) | **11.23** *(13.57 best)* | **8.66** *(plain)* | **10.85** | **21.26** | **102.14** *(plain +5.1%)* · **102.00** *(DFly2)* | **`32K` `54.24` prefill / `6.82` decode (`52.2%` acc, `5/5+7747`)** |
+| **Qwen3.8-Flash-Next 125B** (`GSQ-RCO IQ3_S`) | `DFlash2 Q8_0` / `MTP dven40k` / `Looped T=2` | **26.51** *(DF2)* · **23.06** *(Loop REC)* | **21.20** *(DF2)* · **18.27** *(MTP +5.4%)* | **27.06** | **40.65** *(DF2)* · **26.25** *(Loop REC)* | **275.11** *(DF2)* · **255.17** *(swp +14.7%)* · **178.43** *(Loop +11.5%)* | **`64K` `261.9` prefill / `21.89` decode (`58.3%` acc, `5/5+7747`)** |
+| **Qwen4-35B-A3B** (`Dondon D-Q3_K_S` / `Q2_K_S` / `IQ2_XXS` / `UD-IQ3_S`) | `DFlash2 Q8_0` · `D-MTP` · `PHOTON-512` · `--kv-tail 256` | **55.45** *(GSQ +46.6%)* · **52.04** *(UD +22.8%)* · **51.34** *(IQ2)* | **36.95** *(Q2_K_S)* · **36.56** *(Q3_K_S)* | **49.26** *(D-MTP +17.9%)* | **86.40** *(UD REC)* · **84.54** *(IQ2)* · **82.80** *(Q3)* | **755.79** *(UD +20.4%)* · **733.24** *(DF2 +27.8%)* | **`128K` `45.21` dec (`+49%`), `234K` `40.13` / `573.8`, `472K` `542.6` / `23.72`, `944K (~1M)` `499.7` prefill / `22.00` dec (`5/5+7747`, `22.5 GiB`)** |
+| **Looped-Qwen4 `v4` & `Adaptive-Looped v3`** (`T=3` / `72L`) | Native Vulkan + `DFlash2 Q8_0` · `--loop-adaptive` | **31.79** *(v4)* | **20.54** *(+39.3%)* | **26.32** | **52.79** *(v4 REC)* | **395.15** *(v4 +30.0% REC)* | `23.9 MB` zero-drift sidecar (`--loop-adaptive` 4-stream HC syndrome) |
+| **Flint-v1.1 39.8B** (`Native NVFP4` / `Q4_K_M`, 21.1 GiB) | Plain (Zero Drafter + PHOTON v2 + `--kv-tail 256`) | **39.73** *(NVFP4)* · **30.26** *(Q4)* | **37.78** | **39.55** | **40.00** *(NVFP4)* | **866.32** *(NVFP4 +20.1% REC)* · **807.74** *(Q4)* | **100% Vulkan0 == CPU parity** · `32K` `698/34.7`, `64K` `602/31.4`, `128K` `433/26.9`, **`221K` `196.8` / `18.22` (`+40.2%`, `5/5+7747`)** |
+| **Ornith-1.5-35B-A3B** (`Q4_K_M` / `IQ2_XXS`) | `DFlash2 Q4_K_M` · `MTP3` · `IQ2_XXS` `46.13` plain | **46.13** *(IQ2 REC)* · **37.49** *(DF2)* | **43.87** *(IQ2)* | **44.27** *(IQ2)* | **109.42** *(DF2)* · **45.29** *(IQ2)* | **971.46** *(Q4 +19.5% REC)* · **968.31** *(IQ2 REC)* | **`32K` `680.1` prefill (`+34.7%`) / `30.17` dec**, `64K` `601.6/26.8`, **`128K` `426.9/25.52` (`+21.7%`, `5/5+7747`)** |
+| **Inkling-2-Mini 26B** (`ISTA IQ3_S` / `Ora` / `NVFP4`) | `DFlash2 Q8_0` · `LoopCD` · `DSpark` | **40.12** *(IQ3_S +39.3% REC)* · **26.46** *(LoopCD +27%)* | **19.49** | **25.32** | **47.76** *(IQ3_S)* · **42.76** *(LoopCD +32.4%)* | **421.28** *(Ora +9.2%)* · **409.72** *(IQ3_S +8.5%)* | NVFP4 WT2 PPL `7.1185` bit-exact · `32K` `29.05` dec (`+7.9%`), `128K` `213.6/12.01`, **`246K` `146.8/8.75` (`5/5+7747`)** |
+| **Qwen3.8-27B Dense** (`ISTA IQ3_S` / `UD-Q4_K_XL` / `Huihui`) | Native Vulkan `DSpine-b16` / `DFlash2` / `Looped T=2` | **25.14** *(IQ3_S +26.5% REC)* · **21.77** *(Q4 +33.8%)* | **11.41** *(IQ3_XXS)* | **12.81** | **42.46** *(DSpine)* · **28.27** *(IQ3_XXS +24.8%)* | **186.72** *(Q4 DF2 +35.0% REC)* · **186.05** *(plain +24.9%)* | **`32K` `150.0/11.56` (`5/5+7747`)**, **`64K` `136.3/4.37` (`5/5+7747`)** · Looped T=2 `+40.2%` coding |
+| **Nemotron-3.5-Bolt-E4B** (`IQ4_NL` / `Q4_K_M`) | `DFlash Q8_0` / `MTP4` | **54.49** *(DF +29.3%)* | **35.06** | **34.79** | **93.37** *(n3 peak)* · **62.93** *(swp)* | **1,396.34** *(plain REC)* · **1,299.59** *(DF)* | **`32K` `1,014.4` prefill / `14.82` decode (`5/5+7747`)** |
+| **Qwen3.5-4B** (`Q5_K_M`) | Built-in `MTP n3` · PHOTON v2 + `--kv-tail 256` | **40.51** *(MTP3)* | **27.46** *(MTP3 +14.8%)* | **30.86** | **48.17** *(MTP3)* | **1,031.27** *(plain +19.5% REC)* · **970.44** *(MTP +33.5%)* | **`64K` `707.1` prefill / `20.41` decode (`+7.3%`, `5/5+7747`)** · `--kv-tail` cuts 30% KV PPL gap |
+| **Nanbeige4.3-3B** (`Q4_K_M`, 2x-Looped 44L Dense) | **NEW `DFlash2 Q8_0`** + `--kv-grow` + `--kv-tail 256` | **35.38** *(2.11x vs plain)* | **24.78** | **23.63** *(32K)* | **70.36** *(n7, 4.2x)* · **76.70** *(n15, 4.6x)* | **566.14** *(plain)* · **556.59** *(DF2)* | `4.23 GiB` VRAM @ 2K · `32K` `23.63`, `64K` `15.56` (`6.26 GiB`), **`128K` `8.41` in `7.53 GiB` VRAM (`5/5+7747`)** |
 
 ---
 
-## 2. Real-World Context Scaling (`32K` to `1M`, X1 `890M` & SER7 `780M`, Zero Env Vars)
+## 2. Real-World High-Context Scaling (`32K` to `1M`, X1 `890M` & SER7 `780M`, `03557e8be7`)
 
-*Non-repetitive WikiText-2 articles with 5 planted needles (`ALPHA-1` through `OMEGA-5` at 10% to 90% depth) + exact cross-needle `7747` verification key, measured end-to-end on `llama-server` (`v1.2.4`, `0` manual env vars).*
+*Non-repetitive WikiText-2 articles with 5 planted needles (`ALPHA-9142` through `ECHO-7747` at 10% to 90% depth) + exact cross-needle `7747` verification key, measured end-to-end on `llama-server` (`v1.2.5`, `0` manual env vars).*
 
-| Model & Rig | Context (`prompt_n`) | Preset / KV | Prefill (`tok/s`) | Decode (`tok/s`) | Recall & Math Gate | Key `v1.2.4` Win |
+| Model & Rig | Context (`prompt_n`) | Setup (`--kv-tail 256` where noted) | Prefill (`tok/s`) | Decode (`tok/s`) | Recall Gate | Key `v1.2.5` Win |
 |---|---:|---|---:|---:|---|---|
-| **`Qwen4-35B-A3B` (X1 890M)** | `234,034` (`256K`) | Native `top_k=2048` `K8V4` | **`469.98 tok/s`** | **`22.50 tok/s`** | **`5/5` + `7747`** | **`+33.0%` decode / `+4.7%` prefill** vs `v1.2.3` (`16.92 tok/s decode`) |
-| **`Qwen4-35B-A3B` (X1 890M)** | `472,322` (`512K`) | Native `top_k=2048` `IQ4_NL/IQ2_NL` | **`480.72 tok/s`** | **`22.35 tok/s`** | **`5/5` + `7747`** | **`1.75x` decode (`+75.4%` vs `12.74`)** at `4x` wider native `top_k` |
-| **`Qwen4-35B-A3B` (X1 890M)** | **`944,291` (`~1M`)** | Native `top_k=2048` `IQ4_NL/IQ2_NL` | **`395.75 tok/s`** | **`20.19 tok/s`** | `4/5` needles *(same midpoint boundary as `v1.2.3`)* | **`2.31x` decode (`+130.7%` vs `8.75`), `+10.8%` prefill (`-5m 07s`), `-2.02 GiB` compute VRAM** |
-| **`Flint-v1.1 NVFP4` (X1 890M)** | `109,836` (`128K`) | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`388.46 tok/s`** | **`19.29 tok/s`** | **`5/5` + `7747`** | **`2.04x` prefill (`-4m 54s`), `+30.9%` decode vs F16, `-78.1%` KV** |
-| **`Flint-v1.1 NVFP4` (X1 890M)** | **`220,707` (`256K`)** | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`249.21 tok/s`** | **`13.00 tok/s`** | **`5/5` + `7747`** | **`2.23x` prefill (`33.0 min -> 14.8 min`, `-18m 12s`!), `-78.1%` KV** |
-| **`Ornith-1.5-35B` (X1 890M)** | `52,210` (`64K`) | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`590.24 tok/s`** | **`24.58 tok/s`** | **`5/5` + `7747`** | **`1.56x` prefill (`+55.8%`), `+10.3%` decode vs F16, `-78.1%` KV** |
-| **`Qwen3.5-4B` (X1 890M)** | `46,593` (`64K`) | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`683.85 tok/s`** | **`18.81 tok/s`** | **`5/5` + `7747`** | **`+57%` prefill vs dense, `+27.1%` decode vs F16, `-78.1%` KV** |
-| **`Flint-v1.1 NVFP4` (SER7 780M)** | `49,946` (`64K`) | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`462.59 tok/s`** | **`19.02 tok/s`** | **`5/5` + `7747`** | **`+64.25%` prefill (`-69.4 s`) vs dense, `-78.12%` KV (`418.8 MiB`)** |
-| **`Ornith-1.5 IQ2_XXS` (SER7 780M)** | `49,492` (`64K`) | `IQ4_NL/IQ2_NL` + `PHOTON v2` `0.15` | **`368.17 tok/s`** | **`17.16 tok/s`** | **`5/5` + `7747`** | **`+24.4%` prefill vs dense, `-78.12%` KV (`280.0 MiB`)** |
+| **`Qwen4-35B` Dondon `D-Q3_K_S` (X1 890M)** | **`944K` (`888,236`)** | Native `top_k=2048` `IQ4_NL/IQ2_NL` + `--kv-tail 256` | **`499.71`** | **`22.00`** | **`5/5 + 7747`** | **`+40.0%` prefill (`+26.3%` vs v1.2.4), `2.51x` decode vs v1.2.3, `5.32 GiB` 1M KV (`22.5 GiB` total)** |
+| **`Qwen4-35B` Dondon `D-Q3_K_S` (X1 890M)** | `472K` (`445,593`) | Native `top_k=2048` `IQ4_NL/IQ2_NL` + `--kv-tail 256` | **`542.55`** | **`23.72`** | **`5/5 + 7747`** | **`+12.9%` prefill vs v1.2.4, `1.86x` decode vs v1.2.3, `19.01 GiB` total VRAM** |
+| **`Qwen4-35B` Dondon `D-Q3_K_S` (X1 890M)** | `234K` (`219,691`) | Native + `DFlash2 Q8_0` + `--kv-tail 256` | **`573.82`** | **`40.13`** | **`5/5 + 7747`** | **First `>40 tok/s` at 234K on an iGPU (`+13.6%` decode, `+8.2%` prefill)** |
+| **`Qwen4-35B` `UD-IQ3_S` (X1 890M)** | `128K` | Native + `DFlash2 Q8_0` + `--kv-tail 256` | **`581.30`** | **`45.21`** | **`5/5 + 7747`** | **`+49.0%` decode jump (`30.35 -> 45.21 tok/s`)** |
+| **`Flint-v1.1 NVFP4` (X1 890M)** | `128K` / `221K` | PHOTON v2 `0.25` + `IQ4_NL/IQ2_NL` + `--kv-tail 256` | **`433.2`** / **`196.8`** | **`26.94`** / **`18.22`** | **`5/5 + 7747`** | **`+23.6%` 128K / `+40.2%` 221K decode vs v1.2.4 (`max_tokens=1024`)** |
+| **`Ornith-1.5-35B Q4_K_M` (X1 890M)** | `32K` / `128K` | `DFlash2` (`32K`) / PHOTON v2 (`128K`) | **`680.1`** / **`426.9`** | **`30.17`** / **`25.52`** | **`5/5 + 7747`** | **`+34.7%` 32K prefill vs v1.2.3; `+21.7%` 128K decode** |
+| **`Inkling-2-Mini` `GSQ-RCO IQ3_S` (X1 890M)** | `128K` / `246K` | `IQ4_NL/IQ2_NL` + `--kv-tail 256` | **`213.6`** / **`146.8`** | **`12.01`** / **`8.75`** | **`5/5 + 7747`** | **`+5.1%` 246K prefill vs v1.2.3; NVFP4 32K `29.05` dec (`+7.9%`)** |
+| **`Nanbeige4.3-3B` `Q4_K_M` (X1 890M)** | `64K` / `128K` | `DFlash2` (`64K`) / Plain (`128K`) + `--kv-tail 256` | `244.5` / `128.8` | **`15.56`** / **`8.41`** | **`5/5 + 7747`** | **`128K` exact recall in just `7.53 GiB` total VRAM!** |
+| **`Qwen3.8-27B` `UD-Q4_K_XL` (X1 890M)** | `32K` / `64K` | `DFlash2` (`32K`) / PHOTON v2 (`64K`) | **`150.0`** / **`136.3`** | **`11.56`** / **`4.37`** | **`5/5 + 7747`** | Exact dense recall at `32K` and `64K` |
+| **`Qwen3.8-Flash-Next 125B` (X1 890M)** | `64K` (`61,834`) | `DFlash2 Q8_0` | **`261.89`** | **`21.89`** | **`5/5 + 7747`** | **`58.3%` draft acceptance at 64K** |
+| **`DeepSeek-V4.1 763B` (X1 890M)** | `32K` (`30,851`) | Auto NVMe + `0-KV DFly2-B6` | `27.86` | **`7.07`** | **`5/5 + 7747`** | **`89.3%` draft acceptance at 32K on a 763B model on a mini-PC!** |
+| **`GLM-5.3 460B` (X1 890M)** | `32K` (`31,026`) | Auto NVMe + `0-KV DFly2 IQ3_S` | `45.75` | **`6.55`** | **`5/5 + 7747`** | **`84.1%` draft acceptance at 32K** |
+| **`Tencent Hy4-Flash 220B` (X1 890M)** | `32K` (`30,775`) | Auto NVMe + `0-KV DFly2 Q8_0` | `54.24` | **`6.82`** | **`5/5 + 7747`** | **`52.2%` draft acceptance at 32K** |
+| **`Qwen4-35B` Dondon `D-Q3_K_S` (SER7 780M)** | `31K` (`31,409`) | `DFlash2` + `PHOTON-512` + **`--kv-tail 128`** | **`390.40`** | **`37.82`** | **`191/196` HA** | **`+51.8%` decode vs `--kv-tail 0` (`24.92 -> 37.82`) for `+8.1 MiB` RAM** |
 
 ---
 
-## 3. Universal Restart-Persistent Bit-Exact NVMe SSD Prefix Cache (`--cache-disk-dir`)
+## 3. Honest `16K` Combined LLM + Voice RAM Budget (`03557e8be7`, `-c 32768 --kv-grow -ot token_embd.weight=CPU`)
 
-Works across **all model architectures** (ISWA, Hybrid GDN+QSA, MLA, Mamba, Speculative Drafts) and **all KV quant types**, surviving hard `SIGKILL` process restarts with atomic `.tmp → .akvc` writes, strict 64-bit model/KV/context fingerprint isolation, and zero RAM cache requirement (`--cache-ram 0`):
-
-| Model & Context | Cold TTFT | After Hard Restart (Same Prompt) | After Hard Restart (Brand-New Question) | NVMe File & I/O Speed | Exactness & Recall |
+| Tier (`Qwen4-35B-A3B` + `DFlash2 Q8_0`) | Total GPU VRAM | 16K Prefill (`tok/s`) | 16K Sustained Code (`tok/s`) | Recall | Target Machine (+ `1.05 GiB` `llama-voice.cpp v0.6.0`) |
 |---|---:|---:|---:|---|---|
-| **`Qwen4-35B-A3B` `128K`** (`117,344` tok, `PHOTON-512+K8V4`) | `202,284 ms` (`580.1 tok/s`) | **`1,315 ms` (`153.9×` TTFT!)** | **`2,172 ms` (`93.1×` TTFT!)** | `1.50 GiB` · scan `4.92 ms` · save `0.88–1.32 GB/s` · load `0.80 GB/s` | **`5/5` + `7747` exact** |
-| **`Qwen4-35B-A3B` `32K`** (`30,561` tok, `Q8_0` KV) | `62,783 ms` (`486.8 tok/s`) | **`1,240 ms` (`50.6×` TTFT!)** | **`2,495 ms` (`25.2×` TTFT!)** | `660 MiB` (`3` GDN+QSA ckpts) · scan `2.83 ms` · save `1.20 GB/s` | **100% Bit-Exact SHA** (`0687fb17a376423c`) + cross-model isolation |
-| **`Qwen4-35B-A3B` `32K` (SER7 780M Linux)** (`33,598` tok, `PHOTON-512+K8V4`) | `95,417 ms` (`352.1 tok/s`) | **`452 ms` (`211.1×` TTFT!)** | **`3,039 ms` (`31.4×` TTFT!)** | `610 MiB` (`3` ckpts) · scan `0.68 ms` · save `0.84-1.12 GB/s` · load **`2.12 GB/s`** | **100% Bit-Exact SHA** (`ae5841d01d80db6b`), `3/3` replay + `2/2` unseen needles |
-| **`Flint-v1.1 NVFP4` `32K`** (`28,485` tok, ISWA `Q8_0` KV) | `68,916 ms` (`413.3 tok/s`) | **`2,442 ms` (`28.2×` TTFT!)** | **`3,515 ms` (`19.6×` TTFT!)** | `477 MiB` (`2` ISWA ckpts) · scan `2.66 ms` · save `1.23 GB/s` | **100% Bit-Exact vs in-proc** (`ec9ae76f2c3a7c89`), **`5/5` + `7747`** |
+| **Dondon `D-Q3_K_S` (`--kv-tail 256`) ★** | **`16.41 GiB`** | **`682.23`** | **`60.78`** | **`5/5 + 7747`** | 32 to 96 GB PCs (SER7 48 GB live: `21.90 GiB` combined, `15.0 GiB` free) |
+| **Dondon `Q2_K_S` (`--kv-tail 256`)** | **`12.67 GiB`** | **`661.32`** | **`64.97`** | **`5/5 + 7747`** | 24 to 32 GB laptops (`10+ GiB` OS headroom) |
+| **Dondon `IQ2_XXS` (`--kv-tail 128`)** | **`8.95 GiB`** | **`691.46`** | **`72.45`** | **`5/5 + 7747`** | **16 GB consumer laptops (`~10.0 GiB` combined LLM + Voice!)** |
 
 ---
 
-## 4. KV Cache Quantization Quality (WikiText-2 PPL, Vulkan0, Automatic Hadamard Rotation)
+## 4. Zero Quality Loss Proofs (`03557e8be7`, Vulkan0, 0 Env Vars)
 
-| Model (Vulkan0, `-fa on -c 512`) | `F16` KV | `Q8_0` KV | `F8_E4M3` KV | `K8V4` (`q8_0`/`q4_0`) | `K8VIQ4` (`q8_0`/`iq4_nl`) | `Q4_0` KV | Hadamard `IQ4_NL` KV |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`Qwen4-35B-A3B UD-IQ3_S`** (10 chunks) | `7.6755` | `7.7084` (`+0.43%`) | **`7.7066`** (`+0.41%`) | **`7.6824`** (`+0.09%`) | `7.6906` (`+0.20%`) | **`7.6866`** (`+0.14%`) | `7.7250` (`+0.64%`) |
-| **`Flint-v1.1 NVFP4`** (8 chunks) | `78.3916` | `79.3339` | `80.9937` | — | — | `80.3931` | **`77.1193` (`-1.6%` vs F16, `-4.1%` vs Q4_0!)** |
-
-*On Linux SER7 780M Mesa RADV `wave64`: `Qwen4` `F8_E4M3` PPL `8.2442` (`+0.20%` vs `F16` `8.2278`), `Inkling-2` `F8_E4M3` PPL `7.0223` (`-0.05%` vs `Q8_0` `7.0255`).*
+- **NVFP4 Vulkan0 == Pure CPU Parity:** `test-backend-ops` `MUL_MAT nvfp4` **`51/51 PASS`**, `MUL_MAT_ID nvfp4` **`75/75 PASS`**. `Flint-v1.1 NVFP4` `/v1/chat/completions` matches pure CPU (`-dev none`) **100% token-for-token**. `Inkling-2-Mini NVFP4` WikiText-2 PPL (`b=8`) is **`7.1185` vs `7.1185`** (4-decimal identical across all `v1.2.5` kernel toggles, bit-exact SHA `0f4c351a3a8e`).
+- **`--kv-tail 256` Perplexity Recovery:** On `Qwen3.5-4B` (`-c 2048`, 20 chunks), `iq4_nl/iq2_nl --kv-tail 256` recovers **30% of the quantized KV PPL gap** (`9.1539 -> 9.0309`, `0.0 s` overhead). On `Qwen4-35B` Dondon `D-Q3_K_S`, `iq4_nl/iq2_nl --kv-tail 256` hits **`5.7615`** (within `0.0138` of F16 KV `5.7477`) and cuts 6.5K WikiText-2 NLL in half (`0.8337 -> 0.4652`). Adding `--lora omp-v3 --lora-merge` drops 32-chunk PPL to **`5.5125`**.
+- **Cold-Expert Sleep & Wake:** `11.5 to 13.4 GiB` released in `60 to 205 ms`; `1.68 s` Windows wake (`5.8x` vs reload) and `3.77 to 5.4 s` Linux 2-thread wake, **100% bit-exact greedy SHA**, KV cache `100%` intact.
 
 ---
 
-## 5. Best Running Presets (Zero Manual Env Vars)
+## 5. SER7 `780M` Linux Mesa `26.3.2-1` RADV `wave64` Verification (`v1.2.5`, `03557e8be7`, `0` Env Vars, `0` Resets)
 
-| Model Family | Context / Workload | Exact Recommended Flags | Why It Wins |
-|---|---|---|---|
-| **`Qwen4-35B-A3B`** | **Daily Coding / Chat (`<= 256K`)** | `--lazy-mode on -fa on -ctk q8_0 -ctv q4_0 --qsa-photon --qsa-photon-topk 512 -md <dflash2> --spec-type draft-dflash2 --spec-draft-n-max 7 --cache-disk-dir <dir>` | **`51.4 tok/s @ 128K`**, **`41.4 tok/s / 480 tok/s prefill @ 234K`**, **`153.9×` NVMe restart TTFT**, `5/5 + 7747` exact |
-| **`Qwen4-35B-A3B`** | **Ultra-Long (`256K → 512K`)** | `--lazy-mode on -fa on -ctk q8_0 -ctv q4_0 --qsa-photon --qsa-photon-topk 512 -b 2048 -ub 1024 --cache-disk-dir <dir>` | **`547 tok/s prefill @ 234K`**, **`481 tok/s prefill @ 472K`**, `-62.5%` KV vs F16, **`5/5 + 7747` exact** (drop DFlash2 `>= 512K`) |
-| **`Qwen4-35B-A3B`** | **Full `1M` Context** | `--lazy-mode on -fa on -c 1048576 -ctk q4_0 -ctv q4_0` *(add `--qsa-photon --qsa-photon-topk 512` for **`357 tok/s prefill`** max speed; omit topk clamp for native `5/5`)* | Fits `1M` in `~16 GB` KV (`+0.14%` PPL vs F16), zero OOM |
-| **`Flint-v1.1 NVFP4`** | **All Contexts (`2K → 256K`)** | `-fa on -ctk iq4_nl -ctv iq4_nl` *(best PPL)* or `-ctk q4_0 -ctv q4_0` *(fastest)* `+ --cache-disk-dir <dir>` | **`721 2K prefill`**, `221K` `5/5 + 7747`, **`28.2×` NVMe restart TTFT**, Hadamard `IQ4_NL` beats `F16` PPL |
-| **`Inkling-2-Mini`** | **All Contexts (`2K → 256K`)** | `-fa on -ctk q4_0 -ctv q4_0` *(+ DFlash2 `n=7` for `<=32K`)* | **`48.35` IQ3_S ceil**, **`393` Ora 2K prefill**, `246K` `5/5 + 7747` |
-| **FP8-Calibrated GGUFs** | **Calibrated `k_scale`/`v_scale`** | `-fa on -ctk f8_e4m3 -ctv f8_e4m3` | Native Vulkan `F8_E4M3` (`1.0 B/elem`, zero block overhead, `107/107` TBO PASS) |
-
----
-
-## 6. SER7 `780M` Linux Mesa RADV `wave64` Dual-Rig Verification (`v1.2.4`, `0` Env Vars, `0` Resets)
-
-| Gate / Workload (`Linux Mesa 26.3.1 RADV wave64`) | Result | Measured Performance & Parity |
+| Gate / Workload (`Linux Mesa 26.3.2-1 RADV wave64`) | Result | Measured Performance & Parity |
 |---|---|---|
-| **Stage 0 Gates (`v1.2.4`)** | **100% PASS** | `os-check` `13/13`, `5/5` unit suites, **`645/645`** TBO (`475` Vulkan0 + `170` CPU in `<4.6 s`) + `744/744` `IQ2_NL`/`LIGHTNING_INDEXER`/`TOP_K_MASK` TBO (`0` AMDGPU resets) |
-| **`Flint-v1.1-NVFP4` Epilogue Scale Fold (A-B-B-A)** | **`+14.17%` 512-tok prefill** | `512-tok prefill`: `357.16 -> 407.78 tok/s` (`409.78` peak), `2K prefill`: **`+12.69%` (`351.57 -> 396.18 tok/s`)**, `16-tok prefill`: `+1.99%`, `64-tok decode`: parity (`26.65`), **`2/2` bit-exact SHA-256** |
-| **`Flint-v1.1-NVFP4` `50K` PHOTON v2 (`49,946` tok)** | **`+64.25%` prefill** | **`462.59 tok/s` prefill (`107.97 s` TTFT)** vs `281.63` dense (`-69.4 s`), `19.02 tok/s` decode, **`5/5 + 7747` exact**, `418.8 MiB` KV (`-78.12%` vs F16) |
-| **`Ornith-1.5-35B-IQ2_XXS` `50K` PHOTON v2 (`49,492` tok)** | **`+24.4%` prefill** | **`368.17 tok/s` prefill** / **`17.16 tok/s` decode**, **`5/5 + 7747` exact**, `280.0 MiB` KV (`-78.12%` vs F16) |
-| **Async NVMe Prefix Cache (`32K` Qwen4, `--cache-ram 0`)** | **`214.6x` TTFT** | `92.061 s -> 0.429 s` (`441.3 MiB`, **`2.05 GB/s`** restore, **`1.98-2.78 GB/s`** async save, `0` `.tmp` on `SIGTERM`, bit-exact SHA `829fbd6ba160feb8`, `3/3` + `2/2` unseen needles) |
-| **`Qwen4-35B` `32K` `IQ4_NL/IQ2_NL` KV + Cold Pre-Warm** | **`-46.38%` KV** | `388.1 -> 208.1 MiB` vs `K8V4`, `+2.87%` prefill (`358.6 tok/s`), `+2.33%` decode (`14.47 tok/s`), identical SHA `57f4b1462fc1a4fb`, cold Turn-1 parity (`14.81` vs `14.87` warm) |
-| **Vulkan Pipeline Cache Hygiene** | **CLEAN** | `1.26 MiB` active RADV cache (under `64 MiB` cap), **`0` orphan `.tmp` files**, all 6 live services restored & healthy |
+| **Build & Gate 1 TBO** | **100% PASS** | Zero-patch `582/582` GCC Release build, `test-chat` PASS, **`4,477 / 4,477`** Vulkan0 RADV TBO PASS (including `18/18` Union-Sparse GQA FA `i32_sparse=1` on 64 KiB LDS `GQA_TOK=4`), `0` AMDGPU resets |
+| **4-Pass ABBA 11K Live Jarvis (`Dondon D-Q3_K_S`)** | **`+17.2%` decode** | Steady prefill **`405.10 tok/s` (`+1.48%`)**, warm decode **`28.88 -> 33.86 tok/s` (`+17.2%`)** |
+| **31K Live Jarvis + `voice-unified` (`--kv-tail 128/256`)** | **`+51.8%` decode** | `--kv-tail 0`: `24.92 tok/s` -> **`--kv-tail 128`: `37.82 tok/s` (`+8.1 MiB`)** / **`--kv-tail 256`: `36.12 tok/s` (`+16.0 MiB`)**, `21.90 GiB` combined (`15.0 GiB` free) |
+| **196-Task HA `assist-mini` Live Gate** | **`191/196` (`97.4%`)** | Tied #1 all-time, `start_vacuum-2` PASS, `0/199` Turn-2 false escalations, Turn-2 median **`950.2 -> 907.7 ms (-4.5%)`** |
+| **Production `.akvc` v2 + 2-Slot OOM + Voice SSE** | **4/4 PASS** | LCP-primary `.akvc` ranking, `AKVC_VERSION=2` corrupt self-heal, 2-slot `15.3K` cancel flat at `16.01 GiB` (old `36.6 GiB` OOM gone), nested chunk-0 `reasoning_auto` verified against `llama-voice.cpp v0.6.0` |
+| **Shared `llama-voice.cpp v0.6.0` Vulkan Ops** | **`1.72x` / `-14.7%`** | `CONV_TRANSPOSE_1D` `9.46 -> 5.49 ms` (`1.72x`), `OmniVoice Q5_0` `2.31x` per layer / **`844.0 -> 720.1 ms` (`-14.7%`, `4.52x RT`, bit-exact)**, `Reverb-TTS Q8_0` **`279.1 ms` (`12.0x RT`)** |
 
 ---
 
-## 7. Verification & Reproducibility
-- **Windows 890M Vulkan0 (`v1.2.4`):** `17/17` Stage 0 gates PASS (`os-check` `13/13`, `test-quantize-fns`, `test-alloc`, `test-backend-sched`, `test-jinja`, `test-chat`, `11/11` Vulkan0 + CPU TBO suites) · `4/4` bit-exact NVFP4 SHA-256 · `3.55 MiB` pipeline cache (`0` `.tmp`) · `0` resets.
-- **Linux 780M Mesa RADV `wave64` + Zen 4 CPU (`v1.2.4`):** `13/13` `os-check`, `5/5` host unit suites, `645/645` + `744/744` Vulkan0/CPU TBO PASS · `2/2` bit-exact NVFP4 SHA-256 · `0` AMDGPU resets · `0` manual env vars.
-- **Interactive Explorer (890M + 780M):** https://arifilabs.com/llama-cpp/benchmarks/
+## 6. Interactive Explorer & Machine Receipts
+- **Interactive Model Lab & Curves:** https://arifilabs.com/llama-cpp/
+- **Filterable 71-Config Benchmark Matrix:** https://arifilabs.com/llama-cpp/benchmarks/

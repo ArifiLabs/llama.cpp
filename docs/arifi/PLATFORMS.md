@@ -1,6 +1,6 @@
-# ArifiLabs `llama.cpp` — Platforms & Portability (Windows + Linux)
+# ArifiLabs `llama.cpp`: Platforms & Portability (Windows + Linux)
 
-> **Goal:** One codebase (`ArifiLabs/llama.cpp`), one release train, identical Vulkan kernels and speculative decoding on **Windows x64** and **Linux x64** — zero regressions on either OS, verified automatically on every commit in GitHub Actions CI.
+> **Goal:** One codebase (`ArifiLabs/llama.cpp`), one release train, identical portable Vulkan kernels and speculative decoding on **Windows x64** and **Linux x64** with zero regressions on either OS, verified automatically on every commit in GitHub Actions CI.
 
 ---
 
@@ -8,8 +8,8 @@
 
 | Platform | Reference Hardware | Vulkan Driver / Runtime | Status |
 |---|---|---|---|
-| **Windows 11 x64** | Minisforum AI X1 Pro-470 (Ryzen AI 9 HX 470, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Samsung 9100 PRO NVMe) | AMD Adrenalin Vulkan (`Vulkan0`) | **Primary (11/11 families settled GREEN, `128K-1M` context, `153.9×` NVMe restart, `0` resets)** |
-| **Linux x64** | Beelink SER7 Pro (Radeon 780M iGPU, 48 GB DDR5, CachyOS / Arch / Ubuntu 24.04) | Mesa `26.3.1` RADV Vulkan `wave64` (`Vulkan0`) | **First-class CI + dual-rig validated (`16,733/16,733` Vulkan0 + CPU TBO, `211.1×` NVMe restart, `0` resets, `0` env vars)** |
+| **Windows 11 x64** | Minisforum AI X1 Pro-470 (Ryzen AI 9 HX 470, Radeon 890M iGPU, 96 GB DDR5-5600 UMA, Samsung 9100 PRO NVMe) | AMD Adrenalin Vulkan (`Vulkan0`, 32 KiB LDS) | **Primary (12/12 families settled GREEN `2K -> 1M`, `10,812/10,812` TBO PASS, `1.68 s` cold-expert wake, `0` resets)** |
+| **Linux x64** | Beelink SER7 Pro (Radeon 780M iGPU, 48 GB DDR5, CachyOS / Arch / Ubuntu 24.04) | Mesa `26.3.2-1` RADV Vulkan `wave64` (`Vulkan0`, 64 KiB LDS) | **First-class CI + dual-rig validated (`4,477/4,477` TBO + `582/582` zero-patch GCC build, `191/196` HA, `llama-voice.cpp v0.6.0` live, `0` resets, `0` env vars)** |
 
 ---
 
@@ -35,7 +35,7 @@ Only **5 small boundaries** touch OS APIs directly, and every single one has a c
 | **2. Timer Resolution & EcoQoS** | `src/llama-arifi-power.cpp` | Win32 RAII `timeBeginPeriod(1)` + `SetProcessInformation(ProcessPowerThrottling)` | Clean no-op (Linux scheduler / `gamemoderun` / CPU governor handles latency) |
 | **3. On-Disk `VkPipelineCache` Path** | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | `%LOCALAPPDATA%\arifi-llama\vk-cache` (or `GGML_VK_PIPELINE_CACHE_DIR`) | `$XDG_CACHE_HOME/arifi-llama/vk-cache` or `$HOME/.cache/...` |
 | **4. Host RAM / WDDM Headroom Query** | `src/llama-moe-pool.cpp` | `GlobalMemoryStatusEx` | `/proc/meminfo` (`MemAvailable`) |
-| **5. Atomic NVMe Prefix Cache (`.akvc`)** | `tools/server/server-slot-sched.cpp` | `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` atomic `.tmp -> .akvc` commit | POSIX `rename()` atomic `.tmp -> .akvc` commit |
+| **5. Atomic NVMe Prefix Cache (`.akvc` v2) & Cold-Expert Sleep/Wake** | `tools/server/server-slot-sched.cpp`, `src/llama-model.cpp` | `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` atomic `.tmp -> .akvc`; `FILE_FLAG_NO_BUFFERING` + `HOST_CACHED` staging (`1.68 s` wake) | POSIX `rename()` atomic `.tmp -> .akvc`; default 2-thread native destroy + `pread` (`3.77 s` warm wake) |
 
 **Portability Law:** `scripts/os-check.py` runs in CI on every push/PR and fails the build if any **new** ArifiLabs file outside the allowlisted boundary files imports `<windows.h>`, Win32 APIs, or Linux-only `/proc` paths without proper `#ifdef _WIN32` / `#ifdef __linux__` guards.
 
@@ -69,4 +69,4 @@ cmake --build build-linux --target llama-server llama-cli llama-bench llama-quan
 When switching or dual-booting between Windows and Linux:
 1. **Code & binaries:** Compiles natively on both OSes via the exact commands above (CI-verified on `windows-latest` and `ubuntu-24.04`).
 2. **Benchmarks:** Same 5-prompt suite across Windows and Linux (Adrenalin vs. Mesa RADV) for apples-to-apples comparisons.
-3. **Models:** GGUF files are byte-identical across Windows and Linux — zero re-quantization required.
+3. **Models:** GGUF files are byte-identical across Windows and Linux with zero re-quantization required.

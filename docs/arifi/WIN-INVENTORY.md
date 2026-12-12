@@ -1,9 +1,25 @@
-# ArifiLabs `llama.cpp`: Win Inventory (`v1.2.4`)
+# ArifiLabs `llama.cpp`: Win Inventory (`v1.2.5`)
 
 > **Purpose:** Single source of truth for every engineering change in ArifiLabs `llama.cpp` above upstream **`ggml-org/llama.cpp`**. Before every future upstream rebase, check each module against upstream commits so merged PRs drop cleanly and **zero wins are ever lost**.
 
 **Baseline:** `ggml-org/llama.cpp` `b12898` (`441d045986`) + cherry-picked upstream fixes through `b13085`
-**ArifiLabs Release:** **`v1.2.4-b13085`** (engine `eccb8e21b9`, verified dual-rig on Windows 890M AMDVLK + Linux 780M Mesa RADV `wave64` + Zen 4 CPU, `0` resets, `0` manual env vars)
+**ArifiLabs Release:** **`v1.2.5`** (engine `03557e8be7`, **+80 gated commits** ahead of `v1.2.4-b13085`, verified dual-rig on Windows 890M AMDVLK `10,812/10,812` TBO + Linux 780M Mesa `26.3.2-1` RADV `wave64` `4,477/4,477` TBO, `0` resets, `0` manual env vars)
+
+## `v1.2.5` (`03557e8be7`, +80 Gated Commits Above `v1.2.4-b13085`) New Modules & Kernel Wins
+- **FP16 KV Precision Tail with Pinned Attention Sinks (`4128c0a7b5`, `96a49b1051`, `--kv-tail N`):**
+  - Keeps 8 attention-sink cells (`0..7`) plus the most recent `N` tokens (`64..2048`) per stream in an exact FP16 shadow ring on top of any quantized KV cache (`iq4_nl/iq2_nl`, `q8_0`, `q4_0`). Cuts Qwen4 6.5K WikiText-2 NLL in half (`0.8337 -> 0.4652`), recovers 30% of `Qwen3.5-4B` quantized KV PPL gap at `0.0 s` overhead, fixes 2-bit V collapse on `Nanbeige4.3-3B` (`128K` `5/5+7747` in `7.53 GiB`), and lifts SER7 780M 31K `DFlash2` decode **`+44.9% to +51.8%`** (`24.92 -> 37.82 tok/s`) for `+8.1 to +16.0 MiB` RAM.
+- **Union-Sparse GQA FlashAttention, 3-Tier Roofline `TOP_K`, Zero-Barrier PHOTON v2 & `vec4` `LIGHTNING_INDEXER` (`23b773a314`, `bdbd99b464`, `e2118a1223`, `33db1d78f0`):**
+  - Deduplicates sparse KV block loads across GQA query heads (`fa_sparse_union.comp`, `+40%` FA op, `GQA_TOK=4` on 64 KiB RADV), adds 12+10+10 radix + zero-DRAM LDS tie handling + 1-pass streaming `TOP_K`, eliminates intra-tile barriers in PHOTON v2 + `photon_merge_reduce`, and adds `vec4` Q + FastWCol `LIGHTNING_INDEXER` (`+13% to +39%` prefill, `+22.5%` decode). Drives `Qwen4-35B` `944K (~1M)` real-text prefill to **`499.71 tok/s` (`+40.0%` vs v1.2.3)** and decode to **`22.00 tok/s` (`2.51x`)** with **`5/5 + 7747` exact recall** in `22.48 GiB` total VRAM.
+- **Hot Core / Cold MoE Experts Idle Sleep & Fast Wake (`f0a54f56be`, `af94096280`, `da8ea1fbcc`, `9326f07431`, `9a003fa076`, `--sleep-cold-experts`, `--sleep-idle-seconds`):**
+  - Releases `11.5 to 13.4 GiB` of cold MoE experts in `60 to 205 ms` when idle while keeping hot dense core + KV warm; wakes in **`1.68 s` on Windows (`NO_BUFFERING + HOST_CACHED` staging, `5.8x` faster than reload)** and **`3.77 to 5.4 s` on Linux RADV (default 2-thread native destroy/pread)**, 100% bit-exact SHA, KV intact.
+- **Confidence-Gated Adaptive Thinking + Sub-Second Voice Telemetry (`4af4a02bb8`..`a1108ffd6a`, `--reasoning-auto [tools|all]`, `--thinking-temperature`):**
+  - Early-token confidence/entropy probing with PEG trigger-token logprob gate (`0%` false escalations on `[mood:...]` chat), Turn-2 `role==tool` fast-path with error-recovery detection, **nested SSE chunk-0 `reasoning_auto` telemetry** consumed directly by `llama-voice.cpp v0.6.0`, and zero-LM-head `n_predict=0` prefix prewarm (`191/196` `97.4%` HA assist-mini, `0/199` Turn-2 false escalations).
+- **Shared Vulkan Audio / Vocoder Acceleration (`03557e8be7`, `2291f00adb`):**
+  - `vec4`-kernel `TILE_OUT=128` `CONV_TRANSPOSE_1D` (**`28.4x`** cumulative HiFi-GAN speedup over `v1.2.4` on 890M: `110.58 -> 3.94 ms`; `1.72x` on 780M RADV to `5.49 ms`), 2D tiled LDS `COL2IM_1D` (`3.5x to 28.8x`), and zero-spill wide-BN `64x128 BS=256` INT8 CoopMat1 `MUL_MAT_GATE_UP_SWIGLU` (`2.31x` per layer on `OmniVoice Q5_0`, cutting 12-step synthesis `844.0 -> 720.1 ms` `-14.7%`, `4.52x RT`, bit-exact).
+- **Dynamic KV Growth (`--kv-grow`, `--kv-init`), Load-Time LoRA Merge (`--lora-merge`), Looped v3 Sidecar (`--loop-adaptive`), `--shard` Overlay, Compact QSA Indexer & PePITE Vision Pruning:**
+  - `-83.4%` Qwen4 / `-90.7%` Nanbeige startup KV across main + `ctx_mtp` + `ctx_dft`; `1.7 s` load-time quant-aware LoRA merge (`+38% to +43%` prefill vs runtime LoRA); `23.9 MB` zero-drift `Adaptive-Looped-Qwen4` v3 sidecar + `HC-Cascade v4.0`; `-37.5%` QSA indexer KV (`-503 to -945 MiB` at 1M); `O(N*D)` PePITE vision pruning.
+- **2D L2 Swizzle, Zero-Spill CoopMat1 / NVFP4 / `Q2_K`/`Q3_K`/`IQ2`/`IQ3` Fusions & Production `.akvc` v2 Stability:**
+  - 2D L2 swizzle in `mul_mm` (`+54% to +56%` F16/BF16, `+13%` NVFP4), `128x128 BK_STEP=2 BS=256`, dual-LDS NVFP4 `GATE_UP_SWIGLU`, fused `DSV4_HC_PRE_GATED`, `dsv4_hc_post_rms_norm -> Q8_1_X4`, `RMS_NORM_MUL_GATED -> Q8_1_X4`, generalized `CSPLIT` (17 quants), 8-slot LRU reused-graph prepass cache, LCP-primary `.akvc` v2 with corrupt self-heal, 2-slot concurrent prefill+cancel OOM elimination (`16.0 GiB` flat), and CurveK parallel-drafter auto-bypass.
 
 ## `v1.2.4-b13085` (`eccb8e21b9`, +22 Commits Above `v1.2.3-b13004`: 9 Engine + 13 Upstream) New Modules & Kernel Wins
 - **NVFP4 / `F8_E4M3` Epilogue Weight-Scale Fold & `gather_wide` Unlock (`eccb8e21b9`):**
