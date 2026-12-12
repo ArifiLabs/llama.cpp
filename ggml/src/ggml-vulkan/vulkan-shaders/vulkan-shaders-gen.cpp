@@ -1459,6 +1459,8 @@ void process_shaders() {
     string_to_spv("lightning_indexer_sg64_f32", "lightning_indexer_cm1.comp", merge_maps(li_dict, {{"SG_SIZE", "64"}}), true, true);
     string_to_spv("lightning_indexer_dec_sg32_f32", "lightning_indexer_cm1_dec.comp", merge_maps(li_dict, {{"SG_SIZE", "32"}}), true, true);
     string_to_spv("lightning_indexer_dec_sg64_f32", "lightning_indexer_cm1_dec.comp", merge_maps(li_dict, {{"SG_SIZE", "64"}}), true, true);
+    string_to_spv("lightning_indexer_dec_flat_sg32_f32", "lightning_indexer_cm1_dec.comp", merge_maps(li_dict, {{"SG_SIZE", "32"}, {"FLAT_TH", "1"}}), true, true);
+    string_to_spv("lightning_indexer_dec_flat_sg64_f32", "lightning_indexer_cm1_dec.comp", merge_maps(li_dict, {{"SG_SIZE", "64"}, {"FLAT_TH", "1"}}), true, true);
 #endif
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));

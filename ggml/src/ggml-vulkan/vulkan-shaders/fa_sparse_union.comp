@@ -14,13 +14,12 @@
 // In-place compaction + bitonic sort in 16 KiB LDS guarantees 100% bit-deterministic ordering
 // across runs (independent of atomic hash-probe schedule) AND monotonically increasing DRAM/L2
 // KV access order inside flash_attn_cm1.
-// Capacity contract: gqa_tok * n_sel <= 3072 (load factor <= 75% even with zero overlap).
+// Capacity contract: gqa_tok * n_sel <= 4608 (load factor <= 75% in 6144-slot 24 KiB LDS table).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 const uint WG_SIZE = 256u;
-const uint HT_SIZE = 4096u;
-const uint HT_MASK = HT_SIZE - 1u;
+const uint HT_SIZE = 6144u;
 
 layout(push_constant) uniform parameter {
     uint n_kv_cache;
@@ -72,7 +71,7 @@ void main() {
         return;
     }
 
-    // 1. Clear 4096-slot LDS hash table
+    // 1. Clear 6144-slot LDS hash table
     [[unroll]] for (uint i = 0u; i < HT_SIZE; i += WG_SIZE) {
         s_ht[i + tid] = 0xFFFFFFFFu;
     }
@@ -90,7 +89,7 @@ void main() {
         if (raw >= 0 && uint(raw) < p.n_kv_cache) {
             const uint cell = uint(raw);
             const uint bit  = 1u << (24u + g);
-            uint slot = ((((cell >> 2u) * 2654435761u) << 2u) | (cell & 3u)) & HT_MASK;
+            uint slot = ((((cell >> 2u) * 2654435761u) << 2u) | (cell & 3u)) % HT_SIZE;
             for (uint probe = 0u; probe < HT_SIZE; ++probe) {
                 const uint prev = atomicCompSwap(s_ht[slot], 0xFFFFFFFFu, cell | bit);
                 if (prev == 0xFFFFFFFFu) {
@@ -100,7 +99,7 @@ void main() {
                     atomicOr(s_ht[slot], bit);
                     break;
                 }
-                slot = (slot + 1u) & HT_MASK;
+                slot = (slot + 1u == HT_SIZE) ? 0u : (slot + 1u);
             }
         }
     }
@@ -121,41 +120,122 @@ void main() {
     barrier();
 
     // 4. Deterministic ascending bitonic sort by cell (bits 0..23; 0xFFFFFFFFu sentinel has key 0x00FFFFFFu > max cell)
-    uint n_pow2 = 512u;
-    if (n_unique > 2048u)      { n_pow2 = 4096u; }
-    else if (n_unique > 1024u) { n_pow2 = 2048u; }
-    else if (n_unique > 512u)  { n_pow2 = 1024u; }
-
-    for (uint i = n_unique + tid; i < n_pow2; i += WG_SIZE) {
-        s_ht[i] = 0xFFFFFFFFu;
-    }
-    barrier();
-
-    for (uint k = 2u; k <= n_pow2; k <<= 1u) {
-        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            for (uint idx = tid; idx < (n_pow2 >> 1u); idx += WG_SIZE) {
-                const uint p0 = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
-                const uint p1 = p0 | j;
-                const uint a = s_ht[p0];
-                const uint b = s_ht[p1];
-                const bool asc = ((p0 & k) == 0u);
-                const bool gt  = (a & 0x00FFFFFFu) > (b & 0x00FFFFFFu);
-                if (asc ? gt : !gt) {
-                    s_ht[p0] = b;
-                    s_ht[p1] = a;
-                }
-            }
-            barrier();
-        }
-    }
-
-    // 5. Write strictly ascending packed output + -1 padding
     const uint out_base_row = (iq3 * p.n_groups + grp) * p.out_stride;
-    const uint written = min(n_unique, p.out_stride);
-    for (uint i = tid; i < written; i += WG_SIZE) {
-        data_out[out_base_row + i] = int(s_ht[i]);
-    }
-    for (uint i = written + tid; i < p.out_stride; i += WG_SIZE) {
-        data_out[out_base_row + i] = -1;
+
+    if (n_unique <= 4096u) {
+        uint n_pow2 = 512u;
+        if (n_unique > 2048u)      { n_pow2 = 4096u; }
+        else if (n_unique > 1024u) { n_pow2 = 2048u; }
+        else if (n_unique > 512u)  { n_pow2 = 1024u; }
+
+        for (uint i = n_unique + tid; i < n_pow2; i += WG_SIZE) {
+            s_ht[i] = 0xFFFFFFFFu;
+        }
+        barrier();
+
+        for (uint k = 2u; k <= n_pow2; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint idx = tid; idx < (n_pow2 >> 1u); idx += WG_SIZE) {
+                    const uint p0 = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
+                    const uint p1 = p0 | j;
+                    const uint a = s_ht[p0];
+                    const uint b = s_ht[p1];
+                    const bool asc = ((p0 & k) == 0u);
+                    const bool gt  = (a & 0x00FFFFFFu) > (b & 0x00FFFFFFu);
+                    if (asc ? gt : !gt) {
+                        s_ht[p0] = b;
+                        s_ht[p1] = a;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        // 5. Write strictly ascending packed output + -1 padding
+        const uint written = min(n_unique, p.out_stride);
+        for (uint i = tid; i < written; i += WG_SIZE) {
+            data_out[out_base_row + i] = int(s_ht[i]);
+        }
+        for (uint i = written + tid; i < p.out_stride; i += WG_SIZE) {
+            data_out[out_base_row + i] = -1;
+        }
+    } else {
+        // Worst-case low-overlap union (4096 < n_unique <= 4608): sort [0..4095] and [4096..4607]
+        // independently in LDS, then exact parallel binary-search rank merge into data_out.
+        const uint rem = min(n_unique - 4096u, 512u);
+        for (uint k = 2u; k <= 4096u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint idx = tid; idx < 2048u; idx += WG_SIZE) {
+                    const uint p0 = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
+                    const uint p1 = p0 | j;
+                    const uint a = s_ht[p0];
+                    const uint b = s_ht[p1];
+                    const bool asc = ((p0 & k) == 0u);
+                    const bool gt  = (a & 0x00FFFFFFu) > (b & 0x00FFFFFFu);
+                    if (asc ? gt : !gt) {
+                        s_ht[p0] = b;
+                        s_ht[p1] = a;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        for (uint i = rem + tid; i < 512u; i += WG_SIZE) {
+            s_ht[4096u + i] = 0xFFFFFFFFu;
+        }
+        barrier();
+
+        for (uint k = 2u; k <= 512u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint idx = tid; idx < 256u; idx += WG_SIZE) {
+                    const uint p0 = ((idx & ~(j - 1u)) << 1u) | (idx & (j - 1u));
+                    const uint p1 = p0 | j;
+                    const uint a = s_ht[4096u + p0];
+                    const uint b = s_ht[4096u + p1];
+                    const bool asc = ((p0 & k) == 0u);
+                    const bool gt  = (a & 0x00FFFFFFu) > (b & 0x00FFFFFFu);
+                    if (asc ? gt : !gt) {
+                        s_ht[4096u + p0] = b;
+                        s_ht[4096u + p1] = a;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        const uint tot_uniq = 4096u + rem;
+        for (uint i = tid; i < 4096u; i += WG_SIZE) {
+            const uint val = s_ht[i];
+            const uint key = val & 0x00FFFFFFu;
+            uint lo = 0u, hi = rem;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1u;
+                if ((s_ht[4096u + mid] & 0x00FFFFFFu) < key) { lo = mid + 1u; }
+                else { hi = mid; }
+            }
+            const uint pos = i + lo;
+            if (pos < p.out_stride) {
+                data_out[out_base_row + pos] = int(val);
+            }
+        }
+        for (uint j = tid; j < rem; j += WG_SIZE) {
+            const uint val = s_ht[4096u + j];
+            const uint key = val & 0x00FFFFFFu;
+            uint lo = 0u, hi = 4096u;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1u;
+                if ((s_ht[mid] & 0x00FFFFFFu) < key) { lo = mid + 1u; }
+                else { hi = mid; }
+            }
+            const uint pos = j + lo;
+            if (pos < p.out_stride) {
+                data_out[out_base_row + pos] = int(val);
+            }
+        }
+        const uint written = min(tot_uniq, p.out_stride);
+        for (uint i = written + tid; i < p.out_stride; i += WG_SIZE) {
+            data_out[out_base_row + i] = -1;
+        }
     }
 }

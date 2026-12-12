@@ -16410,6 +16410,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 2048, nb, 515, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
             test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(128, 4, 6, 2048, nb, 256, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
         }
+        // Native QSA-2048 (n_sel=2051) + worst-case >4096 unique rank-merge (n_sel=2200, disjoint -> 4393 unique cells)
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 5120, 8,  2051, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
+        test_cases.emplace_back(new test_flash_attn_ext_i32_sparse(256, 2, 8, 5120, 16, 2200, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, overlap_mode));
     }
 
     // dense PHOTON v2 shared-group verify (open_ratio=1.0 -> exact CPU parity across GQA_TOK=2..4 & partial tail holes)
@@ -17079,6 +17082,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int bs : { 22, 64, 470, 512 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 4, 256, bs, 1, 1, type_K, true));
+        }
+    }
+
+    // Small-head decode/verify flattened (t, h) WMMA path (Qwen4 nh=4, bs=2..15 + nh=2,8 across quants & multi-stream)
+    for (int nh : { 2, 4, 8 }) {
+        for (int bs : { 2, 3, 4, 5, 7, 8, 15 }) {
+            for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL}) {
+                test_cases.emplace_back(new test_lightning_indexer(128, nh, 129, bs, 2, 1, type_K, false));
+            }
         }
     }
 
@@ -17829,7 +17841,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
 
-    // lightning_indexer
+    // Qwen4 long-context (256K..1M) verify sweep for small-head LIGHTNING_INDEXER (nh=4, bs=1..15)
+    for (int kv : { 65536, 236000 }) {
+        for (int bs : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 15 }) {
+            for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K));
+            }
+        }
+    }
     for (int kv : { 256, 4096, 65536 }) {
         for (int bs : { 1, 512, 2048 }) {
             for (int nh : { 4, 16, 32, 64 }) {

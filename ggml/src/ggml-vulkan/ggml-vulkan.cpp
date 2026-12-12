@@ -6608,11 +6608,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const unsigned char * cm1_data = is_sg64 ? lightning_indexer_sg64_f32_cm1_data : lightning_indexer_sg32_f32_cm1_data;
         const size_t cm1_dec_len = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_len : lightning_indexer_dec_sg32_f32_cm1_len;
         const unsigned char * cm1_dec_data = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_data : lightning_indexer_dec_sg32_f32_cm1_data;
+        const size_t cm1_dec_flat_len = is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_len : lightning_indexer_dec_flat_sg32_f32_cm1_len;
+        const unsigned char * cm1_dec_flat_data = is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_data : lightning_indexer_dec_flat_sg32_f32_cm1_data;
         for (ggml_type k_type : lightning_indexer_k_types) {
             const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), cm1_len, cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
             const std::string dec_name = "lightning_indexer_cm1_dec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
+            const std::string dec_flat_name = "lightning_indexer_cm1_dec_flat_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_flat_f32[k_type], dec_flat_name.c_str(), cm1_dec_flat_len, cm1_dec_flat_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 0u}, 1, true, true, device->subgroup_size);
         }
     }
 #endif
@@ -14372,11 +14376,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             if (sparse_union_env > 1) {
                 cand = std::min<uint32_t>(cand, (uint32_t)sparse_union_env);
             }
-            while (cand >= 2u && (uint64_t)cand * (uint64_t)n_kv_max > 3072ull) {
+            while (cand >= 2u && (uint64_t)cand * (uint64_t)n_kv_max > 4608ull) {
                 --cand;
             }
-            // For small verify batches (neq1 < 12) with compact n_kv_max (e.g. QSA-512), fa_sparse_union
-            // hash+bitonic sort only pays when folding >= 3 tokens per tile (e.g. RADV 64 KiB LDS or HSK<=128).
+            // For small verify batches (neq1 < 12), fa_sparse_union hash+bitonic sort + union-masked scan
+            // only pays when folding >= 3 tokens per tile (e.g. RADV 64 KiB LDS or HSK<=128); at prefill
+            // (neq1 >= 12), cand=2 unlocks Native QSA-2048 (-21.5% FA prefill latency, +3.6% E2E prefill).
             const bool union_pays = (neq1 >= 12) || (cand >= 3u) || (sparse_union_env > 1);
             if (cand >= 2u && union_pays) {
                 const uint32_t u_groups = (uint32_t)CEIL_DIV(neq1, cand);
@@ -16415,18 +16420,26 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_LIGHTNING_INDEXER:
         // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
-            static const bool li_cm1_enabled = []() {
+            static const int li_cm1_mode = []() {
                 const char * s = getenv("GGML_ARIFI_LI_CM1");
-                return s == nullptr || *s == '\0' || atoi(s) != 0;
+                return (s == nullptr || *s == '\0') ? 1 : atoi(s);
             }();
             const uint32_t n_heads  = (uint32_t)src0->ne[1];
             const uint32_t n_tokens = (uint32_t)src0->ne[2];
-            if (li_cm1_enabled) {
+            if (li_cm1_mode != 0) {
                 if (n_tokens >= 16u && ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type] != nullptr) {
                     return ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type];
                 }
-                if (n_tokens < 16u && n_heads >= 16u && ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type] != nullptr) {
+                if (n_tokens < 16u && n_heads >= 16u &&
+                    ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type] != nullptr) {
                     return ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type];
+                }
+                const bool flat_th_ok = (li_cm1_mode == 1) && n_tokens >= 2u &&
+                                        (n_heads == 2u || n_heads == 4u || n_heads == 8u) &&
+                                        (n_tokens * n_heads >= 28u);
+                if (n_tokens < 16u && flat_th_ok &&
+                    ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[src1->type] != nullptr) {
+                    return ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[src1->type];
                 }
                 if (n_tokens < 16u && ctx->device->pipeline_lightning_indexer_dec_vec_f32[src1->type] != nullptr) {
                     return ctx->device->pipeline_lightning_indexer_dec_vec_f32[src1->type];
