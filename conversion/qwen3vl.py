@@ -405,3 +405,31 @@ class Qwen3ASRTextModel(Qwen3VLTextModel):
                     self.gguf_writer.add_bos_token_id(int(token_id))
                     self.gguf_writer.add_eos_token_id(int(token_id))
                     break
+
+
+@ModelBase.register("DuplexJevHybridForConditionalGeneration")
+class DuplexJevAudioMmprojModel(Qwen25AudioModel):
+    """DuplexJev-27B audio path: Qwen3-ASR encoder (no proj1/proj2) + Ultravox-style projector."""
+    has_audio_encoder = True
+    has_vision_encoder = False
+
+    def set_gguf_parameters(self):
+        Qwen25AudioModel.set_gguf_parameters(self)
+        self.gguf_writer.add_clip_audio_projector_type(gguf.VisionProjectorType.QWEN3A)
+        self.gguf_writer.add_audio_stack_factor(int(self.global_config["stack_factor"]))
+
+    @classmethod
+    def filter_tensors(cls, item):
+        name, gen = item
+        if name.startswith("language_model."):
+            return None
+        if name.startswith("multi_modal_projector."):
+            name = "audio." + name
+        if "audio_tower." not in name and "multi_modal_projector." not in name:
+            return None
+        return MmprojModel.filter_tensors((name, gen))
+
+    def modify_tensors(self, data_torch, name, bid):
+        if "conv2d" in name and name.endswith(".bias"):
+            data_torch = data_torch.unsqueeze(-1).unsqueeze(-1)
+        yield from Qwen25AudioModel.modify_tensors(self, data_torch, name, bid)

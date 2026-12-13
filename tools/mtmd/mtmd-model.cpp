@@ -2601,9 +2601,12 @@ struct mtmd_model_loader {
                     model.conv2d_3_b = get_tensor(mtmd_format(TN_CONV2D, 3, "bias"));
                     model.conv_out_w = get_tensor(mtmd_format(TN_CONV_OUT, "weight")); // no bias
                     model.mm_1_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "weight"));
-                    model.mm_1_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "bias"));
+                    model.mm_1_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 1, "bias"), false);
                     model.mm_2_w = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "weight"));
-                    model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
+                    model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"), false);
+                    // DuplexJev: Qwen3-ASR encoder followed by an Ultravox-style projector (stack + RMSNorm + SwiGLU + RMSNorm)
+                    model.mm_norm_pre_w = get_tensor(mtmd_format(TN_MM_NORM_PRE, "weight"), false);
+                    model.mm_norm_mid_w = get_tensor(mtmd_format(TN_MM_NORM_MID, "weight"), false);
                 } break;
             case PROJECTOR_TYPE_MIMO_AUDIO:
                 {
@@ -4991,6 +4994,9 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_QWEN3A:
             {
                 n_patches = (int) mtmd_graph_qwen3a::qwen3a_tokens_for_frames(img->nx());
+                if (mm_norm_pre_w && hparams.proj_stack_factor > 1) {
+                    n_patches = (n_patches + hparams.proj_stack_factor - 1) / hparams.proj_stack_factor;
+                }
             } break;
         case PROJECTOR_TYPE_GLMA:
             {

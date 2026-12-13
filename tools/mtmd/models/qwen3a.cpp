@@ -84,12 +84,24 @@ ggml_cgraph * mtmd_graph_qwen3a::build() {
         nullptr);
     cb(cur, "after_transformer", -1);
 
+    if (model.mm_norm_pre_w) {
+        // DuplexJev: stack frames, then Ultravox-style projector
+        cur = build_stack(cur, hparams.proj_stack_factor, cur->ne[0]);
+        cur = ggml_rms_norm(ctx0, cur, 1e-6);
+        cur = ggml_mul(ctx0, cur, model.mm_norm_pre_w);
+        cur = build_mm(model.mm_1_w, cur);
+        cur = ggml_swiglu_swapped(ctx0, cur); // silu on the second half
+        cur = ggml_rms_norm(ctx0, cur, 1e-6);
+        cur = ggml_mul(ctx0, cur, model.mm_norm_mid_w);
+        cur = build_mm(model.mm_2_w, cur);
+    } else {
     // MLP projector
     cur = build_ffn(cur,
         model.mm_1_w, model.mm_1_b,
         nullptr, nullptr,
         model.mm_2_w, model.mm_2_b,
         FFN_GELU_ERF, -1);
+    }
     cb(cur, "projected", -1);
 
     ggml_build_forward_expand(gf, cur);
