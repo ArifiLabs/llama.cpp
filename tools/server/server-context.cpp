@@ -1420,7 +1420,16 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // ArifiLabs T1-12: defer target warmup until after draft/MTP context loads so an NVMe
+        // moe-pool doesn't warm-fill ~60 GiB twice (once for target, then yield + fill again for -md).
+        const bool defer_target_warmup = has_spec && params_base.warmup;
+        if (defer_target_warmup) {
+            params_base.warmup = false;
+        }
         llama_init = common_init_from_params(params_base);
+        if (defer_target_warmup) {
+            params_base.warmup = true;
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1482,6 +1491,10 @@ private:
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
+        }
+
+        if (defer_target_warmup) {
+            common_warmup_init_result(llama_init.get(), params_base);
         }
 
         if (has_mmproj) {

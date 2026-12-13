@@ -1578,6 +1578,113 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+void common_warmup_init_result(common_init_result * res, const common_params & params) {
+    if (!res || !params.warmup) {
+        return;
+    }
+    llama_model   * model = res->model();
+    llama_context * lctx  = res->context();
+    if (!model || !lctx) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    {
+        COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
+
+        std::vector<llama_token> tmp;
+        llama_token bos = llama_vocab_bos(vocab);
+        llama_token eos = llama_vocab_eos(vocab);
+
+        // some models (e.g. T5) don't have a BOS token
+        if (bos != LLAMA_TOKEN_NULL) {
+            tmp.push_back(bos);
+        }
+        if (eos != LLAMA_TOKEN_NULL) {
+            tmp.push_back(eos);
+        }
+        if (tmp.empty()) {
+            tmp.push_back(0);
+        }
+
+        if (llama_model_has_encoder(model)) {
+            common_batch batch = common_batch_get_one(lctx, tmp);
+            llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+            llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
+            if (decoder_start_token_id == LLAMA_TOKEN_NULL) {
+                decoder_start_token_id = bos;
+            }
+            tmp.clear();
+            tmp.push_back(decoder_start_token_id);
+        }
+        if (llama_model_has_decoder(model)) {
+            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
+            common_batch batch = common_batch_get_one(lctx, tmp);
+            std::vector<float> zeros;
+            common_batch_set_zero_state(batch, model, zeros);
+            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            // Warm wide prefill (n=ubatch), single-token decode (n=1), and speculative verify batches at startup so
+            // Vulkan pipelines (mul_mat_vec num_cols=1, FA split-K/MMQ, decode lightning_indexer, top_k_indices)
+            // never stall the user's first turn with shader compilation.
+            // LLAMA_ARIFI_WARMUP_WIDE=0 / LLAMA_ARIFI_WARMUP_N1=0 disable individually.
+            static const bool wide_on = [] {
+                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_WIDE");
+                return !(s && s[0] == '0');
+            }();
+            static const bool n1_on = [] {
+                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_N1");
+                return !(s && s[0] == '0');
+            }();
+            const size_t n_ctx  = (size_t) llama_n_ctx(lctx);
+            const size_t n_wide = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) llama_n_batch(lctx), n_ctx });
+            if (wide_on && !llama_model_has_encoder(model) && n_wide > tmp.size()) {
+                llama_memory_clear(llama_get_memory(lctx), true);
+                std::vector<llama_token> wide(n_wide, tmp[0]);
+                common_batch wide_batch = common_batch_get_one(lctx, wide);
+                std::vector<float> wide_zeros;
+                common_batch_set_zero_state(wide_batch, model, wide_zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, wide_batch.get());
+            }
+            if (n1_on && !llama_model_has_encoder(model) && n_ctx >= 2) {
+                // Keep wide KV populated if room remains so n=1 warms split-K/MMQ attention too
+                if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) >= n_ctx) {
+                    llama_memory_clear(llama_get_memory(lctx), true);
+                }
+                std::vector<llama_token> one(1, tmp[0]);
+                common_batch one_batch = common_batch_get_one(lctx, one);
+                std::vector<float> one_zeros;
+                common_batch_set_zero_state(one_batch, model, one_zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, one_batch.get());
+
+                // When speculative decoding is configured, also warm the target verify batch width (e.g. 4 or 8)
+                const bool has_spec = !params.speculative.types.empty() &&
+                                      (params.speculative.types.size() > 1 ||
+                                       params.speculative.types[0] != COMMON_SPECULATIVE_TYPE_NONE);
+                if (has_spec) {
+                    const size_t n_spec = std::min<size_t>(
+                        std::max<size_t>(4, (size_t) std::max<int32_t>(1, params.speculative.draft.n_max) + 1),
+                        std::min<size_t>(16, n_wide));
+                    if (n_spec > 1 && n_spec != tmp.size() && n_spec != n_wide && n_spec <= n_ctx) {
+                        if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) + n_spec > n_ctx) {
+                            llama_memory_clear(llama_get_memory(lctx), true);
+                        }
+                        std::vector<llama_token> spec(n_spec, tmp[0]);
+                        common_batch spec_batch = common_batch_get_one(lctx, spec);
+                        std::vector<float> spec_zeros;
+                        common_batch_set_zero_state(spec_batch, model, spec_zeros);
+                        llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, spec_batch.get());
+                    }
+                }
+            }
+        }
+        llama_memory_clear(llama_get_memory(lctx), true);
+        llama_synchronize(lctx);
+        llama_perf_context_reset(lctx);
+
+        // reset samplers to reset RNG state after warmup to the seeded state
+        res->reset_samplers();
+    }
+}
+
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
 
@@ -1679,99 +1786,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     if (params.warmup) {
-        COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
-
-        std::vector<llama_token> tmp;
-        llama_token bos = llama_vocab_bos(vocab);
-        llama_token eos = llama_vocab_eos(vocab);
-
-        // some models (e.g. T5) don't have a BOS token
-        if (bos != LLAMA_TOKEN_NULL) {
-            tmp.push_back(bos);
-        }
-        if (eos != LLAMA_TOKEN_NULL) {
-            tmp.push_back(eos);
-        }
-        if (tmp.empty()) {
-            tmp.push_back(0);
-        }
-
-        if (llama_model_has_encoder(model)) {
-            common_batch batch = common_batch_get_one(lctx, tmp);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
-            llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
-            if (decoder_start_token_id == LLAMA_TOKEN_NULL) {
-                decoder_start_token_id = bos;
-            }
-            tmp.clear();
-            tmp.push_back(decoder_start_token_id);
-        }
-        if (llama_model_has_decoder(model)) {
-            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
-            common_batch batch = common_batch_get_one(lctx, tmp);
-            std::vector<float> zeros;
-            common_batch_set_zero_state(batch, model, zeros);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-            // Warm wide prefill (n=ubatch), single-token decode (n=1), and speculative verify batches at startup so
-            // Vulkan pipelines (mul_mat_vec num_cols=1, FA split-K/MMQ, decode lightning_indexer, top_k_indices)
-            // never stall the user's first turn with shader compilation.
-            // LLAMA_ARIFI_WARMUP_WIDE=0 / LLAMA_ARIFI_WARMUP_N1=0 disable individually.
-            static const bool wide_on = [] {
-                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_WIDE");
-                return !(s && s[0] == '0');
-            }();
-            static const bool n1_on = [] {
-                const char * s = std::getenv("LLAMA_ARIFI_WARMUP_N1");
-                return !(s && s[0] == '0');
-            }();
-            const size_t n_ctx  = (size_t) llama_n_ctx(lctx);
-            const size_t n_wide = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) llama_n_batch(lctx), n_ctx });
-            if (wide_on && !llama_model_has_encoder(model) && n_wide > tmp.size()) {
-                llama_memory_clear(llama_get_memory(lctx), true);
-                std::vector<llama_token> wide(n_wide, tmp[0]);
-                common_batch wide_batch = common_batch_get_one(lctx, wide);
-                std::vector<float> wide_zeros;
-                common_batch_set_zero_state(wide_batch, model, wide_zeros);
-                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, wide_batch.get());
-            }
-            if (n1_on && !llama_model_has_encoder(model) && n_ctx >= 2) {
-                // Keep wide KV populated if room remains so n=1 warms split-K/MMQ attention too
-                if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) >= n_ctx) {
-                    llama_memory_clear(llama_get_memory(lctx), true);
-                }
-                std::vector<llama_token> one(1, tmp[0]);
-                common_batch one_batch = common_batch_get_one(lctx, one);
-                std::vector<float> one_zeros;
-                common_batch_set_zero_state(one_batch, model, one_zeros);
-                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, one_batch.get());
-
-                // When speculative decoding is configured, also warm the target verify batch width (e.g. 4 or 8)
-                const bool has_spec = !params.speculative.types.empty() &&
-                                      (params.speculative.types.size() > 1 ||
-                                       params.speculative.types[0] != COMMON_SPECULATIVE_TYPE_NONE);
-                if (has_spec) {
-                    const size_t n_spec = std::min<size_t>(
-                        std::max<size_t>(4, (size_t) std::max<int32_t>(1, params.speculative.draft.n_max) + 1),
-                        std::min<size_t>(16, n_wide));
-                    if (n_spec > 1 && n_spec != tmp.size() && n_spec != n_wide && n_spec <= n_ctx) {
-                        if ((size_t) (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1) + n_spec > n_ctx) {
-                            llama_memory_clear(llama_get_memory(lctx), true);
-                        }
-                        std::vector<llama_token> spec(n_spec, tmp[0]);
-                        common_batch spec_batch = common_batch_get_one(lctx, spec);
-                        std::vector<float> spec_zeros;
-                        common_batch_set_zero_state(spec_batch, model, spec_zeros);
-                        llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, spec_batch.get());
-                    }
-                }
-            }
-        }
-        llama_memory_clear(llama_get_memory(lctx), true);
-        llama_synchronize(lctx);
-        llama_perf_context_reset(lctx);
-
-        // reset samplers to reset RNG state after warmup to the seeded state
-        res->reset_samplers();
+        common_warmup_init_result(res.get(), params);
     }
 
     return res;

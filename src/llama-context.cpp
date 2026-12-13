@@ -1012,7 +1012,15 @@ void llama_context::sched_reserve() {
             }
             llama_moe_pool_fit(need);
         }
-        llama_moe_pool_fill();
+        // ArifiLabs T1-12: defer warm_fill() until first decode/warmup (or post-draft reform) so
+        // speculative (-md / MTP) startup doesn't read ~60 GiB off NVMe twice before yielding.
+        static const bool lazy_fill = []() {
+            const char * e = std::getenv("LLAMA_ARIFI_MOE_POOL_LAZY_FILL");
+            return !(e && e[0] == '0');
+        }();
+        if (!lazy_fill) {
+            llama_moe_pool_fill();
+        }
     }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once

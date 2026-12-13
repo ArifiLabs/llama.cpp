@@ -2614,6 +2614,7 @@ void llama_moe_pool_fit(size_t need_bytes) {
     if (s.pf_layer) { s.pf_layer->pf_e.clear(); s.pf_layer->pf_scratch_e.clear(); s.pf_layer->pf_scratch_bank = -1; s.pf_layer = nullptr; }
     ggml_backend_buffer_free(s.buf);
     s.buf = nullptr;
+    s.unfilled = false;
     for (ggml_tensor * t = ggml_get_first_tensor(s.ctx); t; t = ggml_get_next_tensor(s.ctx, t)) { t->buffer = nullptr; t->data = nullptr; }
     s.defer_fill = true;
     pool_form();
@@ -2682,6 +2683,7 @@ void llama_moe_pool_yield() {
                    "reserve or decode of its model\n", ggml_backend_buffer_get_size(s.buf) / 1073741824.0);
     ggml_backend_buffer_free(s.buf);
     s.buf = nullptr;
+    s.unfilled = false;
     for (ggml_tensor * t = ggml_get_first_tensor(s.ctx); t; t = ggml_get_next_tensor(s.ctx, t)) { t->buffer = nullptr; t->data = nullptr; }
 }
 
