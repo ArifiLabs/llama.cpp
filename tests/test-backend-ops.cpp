@@ -3316,7 +3316,7 @@ struct test_rms_norm_mul_q8 : public test_case {
                 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
                 : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
         }
-        if (pattern == 3) {
+        if (pattern == 3 || pattern == 5) {
             ggml_tensor * res = ne2 > 1
                 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
                 : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
@@ -3345,6 +3345,11 @@ struct test_rms_norm_mul_q8 : public test_case {
             ggml_tensor * mm = ggml_mul_mat(ctx, wm, h);
             ggml_tensor * z  = ggml_scale(ctx, ggml_view_1d(ctx, mm, 1, 0), 0.0f);
             out = ggml_add(ctx, h, z);
+        } else if (pattern == 5) {
+            // Verifies BOTH fused residual write h = ADD(a, r) AND fused Q8_1_X4 output simultaneously.
+            ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, ne0);
+            ggml_tensor * mm = ggml_mul_mat(ctx, wm, h);
+            out = ggml_add(ctx, mm, x);
         } else {
             ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
             out = ggml_mul_mat(ctx, wm, h);
@@ -14747,9 +14752,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, false));
         test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, true));
     }
-    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096}) {
+    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096, 8192}) {
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, 256, GGML_TYPE_Q5_K, 3, false));
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, 256, GGML_TYPE_Q5_K, 3, true));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, ne0, GGML_TYPE_Q4_K, 5, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, ne0, GGML_TYPE_Q4_K, 5, true));
     }
     // ArifiLabs T1-5: 3D batched B=2,3 Breeze-TTS-2 / Voice Design hot shapes (RMS_NORM_MUL_Q8 + ne12->ne11 MMVQ fold + fused GU)
     for (int64_t ne2 : {2, 3}) {

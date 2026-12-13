@@ -1329,6 +1329,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_only_f32;
     vk_pipeline pipeline_rms_norm_mul_q8_f32;
     vk_pipeline pipeline_rms_norm_mul_q8_only_f32;
+    vk_pipeline pipeline_add_rms_norm_mul_q8_f32;
+    vk_pipeline pipeline_add_rms_norm_mul_q8_only_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_q8_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_q8_only_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
@@ -1748,6 +1750,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
+    bool fused_add_rms_norm_mul_q8 {};
     bool fused_shexp_gate_add {};
     bool fused_moe_weighted_sum {};
     bool fused_amax_scale_f16 {};

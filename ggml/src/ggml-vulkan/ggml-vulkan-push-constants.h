@@ -981,6 +981,8 @@ struct vk_op_rms_norm_mul_q8_push_constants {
     uint32_t d_off;
     uint32_t num_partials;
     float eps;
+    uint32_t r_off;
+    uint32_t h_off;
     uint32_t _pad;
 };
 static_assert(sizeof(vk_op_rms_norm_mul_q8_push_constants) <= 128, "rms_norm_mul_q8 pc > 128B");

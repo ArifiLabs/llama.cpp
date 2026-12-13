@@ -27,6 +27,8 @@ layout(push_constant) uniform PushConstants {
     uint  d_off;        // misalign_bytes(dst)  / 4
     uint  num_partials;
     float eps;
+    uint  r_off;
+    uint  h_off;
     uint  _pad;
 } p;
 
