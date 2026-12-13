@@ -1223,6 +1223,7 @@ struct vk_op_photon_select_dense_push_constants {
     uint32_t gqa_tok;
     uint32_t n_groups;
     uint32_t local_win_blks;
+    uint32_t head_mode; // 0 = legacy sum_h, 1 = T1-11 retrieval-head max_h + mean_h
 };
 static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
 
@@ -1260,6 +1261,7 @@ struct vk_op_photon_prefill_prune_push_constants {
     uint32_t sink_blks;
     uint32_t local_win_blks;
     float    open_ratio;
+    uint32_t head_mode; // 0 = legacy sum_h, 1 = T1-11 retrieval-head max_h + mean_h
 };
 static_assert(sizeof(vk_op_photon_prefill_prune_push_constants) <= 128, "photon_prefill_prune pc > 128B");
 

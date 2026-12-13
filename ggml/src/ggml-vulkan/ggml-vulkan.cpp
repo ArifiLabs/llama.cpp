@@ -15159,6 +15159,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                       score_pc, { score_splits, (uint32_t)nek2, score_wg_z });
             ggml_vk_sync_buffers(ctx, subctx);
 
+            static const uint32_t photon_head_mode = [] {
+                const char * s = getenv("GGML_ARIFI_PHOTON_HEAD_MAX");
+                return (s != nullptr && s[0] == '0') ? 0u : 1u;
+            }();
             const uint32_t sel_groups = photon_dense_union ? photon_union_groups : (uint32_t)neq1;
             const vk_op_photon_select_dense_push_constants sel_pc = {
                 photon_n_blks, (uint32_t)neq1, (uint32_t)neq2,
@@ -15169,6 +15173,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 photon_dense_union ? gqa_tok : 1u,
                 sel_groups,
                 photon_local_blks,
+                photon_head_mode,
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_select_dense,
                                       { photon_fm_buf,
@@ -15410,6 +15415,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
             const uint32_t mo_s1 = mask_opt_num_dwords;
             const uint32_t mo_s3 = mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2;
+            static const uint32_t photon_pf_head_mode = [] {
+                const char * s = getenv("GGML_ARIFI_PHOTON_HEAD_MAX");
+                return (s != nullptr && s[0] == '0') ? 0u : 1u;
+            }();
             const vk_op_photon_prefill_prune_push_constants pf_prune_pc = {
                 photon_n_blks, photon_bank->cap_blks, photon_pf_qtiles,
                 (uint32_t)neq2, (uint32_t)neq3, (uint32_t)nek2, (uint32_t)nek3,
@@ -15417,6 +15426,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 4u,  // 256-token attention sink window
                 32u, // 2048-token local causal window + current ubatch
                 photon_param,
+                photon_pf_head_mode,
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_prefill_prune,
                                       { ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),

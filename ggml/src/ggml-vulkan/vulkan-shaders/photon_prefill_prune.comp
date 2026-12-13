@@ -36,6 +36,7 @@ layout (push_constant) uniform parameter {
     uint sink_blks;
     uint local_win_blks;
     float open_ratio;
+    uint head_mode;
 } p;
 
 const uint WG_U = uint(WG_SIZE);
@@ -237,7 +238,8 @@ void main() {
     }
     barrier();
 
-    // Pass 3b: Combine per-head attention mass log(sum_h max(P_hop, P_hull))
+    // Pass 3b: Combine per-head attention mass (T1-11: max_h + mean_h prevents diffuse heads drowning retrieval heads)
+    const float inv_neq2 = 1.0 / max(float(p.neq2), 1.0);
     float lmin =  1.0e30;
     float lmax = -1.0e30;
     for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
@@ -245,11 +247,15 @@ void main() {
             ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
             : (data_opened[om_base + blk] == 0u);
         if (is_mid) {
-            float mass = 0.0;
+            float mass_sum = 0.0;
+            float mass_max = 0.0;
             for (uint h = 0u; h < p.neq2; ++h) {
                 const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
-                mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+                const float ph = exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+                mass_sum += ph;
+                mass_max = max(mass_max, ph);
             }
+            const float mass  = (p.head_mode != 0u) ? (mass_max + mass_sum * inv_neq2) : mass_sum;
             const float score = log(mass + 1.0e-12);
             data_bscore[om_base + blk] = score;
             lmin = min(lmin, score);
