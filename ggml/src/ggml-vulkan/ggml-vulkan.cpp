@@ -14123,10 +14123,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_kv_tail_bank * k_tail = nullptr;
     vk_kv_tail_bank * v_tail = nullptr;
     uint32_t k_tail_s0 = 0u, v_tail_s0 = 0u;
+    bool k_tail_vec_ok = false, v_tail_vec_ok = false;
     if (ctx->device->kv_tail_count.load(std::memory_order_relaxed) > 0u &&
         ctx->device->photon_supported && !kv_rows && k->buffer != nullptr && v->buffer != nullptr) {
         const vk_subbuffer kt_sub = ggml_vk_tensor_subbuffer(ctx, k);
         const vk_subbuffer vt_sub = ggml_vk_tensor_subbuffer(ctx, v);
+        k_tail_vec_ok = (kt_sub.offset % 8u == 0u) && (nbk1 % 8u == 0u && nbk2 % 8u == 0u && nbk3 % 8u == 0u);
+        v_tail_vec_ok = (vt_sub.offset % 8u == 0u) && (nbv1 % 8u == 0u && nbv2 % 8u == 0u && nbv3 % 8u == 0u);
         k_tail = ggml_vk_kv_tail_find_bank(ctx->device, kt_sub, k_tail_s0);
         v_tail = ggml_vk_kv_tail_find_bank(ctx->device, vt_sub, v_tail_s0);
         if (k_tail && (k_tail->row_elems != HSK * (uint32_t)nek2 || k_tail_s0 + (uint32_t)nek3 > k_tail->n_stream)) {
@@ -14701,8 +14704,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool kv_tail_split = !use_dequant_kv && ref_tail != nullptr && !xe_fa_opt && !kv_rows && !bias_indexed &&
                                max_bias == 0.0f && logit_softcap == 0.0f &&
                                q->type == GGML_TYPE_F32 && HSK == HSV && HSK <= 512 && (HSK % 8) == 0 &&
-                               (k_tail != nullptr || k->type == GGML_TYPE_F16) &&
-                               (v_tail != nullptr || v->type == GGML_TYPE_F16) &&
+                               (k_tail != nullptr || (k->type == GGML_TYPE_F16 && k_tail_vec_ok)) &&
+                               (v_tail != nullptr || (v->type == GGML_TYPE_F16 && v_tail_vec_ok)) &&
                                nek2 == nev2 && nek3 == nev3 &&
                                qk_ratio >= 1 && qk_ratio <= 16 && qk_ratio * nek2 == neq2 && neq2 <= 128 &&
                                (nbq1 % 4 == 0 && nbq2 % 4 == 0 && nbq3 % 4 == 0) &&
@@ -15290,10 +15293,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
             0u, 0u, 0u, 0u, 1u, nem1,
         };
+        const uint32_t patch_wg_x = (KV <= 4096u) ? CEIL_DIV(KV, 256u) : CEIL_DIV(KV, 1024u);
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_kv_tail_mask_patch,
                                   { orig_mask_buf, ggml_vk_subbuffer(ctx, ref_tail->cell_id, 0),
                                     ggml_vk_subbuffer(ctx, ctx->kv_tail_mask_buf, 0) },
-                                  mpc, { CEIL_DIV(KV, 256u), nem1, nem3 });
+                                  mpc, { patch_wg_x, nem1, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
         mask_buf = ggml_vk_subbuffer(ctx, ctx->kv_tail_mask_buf, 0);
     }

@@ -1,5 +1,6 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -35,6 +36,8 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly  buffer M_IN  { uint16_t data_m_in[]; };
 layout (binding = 1) readonly  buffer TCELL { uint     data_tcell[]; };
 layout (binding = 2) writeonly buffer M_OUT { uint16_t data_m_out[]; };
+
+shared uint s_tcell[272];
 
 #endif
 
@@ -87,12 +90,20 @@ void main() {
     const uint seg_begin = min(sg * seg, p.n_kv_max);
     const uint seg_end   = min(seg_begin + seg, p.n_kv_max);
 
+    // ArifiLabs T1-8: Register-cached single-pass filter for seg <= 8*SG_SIZE
+    // (covers all n_kv_max <= 4096 on wave64 and <= 2048 on wave32 -> 2x fewer global loads).
+    const bool use_reg_cache = (seg <= 8u * SG_SIZE);
+    int  c_reg[8];
+    uint keep_bits = 0u;
+    uint n_iters   = 0u;
+
     uint count = 0u;
     for (uint k0 = seg_begin; k0 < seg_end; k0 += SG_SIZE) {
         const uint k = k0 + lane;
+        int  c    = -1;
         bool keep = false;
         if (k < seg_end) {
-            const int c = data_i_in[in_base + k];
+            c = data_i_in[in_base + k];
             if (c >= 0) {
                 const uint uc = (gtok > 1u) ? (uint(c) & 0x00FFFFFFu) : uint(c);
                 if (uc < p.KV) {
@@ -114,6 +125,13 @@ void main() {
                 }
             }
         }
+        if (use_reg_cache) {
+            c_reg[n_iters] = c;
+            if (keep) {
+                keep_bits |= (1u << n_iters);
+            }
+            ++n_iters;
+        }
         count += subgroupBallotBitCount(subgroupBallot(keep));
     }
 
@@ -130,25 +148,36 @@ void main() {
     }
 
     if (count > 0u) {
-        for (uint k0 = seg_begin; k0 < seg_end; k0 += SG_SIZE) {
-            const uint k = k0 + lane;
-            int  c    = -1;
-            bool keep = false;
-            if (k < seg_end) {
-                c = data_i_in[in_base + k];
-                if (c >= 0) {
-                    const uint uc = (gtok > 1u) ? (uint(c) & 0x00FFFFFFu) : uint(c);
-                    if (uc < p.KV) {
-                        const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
-                        keep = (data_tcell[strm * tot_slots + slot] != uc);
+        if (use_reg_cache) {
+            for (uint it = 0u; it < n_iters; ++it) {
+                const bool keep = (keep_bits & (1u << it)) != 0u;
+                const uvec4 b = subgroupBallot(keep);
+                if (keep) {
+                    data_i_out[out_base + out_slot + subgroupBallotExclusiveBitCount(b)] = c_reg[it];
+                }
+                out_slot += subgroupBallotBitCount(b);
+            }
+        } else {
+            for (uint k0 = seg_begin; k0 < seg_end; k0 += SG_SIZE) {
+                const uint k = k0 + lane;
+                int  c    = -1;
+                bool keep = false;
+                if (k < seg_end) {
+                    c = data_i_in[in_base + k];
+                    if (c >= 0) {
+                        const uint uc = (gtok > 1u) ? (uint(c) & 0x00FFFFFFu) : uint(c);
+                        if (uc < p.KV) {
+                            const uint slot = (uc < SINK_N) ? (p.tail_n + uc) : (uc & p.tail_mask);
+                            keep = (data_tcell[strm * tot_slots + slot] != uc);
+                        }
                     }
                 }
+                const uvec4 b = subgroupBallot(keep);
+                if (keep) {
+                    data_i_out[out_base + out_slot + subgroupBallotExclusiveBitCount(b)] = c;
+                }
+                out_slot += subgroupBallotBitCount(b);
             }
-            const uvec4 b = subgroupBallot(keep);
-            if (keep) {
-                data_i_out[out_base + out_slot + subgroupBallotExclusiveBitCount(b)] = c;
-            }
-            out_slot += subgroupBallotBitCount(b);
         }
     }
 
@@ -162,18 +191,44 @@ void main() {
         }
     }
 #else
-    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
-    if (c >= p.KV) {
-        return;
-    }
+    // ArifiLabs T1-8: Short-KV (<= 4096, e.g. SWA) keeps 256 cells/WG (0 barriers, high CU occupancy);
+    // Long-KV (> 4096) uses LDS-cached tcell table + 4x coalesced 256-cell chunks per WG (4x fewer WGs).
+    const uint tid  = gl_LocalInvocationID.x;
     const uint i1   = gl_WorkGroupID.y;
     const uint i3   = gl_WorkGroupID.z;
     const uint ik3  = i3 / (p.neq3 / p.nek3);
     const uint strm = p.stream0 + ik3;
+    const uint tbase = strm * tot_slots;
 
-    const uint slot  = (c < SINK_N) ? (p.tail_n + c) : (c & p.tail_mask);
-    const uint tcell = data_tcell[strm * tot_slots + slot];
-    const uint16_t v = (tcell == c) ? uint16_t(0xFC00u) : data_m_in[i3 * p.nbm3 + i1 * p.nbm1 + c];
-    data_m_out[(i3 * p.nem1 + i1) * p.KV + c] = v;
+    const uint in_row  = i3 * p.nbm3 + i1 * p.nbm1;
+    const uint out_row = (i3 * p.nem1 + i1) * p.KV;
+
+    if (p.KV <= 4096u) {
+        const uint c = gl_WorkGroupID.x * 256u + tid;
+        if (c < p.KV) {
+            const uint slot  = (c < SINK_N) ? (p.tail_n + c) : (c & p.tail_mask);
+            const uint tcell = data_tcell[tbase + slot];
+            const uint16_t v = (tcell == c) ? uint16_t(0xFC00u) : data_m_in[in_row + c];
+            data_m_out[out_row + c] = v;
+        }
+    } else {
+        const bool use_lds = (tot_slots <= 272u);
+        if (use_lds) {
+            for (uint s = tid; s < tot_slots; s += 256u) {
+                s_tcell[s] = data_tcell[tbase + s];
+            }
+            barrier();
+        }
+        const uint c_base = gl_WorkGroupID.x * 1024u + tid;
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint c = c_base + it * 256u;
+            if (c < p.KV) {
+                const uint slot  = (c < SINK_N) ? (p.tail_n + c) : (c & p.tail_mask);
+                const uint tcell = use_lds ? s_tcell[slot] : data_tcell[tbase + slot];
+                const uint16_t v = (tcell == c) ? uint16_t(0xFC00u) : data_m_in[in_row + c];
+                data_m_out[out_row + c] = v;
+            }
+        }
+    }
 #endif
 }

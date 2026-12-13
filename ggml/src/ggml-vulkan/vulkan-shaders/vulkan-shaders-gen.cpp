@@ -1241,9 +1241,15 @@ void process_shaders() {
         string_to_spv("kv_tail_filter_idx_sg" + sg, "kv_tail_mask_split.comp", {{"SPARSE_IDX", "1"}, {"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
         string_to_spv("kv_tail_attn_sg"       + sg, "kv_tail_attn.comp",       {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
         if (sg == "32" || sg == "64") {
-            string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            const auto tail_hd128_defs = [&](std::map<std::string, std::string> m) {
+                if (sg == "64") {
+                    m["USE_VEC2"] = "1";
+                }
+                return m;
+            };
+            string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", tail_hd128_defs({{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}}));
             string_to_spv("kv_tail_attn_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}});
-            string_to_spv("kv_tail_attn_q4_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
+            string_to_spv("kv_tail_attn_q4_hd128_sg" + sg, "kv_tail_attn.comp", tail_hd128_defs({{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}}));
             string_to_spv("kv_tail_attn_q4_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
         }
     }
