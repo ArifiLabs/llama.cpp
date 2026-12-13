@@ -250,6 +250,11 @@ uint64_t ggml_vk_get_node_flops(const ggml_tensor * node) {
         const int64_t n_kv = node->src[5] ? node->src[5]->ne[0] : k->ne[1];
         return 2ull * q->ne[1] * q->ne[2] * (k->ne[0] + v->ne[0]) * n_kv * q->ne[3];
     }
+    if (node->op == GGML_OP_LIGHTNING_INDEXER) {
+        const ggml_tensor * q = node->src[0];
+        const ggml_tensor * k = node->src[1];
+        return 2ull * (uint64_t) q->ne[0] * (uint64_t) q->ne[1] * (uint64_t) q->ne[2] * (uint64_t) k->ne[2] * (uint64_t) q->ne[3];
+    }
     return 0;
 }
 void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end) {
@@ -28213,8 +28218,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
         }
     }
-    // small graphs gain nothing from splitting, each submit costs CPU time
-    uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
+    static const bool tdr_clamp_enabled = [] {
+        const char * e = getenv("GGML_ARIFI_VK_TDR_CLAMP");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    // Small graphs (including speculative verify decode up to ~16 GFLOP) lose speed when chopped into
+    // tiny 100 MFLOP submits; keep them at flops_cap so decode stays single-submit while any sudden
+    // 256K-1M prefill ubatch still flushes every flops_cap (~100 ms) well below Windows 2.0 s WDDM TDR.
+    const uint64_t small_graph_thresh = tdr_clamp_enabled ? std::min<uint64_t>(flops_cap, 16'000'000'000ULL) : 1'000'000'000ULL;
+    uint64_t flops_per_submit = ctx->last_total_flops < small_graph_thresh ? (tdr_clamp_enabled ? flops_cap : 0ULL) :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
     auto const submit_after = [&](int start, int end) {
@@ -28242,7 +28254,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submitted_nodes = 0;
         batch_flops = 0;
         if (submit_count < 3) {
-            flops_per_submit *= 2;
+            flops_per_submit = tdr_clamp_enabled ? std::min(flops_per_submit * 2, flops_cap) : (flops_per_submit * 2);
         }
         submit_count++;
     };
@@ -28253,11 +28265,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         {
-            auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
+            const ggml_tensor * cur_node = cgraph->nodes[i];
+            auto node_flops = ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
+            uint64_t sched_flops = node_flops;
+            if (tdr_clamp_enabled && cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
+                const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
+                if (ne >= 16'000'000ULL) {
+                    sched_flops += ne * 128ULL;
+                }
+            }
 
             // Flush the current batch before recording a node that would push it over the flop threshold
-            if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
+            if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + sched_flops >= flops_per_submit) {
                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
                 ggml_vk_ctx_end(flush_ctx);
                 flush_ctx->exit_tensor_idx = -1;
@@ -28267,7 +28287,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 submit_node_idx = i;
             }
 
-            batch_flops += node_flops;
+            batch_flops += sched_flops;
         }
 
         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
