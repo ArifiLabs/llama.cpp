@@ -315,8 +315,37 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             model.engram_hash((int) e, *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
+        // Trim Windows working-set bloat on the lazy-mapped Engram table (e.g. 103 GiB on DeepSeek-V4.1-763B).
+        // Mirrors qwen4exp.cpp PLE trim: once cumulative faulted rows from prior ubatches reach budget
+        // (default 512 MiB, override via LLAMA_PLE_RELEASE_MIB, disable via LLAMA_PLE_RELEASE=0), unlock
+        // the mapping to standby BEFORE prefetching the current ubatch so OS free RAM stays flat at 32K/64K+.
+        static const bool   release = getenv("LLAMA_PLE_RELEASE") == nullptr || std::string(getenv("LLAMA_PLE_RELEASE")) != "0";
+        static const size_t budget  = (getenv("LLAMA_PLE_RELEASE_MIB") ? strtoull(getenv("LLAMA_PLE_RELEASE_MIB"), nullptr, 10) : 512) << 20;
+        static const void * last_tab = nullptr;
+        static size_t       since    = 0;
+        static bool         mapped   = true;
+        const ggml_tensor * tab = model.per_layer_tok_embd;
+        if (tab && tab->data != last_tab) {
+            last_tab = tab->data;
+            since    = 0;
+            mapped   = true;
+        }
+        if (release && mapped && since >= budget && tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
+            const int64_t t0 = ggml_time_us();
+            if (!llama_release_mapped_pages(tab->data, ggml_nbytes(tab))) {
+                mapped = false;
+                LLAMA_LOG_WARN("%s: Engram release off: table is not a file mapping\n", __func__);
+            } else {
+                LLAMA_LOG_INFO("%s: Engram trim: %zu MiB budget hit, table unlock %.2f ms\n", __func__, budget >> 20,
+                        (ggml_time_us() - t0) / 1000.0);
+            }
+            since = 0;
+        }
         if (model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
+        }
+        if (release && mapped && !all.empty() && tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
+            since += all.size() * std::max<size_t>(tab->nb[1], 4096);
         }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
             if (engram_ids[e]->buffer) {
