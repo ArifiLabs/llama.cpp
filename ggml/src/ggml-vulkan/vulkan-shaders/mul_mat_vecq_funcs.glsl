@@ -233,46 +233,68 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum) * 0.5);
 }
 #elif defined(DATA_A_IQ3_S)
-// ArifiLabs v1.1.0: IQ3_S hardware DP4A (q8_1) MMVQ (16 weights = half of one ib32 sub-block per iter).
-// Exact signed int8 grid values (±1..±15) + 4x dotPacked4x8EXT per 16 weights + A-hoist for DFlash2 batches.
+// ArifiLabs T1-6: IQ3_S full 32-weight sub-block DP4A (q8_1) MMVQ (K_PER_ITER=32).
+// Single d/scale/qh/cache_b_ds load & single FP32 scale multiply across 8x dotPacked4x8EXT per 32 weights.
 struct mmvq_a_t {
-    i32vec4 qs_a;
+    i32vec4 qs_a0;
+    i32vec4 qs_a1;
     FLOAT_TYPE d;
 };
 
 mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
-    const uint ib_k  = ib_a >> 3u;
-    const uint ib32  = ib_a & 7u;
-    const uint qs0   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u]);
-    const uint qs1   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u + 1u]);
-    const uint qh    = uint(data_a[ib_k].qh[ib32]) >> (iqs * 4u);
-    const uint signs = uint(data_a_packed16[ib_k].signs[ib32 * 2u + iqs]);
+    const uint ib_k   = ib_a >> 3u;
+    const uint ib32   = ib_a & 7u;
+    const uint qs0    = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 0u]);
+    const uint qs1    = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 1u]);
+    const uint qs2    = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 2u]);
+    const uint qs3    = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 3u]);
+    const uint qh     = uint(data_a[ib_k].qh[ib32]);
+    const uint signs0 = uint(data_a_packed16[ib_k].signs[ib32 * 2u + 0u]);
+    const uint signs1 = uint(data_a_packed16[ib_k].signs[ib32 * 2u + 1u]);
 
 #ifdef IQ_NO_SHMEM
-    const uint g0 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs0       & 0xFFu) | ((qh & 1u) << 8u))];
-    const uint g1 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u))];
-    const uint g2 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs1       & 0xFFu) | ((qh & 4u) << 6u))];
-    const uint g3 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u))];
+    const uint g0 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs0       & 0xFFu) | ((qh &   1u) << 8u))];
+    const uint g1 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs0 >> 8) & 0xFFu) | ((qh &   2u) << 7u))];
+    const uint g2 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs1       & 0xFFu) | ((qh &   4u) << 6u))];
+    const uint g3 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs1 >> 8) & 0xFFu) | ((qh &   8u) << 5u))];
+    const uint g4 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs2       & 0xFFu) | ((qh &  16u) << 4u))];
+    const uint g5 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs2 >> 8) & 0xFFu) | ((qh &  32u) << 3u))];
+    const uint g6 = iq_grid[IQ3S_GRID_OFFSET / 4u + (( qs3       & 0xFFu) | ((qh &  64u) << 2u))];
+    const uint g7 = iq_grid[IQ3S_GRID_OFFSET / 4u + (((qs3 >> 8) & 0xFFu) | ((qh & 128u) << 1u))];
 #else
-    const uint g0 = iq3s_grid[( qs0       & 0xFFu) | ((qh & 1u) << 8u)];
-    const uint g1 = iq3s_grid[((qs0 >> 8) & 0xFFu) | ((qh & 2u) << 7u)];
-    const uint g2 = iq3s_grid[( qs1       & 0xFFu) | ((qh & 4u) << 6u)];
-    const uint g3 = iq3s_grid[((qs1 >> 8) & 0xFFu) | ((qh & 8u) << 5u)];
+    const uint g0 = iq3s_grid[( qs0       & 0xFFu) | ((qh &   1u) << 8u)];
+    const uint g1 = iq3s_grid[((qs0 >> 8) & 0xFFu) | ((qh &   2u) << 7u)];
+    const uint g2 = iq3s_grid[( qs1       & 0xFFu) | ((qh &   4u) << 6u)];
+    const uint g3 = iq3s_grid[((qs1 >> 8) & 0xFFu) | ((qh &   8u) << 5u)];
+    const uint g4 = iq3s_grid[( qs2       & 0xFFu) | ((qh &  16u) << 4u)];
+    const uint g5 = iq3s_grid[((qs2 >> 8) & 0xFFu) | ((qh &  32u) << 3u)];
+    const uint g6 = iq3s_grid[( qs3       & 0xFFu) | ((qh &  64u) << 2u)];
+    const uint g7 = iq3s_grid[((qs3 >> 8) & 0xFFu) | ((qh & 128u) << 1u)];
 #endif
 
-    const uint m0 = (( signs         & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m1 = (((signs >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m2 = (((signs >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
-    const uint m3 = (((signs >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m0 = (( signs0         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m1 = (((signs0 >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m2 = (((signs0 >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m3 = (((signs0 >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m4 = (( signs1         & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m5 = (((signs1 >>  4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m6 = (((signs1 >>  8u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m7 = (((signs1 >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u;
 
     const uint scale = (uint(data_a[ib_k].scales[ib32 >> 1u]) >> ((ib32 & 1u) * 4u)) & 0xFu;
 
     mmvq_a_t a;
-    a.qs_a = i32vec4(
+    a.qs_a0 = i32vec4(
         int32_t((g0 ^ (m0 * 0xFFu)) + m0),
         int32_t((g1 ^ (m1 * 0xFFu)) + m1),
         int32_t((g2 ^ (m2 * 0xFFu)) + m2),
         int32_t((g3 ^ (m3 * 0xFFu)) + m3)
+    );
+    a.qs_a1 = i32vec4(
+        int32_t((g4 ^ (m4 * 0xFFu)) + m4),
+        int32_t((g5 ^ (m5 * 0xFFu)) + m5),
+        int32_t((g6 ^ (m6 * 0xFFu)) + m6),
+        int32_t((g7 ^ (m7 * 0xFFu)) + m7)
     );
     a.d = FLOAT_TYPE(float(data_a[ib_k].d) * float(1u + 2u * scale));
     return a;
@@ -280,10 +302,14 @@ mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
 
 FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
     int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.x, cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.y, cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.z, cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.w, cache_b_qs[7]);
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
@@ -440,42 +466,64 @@ FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
 #elif defined(DATA_A_IQ3_XXS)
-// ArifiLabs v1.1.4: IQ3_XXS hardware DP4A (q8_1) MMVQ (16 weights per iter, L1 SSBO grid + SWAR signs + DP4A).
+// ArifiLabs T1-6: IQ3_XXS full 32-weight sub-block DP4A (q8_1) MMVQ (K_PER_ITER=32).
+// Single signs/d/cache_b_ds load & single FP32 scale multiply across 8x dotPacked4x8EXT per 32 weights.
 struct mmvq_a_t {
-    i32vec4 qs_a;
+    i32vec4 qs_a0;
+    i32vec4 qs_a1;
     FLOAT_TYPE d;
 };
 
 mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
     const uint ib_k  = ib_a >> 3u;
     const uint ib32  = ib_a & 7u;
-    const uint qs0   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u]);
-    const uint qs1   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + iqs * 2u + 1u]);
+    const uint qs0   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 0u]);
+    const uint qs1   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 1u]);
+    const uint qs2   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 2u]);
+    const uint qs3   = uint(data_a_packed16[ib_k].qs[ib32 * 4u + 3u]);
     const uint signs = pack32(u16vec2(
         data_a_packed16[ib_k].qs[32u + ib32 * 2u],
         data_a_packed16[ib_k].qs[32u + ib32 * 2u + 1u]
     ));
-    const uint s0_7 = bitfieldExtract(signs, int(iqs * 14u),      7);
-    const uint s1_7 = bitfieldExtract(signs, int(iqs * 14u + 7u), 7);
+    const uint s0_7 =  signs         & 0x7Fu;
+    const uint s1_7 = (signs >>  7u) & 0x7Fu;
+    const uint s2_7 = (signs >> 14u) & 0x7Fu;
+    const uint s3_7 = (signs >> 21u) & 0x7Fu;
     const uint s0   = s0_7 | ((bitCount(s0_7) & 1u) << 7u);
     const uint s1   = s1_7 | ((bitCount(s1_7) & 1u) << 7u);
+    const uint s2   = s2_7 | ((bitCount(s2_7) & 1u) << 7u);
+    const uint s3   = s3_7 | ((bitCount(s3_7) & 1u) << 7u);
 
     const uint g0 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs0        & 0xFFu)];
     const uint g1 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs0 >> 8u) & 0xFFu)];
     const uint g2 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs1        & 0xFFu)];
     const uint g3 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs1 >> 8u) & 0xFFu)];
+    const uint g4 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs2        & 0xFFu)];
+    const uint g5 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs2 >> 8u) & 0xFFu)];
+    const uint g6 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ( qs3        & 0xFFu)];
+    const uint g7 = iq_grid[IQ3XXS_GRID_OFFSET / 4u + ((qs3 >> 8u) & 0xFFu)];
 
     const uint m0 = (( s0        & 0xFu) * 0x00204081u) & 0x01010101u;
     const uint m1 = (((s0 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
     const uint m2 = (( s1        & 0xFu) * 0x00204081u) & 0x01010101u;
     const uint m3 = (((s1 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m4 = (( s2        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m5 = (((s2 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m6 = (( s3        & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint m7 = (((s3 >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u;
 
     mmvq_a_t a;
-    a.qs_a = i32vec4(
+    a.qs_a0 = i32vec4(
         int32_t((g0 ^ (m0 * 0xFFu)) + m0),
         int32_t((g1 ^ (m1 * 0xFFu)) + m1),
         int32_t((g2 ^ (m2 * 0xFFu)) + m2),
         int32_t((g3 ^ (m3 * 0xFFu)) + m3)
+    );
+    a.qs_a1 = i32vec4(
+        int32_t((g4 ^ (m4 * 0xFFu)) + m4),
+        int32_t((g5 ^ (m5 * 0xFFu)) + m5),
+        int32_t((g6 ^ (m6 * 0xFFu)) + m6),
+        int32_t((g7 ^ (m7 * 0xFFu)) + m7)
     );
     a.d = FLOAT_TYPE(float(data_a[ib_k].d) * (0.25f + 0.5f * float(signs >> 28u)));
     return a;
@@ -483,10 +531,14 @@ mmvq_a_t mmvq_load_a(const uint ib_a, const uint iqs) {
 
 FLOAT_TYPE mmvq_dot_a(const mmvq_a_t a) {
     int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(a.qs_a.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(a.qs_a.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(a.qs_a.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(a.qs_a.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(a.qs_a0.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.x, cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.y, cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.z, cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(a.qs_a1.w, cache_b_qs[7]);
 
     return FLOAT_TYPE(a.d * cache_b_ds.x * float(q_sum));
 }
