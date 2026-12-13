@@ -994,6 +994,12 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idg_gu);
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            } else if (tname == "q5_0") {
+                // arifi v1.2.7 (T1-5): dense fused gate+up+SwiGLU MMVQ for Q5_0 (OmniVoice + Qwen3-TTS-12Hz Talker).
+                std::map<std::string, std::string> mmvq_gu = merge_maps(mmvq_base, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_gu);
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
             // arifi v1.2.2: expert-grouped multi-column q8_1 DP4A MUL_MAT_ID (MUL_MAT_ID_PACKED, BN=4 & BN=8 via spec const NUM_COLS)
             if (is_moe_packed_q8_1_type(tname)) {
@@ -1770,6 +1776,14 @@ void write_output_files() {
                     src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
                     src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
                 }
+            }
+        } else if (tname == "q5_0") {
+            const std::string n = "gu_" + tname + "_q8_1_f32";
+            hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
             }
         }
         if (is_moe_packed_q8_1_type(tname)) {

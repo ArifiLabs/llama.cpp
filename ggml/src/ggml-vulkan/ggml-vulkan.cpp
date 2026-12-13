@@ -5115,6 +5115,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     struct gu_mmvq_entry { ggml_type type; const char * name; size_t spv_size; const void * spv_data; };
                     const gu_mmvq_entry gu_shaders[] = {
                         {GGML_TYPE_Q4_0,    "mul_mat_vec_gu_q4_0_q8_1_f32",    arr_dmmv_gu_q4_0_q8_1_f32_len[reduc],    arr_dmmv_gu_q4_0_q8_1_f32_data[reduc]},
+                        {GGML_TYPE_Q5_0,    "mul_mat_vec_gu_q5_0_q8_1_f32",    arr_dmmv_gu_q5_0_q8_1_f32_len[reduc],    arr_dmmv_gu_q5_0_q8_1_f32_data[reduc]},
                         {GGML_TYPE_Q8_0,    "mul_mat_vec_gu_q8_0_q8_1_f32",    arr_dmmv_gu_q8_0_q8_1_f32_len[reduc],    arr_dmmv_gu_q8_0_q8_1_f32_data[reduc]},
                         {GGML_TYPE_MXFP4,   "mul_mat_vec_gu_mxfp4_q8_1_f32",   arr_dmmv_gu_mxfp4_q8_1_f32_len[reduc],   arr_dmmv_gu_mxfp4_q8_1_f32_data[reduc]},
                         {GGML_TYPE_NVFP4,   "mul_mat_vec_gu_nvfp4_q8_1_f32",   arr_dmmv_gu_nvfp4_q8_1_f32_len[reduc],   arr_dmmv_gu_nvfp4_q8_1_f32_data[reduc]},
@@ -10264,7 +10265,7 @@ static bool arifi_hc_pre_fuse_env() {
     return enabled;
 }
 
-static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_type src0_type, uint64_t ne01, uint64_t ne10, uint64_t ne11, bool force_f32_acc = false) {
+static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_type src0_type, uint64_t ne01, uint64_t ne10, uint64_t ne11, bool force_f32_acc = false, bool for_fused_gu = false) {
     // arifi lane-296 N12 (row 38): int8 coopmat1 MMQ wins prefill (n >= 48) but loses small-tile widths
     // (n=9..32, served -ub 32). Below cm1_int_min_n, take the f32-B coopmat1 quant kernel instead.
     // arifi v1.1.6: on RDNA3, IQ4_XS narrow-N (n=9..47) FP16-WMMA stalls at ~854 GFLOPS on wide-M/short-K
@@ -10298,11 +10299,12 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
         return (e != nullptr && *e) ? atoi(e) : -1;
     }();
     const bool is_radv = ctx->device->driver_id == vk::DriverId::eMesaRadv;
-    // arifi v1.2.2 + v1.2.5: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4;
+    // arifi v1.2.2 + v1.2.5 + v1.2.7: Q5_K/Q6_K INT8-CM1 beat FP16-WMMA on RDNA3 AMDVLK (+7.8% Nemotron, +5.2% Qwen4;
     // lowering Q5_K min-M 1024 -> 128 accelerates Qwen4 hc_down m=260 k=8192 1.82x and shexp m=512 1.60x + fused GU);
-    // default OFF on Mesa RADV wave64 (SER7 780M 4-corner ablation: +0.75% recovered on Nemotron pp2048).
-    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : (is_radv ? 0 : 2);
-    const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : (is_radv ? 0 : 1);
+    // on Mesa RADV wave64, keep unfused Q5_K/Q6_K on FP16-WMMA (+0.75% Nemotron pp2048), while enabling wide-BN INT8-CM1
+    // fused MUL_MAT_GATE_UP_SWIGLU (for_fused_gu=true) which has no FP16-WMMA fallback and avoids 2nd input load + SwiGLU DRAM traffic.
+    const int q5k_cm1_mode = q5k_cm1_env >= 0 ? q5k_cm1_env : ((is_radv && !for_fused_gu) ? 0 : 2);
+    const int q6k_cm1_mode = q6k_cm1_env >= 0 ? q6k_cm1_env : ((is_radv && !for_fused_gu) ? 0 : 1);
     const bool q5k_cm1_skip = src0_type == GGML_TYPE_Q5_K && ctx->device->architecture == AMD_RDNA3 &&
                               (q5k_cm1_mode == 0 || (q5k_cm1_mode == 1 && ne01 < 1024) || (q5k_cm1_mode >= 2 && ne01 < 128));
     const bool q6k_cm1_skip = src0_type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
@@ -10373,7 +10375,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool force_f32_acc = ggml_prec_get_acc(prec_dst) == GGML_PREC_F32;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool cm1_int_width_ok = arifi_mm_cm1_int_width_ok(ctx, src0->type, ne01, ne10, ne11, force_f32_acc);
+    const bool cm1_int_width_ok = arifi_mm_cm1_int_width_ok(ctx, src0->type, ne01, ne10, ne11, force_f32_acc, fused_gu && !fused_gu_wmma);
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 cm1_int_width_ok &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(prec_dst);
@@ -10695,6 +10697,14 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     return fused_gu_wmma || ws_mode != 0u;
 }
 
+static bool arifi_mmv_fold_ne12_env() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_MMV_FOLD_NE12");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
+
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type, bool is_id = false) {
     if (device->mmvq_mode == 1) {
         return true;
@@ -10916,14 +10926,40 @@ static void ggml_vk_mul_mat_vec_q_f16_tensors(
     const uint64_t ne03 = src0->ne[3];
 
     const uint64_t ne10 = src1->ne[0];
-    const uint64_t ne11 = src1->ne[1];
-    const uint64_t ne12 = src1->ne[2];
+    uint64_t ne11 = src1->ne[1];
+    uint64_t ne12 = src1->ne[2];
     const uint64_t ne13 = src1->ne[3];
 
     const uint64_t ne20 = dst->ne[swap_inputs ? 1 : 0];
-    const uint64_t ne21 = dst->ne[swap_inputs ? 0 : 1];
+    uint64_t ne21 = dst->ne[swap_inputs ? 0 : 1];
     // const uint64_t ne22 = dst->ne[2];
     // const uint64_t ne23 = dst->ne[3];
+
+    // ArifiLabs T1-5: fold broadcast-weight 3D batch [K, 1, B, 1] (2 <= B <= max_cols, ne02=ne03=ne13=1)
+    // into multi-column MMV [K, B, 1, 1] so weights are read ONCE instead of B times (2x-3x less DDR5 traffic
+    // for Breeze-TTS-2 Dual-CFG B=3 / Voice Design B=2 and batched decode). Opt-out: GGML_ARIFI_MMV_FOLD_NE12=0.
+    const bool fused_gu_pre = cgraph != nullptr && ctx->fused_gate_up_swiglu && !swap_inputs;
+    bool fold_ne12_bias_ok = true;
+    if (!fused_gu_pre && cgraph != nullptr && ctx->num_additional_fused_ops > 0) {
+        for (int f = 1; f <= ctx->num_additional_fused_ops; ++f) {
+            const ggml_tensor * add = cgraph->nodes[node_idx + f];
+            const ggml_tensor * prev = cgraph->nodes[node_idx + f - 1];
+            const ggml_tensor * bias = (add->src[0] == prev) ? add->src[1] : add->src[0];
+            if (!bias || !ggml_are_same_shape(bias, dst) || !ggml_is_contiguous(bias)) {
+                fold_ne12_bias_ok = false;
+                break;
+            }
+        }
+    }
+    if (arifi_mmv_fold_ne12_env() && !swap_inputs && !ggml_vk_mmv_exact() && fold_ne12_bias_ok &&
+        ne02 == 1 && ne03 == 1 && ne11 == 1 && ne13 == 1 &&
+        ne12 >= 2 && ne12 <= ggml_vk_mul_mat_vec_max_cols(ctx->device) &&
+        dst->ne[1] == 1 && dst->ne[2] == src1->ne[2] && dst->ne[3] == 1 &&
+        ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        ne11 = ne12;
+        ne21 = ne12;
+        ne12 = 1;
+    }
 
     const uint64_t r2 = ne12 / ne02;
     const uint64_t r3 = ne13 / ne03;
@@ -18623,7 +18659,7 @@ uint32_t ggml_vk_rms_partials_size(ggml_backend_vk_context * ctx, const ggml_ten
     return num_bytes;
 }
 
-static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *dst, const ggml_tensor *src0, const bool has_ff, bool backprop, const uint32_t set_rows_stride) {
+static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *dst, const ggml_tensor *src0, const bool has_ff, bool backprop, const uint32_t set_rows_stride, const ggml_tensor *view = nullptr, const ggml_tensor *set_rows = nullptr) {
     const int n_dims        = ((const int32_t *) dst->op_params)[1];
     const int mode          = ((const int32_t *) dst->op_params)[2];
     const int n_offs        = ((const int32_t *) dst->op_params)[15];
@@ -18653,11 +18689,28 @@ static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *
     uint32_t nb11 = dst->nb[1] / ggml_type_size(dst->type);
     uint32_t nb12 = dst->nb[2] / ggml_type_size(dst->type);
     uint32_t nb13 = dst->nb[3] / ggml_type_size(dst->type);
+    uint32_t is_back_u = backprop ? 1u : 0u;
+
+    if (set_rows_stride != 0) {
+        nb12 = 0u;
+        nb13 = 0u;
+        if (view != nullptr && set_rows != nullptr && view->ne[2] > 1) {
+            const ggml_tensor * idx_t = set_rows->src[1];
+            const bool case_3d_b = (dst->ne[3] == 1 && view->ne[1] == 1 && view->ne[2] == dst->ne[2]);
+            nb13 = (uint32_t)(set_rows->nb[2] / ggml_type_size(set_rows->type));
+            if (case_3d_b) {
+                is_back_u = 2u;
+                nb12 = (idx_t->ne[1] == view->ne[2]) ? 1u : 0u;
+            } else {
+                nb12 = (idx_t->ne[1] == view->ne[2]) ? (uint32_t)dst->ne[2] : 0u;
+            }
+        }
+    }
 
     vk_op_rope_push_constants rope {
         (uint32_t)mode, (uint32_t)ggml_nrows(src0), (uint32_t)n_dims, (uint32_t)n_offs, freq_scale,
         freq_base, ext_factor, attn_factor, {corr_dims[0], corr_dims[1]}, theta_scale, has_ff,
-        { sections[0], sections[1], sections[2], sections[3] }, is_imrope, backprop, set_rows_stride,
+        { sections[0], sections[1], sections[2], sections[3] }, is_imrope, is_back_u, set_rows_stride,
 
         (uint32_t)src0->ne[0],
         (uint32_t)src0->ne[1],
@@ -18820,7 +18873,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
         vk_op_rms_norm_mul_rope_push_constants pc;
         pc.bin = bin;
-        pc.rope = ggml_vk_make_rope_constants(rope, rope->src[0], tensors[4] != nullptr, false, set_rows_stride);
+        const ggml_tensor * rope_view = do_set_rows ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops - 1] : nullptr;
+        pc.rope = ggml_vk_make_rope_constants(rope, rope->src[0], tensors[4] != nullptr, false, set_rows_stride, rope_view, do_set_rows ? rope_dst : nullptr);
 
         const auto & pipelines = has_mul
             ? (tensors[5]->type == GGML_TYPE_F16 ? ctx->device->pipeline_rms_norm_mul_rope_f32_f16 : ctx->device->pipeline_rms_norm_mul_rope_f32_f32)
@@ -18890,7 +18944,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
             auto it_q8 = ctx->rms_norm_mul_q8.find(dst);
             if (it_q8 != ctx->rms_norm_mul_q8.end()) {
                 const bool q8_only = it_q8->second;
-                vk_pipeline q8_pipe = ctx->do_add_rms_partials
+                const bool use_partials_q8 = ctx->do_add_rms_partials && src0->ne[2] == 1;
+                vk_pipeline q8_pipe = use_partials_q8
                     ? (q8_only ? ctx->device->pipeline_rms_norm_mul_partials_q8_only_f32
                                : ctx->device->pipeline_rms_norm_mul_partials_q8_f32)
                     : (q8_only ? ctx->device->pipeline_rms_norm_mul_q8_only_f32
@@ -18907,7 +18962,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                     }
                     vk_op_rms_norm_mul_q8_push_constants pc{};
                     pc.ncols4       = (uint32_t)(src0->ne[0] / 4);
-                    pc.nrows        = (uint32_t)src0->ne[1];
+                    pc.nrows        = (uint32_t)(src0->ne[1] * src0->ne[2]);
                     pc.a_off        = (uint32_t)(get_misalign_bytes(ctx, src0) / sizeof(float));
                     pc.b_off        = (uint32_t)(get_misalign_bytes(ctx, src1) / sizeof(float));
                     pc.d_off        = (uint32_t)(get_misalign_bytes(ctx, dst)  / sizeof(float));
@@ -18919,7 +18974,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                     const vk_subbuffer d_buf  = ggml_vk_tensor_subbuffer(ctx, dst,  true);
                     const vk_subbuffer q8_buf = { ctx->prealloc_y, 0, q8_y_sz };
                     ggml_pipeline_request_descriptor_sets(ctx, q8_pipe, 1);
-                    if (ctx->do_add_rms_partials) {
+                    if (use_partials_q8) {
                         const vk_subbuffer p_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_add_rms_partials, ctx->prealloc_size_add_rms_partials_offset);
                         ggml_vk_dispatch_pipeline(ctx, subctx, q8_pipe, { a_buf, b_buf, d_buf, p_buf, q8_buf }, pc,
                             { CEIL_DIV(pc.ncols4, 64u), pc.nrows, 1u });
@@ -19220,7 +19275,9 @@ void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     }
 
     ggml_vk_op_f32<vk_op_rope_push_constants>(ctx, subctx, src0, src1, src2, src3, dst, GGML_OP_ROPE,
-        ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride));
+        ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride,
+            ctx->num_additional_fused_ops > 0 ? cgraph->nodes[node_idx + 1] : nullptr,
+            ctx->num_additional_fused_ops > 0 ? cgraph->nodes[node_idx + 2] : nullptr));
 }
 
 void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -20221,7 +20278,7 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
     const bool is_id = (m0->op == GGML_OP_MUL_MAT_ID && m1->op == GGML_OP_MUL_MAT_ID);
     const bool is_mm = (m0->op == GGML_OP_MUL_MAT    && m1->op == GGML_OP_MUL_MAT);
     if (is_id && (mode & 1) == 0) { return 0; }
-    if (is_mm && (mode & 2) == 0 && !arifi_mm_cm1_gu_env()) { return 0; }
+    if (is_mm && (mode & 3) == 0 && !arifi_mm_cm1_gu_env()) { return 0; }
     if (!is_id && !is_mm) { return 0; }
 
     const bool m0_is_gate = (glu->src[0] == m0 && glu->src[1] == m1);
@@ -20373,11 +20430,20 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             return 0;
         }
         if (ne11 <= ggml_vk_mul_mat_vec_max_cols(ctx->device)) {
-            if ((mode & 2) == 0) {
+            uint64_t eff_ne11 = ne11;
+            if (arifi_mmv_fold_ne12_env() && gate_w->ne[2] == 1 && gate_w->ne[3] == 1 &&
+                ne11 == 1 && src1->ne[2] >= 2 && src1->ne[2] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[3] == 1 &&
+                glu->ne[1] == 1 && glu->ne[2] == src1->ne[2] && glu->ne[3] == 1) {
+                eff_ne11 = src1->ne[2];
+            }
+            // ArifiLabs T1-5: dense MMVQ fused gate+up+SwiGLU auto-enables for batched/verify eff_ne11 >= 2
+            // (e.g. Breeze-TTS-2 Dual-CFG B=2..3 folded ne12 and speculative verify M=2..8, -5.6% latency and
+            // -2 barriers/layer) while keeping M=1 dense opt-in via mode bit 1 (GGML_ARIFI_GATE_UP_SWIGLU=3).
+            if ((mode & 2) == 0 && !((mode & 1) != 0 && eff_ne11 >= 2)) {
                 return 0;
             }
-            const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, gate_w->type);
-            if (!use_q8 || ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type][ne11 - 1] == nullptr) {
+            const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, eff_ne11, ne10, gate_w->type);
+            if (!use_q8 || ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type][eff_ne11 - 1] == nullptr) {
                 return 0;
             }
             return 1;
@@ -20388,7 +20454,7 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             gate_w->ne[2] == 1 && gate_w->ne[3] == 1 &&
             src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ctx->device->coopmat_int_support && !ctx->device->coopmat2 && allows_q8 &&
-            arifi_mm_cm1_int_width_ok(ctx, gate_w->type, ne01, ne10, ne11) &&
+            arifi_mm_cm1_int_width_ok(ctx, gate_w->type, ne01, ne10, ne11, false, true) &&
             ggml_prec_get_acc(gate_node) == ggml_prec_get_acc(up_node)) {
             const vk_matmul_pipeline_key gu_key{gate_w->type, GGML_TYPE_Q8_1, false, false, false, true};
             auto it = ctx->device->pipeline_matmul.find(gu_key);
@@ -24375,26 +24441,42 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
     const ggml_tensor *view = cgraph->nodes[node_idx + 1];
     const ggml_tensor *set_rows = cgraph->nodes[node_idx + 2];
 
-    // The set_rows epilogue uses one index per ne2 slice and does not encode ne3.
-    if (rope->src[0]->ne[3] != 1) {
-        return false;
-    }
+    // ArifiLabs T1-5: support both 2D SET_ROWS [ne0*ne1, T, 1] and 3D batched KV SET_ROWS [ne0*ne1, T, B]
+    // (covers Breeze-TTS-2 B=2..3 Dual-CFG / Voice Design as well as standard 2D LLMs).
+    static const bool rope_sr_3d_env = [] {
+        const char * e = getenv("GGML_ARIFI_ROPE_SET_ROWS_3D");
+        return !(e != nullptr && e[0] == '0');
+    }();
 
     if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
         return false;
     }
 
     // The shader reads each aligned I64 index as a uvec2 and uses its low 32 bits.
-    if (set_rows->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(set_rows->src[1]) ||
-        set_rows->nb[0] != ggml_type_size(set_rows->type) || get_misalign_bytes(ctx, set_rows->src[1]) != 0) {
+    const ggml_tensor * idx_t = set_rows->src[1];
+    if (idx_t->type != GGML_TYPE_I64 || !ggml_is_contiguous(idx_t) ||
+        set_rows->nb[0] != ggml_type_size(set_rows->type) || get_misalign_bytes(ctx, idx_t) != 0) {
         return false;
     }
 
-    // SET_ROWS consumes one flattened [ne0*ne1] row for each ne2 slice.
-    if (!ggml_is_contiguous(view) ||
-        view->ne[0] != rope->ne[0] * rope->ne[1] || view->ne[1] != rope->ne[2] ||
-        view->ne[2] != 1 || view->ne[3] != 1 ||
-        ggml_nelements(set_rows->src[1]) != rope->ne[2]) {
+    if (!ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1] || view->ne[3] != 1 ||
+        set_rows->ne[3] != 1 || set_rows->ne[2] != view->ne[2] ||
+        (set_rows->nb[2] % ggml_type_size(set_rows->type)) != 0 ||
+        idx_t->ne[2] != 1 || idx_t->ne[3] != 1) {
+        return false;
+    }
+
+    const bool layout_2d_or_3da =
+        (view->ne[1] == rope->ne[2] && view->ne[2] == rope->ne[3] &&
+         idx_t->ne[0] == rope->ne[2] && (idx_t->ne[1] == 1 || idx_t->ne[1] == view->ne[2]));
+    const bool layout_3db =
+        (rope->src[0]->ne[3] == 1 && view->ne[1] == 1 && view->ne[2] == rope->ne[2] && view->ne[2] > 1 &&
+         idx_t->ne[0] == 1 && (idx_t->ne[1] == 1 || idx_t->ne[1] == view->ne[2]));
+
+    if (!layout_2d_or_3da && !layout_3db) {
+        return false;
+    }
+    if (!rope_sr_3d_env && (rope->src[0]->ne[3] != 1 || view->ne[2] != 1)) {
         return false;
     }
 
@@ -26329,8 +26411,9 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
             continue;
         }
         if (src0->ne[0] <= 0 || (src0->ne[0] % 128) != 0 ||
-            src0->ne[1] <= 0 || (uint64_t)src0->ne[1] > max_wg_x ||
-            src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src0->ne[1] <= 0 || src0->ne[2] <= 0 ||
+            (uint64_t)src0->ne[1] * (uint64_t)src0->ne[2] > max_wg_x ||
+            src0->ne[3] != 1 ||
             !ggml_are_same_shape(src0, mul) ||
             src1->ne[0] != src0->ne[0] || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
             continue;
@@ -26396,10 +26479,16 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
         const bool is_mmv = (mm->ne[1] == 1 ||
             (mm->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && s1->ne[2] * s1->ne[3] == 1));
         if (is_mmv) {
+            uint64_t eff_ne11 = s1->ne[1];
+            if (arifi_mmv_fold_ne12_env() && s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[1] == 1 &&
+                s1->ne[2] >= 2 && s1->ne[2] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && s1->ne[3] == 1 &&
+                mm->ne[1] == 1 && mm->ne[2] == s1->ne[2] && mm->ne[3] == 1 && !ggml_vk_mmv_exact()) {
+                eff_ne11 = s1->ne[2];
+            }
             return ctx->device->integer_dot_signed &&
-                   !(ggml_vk_mmv_exact() && s1->ne[1] > 1) &&
-                   ggml_vk_should_use_mmvq(ctx->device, s0->ne[1], s1->ne[1], s1->ne[0], s0->type) &&
-                   ggml_vk_get_dequantize_mul_mat_vec(ctx, s0->type, GGML_TYPE_Q8_1, s1->ne[1], mm->ne[0], s0->ne[0]) != nullptr;
+                   !(ggml_vk_mmv_exact() && eff_ne11 > 1) &&
+                   ggml_vk_should_use_mmvq(ctx->device, s0->ne[1], eff_ne11, s1->ne[0], s0->type) &&
+                   ggml_vk_get_dequantize_mul_mat_vec(ctx, s0->type, GGML_TYPE_Q8_1, eff_ne11, mm->ne[0], s0->ne[0]) != nullptr;
         }
         const bool cm1_ok = arifi_mm_cm1_int_width_ok(ctx, s0->type, s0->ne[1], s1->ne[0], s1->ne[1]);
         const bool can_q  = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) && cm1_ok;

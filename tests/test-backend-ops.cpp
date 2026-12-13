@@ -3285,6 +3285,7 @@ struct test_rms_norm_mul_q8 : public test_case {
     const ggml_type qtype;
     const int pattern; // 0 = single MUL_MAT, 1 = Q/K/V, 2 = GATE_UP_SWIGLU, 3 = ADD + RMS_NORM_MUL + MUL_MAT
     const bool unaligned;
+    const int64_t ne2;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3294,25 +3295,31 @@ struct test_rms_norm_mul_q8 : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR6(ne0, ne1, m_out, qtype, pattern, unaligned);
+        return VARS_TO_STR7(ne0, ne1, ne2, m_out, qtype, pattern, unaligned);
     }
 
-    test_rms_norm_mul_q8(int64_t ne0, int64_t ne1, int64_t m_out, ggml_type qtype, int pattern, bool unaligned = false)
-        : ne0(ne0), ne1(ne1), m_out(m_out), qtype(qtype), pattern(pattern), unaligned(unaligned) {}
+    test_rms_norm_mul_q8(int64_t ne0, int64_t ne1, int64_t m_out, ggml_type qtype, int pattern, bool unaligned = false, int64_t ne2 = 1)
+        : ne0(ne0), ne1(ne1), m_out(m_out), qtype(qtype), pattern(pattern), unaligned(unaligned), ne2(ne2) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = nullptr;
         if (unaligned) {
-            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 + 2);
-            x = ggml_view_2d(ctx, base, ne0, ne1, ne0 * sizeof(float), 2 * sizeof(float));
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 * ne2 + 2);
+            x = ne2 > 1
+                ? ggml_view_3d(ctx, base, ne0, ne1, ne2, ne0 * sizeof(float), ne0 * ne1 * sizeof(float), 2 * sizeof(float))
+                : ggml_view_2d(ctx, base, ne0, ne1, ne0 * sizeof(float), 2 * sizeof(float));
             if (gf) {
                 ggml_build_forward_expand(gf, x);
             }
         } else {
-            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            x = ne2 > 1
+                ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
+                : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
         }
         if (pattern == 3) {
-            ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_tensor * res = ne2 > 1
+                ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
+                : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
             x = ggml_add(ctx, x, res);
         }
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
@@ -3348,6 +3355,94 @@ struct test_rms_norm_mul_q8 : public test_case {
 
     double max_nmse_err() override {
         return pattern == 4 ? 1e-7 : 5e-4;
+    }
+};
+
+// ArifiLabs T1-5: 3D batched KV cache ROPE + VIEW + SET_ROWS (and 5-op RMS_NORM + MUL + ROPE + VIEW + SET_ROWS)
+// with Llama-3 freq_factors and both 3D-A ([hd, nh, T, B]) and 3D-B ([hd, nh, B, 1]) layouts.
+struct test_rope_set_rows_3d : public test_case {
+    const int64_t hd;
+    const int64_t nh;
+    const int64_t T;
+    const int64_t B;
+    const int64_t b_idx; // 1 = broadcast row_idx, B = per-batch row_idx
+    const int mode;      // GGML_ROPE_TYPE_NORMAL or GGML_ROPE_TYPE_NEOX
+    const ggml_type dst_type;
+    const bool layout_3db;
+    const bool with_rms_mul;
+    const bool with_ff;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_SET_ROWS_3D";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(hd, nh, T, B, b_idx, mode, dst_type, layout_3db) +
+               ",with_rms_mul=" + std::to_string(with_rms_mul) + ",with_ff=" + std::to_string(with_ff);
+    }
+
+    test_rope_set_rows_3d(int64_t hd, int64_t nh, int64_t T, int64_t B, int64_t b_idx, int mode,
+                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff)
+        : hd(hd), nh(nh), T(T), B(B), b_idx(b_idx), mode(mode), dst_type(dst_type),
+          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = layout_3db
+            ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, B)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, nh, T, B);
+        ggml_set_name(x, "x");
+        ggml_tensor * cur = x;
+        if (with_rms_mul) {
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+            ggml_set_name(w, "w");
+            cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), w);
+        }
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, layout_3db ? B : T);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * ff = with_ff ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd / 2) : nullptr;
+        if (ff) {
+            ggml_set_name(ff, "ff");
+        }
+        ggml_tensor * r = ggml_rope_ext(ctx, cur, pos, ff, (int) hd, mode, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * v = ggml_view_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B,
+                                       hd * nh * sizeof(float), hd * nh * (layout_3db ? 1 : T) * sizeof(float), 0);
+        ggml_tensor * kv = ggml_new_tensor_3d(ctx, dst_type, hd * nh, 32, B);
+        ggml_set_name(kv, "kv");
+        ggml_tensor * row_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, layout_3db ? 1 : T, b_idx);
+        ggml_set_name(row_idx, "row_idx");
+        ggml_tensor * out = ggml_set_rows(ctx, kv, v, row_idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int32_t)(3 + i);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "row_idx") == 0) {
+                std::vector<int64_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int64_t)((5 + i * 3) % 32);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "ff") == 0) {
+                std::vector<float> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = 1.0f + 0.125f * (float)(i % 8);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "kv") == 0) {
+                std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, zeros.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return dst_type == GGML_TYPE_F16 ? 5e-4 : 1e-5;
     }
 };
 
@@ -14656,6 +14751,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, 256, GGML_TYPE_Q5_K, 3, false));
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, 256, GGML_TYPE_Q5_K, 3, true));
     }
+    // ArifiLabs T1-5: 3D batched B=2,3 Breeze-TTS-2 / Voice Design hot shapes (RMS_NORM_MUL_Q8 + ne12->ne11 MMVQ fold + fused GU)
+    for (int64_t ne2 : {2, 3}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 0, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 1, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 1024, GGML_TYPE_Q4_K, 3, false, ne2));
+    }
+    // ArifiLabs T1-5: 3D batched KV ROPE_VIEW_SET_ROWS & 5-op RMS_NORM_MUL_ROPE_VIEW_SET_ROWS (with Llama-3 freq_factors)
+    for (ggml_type dt : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+            for (bool with_rms : {false, true}) {
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, false, with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, false, with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 4, 3, 3, mode, dt, false, with_rms, false));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true));
+            }
+        }
+    }
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
@@ -17136,6 +17252,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens, true)); // synthetic, no gated model uses this width
         test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, n_tokens, true)); // Qwen4-Exp (Qwen3.8-Flash-Next)
     }
+
+    // ArifiLabs T1-5 / T1-9 perf cases: Breeze-TTS-2 Dual-CFG (B=1,2,3), Qwen3-TTS-12Hz Q5_0, Qwen3/OmniVoice/LLM ADD+RMS_NORM_MUL_Q8, 3D ROPE+SET_ROWS
+    for (int64_t ne2 : {1, 2, 3}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 0, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 1024, GGML_TYPE_Q4_K, 3, false, ne2));
+    }
+    for (int64_t ne1 : {1, 8, 64, 256}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, ne1, 3072, GGML_TYPE_Q5_0, 3, false, 1));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 6144, GGML_TYPE_Q4_K, 3, false, 1));
+    }
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, false, true,  true));
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, true,  true,  true));
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NEOX,   GGML_TYPE_F16, false, false, true));
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
