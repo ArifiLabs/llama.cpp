@@ -399,6 +399,7 @@ llama_context::llama_context(
     cparams.photon_open       = params.photon_open;
     cparams.kv_size_init      = params.kv_size_init;
     cparams.kv_tail           = params.kv_tail;
+    cparams.moe_k             = params.moe_k;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -537,6 +538,10 @@ llama_context::llama_context(
     }
     if (cparams.kv_tail > 0) {
         LLAMA_LOG_INFO("%s: kv_tail               = %u\n", __func__, cparams.kv_tail);
+    }
+    if (cparams.moe_k > 0 && hparams.n_expert > 0) {
+        LLAMA_LOG_INFO("%s: moe_k                 = %u (train=%u, n_expert=%u, token_alpha=auto)\n",
+                __func__, cparams.moe_k, hparams.n_expert_used_max(), hparams.n_expert);
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -3466,6 +3471,12 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    if (cparams.moe_k > 0 && model.hparams.n_expert > 0) {
+        const uint32_t extra_k = cparams.moe_k > model.hparams.n_expert_used_max()
+            ? (cparams.moe_k - model.hparams.n_expert_used_max()) : 0u;
+        res += (8u + 2u * extra_k) * model.hparams.n_layer_all;
+    }
+
     // a looped recurrent-core adapter replays core layers with workspace/mixer/LoRA ops
     if (model.loop_extra_layers() > 0) {
         res += 256u*model.loop_extra_layers() + 512u;
@@ -5081,6 +5092,7 @@ llama_context_params llama_context_default_params() {
         /*.photon_open                 =*/ -1.0f,
         /*.kv_size_init                =*/ 0,
         /*.kv_tail                     =*/ 0,
+        /*.moe_k                       =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

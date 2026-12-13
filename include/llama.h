@@ -470,6 +470,7 @@ extern "C" {
         float   photon_open;      // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio in [0.0, 1.0] (< 0 = disabled)
         uint32_t kv_size_init;    // initial KV cache allocation per sequence when growing dynamically (0 = disabled, allocate full n_ctx)
         uint32_t kv_tail;         // opt-in native Vulkan FP16 KV precision tail size (tokens, power-of-2 in [64, 2048], 0 = disabled)
+        uint32_t moe_k;           // runtime MoE active-expert count override (0 = model default; L1-normalized MoEs auto-apply token_alpha Eq. 4 norm correction)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

@@ -2054,6 +2054,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.photon_open       = params.photon_open;
     cparams.kv_size_init      = params.kv_size_init;
     cparams.kv_tail           = params.kv_tail;
+    cparams.moe_k             = params.moe_k;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

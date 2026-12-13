@@ -1864,6 +1864,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_TAIL"));
     add_opt(common_arg(
+        {"--moe-k"}, "N",
+        "override MoE active experts per token at inference (0 = model default; L1-normalized MoEs auto-apply token_alpha Eq. 4 norm correction to prevent quality collapse when N != k_train)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::runtime_error(string_format("error: --moe-k must be >= 0 (got %d)\n", value));
+            }
+            params.moe_k = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_K"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

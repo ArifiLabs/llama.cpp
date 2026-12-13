@@ -2553,58 +2553,123 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // Runtime --moe-k N override with token_alpha (Eq. 4, arXiv:2612.13386) L1 routing norm correction.
+    // When r != k_train on an L1-normalized MoE (excluding Gemma4 which applies post-MoE RMSNorm),
+    // normalizing the top-r expert weights by sum(top_k_train) instead of sum(top_r) preserves the
+    // trained residual norm scale across both Turbo (r < k_train) and Quality (r > k_train) modes.
+    const int64_t k_train = n_expert_used;
+    const bool moe_k_override = cparams.moe_k > 0 && selected_experts_in == nullptr
+        && n_expert > 1 && !(arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert);
+    if (moe_k_override) {
+        n_expert_used = std::min<int64_t>((int64_t) cparams.moe_k, n_expert);
+    }
+    const bool use_token_alpha = moe_k_override && n_expert_used != k_train && norm_w
+        && arch != LLM_ARCH_GEMMA4
+        && gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT
+        && k_train > 0 && k_train <= n_expert
+        && []() {
+            static const int v = []() {
+                const char * e = std::getenv("LLAMA_ARIFI_MOE_TOKEN_ALPHA");
+                return (e && e[0] != '\0') ? std::atoi(e) : 1;
+            }();
+            return v != 0;
+        }();
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
-    if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
-    }
-    cb(selected_experts, "ffn_moe_topk", il);
+    ggml_tensor * weights = nullptr;
 
-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
-    } else {
+    if (use_token_alpha) {
+        const int64_t k_max = std::max(n_expert_used, k_train);
+        ggml_tensor * selected_max = ggml_argsort_top_k(ctx0, selection_probs, k_max); // [k_max, n_tokens]
+        cb(selected_max->src[0], "ffn_moe_argsort", il);
+
+        selected_experts = (n_expert_used == k_max)
+            ? selected_max
+            : ggml_view_2d(ctx0, selected_max, n_expert_used, n_tokens, selected_max->nb[1], 0);
+        cb(selected_experts, "ffn_moe_topk", il);
+
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
-    }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
-    cb(weights, "ffn_moe_weights", il);
+        ggml_tensor * weights_max = ggml_get_rows(ctx0, probs, selected_max); // [1, k_max, n_tokens]
+        ggml_tensor * weights_max_2d = ggml_reshape_2d(ctx0, weights_max, k_max, n_tokens); // [k_max, n_tokens]
 
-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        // the weights are indexed by the experts, the ids below select the adjugate experts
-        // TODO: Use scalar div instead when/if implemented
-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
-    }
+        ggml_tensor * weights_r_2d = (n_expert_used == k_max)
+            ? weights_max_2d
+            : ggml_cont(ctx0, ggml_view_2d(ctx0, weights_max_2d, n_expert_used, n_tokens, weights_max_2d->nb[1], 0));
+        ggml_tensor * weights_k_2d = (k_train == k_max)
+            ? weights_max_2d
+            : ggml_cont(ctx0, ggml_view_2d(ctx0, weights_max_2d, k_train, n_tokens, weights_max_2d->nb[1], 0));
+        cb(weights_r_2d, "ffn_moe_weights", il);
 
-    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
-        cb(weights, "ffn_moe_weights_softmax", il);
-    }
-
-    if (norm_w) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights_k_2d); // [1, n_tokens] = sum(top_k_train)
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {
-            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
-            // Avoid division by zero, clamp to smallest number representable by F16
             weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
         }
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
-        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+        weights = ggml_div(ctx0, weights_r_2d, weights_sum); // [n_expert_used, n_tokens]
         cb(weights, "ffn_moe_weights_norm", il);
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+    } else {
+        if (selected_experts == nullptr) {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        }
+        cb(selected_experts, "ffn_moe_topk", il);
+
+        if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+            probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
+        } else {
+            probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+        }
+
+        weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+        cb(weights, "ffn_moe_weights", il);
+
+        if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+            // the weights are indexed by the experts, the ids below select the adjugate experts
+            // TODO: Use scalar div instead when/if implemented
+            ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+        }
+
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+            cb(weights, "ffn_moe_weights_softmax", il);
+        }
+
+        if (norm_w) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+
+            ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+            cb(weights_sum, "ffn_moe_weights_sum", il);
+
+            if (arch == LLM_ARCH_DEEPSEEK41) {
+                // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
+                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+            } else if (hparams.expert_weights_norm_eps > 0.0f) {
+                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
+            } else {
+                // Avoid division by zero, clamp to smallest number representable by F16
+                weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            }
+            cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+
+            weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+            cb(weights, "ffn_moe_weights_norm", il);
+
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        }
     }
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
@@ -2872,7 +2937,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = moe_k_override ? (uint32_t) n_expert_used : hparams.n_expert_used(il);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
