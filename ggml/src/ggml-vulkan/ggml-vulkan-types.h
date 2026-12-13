@@ -1693,6 +1693,18 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, small_upload_buf;
     vk_buffer photon_atom_buf, photon_hscore_buf, photon_opened_buf, photon_bscore_buf;
     vk_buffer kv_tail_mask_buf, kv_tail_idx_buf, kv_tail_sel_buf;
+    struct vk_mask_opt_cache_entry {
+        vk_buffer buf;
+        uint64_t  epoch   = 0;
+        VkBuffer  src_buf = VK_NULL_HANDLE;
+        vk::DeviceSize src_off = 0;
+        uint32_t  nem0 = 0, nem1 = 0, nem2 = 0, nem3 = 0;
+        uint32_t  nbm1 = 0, nbm2 = 0, nbm3 = 0;
+        uint32_t  Br   = 0, Bc   = 0;
+    };
+    vk_mask_opt_cache_entry mask_opt_cache[2];
+    uint64_t mask_opt_cache_epoch = 0;
+    uint32_t mask_opt_cache_next  = 0;
     size_t small_upload_off = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

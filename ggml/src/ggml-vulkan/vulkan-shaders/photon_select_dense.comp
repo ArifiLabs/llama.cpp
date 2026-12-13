@@ -37,6 +37,7 @@ layout (push_constant) uniform parameter {
     float open_ratio;
     uint gqa_tok;
     uint n_groups;
+    uint local_win_blks;
 } p;
 
 const uint WG_U = uint(WG_SIZE);
@@ -223,7 +224,8 @@ void main() {
     uint my_fixed_full = 0u;
     for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
         if (data_opened[om_base + blk] == 3u) {
-            if (blk == first_full || blk == last_full || blk == prev_full) {
+            if (blk == first_full || blk == last_full || blk == prev_full ||
+                (p.local_win_blks > 2u && last_full != 0xFFFFFFFFu && blk + p.local_win_blks > last_full)) {
                 data_opened[om_base + blk] = 1u;
                 my_fixed_full += 1u;
             } else {

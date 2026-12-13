@@ -14118,60 +14118,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                         fa_n_kv_max_hint > 0 && skip_dequant_ratio_eff > 0 &&
                                         (int64_t)KV >= std::max<int64_t>(mask_is_i32_idx ? 2048 : 4096, skip_dequant_ratio_eff * (int64_t)fa_n_kv_max_hint) &&
                                         ggml_vk_fa_sparse_prefill_gqa(dst, mask, k, v, k->type, v->type, KV, nem0, ctx->device->coopmat2);
-    // arifi v1.2.2-rc4 / v1.2.5: PHOTON-Hopfield precheck (evaluated before use_dequant_kv so prefill can optionally skip full-KV FP16 dequant)
-    const int32_t photon_mode_req = ggml_get_op_params_i32(dst, 5);
-    const float   photon_param    = ggml_get_op_params_f32(dst, 6);
-    const ggml_tensor * photon_full_mask = (photon_mode_req == 1) ? dst->src[8] : mask;
-    const uint32_t photon_k_type = ggml_vk_photon_kv_type_code(k->type);
-    const uint32_t photon_v_type = ggml_vk_photon_kv_type_code(v->type);
-    const uint32_t photon_k_ub   = ggml_vk_photon_kv_unit_bytes(k->type);
-    const uint32_t photon_v_ub   = ggml_vk_photon_kv_unit_bytes(v->type);
-    static const bool photon_prefill_env = [] {
-        const char * s = getenv("GGML_ARIFI_PHOTON_PREFILL");
-        return !(s && s[0] == '0');
-    }();
-    const bool photon_prefill_ok = photon_prefill_env &&
-                                   photon_mode_req == 2 &&
-                                   ctx->device->photon_supported &&
-                                   fa_n_kv_max_hint == 0 &&
-                                   !kv_rows && !bias_indexed &&
-                                   q->type == GGML_TYPE_F32 &&
-                                   ggml_get_op_params_f32(dst, 1) == 0.0f &&
-                                   ggml_get_op_params_f32(dst, 2) == 0.0f &&
-                                   mask != nullptr && mask->type == GGML_TYPE_F16 &&
-                                   HSK == HSV && HSK <= 512 && (HSK % 8) == 0 &&
-                                   photon_k_type != 0xFFFFFFFFu && photon_v_type != 0xFFFFFFFFu &&
-                                   (nbk1 % photon_k_ub == 0 && nbk2 % photon_k_ub == 0 && nbk3 % photon_k_ub == 0) &&
-                                   (nbv1 % photon_v_ub == 0 && nbv2 % photon_v_ub == 0 && nbv3 % photon_v_ub == 0) &&
-                                   (nbq1 % 4 == 0 && nbq2 % 4 == 0 && nbq3 % 4 == 0) &&
-                                   nek2 == nev2 && nek3 == nev3 &&
-                                   qk_ratio >= 1 && qk_ratio <= 16 && qk_ratio * nek2 == neq2 && neq2 <= 128 &&
-                                   neq1 >= 32 && KV >= 4096 && k->buffer != nullptr &&
-                                   nem0 == KV && nem1 >= neq1 && nem2 == 1 && nem3 == neq3 &&
-                                   photon_param > 0.0f && photon_param < 0.999f;
-    const bool use_dequant_kv = !sparse_skip_dequant_kv &&
-                                ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
-                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
-                                k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
-                                k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
-                                dequant_kv_sz <= ctx->device->max_buffer_size &&
-                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
-                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
-                                // RDNA4 regresses with the f16 scratch at head size 512 (Gemma 4 global layers)
-                                (kv_raw_strided ||
-                                 !(ctx->device->architecture == vk_device_architecture::AMD_RDNA4 && (HSK > 256 || HSV > 256))) &&
-                                // Intel Xe1 regresses, see PR 25494
-                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-                                 (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
-                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
-    const bool use_kv_rows = kv_rows && !use_dequant_kv;
-    const bool compact_kv = kv_rows && use_dequant_kv;
-    // RDNA4 direct flip is slower on the head-major scratch
-    const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
-    const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
-    const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
-
+    // arifi v1.2.2-rc4 / v1.2.7 (T1-4): PHOTON-Hopfield precheck + kv_tail bank lookup
+    // (evaluated before use_dequant_kv so PHOTON prefill can skip full-KV FP16 dequant when kv_tail is inactive)
     vk_kv_tail_bank * k_tail = nullptr;
     vk_kv_tail_bank * v_tail = nullptr;
     uint32_t k_tail_s0 = 0u, v_tail_s0 = 0u;
@@ -14194,11 +14142,84 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
     vk_kv_tail_bank * ref_tail = k_tail ? k_tail : v_tail;
     const uint32_t kv_tail_s0  = k_tail ? k_tail_s0 : v_tail_s0;
+
+    const int32_t photon_mode_req = ggml_get_op_params_i32(dst, 5);
+    const float   photon_param    = ggml_get_op_params_f32(dst, 6);
+    const ggml_tensor * photon_full_mask = (photon_mode_req == 1) ? dst->src[8] : mask;
+    const uint32_t photon_k_type = ggml_vk_photon_kv_type_code(k->type);
+    const uint32_t photon_v_type = ggml_vk_photon_kv_type_code(v->type);
+    const uint32_t photon_k_ub   = ggml_vk_photon_kv_unit_bytes(k->type);
+    const uint32_t photon_v_ub   = ggml_vk_photon_kv_unit_bytes(v->type);
+    static const bool photon_prefill_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_PREFILL");
+        return !(s && s[0] == '0');
+    }();
+    static const bool photon_bias_banded_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_BIAS_BANDED");
+        return !(s && s[0] == '0');
+    }();
+    static const int photon_prefill_skip_dequant_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_PREFILL_SKIP_DEQUANT");
+        return (s != nullptr && *s) ? atoi(s) : 0;
+    }();
+    const bool photon_bias_banded_zero_tail = bias_banded && bias->op != GGML_OP_SUB &&
+                                              bias_bins > 0 &&
+                                              (per_query_sink || (sinks != nullptr && neq1 == 1 && sinks->op != GGML_OP_FILL));
+    const bool photon_bias_banded_pf_ok  = photon_bias_banded_env && photon_bias_banded_zero_tail && (bias_bins - 1u) <= 2048u;
+    const bool photon_bias_banded_dec_ok = photon_bias_banded_env && photon_bias_banded_zero_tail && (bias_bins - 1u) <= 1024u;
+    const bool photon_prefill_ok = photon_prefill_env &&
+                                   photon_mode_req == 2 &&
+                                   ctx->device->photon_supported &&
+                                   fa_n_kv_max_hint == 0 &&
+                                   !kv_rows && (!bias_indexed || photon_bias_banded_pf_ok) &&
+                                   q->type == GGML_TYPE_F32 &&
+                                   ggml_get_op_params_f32(dst, 1) == 0.0f &&
+                                   ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                                   mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                                   HSK == HSV && HSK <= 512 && (HSK % 8) == 0 &&
+                                   photon_k_type != 0xFFFFFFFFu && photon_v_type != 0xFFFFFFFFu &&
+                                   (nbk1 % photon_k_ub == 0 && nbk2 % photon_k_ub == 0 && nbk3 % photon_k_ub == 0) &&
+                                   (nbv1 % photon_v_ub == 0 && nbv2 % photon_v_ub == 0 && nbv3 % photon_v_ub == 0) &&
+                                   (nbq1 % 4 == 0 && nbq2 % 4 == 0 && nbq3 % 4 == 0) &&
+                                   nek2 == nev2 && nek3 == nev3 &&
+                                   qk_ratio >= 1 && qk_ratio <= 16 && qk_ratio * nek2 == neq2 && neq2 <= 128 &&
+                                   neq1 >= 32 && KV >= 4096 && k->buffer != nullptr &&
+                                   nem0 == KV && nem1 >= neq1 && nem2 == 1 && nem3 == neq3 &&
+                                   photon_param > 0.0f && photon_param < 0.999f;
+    const bool photon_skip_dequant_kv = photon_prefill_skip_dequant_env > 0 &&
+                                        photon_prefill_ok && !kv_rows && k_quant && v_quant &&
+                                        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_F8_E4M3 || k->type == GGML_TYPE_IQ4_NL || k->type == GGML_TYPE_IQ2_NL) &&
+                                        (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_F8_E4M3 || v->type == GGML_TYPE_IQ4_NL || v->type == GGML_TYPE_IQ2_NL) &&
+                                        KV >= 8192 && !ctx->device->coopmat2 &&
+                                        (ref_tail == nullptr || photon_prefill_skip_dequant_env >= 2);
+    const bool use_dequant_kv = !sparse_skip_dequant_kv && !photon_skip_dequant_kv &&
+                                ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+                                k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
+                                k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
+                                v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
+                                dequant_kv_sz <= ctx->device->max_buffer_size &&
+                                dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
+                                (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
+                                // RDNA4 regresses with the f16 scratch at head size 512 (Gemma 4 global layers)
+                                (kv_raw_strided ||
+                                 !(ctx->device->architecture == vk_device_architecture::AMD_RDNA4 && (HSK > 256 || HSV > 256))) &&
+                                // Intel Xe1 regresses, see PR 25494
+                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
+                                 (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
+                                (!ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
+    const bool use_kv_rows = kv_rows && !use_dequant_kv;
+    const bool compact_kv = kv_rows && use_dequant_kv;
+    // RDNA4 direct flip is slower on the head-major scratch
+    const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
+    const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
+    const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
+
     const bool kv_tail_scatter = use_dequant_kv && ref_tail != nullptr && !copy_dense_kv && !compact_kv && !kv_rows;
 
     const bool photon_base_ok = photon_mode_req != 0 &&
                                 ctx->device->photon_supported &&
-                                !kv_rows && !use_dequant_kv && !bias_indexed &&
+                                !kv_rows && !use_dequant_kv && (!bias_indexed || photon_bias_banded_dec_ok) &&
                                 ggml_get_op_params_f32(dst, 1) == 0.0f &&
                                 ggml_get_op_params_f32(dst, 2) == 0.0f &&
                                 mask != nullptr && photon_full_mask != nullptr &&
@@ -14216,7 +14237,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 photon_full_mask->ne[0] == KV && photon_full_mask->ne[1] >= neq1 &&
                                 photon_full_mask->ne[2] == 1 && photon_full_mask->ne[3] == neq3;
     const bool photon_qsa_pre   = photon_base_ok && photon_mode_req == 1 && fa_n_kv_max_hint > 0 && KV > (uint32_t)fa_n_kv_max_hint && photon_param > 0.0f;
-    const bool photon_dense_pre = photon_base_ok && photon_mode_req == 2 && fa_n_kv_max_hint == 0 && KV >= 1024 && photon_param >= 0.0f && photon_param <= 1.0f;
+    const uint32_t photon_dense_min_kv = bias_banded ? std::max<uint32_t>(4096u, (bias_bins - 1u) * 2u) : 1024u;
+    const bool photon_dense_pre = photon_base_ok && photon_mode_req == 2 && fa_n_kv_max_hint == 0 && KV >= photon_dense_min_kv && photon_param >= 0.0f && photon_param <= 1.0f;
 
     // N=32 avoids the cm1 prefill block_rows doubling
     // lane-304 D1048 form B (HQ140 05:36): GGML_ARIFI_FA_VERIFY_SCALAR=1 = a batch of 1-8 query tokens (a verify window) runs the
@@ -14319,6 +14341,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
     const uint32_t photon_n_blks = KV / 64u;
+    const uint32_t photon_local_blks = bias_banded ? (CEIL_DIV(bias_bins - 1u, 64u) + 1u) : 2u;
     uint32_t photon_max_open_blks = 0;
     bool photon_dense = false;
     if (photon_dense_pre && !disable_sparse &&
@@ -14327,7 +14350,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t max_open_mid = (photon_param >= 0.999f)
             ? photon_n_blks
             : (photon_param <= 0.0f ? 0u : std::max<uint32_t>(4u, (uint32_t)std::ceil((float)photon_n_blks * photon_param)));
-        photon_max_open_blks = std::min<uint32_t>(photon_n_blks, max_open_mid + 8u);
+        photon_max_open_blks = std::min<uint32_t>(photon_n_blks, max_open_mid + photon_local_blks + 6u);
         n_kv_max = (int32_t)std::min<uint32_t>(KV, photon_max_open_blks * 64u);
         photon_dense = true;
     }
@@ -15135,6 +15158,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 (uint32_t)n_kv_max, photon_max_open_blks, photon_param,
                 photon_dense_union ? gqa_tok : 1u,
                 sel_groups,
+                photon_local_blks,
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_select_dense,
                                       { photon_fm_buf,
@@ -15280,22 +15304,75 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (use_mask_opt)
     {
+        const uint32_t mo_nbm1 = (kv_tail_split && !use_sparse) ? KV : (uint32_t)(mask->nb[1] / sizeof(ggml_fp16_t));
+        const uint32_t mo_nbm2 = (kv_tail_split && !use_sparse) ? (nem1 * KV) : (uint32_t)(mask->nb[2] / sizeof(ggml_fp16_t));
+        const uint32_t mo_nbm3 = (kv_tail_split && !use_sparse) ? (nem1 * KV) : (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t));
         const vk_op_flash_attn_mask_opt_push_constants opt_pc = {
             nem0,
             nem1,
             nem2,
-            (kv_tail_split && !use_sparse) ? KV : (uint32_t)(mask->nb[1] / sizeof(ggml_fp16_t)),
-            (kv_tail_split && !use_sparse) ? (nem1 * KV) : (uint32_t)(mask->nb[2] / sizeof(ggml_fp16_t)),
-            (kv_tail_split && !use_sparse) ? (nem1 * KV) : (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
+            mo_nbm1,
+            mo_nbm2,
+            mo_nbm3,
             mask_opt_num_dwords,
             mask_opt_num_dwords * CEIL_DIV(nem1, Br),
             mask_opt_num_dwords * CEIL_DIV(nem1, Br) * nem2,
         };
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
-                                  { mask_buf, mask_opt_buf }, opt_pc,
-                                  { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
-        ggml_vk_sync_buffers(ctx, subctx);
+        // ArifiLabs T1-4: 2-slot graph-level cache for immutable input mask_opt bitmaps (Global + SWA).
+        // Eliminates 14x-64x redundant 106 MiB..1 GiB F16 mask reads per prefill ubatch (100% bit-exact).
+        static const bool mask_opt_cache_env = [] {
+            const char * s = getenv("GGML_ARIFI_MASK_OPT_CACHE");
+            return !(s != nullptr && s[0] == '0');
+        }();
+        const bool can_cache_mo = mask_opt_cache_env && !(kv_tail_split && !use_sparse) &&
+                                  mask->op == GGML_OP_NONE && (uint64_t)nem0 * nem1 >= 262144ull &&
+                                  mask_opt_size > 0;
+        if (can_cache_mo) {
+            const VkBuffer src_vk = (VkBuffer)mask_buf.buffer->buffer;
+            int hit_idx = -1;
+            for (int ci = 0; ci < 2; ++ci) {
+                const auto & e = ctx->mask_opt_cache[ci];
+                if (e.buf != nullptr && e.epoch == ctx->mask_opt_cache_epoch &&
+                    e.src_buf == src_vk && e.src_off == mask_buf.offset &&
+                    e.nem0 == nem0 && e.nem1 == nem1 && e.nem2 == nem2 && e.nem3 == nem3 &&
+                    e.nbm1 == mo_nbm1 && e.nbm2 == mo_nbm2 && e.nbm3 == mo_nbm3 &&
+                    e.Br == Br && e.Bc == Bc) {
+                    hit_idx = ci;
+                    break;
+                }
+            }
+            if (hit_idx < 0) {
+                hit_idx = (int)(ctx->mask_opt_cache_next & 1u);
+                ctx->mask_opt_cache_next ^= 1u;
+                auto & e = ctx->mask_opt_cache[hit_idx];
+                ggml_vk_photon_ensure_buf(ctx, subctx, e.buf, (size_t)mask_opt_size);
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
+                                          { mask_buf, ggml_vk_subbuffer(ctx, e.buf, 0) }, opt_pc,
+                                          { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
+                ggml_vk_sync_buffers(ctx, subctx);
+                e.epoch   = ctx->mask_opt_cache_epoch;
+                e.src_buf = src_vk;
+                e.src_off = mask_buf.offset;
+                e.nem0 = nem0; e.nem1 = nem1; e.nem2 = nem2; e.nem3 = nem3;
+                e.nbm1 = mo_nbm1; e.nbm2 = mo_nbm2; e.nbm3 = mo_nbm3;
+                e.Br = Br; e.Bc = Bc;
+            }
+            if (photon_dense_prefill) {
+                // Copy tiny cached base bitmap (32-256 KiB) into per-layer mutable mask_opt_buf;
+                // runs concurrently with photon_prefill_score and shares the barrier below.
+                subctx->s->buffer->buf.copyBuffer(ctx->mask_opt_cache[hit_idx].buf->buffer,
+                                                  mask_opt_buf.buffer->buffer,
+                                                  vk::BufferCopy(0, mask_opt_buf.offset, mask_opt_size));
+            } else {
+                mask_opt_buf = ggml_vk_subbuffer(ctx, ctx->mask_opt_cache[hit_idx].buf, 0);
+            }
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
+                                      { mask_buf, mask_opt_buf }, opt_pc,
+                                      { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
 
         if (photon_dense_prefill) {
             const uint32_t pf_qgroups  = CEIL_DIV(photon_pf_qtiles, photon_pf_qt_batch);
@@ -22491,6 +22568,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->kv_tail_mask_buf);
     ggml_vk_destroy_buffer(ctx->kv_tail_idx_buf);
     ggml_vk_destroy_buffer(ctx->kv_tail_sel_buf);
+    ggml_vk_destroy_buffer(ctx->mask_opt_cache[0].buf);
+    ggml_vk_destroy_buffer(ctx->mask_opt_cache[1].buf);
     ctx->small_upload_off = 0;
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -28344,6 +28423,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
+    ++ctx->mask_opt_cache_epoch;
 
     if (vk_instance.debug_utils_support) {
         ctx->device->debug_cmdbuf_idx = 0;

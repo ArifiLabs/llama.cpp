@@ -1222,6 +1222,7 @@ struct vk_op_photon_select_dense_push_constants {
     float    open_ratio;
     uint32_t gqa_tok;
     uint32_t n_groups;
+    uint32_t local_win_blks;
 };
 static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
 
