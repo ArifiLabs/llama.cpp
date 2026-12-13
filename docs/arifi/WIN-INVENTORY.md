@@ -1,9 +1,20 @@
-# ArifiLabs `llama.cpp`: Win Inventory (`v1.2.5`)
+# ArifiLabs `llama.cpp`: Win Inventory (`v1.2.6-b13122`)
 
 > **Purpose:** Single source of truth for every engineering change in ArifiLabs `llama.cpp` above upstream **`ggml-org/llama.cpp`**. Before every future upstream rebase, check each module against upstream commits so merged PRs drop cleanly and **zero wins are ever lost**.
 
 **Baseline:** `ggml-org/llama.cpp` `b12898` (`441d045986`) + cherry-picked upstream fixes through `b13085`
-**ArifiLabs Release:** **`v1.2.5`** (engine `03557e8be7`, **+80 gated commits** ahead of `v1.2.4-b13085`, verified dual-rig on Windows 890M AMDVLK `10,812/10,812` TBO + Linux 780M Mesa `26.3.2-1` RADV `wave64` `4,477/4,477` TBO, `0` resets, `0` manual env vars)
+**ArifiLabs Release:** **`v1.2.6-b13122`** (engine `11d493a14a`, **+12 gated engine commits** ahead of `v1.2.5-b13109` / **+92 gated commits** ahead of `v1.2.4-b13085`, verified dual-rig on Windows 890M AMDVLK `193/193` full-spectrum `2K -> 944K` cells + Linux 780M Mesa `26.3.2-1` RADV `wave64` `2,615/2,615` TBO + `40/40` `llama-voice.cpp` ctests, `0` resets, `0` manual env vars)
+
+## `v1.2.6-b13122` (`11d493a14a`, +12 Gated Engine Commits Above `v1.2.5-b13109`) New Modules & Kernel Wins
+- **QSA-2048 Union-Sparse Prefill (`HT=6144` + Exact Parallel Rank Merge), `FLAT_TH` WMMA `LIGHTNING_INDEXER`, PHOTON v2 Max-Pool Verify Union & Zero-Dead-Zone `AutoConf` (`752ade5bfc`, `21d68506d0`, `84218a022a`, `5d6c0fdc6f`):**
+  - Extends union-sparse FlashAttention to Native QSA-2048 prefill (`-21.5%` FA op), flattens `(token, head)` WMMA indexing (`+9.2% to +19.1%` at 1M verify widths, cleanly guarded off Mesa RADV `wave64` to retain peak `1.66 to 1.77 TFLOPS` `dec_vec`), adds PHOTON v2 dense verify union (`+66%` Nanbeige 64K, `+29%` Ornith 128K), and prunes low-confidence draft tails across `draft-dflash` and `draft-dflash2`. Lifts `Qwen4-35B` `944K (~1M, 888,249t)` speculative decode to **`33.65 tok/s` (`+71.2%` vs v1.2.5)**, `Ornith 256K` to **`23.62 tok/s` (`2.07x`)**, and `Inkling 246K` to **`20.15 tok/s` (`NVFP4 2.10x`)** with `5/5 + 7747` recall.
+- **Shared Mixed-Quant MoE-Pool Scratch Aliasing + `0`-VRAM CPU Lookahead (`c0e3de7a92`) & `DeepSeek-V4.1` `103 GiB` Engram Working-Set Trim (`11d493a14a`):**
+  - Aliases mixed-quant MoE prompt scratch onto one shared raw buffer per role with disjoint even/odd ping-pong banks, reclaiming **`+5.19 GiB`** on `GLM-5.3 GSQ-RCO 3.0-bit` (`10.19 peak`, `+35% to +39%`, `64K 6.08`) and **`+6.03 GiB`** on `DeepSeek-V4.1-763B` (`9.31 code / 13.00 peak` bit-exact) while running `0`-VRAM CPU next-layer lookahead by default (`-55.6%` NVMe stall).
+  - Periodic 512 MiB `llama_release_mapped_pages()` standby trim on `DeepSeek-V4.1`'s `103 GiB` lazy-mmap Engram table eliminates 32K/64K Windows working-set bloat, unlocking **`DFly2 32K 8.48 tok/s` (`100%` acc)** and **`DSpark 64K (52.6Kt) 7.15 tok/s` (`85.7%` acc, `5/5 + 7747`, `4.43 GiB` free OS RAM flat)**!
+- **Fused `RMS_NORM_MUL -> Q8_1_X4` + `ADD_RMS_NORM_PARTIALS` (`25195077d6`):**
+  - Dead-F32 elision fuses `RMS_NORM_MUL` directly into `Q8_1_X4` across wave32 (AMDVLK) and wave64 (Mesa RADV) for all LLMs and `llama-voice.cpp`: `OmniVoice Q5_0` norm `-34.5%` / total **`-6.20%`**, `Reverb-TTS Q8_0` main steps **`-6.70%`** (PyTorch FP32 cos `0.999985`), live SER7 Cinema TTFA **`-16.3%`** (`1,048 -> 877 ms`).
+- **`HSK>=512` `FA_COOPMAT1`, Universal Draft Compute VRAM Reclaim (`-0.86 to -2.82 GiB`), 3-Tier Draft KV, UMA Pool Fit & 5 Drafter Fixes (`6a18455b70`, `d1ac523c47`, `d2701db843`, `d6f73bdccb`, `9b38f4d654`):**
+  - Promotes `HSK>=512` GQA attention to `FA_COOPMAT1` (`Nemotron 32K +121.3%`, **`-2.00 GiB` compute VRAM**), reclaims wasted `ctx_dft`/`ctx_mtp` compute VRAM (`-995 MiB` live RAM on SER7 `-np 2`, new **`192/196 (98.0%)` HA assist-mini record**), auto-tiers compact draft KV to FP16, bounds `DFly2` `ctx_cells` to `O(1)` (`+52.1%` Hy4 32K), adds UMA staging-aware MoE pool fit, and fixes `DeepSeek-V4.1` `DSpark` NaN, `Inkling` `DSpark`, `Qwen3.8` & `GLM` `DSpine`, `MTP` `kv_only`, and `GLM` `DFly2` commit OOM.
 
 ## `v1.2.5` (`03557e8be7`, +80 Gated Commits Above `v1.2.4-b13085`) New Modules & Kernel Wins
 - **FP16 KV Precision Tail with Pinned Attention Sinks (`4128c0a7b5`, `96a49b1051`, `--kv-tail N`):**

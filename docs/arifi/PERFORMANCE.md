@@ -1,4 +1,4 @@
-# ArifiLabs `llama.cpp` Verified Settled Performance (`v1.2.5`)
+# ArifiLabs `llama.cpp` Verified Settled Performance (`v1.2.6-b13122`)
 
 **Primary Windows Rig:** Minisforum AI X1 Pro-470 · **AMD Ryzen AI 9 HX 470** · **AMD Radeon 890M integrated GPU** · 96 GB DDR5-5600 UMA (72 GB VRAM carve) · Samsung 9100 PRO NVMe · **Without a discrete GPU**
 **Primary Linux Rig:** Beelink SER7 Pro · **AMD Radeon 780M integrated GPU** · 48 GB DDR5 · CachyOS Linux · Mesa `26.3.2-1` RADV `wave64`
@@ -7,7 +7,29 @@
 
 ---
 
-## 1. Complete 12-Family Scoreboard: X1 `890M` Windows (`v1.2.5`, `03557e8be7`)
+## 0. `v1.2.6-b13122` Verified Full-Spectrum Highlights (`193/193` Cells, All `12` Families `2K -> 944K`, `11d493a14a`)
+
+*Every cell below was measured end-to-end on `llama-server` (`v1.2.6-b13122`, `0` manual env vars, `0` GPU resets) and is browsable interactively with full curves & CLI recipes at [arifilabs.com/llama-cpp](https://arifilabs.com/llama-cpp/) and [arifilabs.com/llama-cpp/benchmarks](https://arifilabs.com/llama-cpp/benchmarks/).*
+
+| Model Family | Flagship `v1.2.6` Setup (`0` env vars) | `2K` Highlights (`pp / code / peak`) | High-Context Decode (`32K -> 944K ~1M`) | VRAM / Recall Gate |
+|---|---|---:|---|---|
+| **Qwen4-35B-A3B** | `UD-IQ3_S` / `GSQ-IQ3_XXS` / `Dondon` + `DFlash2` + `--kv-tail 256` | `726.3 / 50.34 / 79.76` (`IQ2_XXS` **`85.18`**) | `234K` **`38.03`** · `472K` **`38.50`** · **`944K (888Kt)` `33.65 tok/s` (`+71.2%` vs v1.2.5; `572.5 pp` PHOTON-512)** | `24.3 GiB` @ 1M (`21.1` GSQ) · `5/5+7747` |
+| **DeepSeek-V4.1-763B** | `GSQ-RCO IQ2_XXS` + Auto NVMe + `DFly2` / `DSpark` (`103G` Engram trim) | `49.23 / 9.31 / 13.00` (`DSpark` bit-exact) | `32K Plain` `5.66` · **`32K DFly2` `8.48` (`100%` acc)** · **`64K (52.6Kt) DSpark` `7.15 tok/s` (`85.7%` acc)** | `+6.03 GiB` pool · `4.43 GiB` OS free flat · `5/5+7747` |
+| **GLM-5.3-460B** | `GSQ-RCO 3.0-bit` (`109.4 GB`) & `Maya-S-v2` + `DFlash2` / `0-KV DFly2` | `GSQ 3.0-bit` **`10.19 peak (+35-39%)`** · `Maya DF2` **`9.05 / 12.22`** | `32K GSQ 3.0-bit` `6.19` · **`64K GSQ 3.0-bit` `6.08`** · **`64K Maya DFly2` `7.10 tok/s`** | `+5.19 GiB` pool · `-55.6%` NVMe wait · `5/5+7747` |
+| **Ornith-1.5-35B-A3B** | `Q4_K_M` + `DFlash2` `n15 AutoConf` / `MTP n3` | `971.5 / 38.2 / 95.06` (`+18.6%`) | `64K` `33.92` · **`128K` `27.14` (`+137.7%`, `MTP 31.54`)** · **`256K (206Kt)` `23.62 tok/s` (`2.07x` v1.2.5 @ 128K)** | `5/5+7747` |
+| **Inkling-2-Mini 26B** | `GSQ-RCO IQ3_S` / `NVFP4` / `Ora` + `DFlash2` / `DSpark` | `400.7 / 27.96 / 30.57` (`Ora DF2` `41.18`) | `32K` **`34.71`** (`Ora DSpark` **`35.77`**) · `128K` **`25.17`** · **`246K (217Kt)` `20.15 tok/s` (`NVFP4 2.10x`)** | `-1.43 GiB` reclaimed · `13.1 GiB` @ 246K · `5/5+7747` |
+| **Nemotron-3.5-Bolt-E4B** | `IQ4_NL` / `Q4_K_M` + `DFlash` (`HSK>=512` `FA_COOPMAT1`) | `1,396.3 / 54.49 / 93.37` | **`32K Dense` `32.79` (`+121.3%`)** · `64K` **`32.60`** · **`128K Q4_K_M + DFlash` `717.2 pp / 23.97 tok/s`** | **`-2.00 GiB` VRAM reclaimed** (`4.30 GiB` @ 128K) · `5/5+7747` |
+| **Qwen3.8-Flash-Next 125B** | `GSQ-RCO IQ3_S` + `DFlash2` / `MTP` | `275.1 / 26.51 / 40.65` | `64K` **`30.99`** (`MTP 25.92`) · **`128K` `258.5 pp / 25.43 tok/s`** | `5/5+7747` |
+| **Tencent Hy4-Flash 220B** | `Maya-S IQ2_S` + `O(1)` `0-KV DFly2` | `102.1 / 11.23 / 21.26` | **`32K` `10.37 tok/s` (`+52.1%`)** · **`64K` `8.39 tok/s`** | `5/5+7747` |
+| **Qwen3.8-27B Dense** | `ISTA IQ3_S` / `UD-Q4_K_XL` + `DSpine` / `MTP` | `186.7 / 25.14 / 40.96` | `32K` `20.21` · **`64K DSpine` `18.23` (`4.4x` plain)** · **`128K DSpine` `12.56 tok/s`** (`MTP 64K 11.20` bit-exact) | `5/5+7747` |
+| **Flint-v1.1 39.8B** | Native `NVFP4` & Uncensored `LoRA` (PHOTON v2) | `866.3 / 39.73 / 40.00` | `64K LoRA` **`27.69`** · `128K NVFP4` **`24.00`** · `221K` `18.22` | `5/5+7747` |
+| **Qwen3.5-4B** | `Q5_K_M` + `MTP-adaptive` | `1,031.3 / 44.1 / 53.84` | `64K` **`39.96`** · **`128K` `30.83 tok/s` (`100%` acc)** | `5/5+7747` |
+| **Nanbeige4.3-3B** | `Q4_K_M` + `DFlash2` + `--kv-tail 256` | `566.1 / 35.38 / 76.70` | `64K` **`21.57` (`+38.6%`)** · **`128K` `16.03 tok/s` (`+90.6%`)** | `7.53 GiB` @ 128K · `5/5+7747` |
+| **SER7 Linux `780M` RADV** | Live Jarvis `Qwen4 Dondon` `-np 2` + `llama-voice.cpp v0.6.0` | `395.9 pp` @ 11K | **`31K` `32.22 tok/s` (`+26.0%`, bit-exact)** · **`192/196 (98.0%)` HA record** · `OmniVoice -6.2%` / `Reverb -6.7%` / TTFA `-16.3%` | **`-995 MiB` live RAM** · `0` resets · `0` env vars |
+
+---
+
+## 1. Complete 12-Family Scoreboard: X1 `890M` Windows (Baseline `v1.2.5`, `03557e8be7`)
 
 | Model & Quant | Best Mode / Drafter | Real Coding (`tok/s`) | Short Chat (`tok/s`) | Long Prose (`tok/s`) | Max Ceiling (`tok/s`) | 2K Prefill (`tok/s`) | Verification & High-Context Notes |
 |---|---|---:|---:|---:|---:|---:|---|
