@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -172,6 +173,10 @@ struct pool_state {
     bool cpu_ahead = false;      // GGML_ARIFI_MOE_POOL_CPU_AHEAD: CPU lookahead router off the critical path (0 GPU ops)
     bool direct_promote = true;  // GGML_ARIFI_MOE_POOL_DIRECT_PROMOTE: upload promoted prompt misses directly into L.pool
     bool async_scratch = true;   // GGML_ARIFI_MOE_POOL_ASYNC_SCRATCH: compact ping-pong scratch + async transfer_queue upload
+    bool scratch_alias = true;   // GGML_ARIFI_MOE_POOL_SCRATCH_ALIAS: alias mixed-quant prompt scratch onto 1 shared buffer/role
+    bool scratch_aliased = false; // true once s.scratch_raw[T_N] backs mixed-quant scratch views
+    ggml_tensor * scratch_raw[T_N] = {}; // shared raw byte backing buffer per role (created before views in s.ctx)
+    size_t scratch_max_nb2[T_N] = {};    // max expert byte stride per role across all pooled layers
     int64_t scratch_slots = 0;   // actual ne[2] of shared scratch tensors (<= n_expert)
     int32_t scratch_half = 0;    // ping-pong bank width (> 0 when 2 banks fit in scratch_slots)
     uint64_t pf_ul_ticket = 0;   // in-flight async scratch upload ticket (written by ahead_worker, waited by ahead_wait)
@@ -1856,9 +1861,10 @@ static void pool_form() {
     s.n_used = (int) std::max<int64_t>(1, model.hparams.n_expert_used_max());
     const int64_t n_expert = model.hparams.n_expert;
     s.promote_opt = env_int("GGML_ARIFI_MOE_POOL_PROMOTE_OPT", 1) != 0;
-    // Wide-MoE models (n_expert >= 320, e.g. DeepSeek-V4.1-Flash 384e) keep only ~55% of experts resident in VRAM;
-    // CPU next-layer router lookahead at K = n_used cuts decode miss wait -81% (+3.9% plain, +14.3% 0-KV DFly2-B6).
-    s.cpu_ahead = env_int("GGML_ARIFI_MOE_POOL_CPU_AHEAD", n_expert >= 320 ? 1 : 0) != 0;
+    // CPU next-layer router lookahead (0 VRAM, 0 GPU ops, off critical path on ahead_worker) hides ~48-50% of decode
+    // NVMe misses across ALL pooled MoE models (GLM-5.3 Maya-S-v2 +5.8%, GLM-5.3 GSQ-RCO 3.0-bit +16.6-22.4%,
+    // DeepSeek-V4.1 +3.9-14.3%); automatically skips any layer that is 100% resident (missing == 0).
+    s.cpu_ahead = env_int("GGML_ARIFI_MOE_POOL_CPU_AHEAD", 1) != 0;
     s.direct_promote = env_int("GGML_ARIFI_MOE_POOL_DIRECT_PROMOTE", 1) != 0;
     s.async_scratch = env_int("GGML_ARIFI_MOE_POOL_ASYNC_SCRATCH", 1) != 0;
     s.batch = (1) != 0;
@@ -1949,25 +1955,70 @@ static void pool_form() {
         const size_t used = it_used != mb.end() ? it_used->second : 0;
         avail = std::min(avail, cap > used ? cap - used : 0);
     }
-    // prompt scratch: one shared tensor per (role, type, shape); with async_scratch=1 + dual=1, compact ping-pong sizing
-    // allocates 2 * half_slots (<= n_expert) and shifts freed VRAM straight into resident pool slots.
+    // prompt scratch: one shared raw backing buffer per role (aliased across quant types on mixed-quant models so
+    // GSQ-RCO 3.0-bit / IQ2_XXS don't waste 6+ GiB on duplicate per-type scratch buffers); with async_scratch=1 +
+    // dual=1, compact ping-pong sizing allocates 2 * half_slots (<= n_expert) with disjoint even/odd byte halves
+    // and shifts freed VRAM straight into resident pool slots.
     s.small_max = (8);
     const bool prompt_scratch = (1) != 0;
-    std::map<std::string, ggml_tensor *> scratch_by_key;
-    size_t scratch_unit_bytes = 0;
-    auto scratch_key = [](int t, const ggml_tensor * x) {
-        return std::to_string(t) + ":" + std::to_string(x->type) + ":" + std::to_string(x->ne[0]) + ":" + std::to_string(x->ne[1]);
-    };
-    if (prompt_scratch) {
+    if (s.forms == 1) {
+        s.scratch_alias = env_int("GGML_ARIFI_MOE_POOL_SCRATCH_ALIAS", 1) != 0;
+    }
+    const size_t scratch_align = std::max<size_t>(256, ggml_backend_buft_get_alignment(buft));
+    size_t distinct_type_roles = 0;
+    size_t sum_unit_bytes = 0;
+    size_t max_nb2[T_N] = {};
+    {
+        std::set<std::string> uniq_keys;
         for (auto & c : cands) {
             for (int t = 0; t < T_N; ++t) {
-                if (scratch_by_key.emplace(scratch_key(t, c.t[t]), nullptr).second) { scratch_unit_bytes += c.t[t]->nb[2]; }
+                max_nb2[t] = std::max(max_nb2[t], c.t[t]->nb[2]);
+                const std::string k = std::to_string(t) + ":" + std::to_string(c.t[t]->type) + ":" +
+                                      std::to_string(c.t[t]->ne[0]) + ":" + std::to_string(c.t[t]->ne[1]);
+                if (uniq_keys.insert(k).second) { sum_unit_bytes += c.t[t]->nb[2]; }
             }
         }
+        distinct_type_roles = uniq_keys.size();
     }
+    if (s.forms == 1) {
+        for (int t = 0; t < T_N; ++t) { s.scratch_max_nb2[t] = max_nb2[t]; }
+        s.scratch_aliased = prompt_scratch && s.scratch_alias && distinct_type_roles > T_N;
+    }
+    const bool use_scratch_alias = s.scratch_aliased;
+    std::map<std::string, ggml_tensor *> scratch_by_key;
+    auto scratch_key = [&](size_t ci, int t, const ggml_tensor * x) {
+        const std::string base = std::to_string(t) + ":" + std::to_string(x->type) + ":" +
+                                 std::to_string(x->ne[0]) + ":" + std::to_string(x->ne[1]);
+        return use_scratch_alias ? (std::to_string(ci & 1) + ":" + base) : base;
+    };
+    size_t scratch_unit_bytes = 0;
+    if (prompt_scratch) {
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            for (int t = 0; t < T_N; ++t) {
+                scratch_by_key.emplace(scratch_key(ci, t, cands[ci].t[t]), nullptr);
+            }
+        }
+        if (use_scratch_alias) {
+            for (int t = 0; t < T_N; ++t) { scratch_unit_bytes += s.scratch_max_nb2[t]; }
+        } else {
+            scratch_unit_bytes = sum_unit_bytes;
+        }
+    }
+    auto scratch_raw_bytes_for = [&](int t, int64_t slots, int32_t half) -> size_t {
+        if (!prompt_scratch || slots <= 0) { return 0; }
+        const size_t base = size_t(slots) * s.scratch_max_nb2[t] + (half > 0 ? scratch_align : 0);
+        return (base + scratch_align - 1) & ~(scratch_align - 1);
+    };
+    auto scratch_total_bytes_for = [&](int64_t slots, int32_t half) -> size_t {
+        if (!prompt_scratch || slots <= 0) { return 0; }
+        if (!use_scratch_alias) { return size_t(slots) * scratch_unit_bytes; }
+        size_t tot = 0;
+        for (int t = 0; t < T_N; ++t) { tot += scratch_raw_bytes_for(t, slots, half); }
+        return tot;
+    };
     int64_t cur_scratch_slots = prompt_scratch ? n_expert : 0;
     int32_t cur_scratch_half = 0;
-    size_t scratch_bytes = size_t(cur_scratch_slots) * scratch_unit_bytes;
+    size_t scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
     auto budget_for = [&](size_t r) {
         const size_t a = avail > r ? avail - r : 0;
         return a > scratch_bytes ? a - scratch_bytes : 0;
@@ -2067,9 +2118,10 @@ static void pool_form() {
         compute_scratch_layout(nslots, cs, ch);
         cur_scratch_slots = cs;
         cur_scratch_half = ch;
-        scratch_bytes = size_t(cur_scratch_slots) * scratch_unit_bytes;
+        scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
         if (prompt_scratch && cs < n_expert) {
-            const size_t freed = size_t(n_expert - cs) * scratch_unit_bytes;
+            const size_t full_bytes = scratch_total_bytes_for(n_expert, 0);
+            const size_t freed = full_bytes > scratch_bytes ? full_bytes - scratch_bytes : 0;
             size_slots(base_pool_budget + freed);
             int64_t actual_max_missing = 0;
             for (size_t ci = 0; ci < nslots.size(); ++ci) {
@@ -2079,7 +2131,7 @@ static void pool_form() {
                 // Guard against pathological mixed-quant non-monotonicity: fall back cleanly to full scratch
                 cur_scratch_slots = n_expert;
                 cur_scratch_half = 0;
-                scratch_bytes = size_t(n_expert) * scratch_unit_bytes;
+                scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
                 size_slots(base_pool_budget);
             }
         }
@@ -2087,14 +2139,29 @@ static void pool_form() {
     // tensors + one device allocation for the current nslots; nullptr (and nothing kept) when the device refuses it
     auto build = [&]() -> ggml_backend_buffer_t {
         if (s.layers.empty()) {
-            ggml_init_params ip = { ggml_tensor_overhead() * (cands.size() * T_N + scratch_by_key.size() + 1), nullptr, true };
+            const size_t raw_cnt = use_scratch_alias ? T_N : 0;
+            ggml_init_params ip = { ggml_tensor_overhead() * (cands.size() * T_N + scratch_by_key.size() + raw_cnt + 2), nullptr, true };
             s.ctx = ggml_init(ip);
-            for (auto & c : cands) {
+            if (use_scratch_alias) {
+                for (int t = 0; t < T_N; ++t) {
+                    const size_t rb = std::max<size_t>(scratch_align, scratch_raw_bytes_for(t, std::max<int64_t>(1, cur_scratch_slots), cur_scratch_half));
+                    s.scratch_raw[t] = ggml_new_tensor_1d(s.ctx, GGML_TYPE_I8, (int64_t) rb);
+                    ggml_format_name(s.scratch_raw[t], "pool.scratch.raw.%d", t);
+                }
+            }
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                auto & c = cands[ci];
                 for (int t = 0; prompt_scratch && t < T_N; ++t) {
-                    ggml_tensor *& sc = scratch_by_key[scratch_key(t, c.t[t])];
+                    ggml_tensor *& sc = scratch_by_key[scratch_key(ci, t, c.t[t])];
                     if (!sc) {
                         sc = ggml_new_tensor_3d(s.ctx, c.t[t]->type, c.t[t]->ne[0], c.t[t]->ne[1], std::max<int64_t>(1, cur_scratch_slots));
-                        ggml_format_name(sc, "pool.scratch.%d.%s", t, ggml_type_name(c.t[t]->type));
+                        if (use_scratch_alias) {
+                            sc->view_src = s.scratch_raw[t];
+                            sc->view_offs = 0;
+                            ggml_format_name(sc, "pool.scratch.p%d.%d.%s", (int)(ci & 1), t, ggml_type_name(c.t[t]->type));
+                        } else {
+                            ggml_format_name(sc, "pool.scratch.%d.%s", t, ggml_type_name(c.t[t]->type));
+                        }
                     }
                 }
             }
@@ -2107,13 +2174,22 @@ static void pool_form() {
                     L->src[t] = src;
                     L->pool[t] = ggml_new_tensor_3d(s.ctx, src->type, src->ne[0], src->ne[1], 1);
                     ggml_format_name(L->pool[t], "pool.%s", src->name);
-                    L->scratch[t] = prompt_scratch ? scratch_by_key[scratch_key(t, src)] : nullptr;
+                    L->scratch[t] = prompt_scratch ? scratch_by_key[scratch_key(ci, t, src)] : nullptr;
                 }
                 L->first = ci == 0;
                 s.layers.push_back(std::move(L));
             }
         }
         GGML_ASSERT(s.layers.size() == cands.size());
+        if (use_scratch_alias) {
+            for (int t = 0; t < T_N; ++t) {
+                const size_t rb = std::max<size_t>(scratch_align, scratch_raw_bytes_for(t, std::max<int64_t>(1, cur_scratch_slots), cur_scratch_half));
+                s.scratch_raw[t]->ne[0] = (int64_t) rb;
+                s.scratch_raw[t]->nb[1] = rb;
+                s.scratch_raw[t]->nb[2] = rb;
+                s.scratch_raw[t]->nb[3] = rb;
+            }
+        }
         // slot counts set in place: the tensor objects stay the same across forms (graphs hold their pointers)
         for (size_t ci = 0; ci < cands.size(); ++ci) {
             auto & L = *s.layers[ci];
@@ -2124,6 +2200,17 @@ static void pool_form() {
                 if (prompt_scratch && L.scratch[t]) {
                     L.scratch[t]->ne[2] = std::max<int64_t>(1, cur_scratch_slots);
                     L.scratch[t]->nb[3] = L.scratch[t]->nb[2] * L.scratch[t]->ne[2];
+                    if (use_scratch_alias && L.scratch[t]->view_src) {
+                        if ((ci & 1) == 1 && cur_scratch_half > 0) {
+                            const size_t nb2 = L.scratch[t]->nb[2];
+                            const size_t diff = s.scratch_max_nb2[t] > nb2 ? s.scratch_max_nb2[t] - nb2 : 0;
+                            const size_t raw_off = size_t(cur_scratch_half) * diff;
+                            L.scratch[t]->view_offs = (raw_off + scratch_align - 1) & ~(scratch_align - 1);
+                            GGML_ASSERT(L.scratch[t]->view_offs + L.scratch[t]->nb[3] <= (size_t) s.scratch_raw[t]->ne[0]);
+                        } else {
+                            L.scratch[t]->view_offs = 0;
+                        }
+                    }
                 }
             }
             L.slot_of.assign(n_expert, -1);
@@ -2151,7 +2238,7 @@ static void pool_form() {
         // any compact ping-pong scratch savings directly into resident pool slots.
         cur_scratch_slots = prompt_scratch ? n_expert : 0;
         cur_scratch_half = 0;
-        scratch_bytes = size_t(cur_scratch_slots) * scratch_unit_bytes;
+        scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
         size_slots(budget0);
         size_t want = spent;
         size_t refused = spent; // the smallest size the device refused so far
@@ -2182,7 +2269,7 @@ static void pool_form() {
             if (!buf && cur_scratch_slots < n_expert) {
                 cur_scratch_slots = prompt_scratch ? n_expert : 0;
                 cur_scratch_half = 0;
-                scratch_bytes = size_t(cur_scratch_slots) * scratch_unit_bytes;
+                scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
                 size_slots(pool_after_reserve);
                 buf = build();
             }
@@ -2209,12 +2296,13 @@ static void pool_form() {
     int32_t min_slots = INT32_MAX, max_slots = 0;
     for (auto n : nslots) { min_slots = std::min(min_slots, n); max_slots = std::max(max_slots, n); }
     LLAMA_LOG_INFO("[moe-pool] device %s free=%.2f GiB total=%.2f GiB cap=%.1f GiB reserve=%.2f GiB -> pool %.2f GiB, "
-            "%zu layers, slots/layer %d..%d of %lld, profile=%s, prompt scratch %.2f GiB (%lld slots%s, batches > %d tokens)\n",
+            "%zu layers, slots/layer %d..%d of %lld, profile=%s, prompt scratch %.2f GiB (%lld slots%s%s, batches > %d tokens)\n",
             ggml_backend_dev_name(dev), free / 1073741824.0,
             total / 1073741824.0, cap_gb, reserve / 1073741824.0, spent / 1073741824.0, cands.size(), min_slots, max_slots,
             (long long) n_expert, prof.empty() ? "none" : prof_builtin_label ? prof_builtin_label : "yes",
             scratch_bytes / 1073741824.0, (long long) s.scratch_slots,
-            s.scratch_half > 0 ? ", 2-bank ping-pong" : "", s.small_max);
+            s.scratch_half > 0 ? ", 2-bank ping-pong" : "",
+            use_scratch_alias ? ", shared-type" : "", s.small_max);
     const int64_t n_used = std::max<int64_t>(1, model.hparams.n_expert_used_max());
     if (min_slots < n_used) {
         if (s.forms > 1) {

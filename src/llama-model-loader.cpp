@@ -1472,7 +1472,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (moe_disk_enabled() && op == GGML_OP_MUL_MAT_ID && tn.suffix && strcmp(tn.suffix, "weight") == 0) {
             auto pool_sizes = [&]() {
                 size_t ex = 0, other = 0, scratch = 0;
+                const char * sa_env = getenv("GGML_ARIFI_MOE_POOL_SCRATCH_ALIAS");
+                const bool scratch_alias = !(sa_env && sa_env[0] == '0');
                 std::set<std::string> keys;
+                std::map<std::string, size_t> max_by_role;
                 for (const auto & w : weights_map) {
                     const ggml_tensor * x = w.second.tensor;
                     const size_t nb = ggml_nbytes(x);
@@ -1486,9 +1489,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     const char * role = strstr(w.first.c_str(), "ffn_");
                     if (!strstr(w.first.c_str(), "_exps.weight") || !role) { other += nb; continue; }
                     ex += nb;
-                    const std::string key = std::string(role, strcspn(role, ".")) + ":" + std::to_string(x->type) + ":" +
-                            std::to_string(x->ne[0]) + ":" + std::to_string(x->ne[1]);
-                    if (keys.insert(key).second) { scratch += nb; }
+                    const std::string rname(role, strcspn(role, "."));
+                    if (scratch_alias) {
+                        auto & m = max_by_role[rname];
+                        if (nb > m) { m = nb; }
+                    } else {
+                        const std::string key = rname + ":" + std::to_string(x->type) + ":" +
+                                std::to_string(x->ne[0]) + ":" + std::to_string(x->ne[1]);
+                        if (keys.insert(key).second) { scratch += nb; }
+                    }
+                }
+                if (scratch_alias) {
+                    for (const auto & kv : max_by_role) { scratch += kv.second; }
                 }
                 return std::array<size_t, 3>{ ex, other, scratch };
             };
