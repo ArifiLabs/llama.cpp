@@ -14360,7 +14360,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             N = gqa_tok * gqa_ratio;
             workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
         }
-    } else if (sparse_union_env != 0 && !disable_qtok_fold &&
+    } else if (sparse_union_env != 0 && !(is_radv_wave64 && sparse_union_env == 1) && !disable_qtok_fold &&
                use_sparse && mask_is_i32_idx && !photon_active && !photon_dense && !bias_indexed && !per_query_sink &&
                ctx->device->pipeline_fa_sparse_union != nullptr &&
                (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
@@ -16434,7 +16434,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                     ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type] != nullptr) {
                     return ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type];
                 }
-                const bool flat_th_ok = (li_cm1_mode == 1) && n_tokens >= 2u &&
+                const bool is_radv_wave64 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
+                                            ctx->device->subgroup_size >= 64u;
+                // SER7 Mesa RADV wave64 microbench: dec_vec (1.66-1.77 TFLOPS) beats FLAT_TH WMMA
+                // by +24.2% to +34.3% across nh=4, nb=7..15; keep FLAT_TH on wave32 (AMDVLK/etc.,
+                // +9.2% to +19.1% at 1M) and allow explicit force via GGML_ARIFI_LI_CM1=3.
+                const bool flat_th_ok = ((li_cm1_mode == 1 && !is_radv_wave64) || li_cm1_mode == 3) &&
+                                        n_tokens >= 2u &&
                                         (n_heads == 2u || n_heads == 4u || n_heads == 8u) &&
                                         (n_tokens * n_heads >= 28u);
                 if (n_tokens < 16u && flat_th_ok &&
