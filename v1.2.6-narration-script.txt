@@ -1,0 +1,17 @@
+Meet ArifiLabs llama.cpp version 1.2.6.
+
+Most local AI benchmarks look fast at 2K context, then fall off a cliff the moment you actually load a real codebase or long conversation.
+
+Version 1.2.6 was built to flatten that curve across every model we run, from 3 billion all the way up to 763 billion parameters, on built-in AMD integrated graphics with zero discrete GPU and zero manual environment variables.
+
+On Qwen4 35B, speculative decoding at nearly one million real tokens just jumped 71 percent, from 19.65 to 33.65 tokens per second at 888K tokens, in 24.3 gigabytes of total VRAM, with 5 out of 5 exact needle recall.
+
+Across the rest of the lineup: Ornith 35B runs 23.62 tokens per second at 256K context, more than double our previous 128K speed. Inkling 2 Mini runs 20.15 tokens per second at 246K in 13.1 gigabytes. Nemotron Bolt runs 23.97 tokens per second at 128K in just 4.3 gigabytes while reclaiming 2 gigabytes of VRAM.
+
+And for frontier giants off NVMe: shared mixed-quant MoE-pool scratch aliasing reclaims over 5 to 6 gigabytes straight back into resident experts, pushing 109-gigabyte GLM 5.3 3-bit past 10 tokens per second for the first time, while our new Engram working-set trim unlocks 763-billion-parameter DeepSeek V4.1 at 64K context at 7.15 tokens per second with 5 out of 5 exact recall.
+
+On Linux Radeon 780M, version 1.2.6 reclaims nearly a full gigabyte of RAM, sets a new 192 out of 196 Home Assistant accuracy record, and accelerates shared Vulkan voice synthesis in llama-voice.cpp by up to 16 percent.
+
+One hundred ninety-three verified full-spectrum runs. Twelve model families. Zero quality loss. Zero GPU resets.
+
+Download the free MIT-licensed Windows and Linux Vulkan binaries and explore all interactive 2K to 1M charts at arifilabs.com.
