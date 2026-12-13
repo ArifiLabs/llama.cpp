@@ -362,7 +362,10 @@ private:
     std::vector<std::vector<uint8_t>> v_dirty;
     bool kv_zero_pending = false;
 
-    void zero_cells(uint32_t strm, uint32_t i0, uint32_t i1, std::vector<uint8_t> & zeros) const;
+    void zero_cells(uint32_t strm, uint32_t i0, uint32_t i1, std::vector<uint8_t> & zeros,
+                    std::vector<ggml_tensor *> & b_tensors,
+                    std::vector<size_t> & b_offsets,
+                    std::vector<size_t> & b_sizes) const;
 
 public:
     void zero_stale_cells(const slot_info & sinfo, uint32_t lo, uint32_t n_kv);

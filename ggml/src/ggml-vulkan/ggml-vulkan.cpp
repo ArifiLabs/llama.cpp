@@ -22510,6 +22510,35 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
     UNUSED(buffer);
 }
 
+static bool ggml_vk_memset_regions(ggml_tensor * const * tensors, uint8_t value,
+                                   const size_t * offsets, const size_t * sizes, size_t n) {
+    if (n == 0) {
+        return true;
+    }
+    std::vector<vk_buffer_memset_region> regions;
+    regions.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ggml_tensor * t = tensors[i];
+        if (!t || !t->data) {
+            return false;
+        }
+        ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+        if (!buffer || !ggml_backend_buffer_is_vk(buffer)) {
+            return false;
+        }
+        GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(t) && "tensor memset out of bounds");
+        vk_buffer dst = ((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer;
+        regions.push_back({ dst, vk_tensor_offset(t) + t->view_offs + offsets[i], sizes[i] });
+    }
+    if (!regions.empty()) {
+        ggml_vk_buffer_memset_n(regions.data(), regions.size(), value);
+    }
+    return true;
+}
+
 // lane-308 (row 85, 868fddd302): "ggml_backend_vk_copy_regions" = n same-size regions src -> dst (byte offsets into
 // each tensor) in ONE vkCmdCopyBuffer and one submit; false when either tensor is not in a Vulkan buffer of the same device.
 static bool ggml_vk_copy_regions(const ggml_tensor * src, ggml_tensor * dst, const size_t * src_offs, const size_t * dst_offs,
@@ -31129,6 +31158,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     // lane-308 MoE expert pool transfer procs (row 85, D277, row 104)
     if (strcmp(name, "ggml_backend_vk_copy_regions") == 0) {
         return (void *) ggml_vk_copy_regions;
+    }
+    if (strcmp(name, "ggml_backend_vk_memset_regions") == 0) {
+        return (void *) ggml_vk_memset_regions;
     }
     if (strcmp(name, "ggml_backend_vk_upload_regions") == 0) {
         return (void *) ggml_vk_upload_regions;

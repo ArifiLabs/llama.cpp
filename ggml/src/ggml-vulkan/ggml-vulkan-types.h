@@ -1561,6 +1561,12 @@ struct vk_buffer_copy_region {
     size_t size;
 };
 
+struct vk_buffer_memset_region {
+    vk_buffer dst;
+    size_t offset;
+    size_t size;
+};
+
 struct vk_context_struct {
     vk_submission * s;
     std::vector<vk_sequence> seqs;
