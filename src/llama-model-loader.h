@@ -121,6 +121,9 @@ struct llama_model_loader {
     // MTP/NextN layer count and metadata contributed by an extra --shard MTP sidecar GGUF
     uint32_t extra_nextn_layers = 0;
     uint32_t extra_block_count  = 0;
+    // In-file NextN metadata (block_count, nextn_predict_layers) for trunk-only per-layer GGUF arrays
+    uint32_t in_file_block_count  = 0;
+    uint32_t in_file_nextn_layers = 0;
     gguf_context_ptr extra_mtp_meta;
 
     // handle TENSOR_READ_LAZY

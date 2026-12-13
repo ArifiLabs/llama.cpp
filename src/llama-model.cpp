@@ -1723,6 +1723,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         hparams.n_layer_nextn = ml.extra_nextn_layers;
         LLAMA_LOG_INFO("%s: enabled +%u MTP nextn layer(s) from extra --shard sidecar (n_layer_all=%u)\n",
                 __func__, ml.extra_nextn_layers, hparams.n_layer_all);
+    } else if (hparams.n_layer_nextn > 0 && ml.extra_nextn_layers == 0) {
+        ml.in_file_block_count  = hparams.n_layer_all;
+        ml.in_file_nextn_layers = hparams.n_layer_nextn;
     }
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);

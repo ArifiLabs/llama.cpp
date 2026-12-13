@@ -511,8 +511,10 @@ namespace GGUFMeta {
                 GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
 
             if (n != arr_info.length) {
-                if (extra_nextn_layers > 0 && arr_info.length + extra_nextn_layers == n) {
-                    if (extra_mtp_meta) {
+                const bool sidecar_match = extra_nextn_layers > 0 && arr_info.length + extra_nextn_layers == n;
+                const bool in_file_match = in_file_nextn_layers > 0 && n == in_file_block_count && arr_info.length + in_file_nextn_layers == n;
+                if (sidecar_match || in_file_match) {
+                    if (sidecar_match && extra_mtp_meta) {
                         const int skid = gguf_find_key(extra_mtp_meta.get(), key.c_str());
                         if (skid >= 0 && gguf_get_kv_type(extra_mtp_meta.get(), skid) == GGUF_TYPE_ARRAY) {
                             struct GGUFMeta::ArrayInfo s_info =
@@ -536,6 +538,10 @@ namespace GGUFMeta {
                     if (ok && arr_info.length > 0) {
                         for (uint32_t i = (uint32_t) arr_info.length; i < n; ++i) {
                             result[i] = result[arr_info.length - 1];
+                        }
+                        if (in_file_match) {
+                            LLAMA_LOG_WARN("%s: key %s has %u entries (trunk only, nextn=%u); replicated tail entry for %u in-file NextN layer(s)\n",
+                                    __func__, key.c_str(), (uint32_t) arr_info.length, in_file_nextn_layers, in_file_nextn_layers);
                         }
                     }
                     return ok;
