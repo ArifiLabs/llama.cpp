@@ -5045,7 +5045,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     // arifi lane-209 (row 19): ROCmFP4-FAST q8_1 MMVQ pipeline (opt-in via GGML_ARIFI_ROCMFP4_MMVQ=1). Taken-from rocmfpx/main.
                     {GGML_TYPE_Q4_0_ROCMFP4_FAST, "mul_mat_vec_rocmfp4_fast_q8_1_f32", arr_dmmv_rocmfp4_fast_q8_1_f32_len[reduc], arr_dmmv_rocmfp4_fast_q8_1_f32_data[reduc], 2*rm_stdq_int},
 #endif
-                    {GGML_TYPE_Q2_K,   "mul_mat_vec_q2_k_q8_1_f32",   arr_dmmv_q2_k_q8_1_f32_len[reduc],   arr_dmmv_q2_k_q8_1_f32_data[reduc],   2*rm_kq_int},
+                    {GGML_TYPE_Q2_K,   "mul_mat_vec_q2_k_q8_1_f32",   arr_dmmv_q2_k_q8_1_f32_len[reduc],   arr_dmmv_q2_k_q8_1_f32_data[reduc],   (i >= 2u && is_rdna3_or_4) ? rm_kq_int : (2*rm_kq_int)},
                     {GGML_TYPE_Q3_K,   "mul_mat_vec_q3_k_q8_1_f32",   arr_dmmv_q3_k_q8_1_f32_len[reduc],   arr_dmmv_q3_k_q8_1_f32_data[reduc],   rm_kq_int},
                     {GGML_TYPE_Q4_K,   "mul_mat_vec_q4_k_q8_1_f32",   (ggml_vk_mmv_exact() ? arr_dmmv_q4_k_prec_q8_1_f32_len : arr_dmmv_q4_k_q8_1_f32_len)[reduc], (ggml_vk_mmv_exact() ? arr_dmmv_q4_k_prec_q8_1_f32_data : arr_dmmv_q4_k_q8_1_f32_data)[reduc], rm_kq_int},  // lane-304 F2
                     {GGML_TYPE_Q5_K,   "mul_mat_vec_q5_k_q8_1_f32",   (ggml_vk_mmv_exact() ? arr_dmmv_q5_k_prec_q8_1_f32_len : arr_dmmv_q5_k_q8_1_f32_len)[reduc], (ggml_vk_mmv_exact() ? arr_dmmv_q5_k_prec_q8_1_f32_data : arr_dmmv_q5_k_q8_1_f32_data)[reduc], rm_kq_int},  // lane-304 F2
@@ -5218,21 +5218,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                 {rows, 1, 1}, sc, 1, true, use_subgroups, subgroup_size_int);
                     };
                     for (const auto & ce : cs_shaders) {
-                        // Row 80: Q4_K width 4 (c=2, 4 rows, k <= 8192; dispatch gates m >= 6144).
-                        if (ce.type == GGML_TYPE_Q4_K && i == 3) {
-                            create_cs(ce, 0, 2u, 4u);
-                            create_cs(ce, 1, 2u, 4u);
+                        // ArifiLabs Bonus I: Q2_K width 4 single-SG rows=1 eliminates the n=4 VGPR cliff (-40%+ vs baseline).
+                        if (ce.type == GGML_TYPE_Q2_K && i == 3 && is_rdna3_or_4) {
+                            create_cs(ce, 1, 4u, 1u);
+                            create_cs(ce, 2, 4u, 1u);
                         }
                         // Row 81: Q4_K width 5 (c=5, 4 rows when k <= 8192, 2 rows when k > 8192).
                         if (ce.type == GGML_TYPE_Q4_K && i == 4) {
                             create_cs(ce, 0, 5u, 4u);
                             create_cs(ce, 1, 5u, 4u);
                             create_cs(ce, 2, 5u, 2u);
-                        }
-                        // Row 86: Q5_K widths 3-4 (c=2, 4 rows, k <= 8192).
-                        if (ce.type == GGML_TYPE_Q5_K && (i == 2 || i == 3)) {
-                            create_cs(ce, 0, 2u, 4u);
-                            create_cs(ce, 1, 2u, 4u);
                         }
                         // ArifiLabs T1-6 + v1.2.7: IQ3_S/IQ3_XXS/IQ2_XXS K_PER_ITER=32 width 4 (c=2, 2 rows -> eliminates n=4 VGPR spill).
                         if ((ce.type == GGML_TYPE_IQ3_S || ce.type == GGML_TYPE_IQ3_XXS || ce.type == GGML_TYPE_IQ2_XXS) && i == 3 && is_rdna3_or_4) {
@@ -5262,7 +5257,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 // Single-subgroup 1 row avoids both spill and 2-subgroup DRAM overhead (2.07x at n=5, 1.94x at n=8).
                                 cs_c = n_tot; cs_r = 1u;
                             } else if (is_legacy4) {
-                                cs_c = 2u; cs_r = 4u;
+                                // ArifiLabs Bonus I: K_PER_ITER=32 Q4_0/Q4_1/Q5_0/Q5_1 at n=5: Q4_0 c=5,r=1; Q4_1 c=2,r=2; Q5_0/Q5_1 c=5,r=2;
+                                // at n=6..8: 2 balanced subgroups (c=4, r=2).
+                                if (i == 4 && ce.type == GGML_TYPE_Q4_1) {
+                                    cs_c = 2u; cs_r = 2u;
+                                } else {
+                                    cs_c = (i == 4) ? 5u : 4u;
+                                    cs_r = (i == 4 && ce.type == GGML_TYPE_Q4_0) ? 1u : 2u;
+                                }
                             } else if (i == 4) {
                                 // n=5: 2 subgroups of c=2 avoids the 4+1 load imbalance on Q5_K/NVFP4/Q2_K.
                                 if (ce.type == GGML_TYPE_Q2_K) {
@@ -5276,7 +5278,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 // n=6..8: 2 balanced subgroups (c=4, rows=2) wins 10/10 remaining quants (1.21x..1.81x).
                                 cs_c = 4u; cs_r = 2u;
                             }
-                            create_cs(ce, 1, cs_c, cs_r);
+                            if (!(ce.type == GGML_TYPE_Q4_K && i == 7)) {
+                                create_cs(ce, 1, cs_c, cs_r);
+                            }
                             create_cs(ce, 2, cs_c, cs_r);
                             // v1.2.5: Measured k=2048 (kc=0: 1024 <= k < 4096) VGPR-spill winners on RDNA3/3.5/4:
                             // MXFP4 n=5..8 (+25..+53%), Q4_0 n=5..8 (+20..+58%), IQ3_XXS n=5,6,8 (+13..+69%),
@@ -5284,7 +5288,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             if (ce.type == GGML_TYPE_MXFP4) {
                                 create_cs(ce, 0, n_tot, 2u);
                             } else if (ce.type == GGML_TYPE_Q4_0) {
-                                create_cs(ce, 0, 2u, 4u);
+                                create_cs(ce, 0, (i == 4) ? 5u : 4u, 2u);
                             } else if (ce.type == GGML_TYPE_IQ3_XXS && i != 6) {
                                 create_cs(ce, 0, n_tot, 2u);
                             } else if (ce.type == GGML_TYPE_IQ3_S && i != 7) {
@@ -5320,6 +5324,57 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr16 * nr, 1, 1},
                             {wg_size_subgroup_int, nr, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, sr16},
                             1, true, use_subgroups, subgroup_size_int);
+                    }
+                }
+                // arifi v1.2.7 (Bonus I): dense short/mid-K 32-lane & 16-lane sub-warp rows for K_PER_ITER=32 quants
+                // (100% wave64 lane util on k=512, 1024, 1536, 2560 [Qwen3.5/Qwen4/Nemotron], 3072 [OmniVoice/Qwen3], 3584).
+                static const bool dense_sub_en = [] {
+                    if (ggml_vk_mmv_exact()) { return false; }
+                    const char * e = getenv("GGML_ARIFI_MMVQ_DENSE_SUB");
+                    return !(e && e[0] == '0' && e[1] == '\0');
+                }();
+                if (dense_sub_en && device->subgroup_shuffle && cs_sg_ok && w == DMMV_WG_SIZE_SUBGROUP && reduc == SHADER_REDUCTION_MODE_SUBGROUP &&
+                    32u < subgroup_size_int && (subgroup_size_int % 32u) == 0u) {
+                    const uint32_t n_tot = i + 1;
+                    const uint32_t sr32 = subgroup_size_int / 32u;
+                    const bool has16 = (16u < subgroup_size_int && (subgroup_size_int % 16u) == 0u);
+                    const uint32_t sr16 = has16 ? (subgroup_size_int / 16u) : 1u;
+                    struct dsub_entry { ggml_type type; const char * name; const char * name16; size_t len; const void * data; };
+                    const dsub_entry dsub_shaders[] = {
+                        {GGML_TYPE_Q4_0, "mul_mat_vec_q4_0_q8_1_f32_sub32", "mul_mat_vec_q4_0_q8_1_f32_sub16", mul_mat_vec_q4_0_q8_1_f32_sub_len, mul_mat_vec_q4_0_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q4_1, "mul_mat_vec_q4_1_q8_1_f32_sub32", "mul_mat_vec_q4_1_q8_1_f32_sub16", mul_mat_vec_q4_1_q8_1_f32_sub_len, mul_mat_vec_q4_1_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q5_0, "mul_mat_vec_q5_0_q8_1_f32_sub32", "mul_mat_vec_q5_0_q8_1_f32_sub16", mul_mat_vec_q5_0_q8_1_f32_sub_len, mul_mat_vec_q5_0_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q5_1, "mul_mat_vec_q5_1_q8_1_f32_sub32", "mul_mat_vec_q5_1_q8_1_f32_sub16", mul_mat_vec_q5_1_q8_1_f32_sub_len, mul_mat_vec_q5_1_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q4_K, "mul_mat_vec_q4_k_q8_1_f32_sub32", "mul_mat_vec_q4_k_q8_1_f32_sub16", mul_mat_vec_q4_k_q8_1_f32_sub_len, mul_mat_vec_q4_k_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q5_K, "mul_mat_vec_q5_k_q8_1_f32_sub32", "mul_mat_vec_q5_k_q8_1_f32_sub16", mul_mat_vec_q5_k_q8_1_f32_sub_len, mul_mat_vec_q5_k_q8_1_f32_sub_data},
+                    };
+                    for (const auto & ds : dsub_shaders) {
+                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_1_sub32[ds.type][i], ds.name,
+                            ds.len, ds.data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
+                            {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
+                            1, true, use_subgroups, subgroup_size_int);
+                        if (has16) {
+                            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_1_sub16[ds.type][i], ds.name16,
+                                ds.len, ds.data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr16, 1, 1},
+                                {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, sr16},
+                                1, true, use_subgroups, subgroup_size_int);
+                        }
+                    }
+                    const dsub_entry gu_sub_shaders[] = {
+                        {GGML_TYPE_Q4_K, "mul_mat_vec_gu_q4_k_q8_1_f32_sub32", "mul_mat_vec_gu_q4_k_q8_1_f32_sub16", mul_mat_vec_gu_q4_k_q8_1_f32_sub_len, mul_mat_vec_gu_q4_k_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q5_0, "mul_mat_vec_gu_q5_0_q8_1_f32_sub32", "mul_mat_vec_gu_q5_0_q8_1_f32_sub16", mul_mat_vec_gu_q5_0_q8_1_f32_sub_len, mul_mat_vec_gu_q5_0_q8_1_f32_sub_data},
+                    };
+                    for (const auto & gs : gu_sub_shaders) {
+                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_gu_q8_1_sub32[gs.type][i], gs.name,
+                            gs.len, gs.data, "main", mul_mat_vec_num_bindings + 1, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
+                            {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
+                            1, true, use_subgroups, subgroup_size_int);
+                        if (has16) {
+                            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_gu_q8_1_sub16[gs.type][i], gs.name16,
+                                gs.len, gs.data, "main", mul_mat_vec_num_bindings + 1, sizeof(vk_mat_vec_push_constants), {sr16, 1, 1},
+                                {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, sr16},
+                                1, true, use_subgroups, subgroup_size_int);
+                        }
                     }
                 }
             }
@@ -5618,8 +5673,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 create_mmvq_sub(GGML_TYPE_IQ2_XXS, "mul_mat_vec_id_iq2_xxs_q8_1_f32_sub", "mul_mat_vec_idg_iq2_xxs_q8_1_f32_sub", "mul_mat_vec_idp_iq2_xxs_q8_1_f32_sub", mul_mat_vec_id_iq2_xxs_q8_1_f32_sub_len, mul_mat_vec_id_iq2_xxs_q8_1_f32_sub_data, mul_mat_vec_idg_iq2_xxs_q8_1_f32_sub_len, mul_mat_vec_idg_iq2_xxs_q8_1_f32_sub_data, mul_mat_vec_idp_iq2_xxs_q8_1_f32_sub_len, mul_mat_vec_idp_iq2_xxs_q8_1_f32_sub_data, 1u, 16u);
                 create_mmvq_sub(GGML_TYPE_Q2_K,    "mul_mat_vec_id_q2_k_q8_1_f32_sub",    "mul_mat_vec_idg_q2_k_q8_1_f32_sub",    "mul_mat_vec_idp_q2_k_q8_1_f32_sub",    mul_mat_vec_id_q2_k_q8_1_f32_sub_len,    mul_mat_vec_id_q2_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q2_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q2_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q2_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q2_k_q8_1_f32_sub_data,    rm_id(2*rm_kq_int),   32u);
                 create_mmvq_sub(GGML_TYPE_Q3_K,    "mul_mat_vec_id_q3_k_q8_1_f32_sub",    "mul_mat_vec_idg_q3_k_q8_1_f32_sub",    "mul_mat_vec_idp_q3_k_q8_1_f32_sub",    mul_mat_vec_id_q3_k_q8_1_f32_sub_len,    mul_mat_vec_id_q3_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q3_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q3_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q3_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q3_k_q8_1_f32_sub_data,    rm_id(1*rm_kq_int),   32u);
-                create_mmvq_sub(GGML_TYPE_Q4_K,    "mul_mat_vec_id_q4_k_q8_1_f32_sub",    "mul_mat_vec_idg_q4_k_q8_1_f32_sub",    "mul_mat_vec_idp_q4_k_q8_1_f32_sub",    mul_mat_vec_id_q4_k_q8_1_f32_sub_len,    mul_mat_vec_id_q4_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q4_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q4_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q4_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q4_k_q8_1_f32_sub_data,    rm_id(1*rm_kq_int),   32u);
-                create_mmvq_sub(GGML_TYPE_Q5_K,    "mul_mat_vec_id_q5_k_q8_1_f32_sub",    "mul_mat_vec_idg_q5_k_q8_1_f32_sub",    "mul_mat_vec_idp_q5_k_q8_1_f32_sub",    mul_mat_vec_id_q5_k_q8_1_f32_sub_len,    mul_mat_vec_id_q5_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q5_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q5_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q5_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q5_k_q8_1_f32_sub_data,    rm_id(1*rm_kq_int),   32u);
+                create_mmvq_sub(GGML_TYPE_Q4_K,    "mul_mat_vec_id_q4_k_q8_1_f32_sub",    "mul_mat_vec_idg_q4_k_q8_1_f32_sub",    "mul_mat_vec_idp_q4_k_q8_1_f32_sub",    mul_mat_vec_id_q4_k_q8_1_f32_sub_len,    mul_mat_vec_id_q4_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q4_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q4_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q4_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q4_k_q8_1_f32_sub_data,    1u,                   16u);
+                create_mmvq_sub(GGML_TYPE_Q5_K,    "mul_mat_vec_id_q5_k_q8_1_f32_sub",    "mul_mat_vec_idg_q5_k_q8_1_f32_sub",    "mul_mat_vec_idp_q5_k_q8_1_f32_sub",    mul_mat_vec_id_q5_k_q8_1_f32_sub_len,    mul_mat_vec_id_q5_k_q8_1_f32_sub_data,    mul_mat_vec_idg_q5_k_q8_1_f32_sub_len,    mul_mat_vec_idg_q5_k_q8_1_f32_sub_data,    mul_mat_vec_idp_q5_k_q8_1_f32_sub_len,    mul_mat_vec_idp_q5_k_q8_1_f32_sub_data,    1u,                   16u);
+                create_mmvq_sub(GGML_TYPE_Q4_0,    "mul_mat_vec_id_q4_0_q8_1_f32_sub",    "mul_mat_vec_idg_q4_0_q8_1_f32_sub",    "mul_mat_vec_idp_q4_0_q8_1_f32_sub",    mul_mat_vec_id_q4_0_q8_1_f32_sub_len,    mul_mat_vec_id_q4_0_q8_1_f32_sub_data,    mul_mat_vec_idg_q4_0_q8_1_f32_sub_len,    mul_mat_vec_idg_q4_0_q8_1_f32_sub_data,    mul_mat_vec_idp_q4_0_q8_1_f32_sub_len,    mul_mat_vec_idp_q4_0_q8_1_f32_sub_data,    1u,                   16u);
                 create_mmvq_sub(GGML_TYPE_NVFP4,   "mul_mat_vec_id_nvfp4_q8_1_f32_sub",   "mul_mat_vec_idg_nvfp4_q8_1_f32_sub",   "mul_mat_vec_idp_nvfp4_q8_1_f32_sub",   mul_mat_vec_id_nvfp4_q8_1_f32_sub_len,   mul_mat_vec_id_nvfp4_q8_1_f32_sub_data,   mul_mat_vec_idg_nvfp4_q8_1_f32_sub_len,   mul_mat_vec_idg_nvfp4_q8_1_f32_sub_data,   mul_mat_vec_idp_nvfp4_q8_1_f32_sub_len,   mul_mat_vec_idp_nvfp4_q8_1_f32_sub_data,   1u,                   16u);
             }
         }
@@ -9177,6 +9233,17 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 return ctx->device->pipeline_mul_mat_vec_q8_0_q8_1_sub32[num_cols - 1];
             }
         }
+        // arifi v1.2.7 (Bonus I): dense short/non-2048-aligned K sub-warp rows for K_PER_ITER=32 quants
+        // (wave64 col_stride=2048: sub16 covers k<=512; sub32 [col_stride=1024, 2 rows/wave] covers k<=1024 and any k%2048!=0
+        // such as 1024, 1536, 2560, 3072, 5120, 9216, 12800 across Breeze/OmniVoice/Nemotron/Qwen3.5/Ornith).
+        if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP) {
+            if (k <= 512u && ctx->device->pipeline_mul_mat_vec_q8_1_sub16[a_type][num_cols - 1]) {
+                return ctx->device->pipeline_mul_mat_vec_q8_1_sub16[a_type][num_cols - 1];
+            }
+            if ((k <= 1024u || (k % 2048u) != 0u) && ctx->device->pipeline_mul_mat_vec_q8_1_sub32[a_type][num_cols - 1]) {
+                return ctx->device->pipeline_mul_mat_vec_q8_1_sub32[a_type][num_cols - 1];
+            }
+        }
         // arifi lane-310 + v1.2.5: cross-subgroup column-split twin (opt-out: GGML_ARIFI_CSPLIT=0).
         // Row 80: Q4_K n=4 only on measured winning m >= 6144 and k <= 8192.
         // Q8_0 n=8 short-K (kc=0): 1024 <= k < 4096 and 512 <= m <= 32768 (eliminates n=8 spill on DFlash2).
@@ -9339,6 +9406,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             const uint32_t max_k = (a_type == GGML_TYPE_NVFP4) ? 2304u
                                  : ((a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ3_XXS ||
                                      a_type == GGML_TYPE_IQ2_S || a_type == GGML_TYPE_IQ2_XS || a_type == GGML_TYPE_IQ2_XXS ||
+                                     a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q4_0 ||
                                      mmvq_subrow_mode >= 2) ? 1024u : 512u);
             if (k <= max_k) {
                 return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32_sub[a_type];
@@ -11051,7 +11119,15 @@ static void ggml_vk_mul_mat_vec_q_f16_tensors(
             ((src0->type == GGML_TYPE_Q6_K && ne20 < 4096 && ne00 >= 1024) || (src0->type != GGML_TYPE_Q6_K && ne20 <= 8192 && ne00 >= 1024))) {
             gu_wg = DMMV_WG_SIZE_LARGE;
         }
-        dmmv = ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[gu_wg][src0->type][ne11 - 1];
+        if (gu_wg == DMMV_WG_SIZE_SUBGROUP && ne00 <= 512 &&
+            ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub16[src0->type][ne11 - 1]) {
+            dmmv = ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub16[src0->type][ne11 - 1];
+        } else if (gu_wg == DMMV_WG_SIZE_SUBGROUP && (ne00 <= 1024 || (ne00 % 2048) != 0) &&
+            ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub32[src0->type][ne11 - 1]) {
+            dmmv = ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub32[src0->type][ne11 - 1];
+        } else {
+            dmmv = ctx->device->pipeline_dequant_mul_mat_vec_gu_q8_1_f32[gu_wg][src0->type][ne11 - 1];
+        }
         quantize_y = true;
     } else {
         dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, GGML_TYPE_Q8_1, ne11, ne20, ne00) : nullptr;

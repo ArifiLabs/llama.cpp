@@ -7,6 +7,7 @@
 #define NEEDS_IQ1S_GRID_GPU
 #define KVALUES_IQ4NL_I8
 #define B_TYPE block_q8_1_x4
+#define B_TYPEV4 block_q8_1_x4_packed128
 // ArifiLabs v1.2.5 + v1.2.7: NVFP4 inline 1-VGPR UE4M3 decode eliminates the 1,024 B ue4m3_fp32_lut[256]
 // LDS table and its 256-entry init loop while keeping the 16 B kvalues_mxfp4 LDS LUT (faster than SWAR on RDNA3.5).
 #if defined(DATA_A_NVFP4)
@@ -17,11 +18,11 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K)
+#if defined(DATA_A_Q2_0) || defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 #define K_PER_ITER 16
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_ROCMFP4_FAST)
+#elif defined(DATA_A_Q8_0) || defined(DATA_A_ROCMFP4_FAST)
 #define K_PER_ITER 8
-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_NVFP4) || defined(DATA_A_MXFP4)
+#elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_0) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_NVFP4) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 32
 #else
 #error unimplemented
@@ -31,6 +32,9 @@ uint a_offset, b_offset, d_offset;
 
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
+#if defined(DATA_A_Q2_K)
+int32_t cache_b_sum;
+#endif
 
 // arifi lane-235 / R48b (row 30): MMVQ A-side decode hoist behind spec constant 3.
 // 0 = shipped loop order (re-decodes A for every column j);
@@ -45,6 +49,7 @@ layout (constant_id = 3) const uint ARIFI_MMVQ_A_HOIST = 0;
 #define data_a_packed16  data_a_up_packed16
 #define data_a_packed32  data_a_up_packed32
 #define data_a_packed64  data_a_up_packed64
+#define data_a_packed128 data_a_up_packed128
 #define get_dm           get_dm_up
 #define get_scale        get_scale_up
 #define get_d_scale      get_d_scale_up
@@ -63,6 +68,7 @@ layout (constant_id = 3) const uint ARIFI_MMVQ_A_HOIST = 0;
 #undef data_a_packed16
 #undef data_a_packed32
 #undef data_a_packed64
+#undef data_a_packed128
 #undef get_dm
 #undef get_scale
 #undef get_d_scale
@@ -94,19 +100,29 @@ void cache_b_block(const uint j, const uint col, const uint b_qs_idx) {
     cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2];
     cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2 + 1];
 #elif K_PER_ITER == 16
-    cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4    ];
-    cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 1];
-    cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
-    cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
+    const ivec4 bq0 = data_b_v4[b_block_idx_outer].qs[b_block_idx_inner * 2 + b_qs_idx];
+    cache_b_qs[0] = bq0.x;
+    cache_b_qs[1] = bq0.y;
+    cache_b_qs[2] = bq0.z;
+    cache_b_qs[3] = bq0.w;
+#if defined(DATA_A_Q2_K)
+    // ArifiLabs Bonus I: hoist B-only 16-weight sum out of the per-row inner dot loop (halves DP4As & shares across NUM_ROWS / gate+up).
+    cache_b_sum = dotPacked4x8EXT(int32_t(0x01010101), cache_b_qs[0])
+                + dotPacked4x8EXT(int32_t(0x01010101), cache_b_qs[1])
+                + dotPacked4x8EXT(int32_t(0x01010101), cache_b_qs[2])
+                + dotPacked4x8EXT(int32_t(0x01010101), cache_b_qs[3]);
+#endif
 #elif K_PER_ITER == 32
-    cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8    ];
-    cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 1];
-    cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 2];
-    cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 3];
-    cache_b_qs[4] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 4];
-    cache_b_qs[5] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 5];
-    cache_b_qs[6] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 6];
-    cache_b_qs[7] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 7];
+    const ivec4 bq0 = data_b_v4[b_block_idx_outer].qs[b_block_idx_inner * 2    ];
+    const ivec4 bq1 = data_b_v4[b_block_idx_outer].qs[b_block_idx_inner * 2 + 1];
+    cache_b_qs[0] = bq0.x;
+    cache_b_qs[1] = bq0.y;
+    cache_b_qs[2] = bq0.z;
+    cache_b_qs[3] = bq0.w;
+    cache_b_qs[4] = bq1.x;
+    cache_b_qs[5] = bq1.y;
+    cache_b_qs[6] = bq1.z;
+    cache_b_qs[7] = bq1.w;
 #else
 #error unimplemented
 #endif

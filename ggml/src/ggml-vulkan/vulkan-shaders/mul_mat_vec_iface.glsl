@@ -29,6 +29,9 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #if defined(A_TYPE_PACKED64)
 layout (binding = 0) readonly buffer A_PACKED64 {A_TYPE_PACKED64 data_a_packed64[];};
 #endif
+#if defined(A_TYPE_PACKED128)
+layout (binding = 0) readonly buffer A_PACKED128 {A_TYPE_PACKED128 data_a_packed128[];};
+#endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 #ifdef B_TYPEV2
@@ -50,6 +53,9 @@ layout (binding = 3) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_pac
 #endif
 #if defined(A_TYPE_PACKED64)
 layout (binding = 3) readonly buffer AUp_PACKED64 {A_TYPE_PACKED64 data_a_up_packed64[];};
+#endif
+#if defined(A_TYPE_PACKED128)
+layout (binding = 3) readonly buffer AUp_PACKED128 {A_TYPE_PACKED128 data_a_up_packed128[];};
 #endif
 layout (binding = 4) readonly buffer ScaleG {D_TYPE data_scale_g[];};
 #ifdef MUL_MAT_ID
