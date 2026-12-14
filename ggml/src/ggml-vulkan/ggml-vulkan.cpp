@@ -6629,7 +6629,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const std::string dec_name = "lightning_indexer_cm1_dec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
             const std::string dec_flat_name = "lightning_indexer_cm1_dec_flat_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_flat_f32[k_type], dec_flat_name.c_str(), cm1_dec_flat_len, cm1_dec_flat_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 0u}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_flat_f32[k_type], dec_flat_name.c_str(), cm1_dec_flat_len, cm1_dec_flat_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
         }
     }
 #endif
@@ -16589,7 +16589,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 const bool flat_th_ok = ((li_cm1_mode == 1 && !is_radv_wave64) || li_cm1_mode == 3) &&
                                         n_tokens >= 2u &&
                                         (n_heads == 2u || n_heads == 4u || n_heads == 8u) &&
-                                        (n_tokens * n_heads >= 28u);
+                                        (n_tokens * n_heads >= 16u);
                 if (n_tokens < 16u && flat_th_ok &&
                     ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[src1->type] != nullptr) {
                     return ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[src1->type];
@@ -17787,10 +17787,11 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec) or 64 (cm1 prefill) tokens
-    const bool use_cm1 = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type]);
+    // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec), 16 (cm1_dec flat), or 64 (cm1 prefill) tokens
+    const bool use_cm1      = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type]);
+    const bool use_cm1_flat = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[k->type]);
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64u : 8u);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64u : (use_cm1_flat ? 16u : 8u));
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
