@@ -9235,16 +9235,17 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     if (arifi_q80_large_wg_env() && a_type == GGML_TYPE_Q8_0 && m <= 128 && k >= 4096) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
-    // ArifiLabs Bonus N: small-M long-K quantized MMVQ at num_cols >= 3 (e.g. Breeze-TTS-2 Depth Decoder ffn_down
+    // ArifiLabs Bonus N + P: small-M long-K quantized MMVQ at num_cols in [3, 4] (e.g. Breeze-TTS-2 Depth Decoder ffn_down
     // Q4_K m=1024 k=8192, 26.9% of DD time) runs 4x waves/WG via DMMV_WG_SIZE_LARGE (col_stride=8192 -> 1 iter/wave,
-    // avoiding the n>=3 VGPR occupancy cliff: -14..-17% at n=3, -10..-12% at n=6, while keeping n=1..2 on 1 wave64
-    // with zero inter-wave LDS reduction overhead). Opt-out: GGML_ARIFI_SMALLM_LARGE_WG=0.
+    // avoiding the n>=3 VGPR occupancy cliff: -14..-17% at n=3, while keeping n=1..2 on 1 wave64 with zero inter-wave
+    // LDS reduction and capping <= 4 because n=6 splits DMMV_WG_SIZE_LARGE into 2 passes / 2.01x slower on 12-CU 780M).
+    // Opt-out: GGML_ARIFI_SMALLM_LARGE_WG=0.
     static const bool smallm_large_wg = [] {
         const char * e = getenv("GGML_ARIFI_SMALLM_LARGE_WG");
         return !(e != nullptr && e[0] == '0' && e[1] == '\0');
     }();
     if (smallm_large_wg && b_type == GGML_TYPE_Q8_1 && ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
-        num_cols >= 3u && m <= 1024u && k >= 8192u && (k % 8192u) == 0u) {
+        num_cols >= 3u && num_cols <= 4u && m <= 1024u && k >= 8192u && (k % 8192u) == 0u) {
         const bool is_k32_smallm = (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K ||
                                     a_type == GGML_TYPE_Q5_0 || a_type == GGML_TYPE_Q4_0 ||
                                     a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ4_NL ||
@@ -10032,7 +10033,14 @@ static uint32_t ggml_vk_select_matmul_tile_idx(ggml_backend_vk_context * ctx,
                 const uint32_t waves_l = CEIL_DIV(tiles_l, C);
                 const uint32_t waves_m = CEIL_DIV(tiles_m, C);
                 const bool bad_l_fill  = (tiles_l < C) || (waves_l == 2u && tiles_l * 4u <= 6u * C);
-                if (bad_l_fill && tiles_m >= C && (uint64_t)tiles_m * waves_l > (uint64_t)tiles_l * waves_m) {
+                // Bonus P: also catch severe trailing N-tile padding waste (e.g. OmniVoice Med/Long m=1024 n=258/406
+                // on 12-CU 780M where the last 128-wide column tile is up to 98% padding, cutting padded wave area >= 12%).
+                const uint32_t n_rem   = n % pl->wg_denoms[1];
+                const uint64_t area_l  = (uint64_t)waves_l * pl->wg_denoms[0] * pl->wg_denoms[1];
+                const uint64_t area_m  = (uint64_t)waves_m * pm->wg_denoms[0] * pm->wg_denoms[1];
+                const bool bad_n_pad   = (n_rem > 0u && n_rem <= pm->wg_denoms[1] && tiles_l <= 3u * C && area_m * 100u <= area_l * 88u);
+                if (tiles_m >= C &&
+                    ((bad_l_fill && (uint64_t)tiles_m * waves_l > (uint64_t)tiles_l * waves_m) || bad_n_pad)) {
                     idx = 1u;
                 }
             }
