@@ -28904,7 +28904,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ID_MUL";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) &&
+            } else if ((ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) ||
+                        ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_reshape_set_rows_pattern, { i + 4 })) &&
                        ggml_check_edges(cgraph, i, rms_norm_mul_rope_view_set_rows_edges) &&
                        // A second use would read an RMS_NORM or MUL result that the fused shader never stores.
                        ggml_node_get_use_count(cgraph, i) == 1 && ggml_node_get_use_count(cgraph, i + 1) == 1 &&
@@ -28930,7 +28931,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = exact_row_inplace;
                 op_srcs_fused_elementwise[1] = true;
                 op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_rope_view_set_rows_pattern, { i + 3 }) &&
+            } else if ((ggml_can_fuse_subgraph(cgraph, i, rms_norm_rope_view_set_rows_pattern, { i + 3 }) ||
+                        ggml_can_fuse_subgraph(cgraph, i, rms_norm_rope_reshape_set_rows_pattern, { i + 3 })) &&
                        ggml_check_edges(cgraph, i, rms_norm_rope_view_set_rows_edges) &&
                        ggml_node_get_use_count(cgraph, i) == 1 &&
                        ggml_vk_can_fuse_rms_norm_rope(ctx, cgraph, i) &&
@@ -29050,7 +29052,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "SSM_CONV_SILU";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rope_view_set_rows_pattern, { i + 2 }) &&
+            } else if ((ggml_can_fuse_subgraph(cgraph, i, rope_view_set_rows_pattern, { i + 2 }) ||
+                        ggml_can_fuse_subgraph(cgraph, i, rope_reshape_set_rows_pattern, { i + 2 })) &&
                        ggml_check_edges(cgraph, i, rope_view_set_rows_edges) &&
                        ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 2;
@@ -30002,10 +30005,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_mul_add_pattern)) {
             continue;
         }
-        if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern)) {
+        if (keep_pattern(rms_norm_mul_rope_view_set_rows_pattern) ||
+            keep_pattern(rms_norm_mul_rope_reshape_set_rows_pattern)) {
             continue;
         }
-        if (keep_pattern(rms_norm_rope_view_set_rows_pattern)) {
+        if (keep_pattern(rms_norm_rope_view_set_rows_pattern) ||
+            keep_pattern(rms_norm_rope_reshape_set_rows_pattern)) {
             continue;
         }
         if (keep_pattern(rms_norm_rope_pattern)) {
@@ -30014,7 +30019,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rms_norm_view_set_rows_pattern)) {
             continue;
         }
-        if (keep_pattern(rope_view_set_rows_pattern)) {
+        if (keep_pattern(rope_view_set_rows_pattern) ||
+            keep_pattern(rope_reshape_set_rows_pattern)) {
             continue;
         }
         if (match_pattern(hc_post_gate_rms_norm_mul_pattern, first_unused) &&
@@ -30152,10 +30158,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                match_pattern(rms_norm_mul_rope_reshape_set_rows_pattern, j) ||
                 match_pattern(rms_norm_rope_view_set_rows_pattern, j) ||
+                match_pattern(rms_norm_rope_reshape_set_rows_pattern, j) ||
                 match_pattern(rms_norm_rope_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
+                match_pattern(rope_reshape_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_rms_norm_mul_pattern, j) ||
                 match_pattern(hc_post_gate3_rms_norm_mul_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||

@@ -3380,6 +3380,7 @@ struct test_rope_set_rows_3d : public test_case {
     const bool layout_3db;
     const bool with_rms_mul;
     const bool with_ff;
+    const bool use_reshape;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3390,13 +3391,14 @@ struct test_rope_set_rows_3d : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR8(hd, nh, T, B, b_idx, mode, dst_type, layout_3db) +
-               ",with_rms_mul=" + std::to_string(with_rms_mul) + ",with_ff=" + std::to_string(with_ff);
+               ",with_rms_mul=" + std::to_string(with_rms_mul) + ",with_ff=" + std::to_string(with_ff) +
+               (use_reshape ? ",use_reshape=1" : "");
     }
 
     test_rope_set_rows_3d(int64_t hd, int64_t nh, int64_t T, int64_t B, int64_t b_idx, int mode,
-                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff)
+                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff, bool use_reshape = false)
         : hd(hd), nh(nh), T(T), B(B), b_idx(b_idx), mode(mode), dst_type(dst_type),
-          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff) {}
+          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff), use_reshape(use_reshape) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = layout_3db
@@ -3416,8 +3418,10 @@ struct test_rope_set_rows_3d : public test_case {
             ggml_set_name(ff, "ff");
         }
         ggml_tensor * r = ggml_rope_ext(ctx, cur, pos, ff, (int) hd, mode, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
-        ggml_tensor * v = ggml_view_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B,
-                                       hd * nh * sizeof(float), hd * nh * (layout_3db ? 1 : T) * sizeof(float), 0);
+        ggml_tensor * v = use_reshape
+            ? ggml_reshape_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B)
+            : ggml_view_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B,
+                           hd * nh * sizeof(float), hd * nh * (layout_3db ? 1 : T) * sizeof(float), 0);
         ggml_tensor * kv = ggml_new_tensor_3d(ctx, dst_type, hd * nh, 32, B);
         ggml_set_name(kv, "kv");
         ggml_tensor * row_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, layout_3db ? 1 : T, b_idx);
@@ -14816,6 +14820,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 4, 3, 3, mode, dt, false, with_rms, false));
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true));
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true, true));
             }
         }
     }
