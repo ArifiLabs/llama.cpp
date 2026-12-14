@@ -5235,11 +5235,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             create_cs(ce, 1, 2u, 2u);
                             create_cs(ce, 2, 2u, 2u);
                         }
-                        // v1.2.5: RDNA3/3.5/4 wide widths n=5..8 for k >= 4096 (kc=1: 4096..8192, kc=2: >8192), plus
-                        // Q8_0 n=8 short-K (kc=0: 1024 <= k < 4096, 512 <= m <= 32768) c=2 r=2 (-18%..-22% on DFlash2).
-                        // v1.2.7: IQ2_* K_PER_ITER=32 single-subgroup rows=4 beats 4+1 csplit at n=5 by -14..-24%; keep csplit for n=6..8.
+                        // v1.2.5..v1.2.7 (Bonus L): RDNA3/3.5/4 wide widths n=5..8 across 3 K buckets:
+                        //   kc=0 (1024..3584, 1 K_PER_ITER=32 iter): 1-SG eliminates rows=4 VGPR spill (-6%..-23%);
+                        //   kc=1 (4096..7936, 2 iters, DRAM-bound): 1-SG beats 2-SG double DRAM reads on 13/13 quants (-4%..-24%);
+                        //   kc=2 (>=8192, 4x unroll, latency-bound): 1-SG wins IQ2_*/Q2_K(n<=7)/IQ3_XXS(n<=7)/n=5, 2-SG c=4,r=2 wins dense wide n=6..8.
                         const bool is_iq2_cs = (ce.type == GGML_TYPE_IQ2_XXS || ce.type == GGML_TYPE_IQ2_XS || ce.type == GGML_TYPE_IQ2_S);
-                        if (i >= 4 && is_rdna3_or_4 && !(ce.type == GGML_TYPE_Q4_K && i == 4) && !(is_iq2_cs && i == 4)) {
+                        if (i >= 4 && is_rdna3_or_4) {
                             static const int q80_cs_mode = [] {
                                 const char * e = getenv("GGML_ARIFI_Q80_CS");
                                 return (e && e[0]) ? atoi(e) : 1; // 1=default (c=2, r=2 at n=8 kc=0), 0=off
@@ -5250,64 +5251,67 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 }
                                 continue;
                             }
-                            const bool is_legacy4 = (ce.type == GGML_TYPE_Q4_0 || ce.type == GGML_TYPE_Q4_1 ||
-                                                     ce.type == GGML_TYPE_Q5_0 || ce.type == GGML_TYPE_Q5_1);
-                            uint32_t cs_c = 4u, cs_r = 2u;
-                            if (ce.type == GGML_TYPE_MXFP4) {
-                                // Single-subgroup 1 row avoids both spill and 2-subgroup DRAM overhead (2.07x at n=5, 1.94x at n=8).
-                                cs_c = n_tot; cs_r = 1u;
-                            } else if (ce.type == GGML_TYPE_Q3_K) {
-                                // ArifiLabs Bonus J: Q3_K n=5..6 single-SG r=2 avoids 4+1/4+2 2-SG DRAM double reads (-18.5% at n=5);
-                                // n=7..8 keep balanced 2-SG c=4,r=2 (also added to kc=0 k=1024..3584 to eliminate rows=4 VGPR spill on Qwen4 Q3_K_S).
-                                cs_c = (i <= 5) ? n_tot : 4u;
-                                cs_r = 2u;
-                            } else if (is_legacy4) {
-                                // ArifiLabs Bonus I: K_PER_ITER=32 Q4_0/Q4_1/Q5_0/Q5_1 at n=5: Q4_0 c=5,r=1; Q4_1 c=2,r=2; Q5_0/Q5_1 c=5,r=2;
-                                // at n=6..8: 2 balanced subgroups (c=4, r=2).
-                                if (i == 4 && ce.type == GGML_TYPE_Q4_1) {
-                                    cs_c = 2u; cs_r = 2u;
-                                } else {
-                                    cs_c = (i == 4) ? 5u : 4u;
-                                    cs_r = (i == 4 && ce.type == GGML_TYPE_Q4_0) ? 1u : 2u;
-                                }
-                            } else if (i == 4) {
-                                // n=5: 2 subgroups of c=2 avoids the 4+1 load imbalance on Q5_K/NVFP4/Q2_K.
-                                if (ce.type == GGML_TYPE_Q2_K) {
-                                    cs_c = 2u; cs_r = 4u;
-                                } else if (ce.type == GGML_TYPE_Q5_K) {
-                                    cs_c = 2u; cs_r = 2u;
-                                } else {
-                                    cs_c = 4u; cs_r = 2u;
-                                }
-                            } else {
-                                // n=6..8: 2 balanced subgroups (c=4, rows=2) wins 10/10 remaining quants (1.21x..1.81x).
-                                cs_c = 4u; cs_r = 2u;
+                            if ((ce.type == GGML_TYPE_Q4_K || ce.type == GGML_TYPE_IQ2_XXS) && i == 4) {
+                                // At n=5, kc=1/2 stay on single-SG rows=4, while kc=0 (k=2048) wins -9%/-10% with 1-SG r=2.
+                                create_cs(ce, 0, n_tot, 2u);
+                                continue;
                             }
-                            if (!(ce.type == GGML_TYPE_Q4_K && i == 7)) {
-                                create_cs(ce, 1, cs_c, cs_r);
+                            if ((ce.type == GGML_TYPE_IQ2_XS || ce.type == GGML_TYPE_IQ2_S) && i == 4) {
+                                continue;
                             }
-                            create_cs(ce, 2, cs_c, cs_r);
-                            // v1.2.5: Measured k=2048 (kc=0: 1024 <= k < 4096) VGPR-spill winners on RDNA3/3.5/4:
-                            // MXFP4 n=5..8 (+25..+53%), Q4_0 n=5..8 (+20..+58%), IQ3_XXS n=5,6,8 (+13..+69%),
-                            // IQ3_S n=5..7 (+7..+37%), Q2_K n=6..8 (+11..+31%), IQ4_XS n=5..8 (+5..+17%).
-                            if (ce.type == GGML_TYPE_MXFP4) {
-                                create_cs(ce, 0, n_tot, 2u);
+
+                            // --- kc=1 (4096 <= k < 8192) ---
+                            uint32_t cs1_c = n_tot, cs1_r = 2u;
+                            if (ce.type == GGML_TYPE_MXFP4 || ce.type == GGML_TYPE_IQ4_NL) {
+                                cs1_c = n_tot; cs1_r = 1u;
+                            } else if ((ce.type == GGML_TYPE_IQ4_XS || ce.type == GGML_TYPE_Q5_K) && i <= 5) {
+                                cs1_c = n_tot; cs1_r = 1u;
                             } else if (ce.type == GGML_TYPE_Q3_K) {
-                                create_cs(ce, 0, cs_c, cs_r);
-                            } else if (ce.type == GGML_TYPE_Q4_0) {
-                                create_cs(ce, 0, (i == 4) ? 5u : 4u, 2u);
-                            } else if (ce.type == GGML_TYPE_IQ3_XXS && i != 6) {
-                                create_cs(ce, 0, n_tot, 2u);
-                            } else if (ce.type == GGML_TYPE_IQ3_S && i != 7) {
-                                create_cs(ce, 0, n_tot, 2u);
-                            } else if (ce.type == GGML_TYPE_Q2_K && i >= 5) {
-                                create_cs(ce, 0, n_tot, 2u);
-                            } else if (ce.type == GGML_TYPE_IQ4_XS) {
+                                cs1_c = (i <= 5) ? n_tot : 4u; cs1_r = 2u;
+                            } else if (ce.type == GGML_TYPE_Q4_1) {
+                                cs1_c = (i == 4) ? 2u : 4u; cs1_r = 2u;
+                            } else if (ce.type == GGML_TYPE_Q2_K && i == 7) {
+                                cs1_c = 4u; cs1_r = 2u;
+                            }
+                            create_cs(ce, 1, cs1_c, cs1_r);
+
+                            // --- kc=2 (k >= 8192) ---
+                            uint32_t cs2_c = 4u, cs2_r = 2u;
+                            if (ce.type == GGML_TYPE_MXFP4) {
+                                cs2_c = n_tot; cs2_r = 1u;
+                            } else if (is_iq2_cs) {
+                                cs2_c = n_tot; cs2_r = 2u;
+                            } else if (ce.type == GGML_TYPE_Q3_K) {
+                                cs2_c = (i <= 5) ? n_tot : 4u; cs2_r = 2u;
+                            } else if ((ce.type == GGML_TYPE_Q2_K || ce.type == GGML_TYPE_IQ3_XXS) && i <= 6) {
+                                cs2_c = n_tot; cs2_r = 2u;
+                            } else if ((ce.type == GGML_TYPE_IQ3_S || ce.type == GGML_TYPE_NVFP4) && i == 4) {
+                                cs2_c = n_tot; cs2_r = 1u;
+                            } else if ((ce.type == GGML_TYPE_IQ4_XS || ce.type == GGML_TYPE_IQ4_NL) && i == 4) {
+                                cs2_c = n_tot; cs2_r = 2u;
+                            } else if (ce.type == GGML_TYPE_Q5_K) {
+                                if (i == 4) { cs2_c = 2u; cs2_r = 2u; }
+                                else if (i <= 6) { cs2_c = n_tot; cs2_r = 1u; }
+                            } else if (ce.type == GGML_TYPE_Q4_0 || ce.type == GGML_TYPE_Q5_0 || ce.type == GGML_TYPE_Q5_1) {
+                                if (i == 4) { cs2_c = 5u; cs2_r = (ce.type == GGML_TYPE_Q4_0) ? 1u : 2u; }
+                                else if (i == 5) { cs2_c = n_tot; cs2_r = 2u; }
+                            } else if (ce.type == GGML_TYPE_Q4_1 && i == 4) {
+                                cs2_c = 2u; cs2_r = 2u;
+                            }
+                            create_cs(ce, 2, cs2_c, cs2_r);
+
+                            // --- kc=0 (1024 <= k < 4096) ---
+                            if (ce.type == GGML_TYPE_IQ4_XS || ce.type == GGML_TYPE_NVFP4) {
                                 create_cs(ce, 0, n_tot, 1u);
-                            } else if (ce.type == GGML_TYPE_Q5_K || (ce.type == GGML_TYPE_Q4_K && i >= 5)) {
-                                // ArifiLabs Bonus K: K_PER_ITER=32 Q5_K/Q4_K have 10-VGPR mmvq_a_t; single-SG r=2 at kc=0 (k=2048)
-                                // eliminates both rows=4 VGPR spill (-11.7% on Qwen4 q5_K 12288x2048 n=8) and 2-SG double weight reads
-                                // (+2.14% Qwen4, +2.04% Nemotron 104.3 t/s, +1.31% Ornith, 100% bit-exact).
+                            } else if (ce.type == GGML_TYPE_Q3_K) {
+                                create_cs(ce, 0, (i <= 5) ? n_tot : 4u, 2u);
+                            } else if (ce.type == GGML_TYPE_MXFP4 || ce.type == GGML_TYPE_IQ3_XXS ||
+                                       ce.type == GGML_TYPE_IQ3_S || ce.type == GGML_TYPE_IQ2_XXS ||
+                                       ce.type == GGML_TYPE_Q5_K  || ce.type == GGML_TYPE_Q4_K) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if ((ce.type == GGML_TYPE_Q4_0 || ce.type == GGML_TYPE_Q2_K || ce.type == GGML_TYPE_IQ2_XS) && i >= 5) {
+                                create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_Q5_0 && (i == 5 || i == 7)) {
                                 create_cs(ce, 0, n_tot, 2u);
                             }
                         }
@@ -10898,7 +10902,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         if (iq2xs_mmvq == 2) { return k >= 512; }
         if (iq2xs_mmvq == 1) { return is_id && k >= 512; }
         if (device->driver_id == vk::DriverId::eMesaRadv && device->subgroup_size >= 64) {
-            return false;
+            // SER7 Mesa RADV wave64 Probe 4b: MoE MUL_MAT_ID wins 6/6 shapes up to 1.40x (-28.5%);
+            // hold dense IQ2_XS off on RADV wave64 until n=5 (+37.8%) is guarded.
+            return is_id && k >= 512;
         }
         return k >= 512;
     }
@@ -16762,10 +16768,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 }
                 const bool is_radv_wave64 = ctx->device->driver_id == vk::DriverId::eMesaRadv &&
                                             ctx->device->subgroup_size >= 64u;
-                // SER7 Mesa RADV wave64 microbench: dec_vec (1.66-1.77 TFLOPS) beats FLAT_TH WMMA
-                // by +24.2% to +34.3% across nh=4, nb=7..15; keep FLAT_TH on wave32 (AMDVLK/etc.,
-                // +9.2% to +19.1% at 1M) and allow explicit force via GGML_ARIFI_LI_CM1=3.
-                const bool flat_th_ok = ((li_cm1_mode == 1 && !is_radv_wave64) || li_cm1_mode == 3) &&
+                // SER7 Mesa RADV wave64 Probe 4a: dec_vec wins nb<=8 (+1.5..+8.9% at 236K), while
+                // T1-10 FLAT_TH wins nb>=10 by 1.21x-1.25x (2.03-2.07 TFLOPS); keep wave32 FLAT_TH
+                // across all n_tokens>=2 and allow explicit force via GGML_ARIFI_LI_CM1=3.
+                const bool flat_th_ok = ((li_cm1_mode == 1 && (!is_radv_wave64 || n_tokens >= 9u)) || li_cm1_mode == 3) &&
                                         n_tokens >= 2u &&
                                         (n_heads == 2u || n_heads == 4u || n_heads == 8u) &&
                                         (n_tokens * n_heads >= 16u);
@@ -20842,10 +20848,24 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
                 glu->ne[1] == 1 && glu->ne[2] == src1->ne[2] && glu->ne[3] == 1) {
                 eff_ne11 = src1->ne[2];
             }
-            // ArifiLabs T1-5: dense MMVQ fused gate+up+SwiGLU auto-enables for batched/verify eff_ne11 >= 2
-            // (e.g. Breeze-TTS-2 Dual-CFG B=2..3 folded ne12 and speculative verify M=2..8, -5.6% latency and
-            // -2 barriers/layer) while keeping M=1 dense opt-in via mode bit 1 (GGML_ARIFI_GATE_UP_SWIGLU=3).
-            if ((mode & 2) == 0 && !((mode & 1) != 0 && eff_ne11 >= 2)) {
+            // ArifiLabs T1-5 + Bonus L: dense MMVQ fused gate+up+SwiGLU auto-enables for small batched widths
+            // (e.g. Breeze-TTS-2 Dual-CFG B=2..3 folded ne12 and n=2..4 verify, -2..11% & -2 barriers/layer) while
+            // capping above the per-quant VGPR spill cliff where single-SG csplit unfused MUL_MAT_VEC wins by 14..55%
+            // (Q3_K spills at all n>=2; Q8_0/Q4_0/IQ3_*/Q6_K cap at n<=3; Q4_K/Q5_K/Q2_K/Q5_0/IQ4_*/IQ2_*/FP4 cap at n<=4).
+            // Mode bit 1 (GGML_ARIFI_GATE_UP_SWIGLU=3) forces dense MMVQ GU at all widths including M=1.
+            uint64_t max_auto_gu_n = 4u;
+            if (gate_w->type == GGML_TYPE_Q3_K) {
+                max_auto_gu_n = 0u;
+            } else if (ne01 <= 1024) {
+                // Small shared experts (e.g. Qwen4 shexp m=512, 40 layers) are dispatch/barrier-bound:
+                // keeping GU fused eliminates 80 dispatches + 80 barriers per verify step.
+                max_auto_gu_n = 8u;
+            } else if (gate_w->type == GGML_TYPE_Q8_0 || gate_w->type == GGML_TYPE_Q4_0 ||
+                       gate_w->type == GGML_TYPE_Q6_K || gate_w->type == GGML_TYPE_IQ3_S ||
+                       gate_w->type == GGML_TYPE_IQ3_XXS) {
+                max_auto_gu_n = 3u;
+            }
+            if ((mode & 2) == 0 && !((mode & 1) != 0 && eff_ne11 >= 2 && eff_ne11 <= max_auto_gu_n)) {
                 return 0;
             }
             const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, eff_ne11, ne10, gate_w->type);
