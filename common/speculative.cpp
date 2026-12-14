@@ -1999,11 +1999,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     bool    auto_conf      = true; // ArifiLabs v1.2.6: online EMA self-calibrating draft_conf
     bool    use_dp         = false; // UBTree exact Expected-Accepted-Length Bellman DP
 
-    // Per-sequence online AutoConf closed-loop state
-    std::vector<double>  dyn_conf;
-    std::vector<double>  ema_acc;
-    std::vector<int32_t> last_draft_len;
-    std::vector<int32_t> last_draft_cap;
+    // Per-sequence online AutoConf closed-loop state (unified across DSpark/DFly2/D-MTP/LiliCorr/DFlash2)
+    arifi_auto_conf_state dflash2_ac;
 
     // Bellman DP scratch buffers (reused across rounds)
     std::vector<float>   dp_val_next;
@@ -2037,35 +2034,47 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // LLAMA_SPEC_DRAFT_CONF=P sets a fixed chain-confidence stop (0 = off).
-        // Unset: preserve calibrated 0.35 prior for qwen4exp / dspine (and 0.25 for wide n_max>=12 blocks like Ornith n=15),
-        // 0.0 probe-start elsewhere; refined online by AutoConf with zero dead-zone latching (only tightens when
-        // acceptance truly collapses <38-45%, and relaxes cleanly above 62% or on full-block acceptance).
+        // Unset: preserve calibrated 0.35 prior for qwen4exp / dspine (and 0.35 floor for wide n_max>=12 blocks
+        // like Ornith n=15); MoE targets (e.g. GLM-5.3-460B NVMe MoE) start at 0.42 (floor 0.30, max 0.55) to trim
+        // doomed speculative tail tokens before paying MoE/NVMe expert faults; dense targets probe-start at 0.0.
+        const llama_model * model_tgt = llama_get_model(this->params.ctx_tgt);
+        const bool moe_tgt = arifi_model_is_moe(model_tgt);
+        double floor_c = 0.0;
+        double init_c  = 0.0;
+        double max_c   = 0.45;
         if (const char * s = std::getenv("LLAMA_SPEC_DRAFT_CONF")) {
             draft_conf = std::atof(s);
             draft_conf_explicit = true;
             auto_conf = false;
         } else {
-            const llama_model * model_tgt = llama_get_model(this->params.ctx_tgt);
             char arch[64] = {};
             if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
                 std::strcmp(arch, "qwen4exp") == 0) {
                 draft_conf = 0.35;
-                auto_conf  = false; // qwen4exp is already calibrated at 0.35 (45.2 tok/s @ 32K, 83.7 peak)
+                auto_conf  = false; // qwen4exp is already calibrated at 0.35 (89.7 peak, 41.3 @ 64K)
             } else if (llama_model_dflash_is_dspine(model_dft)) {
                 draft_conf = 0.35;
                 auto_conf  = false;
             } else if (block_size >= 13) {
-                draft_conf = 0.35; // wide n>=12 blocks (e.g. Ornith n=15) floor at 0.35 (96.8 peak, 32.6 @ 64K)
+                draft_conf = 0.35; // wide n>=12 blocks (e.g. Ornith n=15) floor at 0.35 (82.5 peak, 32.6 @ 64K)
+                floor_c    = 0.35;
+                init_c     = 0.35;
+                max_c      = 0.45;
+            } else if (moe_tgt) {
+                // ArifiLabs Bonus L2: MoE DFlash2 targets (e.g. GLM-5.3-460B NVMe MoE) avoid verifying doomed
+                // low-confidence tail tokens that trigger ~20 NVMe expert faults per wasted token.
+                floor_c    = 0.30;
+                init_c     = 0.42;
+                max_c      = 0.55;
             }
         }
 
-        dyn_conf.assign(n_seq, draft_conf);
-        ema_acc.assign(n_seq, 0.70);
-        last_draft_len.assign(n_seq, 0);
-        last_draft_cap.assign(n_seq, 0);
+        dflash2_ac.init(n_seq, moe_tgt, draft_conf, draft_conf_explicit, auto_conf,
+                /*floor_c=*/ floor_c, /*init_c=*/ init_c, /*max_c=*/ max_c);
 
-        LOG_INF("%s: DFlash2 selector top_k = %d, depth_scales = %d, dp = %d, draft_conf = %.3f, auto_conf = %d\n",
-                __func__, selector_top_k, (int) has_depth_scales, (int) use_dp, draft_conf, (int) auto_conf);
+        LOG_INF("%s: DFlash2 selector top_k = %d, depth_scales = %d, dp = %d, draft_conf = %.3f, auto_conf = %d (init=%.2f, floor=%.2f, moe_tgt=%d)\n",
+                __func__, selector_top_k, (int) has_depth_scales, (int) use_dp, draft_conf, (int) dflash2_ac.enabled,
+                dflash2_ac.init_conf, dflash2_ac.floor_conf, (int) dflash2_ac.is_moe_tgt);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -2079,44 +2088,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
-            dflash2_seed[seq_id]   = -1;
-            dyn_conf[seq_id]       = draft_conf;
-            ema_acc[seq_id]        = 0.70;
-            last_draft_len[seq_id] = 0;
-            last_draft_cap[seq_id] = 0;
+            dflash2_seed[seq_id] = -1;
+            dflash2_ac.reset_seq(seq_id);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        if (auto_conf && !draft_conf_explicit && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
-            const int32_t dlen = last_draft_len[seq_id];
-            const int32_t dcap = last_draft_cap[seq_id];
-            if (dlen == 0) {
-                // Never allow dyn_conf to starve a drafter with flatter/uncalibrated selector logits (e.g. Nanbeige)
-                if (dyn_conf[seq_id] > 0.0) {
-                    dyn_conf[seq_id] = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
-                }
-            } else {
-                const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
-                ema_acc[seq_id] = 0.70 * ema_acc[seq_id] + 0.30 * step_acc;
-                const double lo_acc = (dcap >= 12) ? 0.45 : 0.38;
-                const double hi_acc = (dcap >= 12) ? 0.72 : 0.62;
-                const double floor_conf = draft_conf;
-                if (step_acc >= 0.999 && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
-                    const double next = (dyn_conf[seq_id] <= 0.12) ? 0.0 : dyn_conf[seq_id] * 0.5;
-                    dyn_conf[seq_id] = std::max(floor_conf, next);
-                } else if (ema_acc[seq_id] < lo_acc && dlen >= 3) {
-                    dyn_conf[seq_id] = std::min(0.45, std::max(dyn_conf[seq_id] + 0.06, std::max(0.12, floor_conf)));
-                } else if (ema_acc[seq_id] > hi_acc && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
-                    dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] - 0.08);
-                } else if (dlen <= 1 && dyn_conf[seq_id] > std::max(0.08, floor_conf) && ema_acc[seq_id] >= 0.55) {
-                    dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] * 0.5);
-                }
-            }
-            last_draft_len[seq_id] = 0;
-        }
+        dflash2_ac.on_accept(seq_id, n_accepted, is_other);
         common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
     }
 
@@ -2189,7 +2169,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
-            const double cur_draft_conf = (!draft_conf_explicit && auto_conf) ? dyn_conf[seq_id] : draft_conf;
+            const double cur_draft_conf = dflash2_ac.threshold(seq_id);
             if (use_dp && !sample && n_block_tokens > 1) {
                 // Exact Expected-Accepted-Length Bellman DP over the D x K x K transition matrix:
                 //   E[D][k] = 0
@@ -2336,8 +2316,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
-            last_draft_len[seq_id] = (int32_t) result.size();
-            last_draft_cap[seq_id] = std::max(0, n_block_tokens - 1);
+            dflash2_ac.record_draft(seq_id, (int32_t) result.size(), std::max(0, n_block_tokens - 1));
         }
     }
 };
