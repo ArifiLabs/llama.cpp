@@ -5256,6 +5256,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             if (ce.type == GGML_TYPE_MXFP4) {
                                 // Single-subgroup 1 row avoids both spill and 2-subgroup DRAM overhead (2.07x at n=5, 1.94x at n=8).
                                 cs_c = n_tot; cs_r = 1u;
+                            } else if (ce.type == GGML_TYPE_Q3_K) {
+                                // ArifiLabs Bonus J: Q3_K n=5..6 single-SG r=2 avoids 4+1/4+2 2-SG DRAM double reads (-18.5% at n=5);
+                                // n=7..8 keep balanced 2-SG c=4,r=2 (also added to kc=0 k=1024..3584 to eliminate rows=4 VGPR spill on Qwen4 Q3_K_S).
+                                cs_c = (i <= 5) ? n_tot : 4u;
+                                cs_r = 2u;
                             } else if (is_legacy4) {
                                 // ArifiLabs Bonus I: K_PER_ITER=32 Q4_0/Q4_1/Q5_0/Q5_1 at n=5: Q4_0 c=5,r=1; Q4_1 c=2,r=2; Q5_0/Q5_1 c=5,r=2;
                                 // at n=6..8: 2 balanced subgroups (c=4, r=2).
@@ -5287,6 +5292,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             // IQ3_S n=5..7 (+7..+37%), Q2_K n=6..8 (+11..+31%), IQ4_XS n=5..8 (+5..+17%).
                             if (ce.type == GGML_TYPE_MXFP4) {
                                 create_cs(ce, 0, n_tot, 2u);
+                            } else if (ce.type == GGML_TYPE_Q3_K) {
+                                create_cs(ce, 0, cs_c, cs_r);
                             } else if (ce.type == GGML_TYPE_Q4_0) {
                                 create_cs(ce, 0, (i == 4) ? 5u : 4u, 2u);
                             } else if (ce.type == GGML_TYPE_IQ3_XXS && i != 6) {
