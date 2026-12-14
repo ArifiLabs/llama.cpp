@@ -2202,11 +2202,20 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     // scalar is faster than coopmat when N==1; at HSK>=512 with n_rows<16, FA_SCALAR spills registers
     // catastrophically at long context (n_kv>=2048 -> 16.8 ms/layer on Gemma4/Nemotron), so keep FA_COOPMAT1
     // whenever n_rows>=4 && n_kv>=2048 (padded Br=16 WMMA tile is 6x-10x faster than spilling scalar).
+    // ArifiLabs v1.2.7: on tiny KV (n_kv<=64, n_rows<=4, HSK/HSV<=128 — e.g. Breeze-TTS-2 Depth Decoder gqa=4,
+    // Qwen3-TTS-12Hz CodePredictor gqa=2, and early LLM decode), FA_COOPMAT1 pads to Br=16, Bc=64 across 4 subgroups
+    // (75% masked-out subgroups + 4 LDS barriers), whereas FA_SCALAR uses exact Br=2..4, Bc=32 and runs 1.50x-2.21x faster.
+    // Kill-switch: GGML_ARIFI_FA_TINY_KV_SCALAR=0.
     static const bool fa_hsk512_cm1_long = [] {
         const char * s = getenv("GGML_ARIFI_FA_HSK512_FOLD");
         return !(s != nullptr && atoi(s) == 0);
     }();
+    static const bool fa_tiny_kv_scalar = [] {
+        const char * s = getenv("GGML_ARIFI_FA_TINY_KV_SCALAR");
+        return !(s != nullptr && atoi(s) == 0);
+    }();
     if ((n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) ||
+        (fa_tiny_kv_scalar && path == FA_COOPMAT1 && n_kv <= 64 && n_rows <= 4 && hsk <= 128 && hsv <= 128) ||
         (hsk >= 512 && n_rows < 16 && !(fa_hsk512_cm1_long && n_rows >= 4 && n_kv >= 2048) && path == FA_COOPMAT1)) {
         path = FA_SCALAR;
     }
