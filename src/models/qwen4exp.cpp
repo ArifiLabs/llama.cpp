@@ -1277,8 +1277,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                     nextn_mix ? layer.nextn.hc_head_up   : model.hc_head_up,
                     nullptr, nullptr, il);
             ggml_tensor * head_w = model.output;
-            if (n_rows_max > 0 && n_rows_max < head_w->ne[1]) {
-                head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_rows_max, head_w->nb[1], 0);
+            const int64_t eff_rows_max = n_rows_max > 0 ? n_rows_max : (!model.d2t ? cparams.draft_vocab_cap : 0);
+            if (eff_rows_max > 0 && eff_rows_max < head_w->ne[1]) {
+                head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], eff_rows_max, head_w->nb[1], 0);
             }
             return build_lora_mm(head_w, head_mix_b.cur);
         };
@@ -1358,7 +1359,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * head_w = model.output;
+    if (!model.d2t && cparams.draft_vocab_cap > 0 && cparams.draft_vocab_cap < head_w->ne[1]) {
+        head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], cparams.draft_vocab_cap, head_w->nb[1], 0);
+    }
+    cur = build_lora_mm(head_w, cur);
 
     // reduced draft head (row 50): scatter the subset logits into a -inf target vector (dflash.cpp pattern),
     // so greedy and p over the full vector equal those over the subset (Strata mtp.cpp:629-644)

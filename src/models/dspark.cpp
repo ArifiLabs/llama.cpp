@@ -234,8 +234,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
-    ggml_tensor * w1 = model.dspark_markov_w1;
-    ggml_tensor * w2 = model.dspark_markov_w2;
+    ggml_tensor * w1   = model.dspark_markov_w1;
+    ggml_tensor * w2   = model.dspark_markov_w2;
+    ggml_tensor * w2_b = model.dspark_markov_w2_b;
     GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
 
     // confidence head is optional
@@ -248,6 +249,13 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
     const int64_t n_vocab = base->ne[0];
     const int64_t n_tok   = base->ne[1];
+
+    if (!model.d2t && n_vocab < w2->ne[1]) {
+        w2 = ggml_view_2d(ctx0, w2, w2->ne[0], n_vocab, w2->nb[1], 0);
+        if (w2_b) {
+            w2_b = ggml_view_1d(ctx0, w2_b, n_vocab, 0);
+        }
+    }
 
     const auto it = model.gguf_kv.find("dflash.block_size");
     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
@@ -382,8 +390,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         }
 
         ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]
-        if (model.dspark_markov_w2_b) {
-            bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
+        if (w2_b) {
+            bias = ggml_add(ctx0, bias, w2_b);
         }
         if (model.d2t) {
             // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)

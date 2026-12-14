@@ -338,14 +338,18 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
 
 // lm_head from the target model (shared via ctx_other) when the draft has none
 ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const llama_model & model) {
-    if (model.output) {
-        return model.output;
-    }
-    GGML_ASSERT(g.cparams.ctx_other != nullptr);
-    const auto * model_other = llama_get_model(g.cparams.ctx_other);
+    ggml_tensor * head = model.output;
+    if (!head) {
+        GGML_ASSERT(g.cparams.ctx_other != nullptr);
+        const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
-    GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
-    return model_other->output;
+        GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
+        head = model_other->output;
+    }
+    if (!model.d2t && g.cparams.draft_vocab_cap > 0 && g.cparams.draft_vocab_cap < head->ne[1]) {
+        head = ggml_view_2d(g.ctx0, head, head->ne[0], g.cparams.draft_vocab_cap, head->nb[1], 0);
+    }
+    return head;
 }
 
 // DFlash decoder, dual-mode by batch type:

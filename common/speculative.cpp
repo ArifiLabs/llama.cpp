@@ -1010,6 +1010,111 @@ static bool arifi_model_is_moe(const llama_model * model) {
     return false;
 }
 
+// ArifiLabs v1.2.7 (T1-27): lossless adaptive zero-copy draft LM-head vocab cap.
+// Large frequency-ordered BPE vocabs (>= 100K, e.g. Qwen 248K / Inkling 200K / GLM-5.3 155K) pack common
+// English & code tokens into [0, cap), while CJK/multilingual/rare tokens live above cap.
+// Slicing the draft LM head via ggml_view_2d cuts draft lm_head DRAM traffic 3.8x-7.6x with 0 extra VRAM
+// and 100% lossless target verification. Automatically expands to full vocab (cap=0) per sequence whenever
+// the prompt or target emits sustained out-of-cap tokens. Override/opt-out: LLAMA_SPEC_DRAFT_VOCAB_CAP=0|<N>.
+struct arifi_draft_vocab_ctrl {
+    const llama_vocab * vocab = nullptr;
+    int32_t base_cap          = 0;
+    bool    forced_explicit   = false;
+    std::vector<uint8_t> seq_full;
+    std::vector<uint8_t> high_hits;
+
+    void init(const llama_model * model_tgt, uint32_t n_seq) {
+        seq_full.assign(n_seq, 0);
+        high_hits.assign(n_seq, 0);
+        base_cap = 0;
+        forced_explicit = false;
+        if (!model_tgt) {
+            return;
+        }
+        vocab = llama_model_get_vocab(model_tgt);
+        if (!vocab) {
+            return;
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        if (const char * e = std::getenv("LLAMA_SPEC_DRAFT_VOCAB_CAP")) {
+            const int32_t v = std::atoi(e);
+            forced_explicit = true;
+            base_cap = (v > 0 && v < n_vocab) ? v : 0;
+            if (base_cap > 0) {
+                LOG_INF("%s: draft LM head vocab cap = %d / %d (explicit LLAMA_SPEC_DRAFT_VOCAB_CAP)\n",
+                        __func__, base_cap, n_vocab);
+            }
+            return;
+        }
+        // Auto default: frequency-ordered large BPE vocabs (>= 100K) cap at 65536 (aligned to 256).
+        if (n_vocab >= 100000 && llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_BPE) {
+            base_cap = 65536;
+            LOG_INF("%s: adaptive draft LM head vocab cap = %d / %d (zero-copy BPE auto, CJK auto-expand)\n",
+                    __func__, base_cap, n_vocab);
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) {
+        if (base_cap <= 0 || seq_id < 0 || (size_t) seq_id >= seq_full.size()) {
+            return;
+        }
+        seq_full[seq_id]  = 0;
+        high_hits[seq_id] = 0;
+        if (forced_explicit || !vocab) {
+            return;
+        }
+        // Inspect up to the last 256 non-control prompt tokens; if >= 5% (or >= 2 on tiny <16-tok prompts) are >= base_cap, use full vocab.
+        int32_t checked = 0;
+        int32_t high    = 0;
+        for (int32_t i = (int32_t) prompt.size() - 1; i >= 0 && checked < 256; --i) {
+            const llama_token t = prompt[i];
+            if (t < 0 || llama_vocab_is_control(vocab, t)) {
+                continue;
+            }
+            checked++;
+            if (t >= base_cap) {
+                high++;
+            }
+        }
+        if ((checked >= 16 && high * 20 >= checked) || (checked < 16 && high >= 2)) {
+            seq_full[seq_id] = 1;
+        }
+    }
+
+    void observe(llama_seq_id seq_id, llama_token tok) {
+        if (base_cap <= 0 || forced_explicit || !vocab || seq_id < 0 || (size_t) seq_id >= seq_full.size()) {
+            return;
+        }
+        if (seq_full[seq_id] || tok < 0 || llama_vocab_is_control(vocab, tok)) {
+            return;
+        }
+        if (tok >= base_cap) {
+            high_hits[seq_id] = (uint8_t) std::min<int>(8, (int) high_hits[seq_id] + 2);
+            if (high_hits[seq_id] >= 4) {
+                seq_full[seq_id] = 1;
+            }
+        } else if (high_hits[seq_id] > 0) {
+            high_hits[seq_id]--;
+        }
+    }
+
+    int32_t cap_for_batch(const common_speculative_draft_params_vec & dparams) {
+        if (base_cap <= 0) {
+            return 0;
+        }
+        for (llama_seq_id s = 0; s < (llama_seq_id) dparams.size() && (size_t) s < seq_full.size(); ++s) {
+            if (!dparams[s].drafting) {
+                continue;
+            }
+            observe(s, dparams[s].id_last);
+            if (seq_full[s]) {
+                return 0;
+            }
+        }
+        return base_cap;
+    }
+};
+
 // ArifiLabs v1.2.7: unified online EMA AutoConf pruning controller shared across DSpark, DFly2, D-MTP & LiliCorr.
 // Prunes low-confidence draft tails before target verify (huge MoE expert-load savings) while opening wide on easy spans.
 struct arifi_auto_conf_state {
@@ -1199,6 +1304,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
 protected:
     // what init() sets up, per draft type
+    arifi_draft_vocab_ctrl vocab_ctrl;
+
     struct dflash_options {
         int32_t n_draft_max;      // longest draft a block yields, n_max and n_min are clamped to it
         bool    backend_sampling; // the block logits can be sampled on the backend
@@ -1239,6 +1346,7 @@ protected:
         }
 
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+        vocab_ctrl.init(model_tgt, n_seq);
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
@@ -1413,6 +1521,7 @@ public:
             dflash_last_len[seq_id] = 0;
             dflash_last_cap[seq_id] = 0;
         }
+        vocab_ctrl.begin(seq_id, prompt);
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -1588,6 +1697,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -1895,6 +2005,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2134,6 +2245,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
+        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2915,6 +3027,8 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             return;
         }
 
+        const int32_t eff_vocab_cap = vocab_ctrl.cap_for_batch(dparams);
+        llama_set_draft_vocab_cap(ctx_mtp.get(), eff_vocab_cap);
         const int64_t t_mtp_0 = dbg_level > 0 ? ggml_time_us() : 0;
         const int ret_mtp = llama_process(ctx_mtp.get(), LLAMA_PROCESS_TYPE_DECODE, batch_mtp.get());
         if (dbg_level > 0) {
@@ -3026,6 +3140,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         // Phase 2: Single batched ctx_dft (DFlash2 HC + T1 conditioner) forward -> T2..T7
         const float * lattice = nullptr;
         if (batch.size() > 0) {
+            llama_set_draft_vocab_cap(ctx_dft, eff_vocab_cap);
             const int64_t t_dft_0 = dbg_level > 0 ? ggml_time_us() : 0;
             const int ret_dft = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (dbg_level > 0) {
@@ -3255,6 +3370,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -3316,7 +3432,8 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
     int32_t block_size = 6;
     int32_t n_embd     = 0;
     bool    has_conf_head = false;
-    arifi_auto_conf_state dfly_ac;
+    arifi_auto_conf_state  dfly_ac;
+    arifi_draft_vocab_ctrl vocab_ctrl;
 
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t>            verify_h_rows;
@@ -3395,6 +3512,7 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
         // Enable target post-norm hidden state export (for MTPFusion slot0) and sparse indexer selection capture
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
         llama_set_dfly_capture_model(ctx_tgt, model_dft);
+        vocab_ctrl.init(model_tgt, n_seq);
 
         verify_h       .resize(n_seq);
         verify_h_rows  .assign(n_seq, 0);
@@ -3411,7 +3529,7 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
                 (int) has_conf_head, (int) dfly_ac.enabled, dfly_ac.init_conf);
     }
 
-    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -3420,6 +3538,7 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
         has_pending_h[seq_id]   = false;
         pending_sel_row[seq_id] = -1;
         dfly_ac.reset_seq(seq_id);
+        vocab_ctrl.begin(seq_id, prompt);
     }
 
     bool process(const common_batch & batch_in) override {
@@ -3490,6 +3609,8 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
 
         std::vector<llama_token> draft_buf((size_t) std::max(1, block_size));
         std::vector<float>       prob_buf((size_t) std::max(1, block_size), 1.0f);
+
+        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -3678,6 +3799,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     // Adaptive draft depth (draft-mtp-adaptive, row 82), see common_speculative_adaptive
+    arifi_draft_vocab_ctrl vocab_ctrl;
     bool adaptive          = false;
     bool adaptive_cost_off = false; // LLAMA_SPEC_ADAPTIVE_COST_OFF=1 falls back to untimed hysteresis for A/B
     std::vector<int> n_cap;   // [n_seq] effective draft cap for the current draft() call
@@ -3800,6 +3922,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        vocab_ctrl.init(llama_get_model(ctx_tgt), n_seq);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -3951,6 +4074,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        vocab_ctrl.begin(seq_id, prompt);
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -4190,6 +4314,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             any_drafting = any_drafting || dparams[seq_id].drafting;
+        }
+        if (any_drafting) {
+            llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
         }
 
         // chained drafting (row 67): one decode drafts n_max tokens for a single greedy sequence.

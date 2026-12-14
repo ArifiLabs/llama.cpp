@@ -41,6 +41,7 @@ struct llama_cparams {
     bool mtp_chain;               // chained MTP drafting (build_mtp_chain)
     int32_t     mtp_chain_top_k;
     int32_t     mtp_chain_sub;
+    int32_t     draft_vocab_cap = 0; // ArifiLabs v1.2.7: zero-copy top-K output.weight row cap for speculative drafters (0 = full vocab)
     int32_t     mtp_chain_pen_k;
     float       mtp_chain_pen_strength;
     bool        mtp_chain_check;
