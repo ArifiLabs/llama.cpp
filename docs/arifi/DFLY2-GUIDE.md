@@ -12,10 +12,10 @@ ArifiLabs `llama.cpp` ships the **first native C++ / `ggml-vulkan` implementatio
 |---|---|---|---|
 | Draft tokens / step | Max `2` (hard ceiling) | Up to `5` | **Up to `5` (block size 6)** |
 | Extra draft KV cache | `0` | Requires full draft KV | **`0 bytes` (reuses target KV `[35, 39, 43]`)** |
-| Works on stripped quants (no MTP layer) | No | Needs target hidden hooks | **Yes (`GSQ-RCO 3.0-bit`: `9.51 t/s`!)** |
+| Works on stripped quants (no MTP layer) | No | Needs target hidden hooks | **Yes (`GSQ-RCO 3.0-bit`: `9.51 tok/s`!)** |
 | 1M-context indexer cost | N/A | Dense `O(ctx)` scan | **True `O(1)` compact `I32` (`<= 8.2 KB/row`)** |
-| Speed drop across `2,048`-tok boundary | N/A | Drops on sparse ctx | **`0.0%` (`6.17 t/s` @ 1,397 vs `6.17 t/s` @ 3,787)** |
-| `GLM-5.3-Flash Maya IQ2_XXS` peak | `11.75 t/s` (`100%` acc) | — | **`12.00 t/s` (`79.3%` acc, `4.97/6` tok/step)** |
+| Speed drop across `2,048`-tok boundary | N/A | Drops on sparse ctx | **`0.0%` (`6.17 tok/s` @ 1,397 vs `6.17 tok/s` @ 3,787)** |
+| `GLM-5.3-Flash Maya IQ2_XXS` peak | `11.75 tok/s` (`100%` acc) | - | **`12.00 tok/s` (`79.3%` acc, `4.97/6` tok/step)** |
 
 ---
 
@@ -33,10 +33,10 @@ python scripts/convert_dfly2_glm53_to_gguf.py \
 Quantize with our MLA / mHC / correction-gate precision guards built into `llama-quantize`:
 
 ```powershell
-# Recommended (4.37 GB — fastest on memory-constrained / moe-pool systems):
+# Recommended (4.37 GB - fastest on memory-constrained / moe-pool systems):
 ./build/bin/llama-quantize GLM-5.3-Flash-DFly2-B6-F16.gguf GLM-5.3-Flash-DFly2-B6-IQ3_S.gguf IQ3_S
 
-# Highest acceptance (5.88 GB — +2.3% acceptance on code/structured text):
+# Highest acceptance (5.88 GB - +2.3% acceptance on code/structured text):
 ./build/bin/llama-quantize GLM-5.3-Flash-DFly2-B6-F16.gguf GLM-5.3-Flash-DFly2-B6-Q4_K_M.gguf Q4_K_M
 ```
 
@@ -44,8 +44,8 @@ Quantize with our MLA / mHC / correction-gate precision guards built into `llama
 
 | Quant | Size | `hq76` (`n=5` / `n=4`) | `fixed` (`n=5`) | Acceptance (`fixed`) | Best For |
 |---|---:|---:|---:|---:|---|
-| **`IQ3_S`** | **`4.37 GB`** | `9.48` / **`10.05 t/s`** | **`12.00 t/s`** | `79.3%` (`4.97/6`) | **Default winner** — leaves `+1.51 GB` more VRAM for target `moe-pool` |
-| **`Q4_K_M`** | `5.88 GB` | `9.13 t/s` | `11.94 t/s` | **`81.6%` (`5.08/6`)** | Systems where the target model fits 100% in VRAM |
+| **`IQ3_S`** | **`4.37 GB`** | `9.48` / **`10.05 tok/s`** | **`12.00 tok/s`** | `79.3%` (`4.97/6`) | **Default winner** - leaves `+1.51 GB` more VRAM for target `moe-pool` |
+| **`Q4_K_M`** | `5.88 GB` | `9.13 tok/s` | `11.94 tok/s` | **`81.6%` (`5.08/6`)** | Systems where the target model fits 100% in VRAM |
 
 ---
 
@@ -61,9 +61,9 @@ Quantize with our MLA / mHC / correction-gate precision guards built into `llama
   -dev Vulkan0 -ngl 999 -ngld 999 -np 1 --fit off -c 8192 -fa on
 ```
 
-- **Code editing / refactoring (`1.4K–3.8K+` context) & stripped `3.0-bit` quants:** `--spec-draft-n-max 5` (`3.98` tok/step @ `60.4%` acc on 1.4K C++ refactor, `0%` speed drop across the `2,048`-token boundary; **`9.51 t/s`** ceiling on stripped `109.4 GB` `GSQ-RCO 3.0-bit`, **`12.00 t/s`** ceiling on Maya `IQ2_XXS`).
-- **Open prose:** `--spec-draft-n-max 4` (higher acceptance + smaller verify batch → **`10.05 t/s`** warm, `10.13` peak on Maya `IQ2_XXS`; **`7.21 t/s`** warm on `GSQ-RCO 3.0-bit`).
-- **Honest note on greenfield scratch coding with 2.5-bit (`IQ2_XXS`) targets:** `DFly2` was trained against BF16 `GLM-5.3-Flash`. When writing brand-new code from scratch with zero reference code in context on a 2.5-bit `IQ2_XXS` target, acceptance drops (`~29%`), so fixed `n=5` (`6`-token `moe-pool` verify) is slower than built-in `MTP d=2` (`9.03 t/s`, `79.2%` acc). Use `3.0-bit+` target quants or built-in `MTP d=2` for greenfield `IQ2_XXS` scratch coding; dynamic confidence-gated early stop (`--spec-draft-p-min` for `DFly2`) is our top `v1.1` upgrade.
+- **Code editing / refactoring (`1.4K-3.8K+` context) & stripped `3.0-bit` quants:** `--spec-draft-n-max 5` (`3.98` tok/step @ `60.4%` acc on 1.4K C++ refactor, `0%` speed drop across the `2,048`-token boundary; **`9.51 tok/s`** ceiling on stripped `109.4 GB` `GSQ-RCO 3.0-bit`, **`12.00 tok/s`** ceiling on Maya `IQ2_XXS`).
+- **Open prose:** `--spec-draft-n-max 4` (higher acceptance + smaller verify batch → **`10.05 tok/s`** warm, `10.13` peak on Maya `IQ2_XXS`; **`7.21 tok/s`** warm on `GSQ-RCO 3.0-bit`).
+- **Honest note on greenfield scratch coding with 2.5-bit (`IQ2_XXS`) targets:** `DFly2` was trained against BF16 `GLM-5.3-Flash`. When writing brand-new code from scratch with zero reference code in context on a 2.5-bit `IQ2_XXS` target, acceptance drops (`~29%`), so fixed `n=5` (`6`-token `moe-pool` verify) is slower than built-in `MTP d=2` (`9.03 tok/s`, `79.2%` acc). Use `3.0-bit+` target quants or built-in `MTP d=2` for greenfield `IQ2_XXS` scratch coding; dynamic confidence-gated early stop (`--spec-draft-p-min` for `DFly2`) is our top `v1.1` upgrade.
 
 ---
 
@@ -76,5 +76,5 @@ Quantize with our MLA / mHC / correction-gate precision guards built into `llama
    - Instead of scanning a dense `[n_kv]` mask (`4 MB` per token at 1M context), `build_kpool_select()` exports compact `I32` `[n_sel <= 2051, n_tokens]` cell IDs (`<= 8.2 KB/row` at 4K, 128K, or **1,048,576** tokens).
    - Native Vulkan `D=512` `F16` `ggml_flash_attn_ext` executes both backbone MLA and `AttentiveCorrection` context reads (`-40 ms/step` at `ctx=2051`, zero speed cliff across the 2,048-token boundary).
 3. **Optional Env Toggles:**
-   - `LLAMA_DFLY_TOPK=0` (default): exact full-vocab `lm_head` (recommended — `GLM-5.3-Flash-DFly2-B6` was trained without top-k hidden correction; `TOPK=64` drops acceptance by ~12%).
+   - `LLAMA_DFLY_TOPK=0` (default): exact full-vocab `lm_head` (recommended - `GLM-5.3-Flash-DFly2-B6` was trained without top-k hidden correction; `TOPK=64` drops acceptance by ~12%).
    - `LLAMA_DFLY_PROFILE=1`: prints per-step draft latency breakdown to stderr (zero overhead when unset).
