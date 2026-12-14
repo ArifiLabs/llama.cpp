@@ -11706,9 +11706,14 @@ struct test_flash_attn_ext_photon_dense : public test_case {
     const ggml_type type_K;
     const ggml_type type_V;
     const int mask_mode; // 0 = causal with partial tail block, 1 = partial tail block with leading masked hole
+    const int64_t bias_bins; // >0 = banded relative-position bias + per-query sinks (Inkling-2 PHOTON union)
 
     std::string vars() override {
-        return "photon_dense=1," + VARS_TO_STR9(hs, nh, gqa, kv, nb, n_slices, type_K, type_V, mask_mode);
+        std::string s = "photon_dense=1," + VARS_TO_STR9(hs, nh, gqa, kv, nb, n_slices, type_K, type_V, mask_mode);
+        if (bias_bins > 0) {
+            s += ",bias_bins=" + std::to_string(bias_bins);
+        }
+        return s;
     }
 
     double max_nmse_err() override {
@@ -11718,9 +11723,9 @@ struct test_flash_attn_ext_photon_dense : public test_case {
     test_flash_attn_ext_photon_dense(int64_t hs = 128, int64_t nh = 4, int64_t gqa = 6, int64_t kv = 2048,
                                      int64_t nb = 8, int64_t n_slices = 1,
                                      ggml_type type_K = GGML_TYPE_IQ4_NL, ggml_type type_V = GGML_TYPE_IQ2_NL,
-                                     int mask_mode = 0)
+                                     int mask_mode = 0, int64_t bias_bins = 0)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_slices(n_slices),
-          type_K(type_K), type_V(type_V), mask_mode(mask_mode) {}
+          type_K(type_K), type_V(type_V), mask_mode(mask_mode), bias_bins(bias_bins) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -11733,6 +11738,16 @@ struct test_flash_attn_ext_photon_dense : public test_case {
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float)hs), 0.0f, 0.0f);
+        if (bias_bins > 0) {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh*gqa, nb*n_slices);
+            ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bias_bins, nh*gqa, nb*n_slices);
+            ggml_tensor * bias_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv + nb*n_slices);
+            ggml_set_name(s, "s");
+            ggml_set_name(bias, "bias");
+            ggml_set_name(bias_idxs, "bias_idxs");
+            ggml_flash_attn_ext_set_sinks(out, s);
+            ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        }
         ggml_flash_attn_ext_set_photon(out, 2, 1.0f, nullptr);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
@@ -11767,6 +11782,27 @@ struct test_flash_attn_ext_photon_dense : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 ggml_backend_tensor_set(t, mask_vals.data(), 0, mask_vals.size() * sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "bias_idxs") == 0) {
+                std::vector<int32_t> idx((size_t)(kv + nb * n_slices));
+                for (int64_t c = 0; c < kv; ++c) {
+                    idx[(size_t)c] = (int32_t)c;
+                }
+                for (int64_t s = 0; s < n_slices; ++s) {
+                    for (int64_t q = 0; q < nb; ++q) {
+                        idx[(size_t)(kv + s * nb + q)] = (int32_t)(tail_blk0 + (mask_mode == 0 ? 12 : 16) + q);
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "bias") == 0) {
+                std::mt19937 gen(0xB1A5);
+                std::uniform_real_distribution<float> dis(-2.5f, 2.5f);
+                std::vector<float> bv((size_t)ggml_nelements(t));
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    bv[(size_t)i] = ((i % bias_bins) == bias_bins - 1) ? 0.0f : dis(gen);
+                }
+                ggml_backend_tensor_set(t, bv.data(), 0, bv.size() * sizeof(float));
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -5.0f, 5.0f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -16546,6 +16582,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 2048, nb, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode));
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(512, 2, 4, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
         }
+        // dense PHOTON v2 shared-group verify with banded relative-position bias + per-query sinks (gqa=3 Inkling & gqa=4 fast path)
+        test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 4, 3, 4096, 8,  1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode, 129));
+        test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 4096, 16, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode, 129));
     }
     // HSK=512 dense GQA verify (Gemma4/Nemotron-3.5-Bolt FA_COOPMAT1 gqa_tok=4 promotion)
     for (int64_t nb : {2, 5, 8, 16}) {

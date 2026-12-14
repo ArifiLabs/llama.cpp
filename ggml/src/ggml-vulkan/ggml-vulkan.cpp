@@ -14482,7 +14482,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
         }
     } else if (photon_verify_union_env != 0 && !disable_qtok_fold &&
-               photon_dense && !bias_indexed && !per_query_sink &&
+               photon_dense && (!bias_indexed || bias_banded) &&
                (tuning_params.path == FA_COOPMAT1 || hsk512_can_promote_cm1) &&
                gqa_ratio > 1 && (neq1 >= 5 || photon_verify_union_env > 1) && nem2 == 1 &&
                KV <= 0x00FFFFFEu && (uint64_t)nek1 <= 0x00FFFFFEull && n_kv_max > 0) {
