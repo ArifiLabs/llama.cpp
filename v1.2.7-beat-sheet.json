@@ -1,0 +1,204 @@
+{
+  "schema_version": 1,
+  "release": "v1.2.7",
+  "tag": "v1.2.7-b13157",
+  "engine_commit": "2885ffb94b",
+  "main_commit": "df9cf32d3a",
+  "cumulative_span": "v1.2.5 -> v1.2.7 (includes v1.2.6 + v1.2.6.1)",
+  "hardware_framing": "Consumer mini-PCs and laptops with built-in integrated graphics (AMD Radeon 890M on Windows 11 and AMD Radeon 780M on Linux Mesa RADV). No discrete GPU, zero CUDA or ROCm lock-in, zero manual env vars.",
+  "links": {
+    "model_lab": "https://arifilabs.com/llama-cpp/",
+    "benchmarks": "https://arifilabs.com/llama-cpp/benchmarks/",
+    "github_repo": "https://github.com/ArifiLabs/llama.cpp",
+    "huggingface": "https://huggingface.co/ArifiLabs",
+    "llama_voice": "https://github.com/ArifiLabs/llama-voice.cpp"
+  },
+  "reels_9x16": [
+    {
+      "id": "reel-1-hero-2k-to-1m",
+      "title": "37.7 tok/s at 1 Million Context on Built-In Laptop & Mini-PC Graphics",
+      "target_duration_sec": 48,
+      "single_story": "Everyday 2K speed to 1M-token scaling on built-in iGPUs with verified PPL/KLD quality across 16 GB, 32 GB, and 64+ GB RAM tiers.",
+      "hook": "Running a million tokens of context on built-in laptop and mini-PC graphics just hit 37.7 tokens per second, with zero discrete GPU.",
+      "before_val": "19.65 tok/s at 944K (~1M) in v1.2.5 (33.65 tok/s in v1.2.6)",
+      "after_val": "37.70 tok/s decode (+91.9% vs v1.2.5, +12.0% vs v1.2.6) and 579.4 tok/s prefill at 944K (~1M), 5/5 + 7747 exact recall",
+      "context_anchor_2k": "92.4 tok/s everyday 2K peak and 52.2 tok/s real coding on Qwen4-35B (Radeon 890M iGPU)",
+      "hardware_rig": "AMD Radeon 890M iGPU (Minisforum AI X1 Pro-470, Windows 11, Vulkan0, 0 env vars)",
+      "feature_name": "QSA-2048 Union Sparse Prefill + PHOTON v2 Max+Mean + 32-Weight DP4A MMVQ",
+      "plain_english_how_it_works": "Instead of scanning every word in a million-token conversation on every step, our Vulkan kernels group shared memory reads across attention heads, keep the newest 256 tokens and attention sinks in crisp FP16, and process 32 quantized weights per inner loop.",
+      "arxiv_url": "https://arxiv.org/abs/2502.11089",
+      "rejected_for_quality": "We rejected mean-only block scoring at 6% open after it dropped multi-needle recall to 0/5, and rejected partial 2K-only Star picks. Switching to max-head + mean-head retrieval scoring restored 5/5 + 7747 recall, and all 14 Star setups carry standardized WikiText-2 PPL/KLD/Top-1% proofs (Dondon Q3_K_S: KLD 0.0170, 94.88% Top-1 in 22.9 GiB).",
+      "beats": [
+        {
+          "beat": 1,
+          "sec": "0-8",
+          "visual": "Animated 2K -> 1M speedometer counter on dark grid: 92.4 tok/s (2K) holding strong to 37.70 tok/s (944K ~1M)",
+          "headline": "37.7 tok/s at ~1M Context on Built-In Graphics",
+          "sub": "No discrete GPU · Portable Vulkan · 0 env vars"
+        },
+        {
+          "beat": 2,
+          "sec": "8-19",
+          "visual": "Animated Before -> After bar jump: v1.2.5 (19.65) -> v1.2.6 (33.65) -> v1.2.7 (37.70 tok/s, +91.9%) + 579.4 tok/s prefill",
+          "headline": "Nearly 2x Faster at 1M Since v1.2.5",
+          "sub": "5/5 + 7747 Exact Multi-Needle Recall"
+        },
+        {
+          "beat": 3,
+          "sec": "19-31",
+          "visual": "3 clean RAM tier cards sliding in one at a time: 16 GB (4.0-4.5 GiB @ 128K), 32 GB (22.9 GiB @ 1M), 64+ GB (763B @ 64K)",
+          "headline": "Pick Your RAM Tier (16 / 32 / 64+ GB)",
+          "sub": "12 Families Verified End-to-End 2K to 1M"
+        },
+        {
+          "beat": 4,
+          "sec": "31-41",
+          "visual": "Quality gate checkmark animation: KLD 0.0170 · 94.88% Top-1 · Rejected 0/5 mean-only shortcut",
+          "headline": "Speed Without Quality Shortcuts",
+          "sub": "27 Standardized WikiText-2 PPL/KLD Receipts"
+        },
+        {
+          "beat": 5,
+          "sec": "41-48",
+          "visual": "Clean CTA end card with arifilabs.com/llama-cpp + GitHub Releases + Hugging Face",
+          "headline": "Open Source · Windows & Linux Vulkan",
+          "sub": "arifilabs.com/llama-cpp"
+        }
+      ]
+    },
+    {
+      "id": "reel-2-engine-and-giants",
+      "title": "Inside v1.2.7: 32-Weight Vulkan Math, 7-Drafter AutoConf & Static Windows Fixes",
+      "target_duration_sec": 45,
+      "single_story": "How 31 engine commits plus v1.2.6.1 fixes speed up everyday coding, 128K-256K context, and 460B-763B NVMe MoEs with zero regressions.",
+      "hook": "We upgraded 13 quantized formats in Vulkan, unified 7 speculative drafters under one brain, and fixed clean Windows installs with zero missing DLLs.",
+      "before_val": "Inkling 2K 27.96 tok/s, Ornith 128K 27.14 tok/s, DeepSeek-763B 64K 7.15 tok/s, Windows ZIP needed external OpenSSL DLL",
+      "after_val": "Inkling 2K 40.38 (+44.4%) & 246K 23.59 (+17.1%), Ornith 128K 33.62 (+23.9%), DeepSeek-763B 64K 7.70 (+7.7%, 92.3% acc), GLM -12.7s startup, self-contained static BoringSSL ZIP",
+      "context_anchor_2k": "Inkling 51.5 peak / 40.4 coding, Ornith 85.9 peak / 51.2 coding, DeepSeek-763B 13.2 peak / 8.4 coding",
+      "hardware_rig": "AMD Radeon 890M iGPU (Windows 11, Vulkan0, 0 env vars) + GitHub Actions Clean-PATH Smoke Test",
+      "feature_name": "32-Weight DP4A MMVQ + Unified 7-Drafter AutoConf + Adaptive 64K Draft Vocab Cap + v1.2.6.1 Fixes",
+      "plain_english_how_it_works": "Quantized shaders now read 128-bit chunks and split work inside a single GPU wave without spilling registers. Meanwhile, one adaptive controller tunes draft length automatically for all 7 drafters, and the draft vocabulary shrinks to the hot 64K tokens unless a CJK or extended token appears.",
+      "arxiv_url": "https://arxiv.org/abs/2602.06036",
+      "rejected_for_quality": "We rejected static 64K vocabulary truncation because it broke CJK acceptance, switching to instant zero-copy expansion on the first non-Latin token. We also merged @lightning0sun's v1.2.6.1 fix for Dondon Qwen4 bundled MTP loading.",
+      "beats": [
+        {
+          "beat": 1,
+          "sec": "0-9",
+          "visual": "Workflow animation: 13 quant chips feeding into 32-weight DP4A Vulkan pipeline (-4% to -24% op latency)",
+          "headline": "13 Quantized Formats Upgraded in Vulkan",
+          "sub": "32-Weight DP4A + 128-Bit Vector Loads"
+        },
+        {
+          "beat": 2,
+          "sec": "9-20",
+          "visual": "Animated Before -> After cards: Inkling 2K (+44.4% -> 40.4), Ornith 128K (+23.9% -> 33.6), 125B 2K (+25.4% -> 32.8)",
+          "headline": "Double-Digit Speedups, Bit-Exact Outputs",
+          "sub": "5/5 Regression Isolations Won vs v1.2.6"
+        },
+        {
+          "beat": 3,
+          "sec": "20-31",
+          "visual": "7 drafter pills converging into 1 Unified AutoConf gauge + DeepSeek 763B 64K (7.70 tok/s, 92.3% acc, -43% KV) & GLM -12.7s startup",
+          "headline": "One Smart Controller Across 7 Drafters",
+          "sub": "763B @ 64K: 7.70 tok/s · 92.3% Draft Acc"
+        },
+        {
+          "beat": 4,
+          "sec": "31-39",
+          "visual": "Checkmark card: Static BoringSSL Windows ZIP (0 missing DLLs) + Dondon Qwen4 MTP loader fix (@lightning0sun)",
+          "headline": "v1.2.6.1 Community & Packaging Fixes Built In",
+          "sub": "Extract & Run on Any Windows or Linux PC"
+        },
+        {
+          "beat": 5,
+          "sec": "39-45",
+          "visual": "CTA end card: github.com/ArifiLabs/llama.cpp · huggingface.co/ArifiLabs",
+          "headline": "43 Interactive Capabilities Live Now",
+          "sub": "arifilabs.com/llama-cpp"
+        }
+      ]
+    },
+    {
+      "id": "reel-3-linux-radv-and-voice",
+      "title": "One Portable Vulkan Engine: Sub-Second Local Voice & 2.1x TTS Kernels on Linux 780M",
+      "target_duration_sec": 46,
+      "single_story": "How shared Vulkan hot-shape kernels speed up both LLMs and neural TTS on a 12-CU Radeon 780M Linux mini-PC, breaking sub-second live Jarvis voice TTFA with zero resets.",
+      "hook": "One portable Vulkan backend just pushed our live local voice assistant under one second to first audio on a Linux Radeon 780M mini-PC.",
+      "before_val": "Live Jarvis voice TTFA 1,091 ms; Reverb-TTS Q8_0 m=1024 at 2,111 GFLOPS/s; OmniVoice Q5_0 m=1024 at 2,759 GFLOPS/s; Breeze n=6 regressed 2.01x in dev",
+      "after_val": "Sub-second 982 ms live Jarvis voice TTFA; Reverb-TTS Q8_0 2.10x kernel (4,429 GFLOPS/s, 14.87x RT); OmniVoice Q5_0 1.80x kernel (5.83x RT, bit-exact); Breeze Dual-CFG 47.80 ms/frame (2.0x n=6 fix); 11,068/11,068 RADV TBO + 40/40 Voice ctests, 0 resets",
+      "context_anchor_2k": "SER7 Linux 780M Live Jarvis 11K: 439.6 tok/s prefill & 32.43 tok/s decode (+11.5%) alongside live voice",
+      "hardware_rig": "AMD Radeon 780M 12-CU iGPU (Beelink SER7 Pro, CachyOS Linux Mesa RADV wave64, 0 env vars)",
+      "feature_name": "Quantized MUL_MAT Wave-Quantization & N-Tile Padding Step-Down + 3D ROPE+SET_ROWS Fusion + Fused ADD+RMS+Q8",
+      "plain_english_how_it_works": "Neural TTS models use smaller matrices that left half of a 12-CU integrated GPU idle with huge 128x128 tiles. Stepping down automatically to 64x64 tiles and guarding trailing padding fills every compute unit, while fusing 3D RoPE and KV writes cuts 360 GPU dispatches per frame.",
+      "arxiv_url": "https://arxiv.org/abs/2307.08691",
+      "rejected_for_quality": "During Linux 780M testing, an unbounded 6-column wide workgroup caused a 2.01x slowdown on Breeze-TTS-2 Dual-CFG and dense IQ2_XS regressed +37.8% at n=5 on RADV wave64. We caught both before release, capped wide workgroups to <= 4 columns, and gated dense IQ2_XS off RADV so zero regressions ship.",
+      "beats": [
+        {
+          "beat": 1,
+          "sec": "0-9",
+          "visual": "Live latency timer ticking down past 1,000 ms to 982 ms with pulsing audio waveform on Radeon 780M Linux",
+          "headline": "Sub-Second Live Local Voice (982 ms TTFA)",
+          "sub": "Radeon 780M Linux RADV · 0 Resets · 0 Env Vars"
+        },
+        {
+          "beat": 2,
+          "sec": "9-21",
+          "visual": "Animated 12-CU GPU tile fill visual: half-empty 128x128 tiles transforming into fully packed 64x64 tiles -> Reverb 2.10x (14.87x RT) & OmniVoice 1.80x (5.83x RT)",
+          "headline": "2.10x Reverb & 1.80x OmniVoice Kernels",
+          "sub": "Bit-Exact Audio (corr = 1.000000)"
+        },
+        {
+          "beat": 3,
+          "sec": "21-32",
+          "visual": "Dispatch counter dropping 360 -> 0 separate K SET_ROWS on Breeze-TTS-2 Dual-CFG (47.80 ms/frame) + live Jarvis 11K +11.5%",
+          "headline": "360 Fewer GPU Dispatches Per Frame",
+          "sub": "Shared Engine for llama.cpp + llama-voice.cpp"
+        },
+        {
+          "beat": 4,
+          "sec": "32-40",
+          "visual": "Red bug caught -> Green fix animation: 2.01x n=6 regression caught on 780M -> capped <= 4 cols -> 2.0x recovery",
+          "headline": "Dual-Rig Guardrails Catch Every Regression",
+          "sub": "11,068/11,068 RADV TBO + 40/40 Voice ctests"
+        },
+        {
+          "beat": 5,
+          "sec": "40-46",
+          "visual": "CTA end card: github.com/ArifiLabs/llama.cpp + github.com/ArifiLabs/llama-voice.cpp",
+          "headline": "Portable Vulkan for Text & Voice",
+          "sub": "arifilabs.com/llama-cpp"
+        }
+      ]
+    }
+  ],
+  "silent_article_motion_clips": [
+    {
+      "id": "clip-1-1m-retention-curve",
+      "placement": "Section 1 (2K to 1M Scaling)",
+      "duration_sec": 8,
+      "loop": true,
+      "visual": "Animated line chart tracing Qwen4 UD-IQ3_S from 2K (91.8 peak / 50.0 code) to 944K (37.70 tok/s, +91.9% since v1.2.5) alongside Dondon Q3_K_S (32.02 tok/s in 22.9 GiB, KLD 0.0170)."
+    },
+    {
+      "id": "clip-2-k32-and-autoconf",
+      "placement": "Section 2 (Inside the v1.2.7 Engine)",
+      "duration_sec": 8,
+      "loop": true,
+      "visual": "Animated dataflow showing 32-weight DP4A 128-bit vector loads + 7 drafters feeding into 1 Unified AutoConf controller + adaptive 64K BPE / CJK vocab cap."
+    },
+    {
+      "id": "clip-3-add-rms-q8-fusion",
+      "placement": "Section 3 (Single-Pass Memory Fusion)",
+      "duration_sec": 7,
+      "loop": true,
+      "visual": "Before (3 DRAM passes: ADD -> RMS_NORM -> Quantize Q8_1) collapsing into 1 single GPU register pass (ADD_RMS_NORM_MUL_Q8) feeding both LLMs and OmniVoice TTS."
+    },
+    {
+      "id": "clip-4-voice-tile-occupancy",
+      "placement": "Section 4 (Shared Vulkan Voice Wins on 780M)",
+      "duration_sec": 8,
+      "loop": true,
+      "visual": "12-CU Radeon 780M grid lighting up from 50% occupancy (128x128 tiles) to 100% occupancy (64x64 step-down + N-tile pad guard), lifting Reverb 2.10x (14.87x RT) and OmniVoice 1.80x (5.83x RT)."
+    }
+  ]
+}
