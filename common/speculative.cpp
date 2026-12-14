@@ -993,6 +993,121 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// ArifiLabs v1.2.7: detect sparse MoE targets (where every extra verify token loads ~6-8 routed experts)
+static bool arifi_model_is_moe(const llama_model * model) {
+    if (!model) {
+        return false;
+    }
+    char arch[64] = {};
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) <= 0) {
+        return false;
+    }
+    char buf[32] = {};
+    const std::string key = std::string(arch) + ".expert_count";
+    if (llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) >= 0) {
+        return std::atoi(buf) > 1;
+    }
+    return false;
+}
+
+// ArifiLabs v1.2.7: unified online EMA AutoConf pruning controller shared across DSpark, DFly2, D-MTP & LiliCorr.
+// Prunes low-confidence draft tails before target verify (huge MoE expert-load savings) while opening wide on easy spans.
+struct arifi_auto_conf_state {
+    bool   enabled       = false;
+    bool   explicit_conf = false;
+    bool   is_moe_tgt    = false;
+    double fixed_conf    = 0.0;
+    double floor_conf    = 0.0;
+    double max_conf      = 0.45;
+    double init_conf     = 0.0;
+
+    std::vector<double>  dyn_conf;
+    std::vector<double>  ema_acc;
+    std::vector<int32_t> last_len;
+    std::vector<int32_t> last_cap;
+    std::vector<int32_t> zero_streak;
+
+    void init(uint32_t n_seq, bool moe_tgt, double fixed, bool is_explicit, bool enable_auto,
+              double floor_c = 0.0, double init_c = -1.0, double max_c = -1.0) {
+        is_moe_tgt    = moe_tgt;
+        fixed_conf    = fixed;
+        explicit_conf = is_explicit;
+        enabled       = enable_auto && !is_explicit;
+        floor_conf    = std::max(0.0, floor_c);
+        init_conf     = (init_c >= 0.0) ? init_c : std::max(fixed_conf, floor_conf);
+        max_conf      = (max_c > 0.0) ? max_c : (moe_tgt ? 0.65 : 0.45);
+        dyn_conf.assign(n_seq, enabled ? init_conf : fixed_conf);
+        ema_acc.assign(n_seq, 0.70);
+        last_len.assign(n_seq, 0);
+        last_cap.assign(n_seq, 0);
+        zero_streak.assign(n_seq, 0);
+    }
+
+    void reset_seq(llama_seq_id seq_id) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) dyn_conf.size()) {
+            dyn_conf[seq_id]    = enabled ? init_conf : fixed_conf;
+            ema_acc[seq_id]     = 0.70;
+            last_len[seq_id]    = 0;
+            last_cap[seq_id]    = 0;
+            zero_streak[seq_id] = 0;
+        }
+    }
+
+    double threshold(llama_seq_id seq_id) const {
+        if (explicit_conf || !enabled) {
+            return fixed_conf;
+        }
+        return (seq_id >= 0 && seq_id < (llama_seq_id) dyn_conf.size()) ? dyn_conf[seq_id] : fixed_conf;
+    }
+
+    void record_draft(llama_seq_id seq_id, int32_t dlen, int32_t dcap) {
+        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) last_len.size()) {
+            return;
+        }
+        last_len[seq_id] = dlen;
+        last_cap[seq_id] = std::max(0, dcap);
+        if (dlen == 0) {
+            // server-context does not call accept() when n_draft == 0; relax after 3 consecutive empty drafts
+            // so a flat/uncalibrated drafter can never starve at zero.
+            if (++zero_streak[seq_id] >= 3 && dyn_conf[seq_id] > 0.0) {
+                dyn_conf[seq_id] = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
+                zero_streak[seq_id] = 0;
+            }
+        } else {
+            zero_streak[seq_id] = 0;
+        }
+    }
+
+    void on_accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) {
+        if (!enabled || is_other || seq_id < 0 || seq_id >= (llama_seq_id) last_len.size()) {
+            return;
+        }
+        const int32_t dlen = last_len[seq_id];
+        const int32_t dcap = last_cap[seq_id];
+        if (dlen == 0) {
+            if (dyn_conf[seq_id] > 0.0) {
+                dyn_conf[seq_id] = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
+            }
+        } else {
+            const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
+            ema_acc[seq_id] = 0.70 * ema_acc[seq_id] + 0.30 * step_acc;
+            const double lo_acc = is_moe_tgt ? 0.52 : ((dcap >= 12) ? 0.45 : 0.38);
+            const double hi_acc = is_moe_tgt ? 0.75 : ((dcap >= 12) ? 0.72 : 0.62);
+            if (step_acc >= 0.999 && dlen >= 3 && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
+                const double next = (dyn_conf[seq_id] <= 0.12) ? 0.0 : dyn_conf[seq_id] * 0.5;
+                dyn_conf[seq_id] = std::max(floor_conf, next);
+            } else if (ema_acc[seq_id] < lo_acc && dlen >= 2) {
+                dyn_conf[seq_id] = std::min(max_conf, std::max(dyn_conf[seq_id] + 0.08, std::max(0.15, floor_conf)));
+            } else if (ema_acc[seq_id] > hi_acc && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
+                dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] - 0.06);
+            } else if (dlen <= 1 && dyn_conf[seq_id] > std::max(0.08, floor_conf) && ema_acc[seq_id] >= 0.65) {
+                dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] * 0.75);
+            }
+        }
+        last_len[seq_id] = 0;
+    }
+};
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 // lane-310 D1893 form (3): the row window the DFlash draft set on its target, so the server can switch it per request
 static struct { llama_context * ctx = nullptr; int32_t k = 0; int32_t min_rows = 0; } g_dflash_win;
@@ -1563,6 +1678,8 @@ public:
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
     bool sample_from_anchor = true;
+    bool has_conf_head      = false;
+    arifi_auto_conf_state dspark_ac;
 
     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
@@ -1601,18 +1718,41 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             draw_seed.assign(n_seq, -1);
         }
 
-        if (this->params.p_min > 0.0f) {
+        {
             char buf[16] = {};
-            const bool has_conf =
+            has_conf_head =
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
                 std::strcmp(buf, "true") == 0;
-            if (!has_conf) {
-                throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
-            }
+        }
+        if (this->params.p_min > 0.0f && !has_conf_head) {
+            throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
-                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+        {
+            const llama_model * model_tgt = llama_get_model(this->params.ctx_tgt);
+            const bool moe_tgt = arifi_model_is_moe(model_tgt);
+            double fixed_c = 0.0;
+            bool explicit_c = false;
+            bool enable_auto = (this->params.p_min <= 0.0f);
+            if (const char * s = std::getenv("LLAMA_DSPARK_DRAFT_CONF")) {
+                fixed_c = std::atof(s);
+                explicit_c = true;
+                enable_auto = false;
+            } else if (const char * s = std::getenv("LLAMA_DSPARK_AUTOCONF")) {
+                enable_auto = enable_auto && (std::atoi(s) != 0);
+            }
+            const double floor_c = moe_tgt ? (has_conf_head ? 0.35 : 0.25) : 0.0;
+            const double prior_c = moe_tgt ? (has_conf_head ? 0.45 : 0.35) : 0.0;
+            const double max_c   = moe_tgt ? (has_conf_head ? 0.65 : 0.48) : 0.45;
+            dspark_ac.init(n_seq, moe_tgt, fixed_c, explicit_c, enable_auto,
+                    /*floor_c=*/ floor_c,
+                    /*init_c=*/ prior_c,
+                    /*max_c=*/ max_c);
+        }
+
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, has_conf_head=%s, auto_conf=%d (init=%.2f, fixed=%.2f, moe_tgt=%d)\n", __func__,
+                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false",
+                has_conf_head ? "true" : "false", (int) dspark_ac.enabled, dspark_ac.init_conf, dspark_ac.fixed_conf, (int) dspark_ac.is_moe_tgt);
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
@@ -1660,8 +1800,14 @@ public:
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             draw_seed[seq_id] = -1;
         }
+        dspark_ac.reset_seq(seq_id);
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        dspark_ac.on_accept(seq_id, n_accepted, is_other);
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1770,14 +1916,21 @@ public:
 
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+            const int32_t draft_cap   = std::max(0, n_block_tokens - i_draft_beg);
+            const double  cur_conf    = dspark_ac.threshold(seq_id);
 
             if (sampled[seq_id]) {
                 // the tokens the graph drew, and the distribution q each one was drawn from
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                double chain = 1.0;
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const int32_t n_cand = (int32_t) row[1];
+                    // row[2 + n_cand] is max_k q_i[k] (sorted descending in graph), independent of slot i's draw u_i
+                    if (cur_conf > 0.0 && n_cand > 0 && (chain *= (double) row[2 + n_cand]) < cur_conf) {
+                        break;
+                    }
 
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(n_cand);
@@ -1791,16 +1944,22 @@ public:
                     result.clear();
                     dp.result_q->clear();
                 }
+                dspark_ac.record_draft(seq_id, (int32_t) result.size(), draft_cap);
                 continue;
             }
 
-            // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            // DSpark: read from the first draft slot, truncate below the confidence / AutoConf threshold
+            const float * conf = (has_conf_head && (params.p_min > 0.0f || cur_conf > 0.0))
+                    ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            double chain = 1.0;
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
-                if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
-                    break;
+                if (conf) {
+                    const float c = conf[(size_t) idx * n_embd_dec];
+                    if ((params.p_min > 0.0f && c < params.p_min) || (cur_conf > 0.0 && c < cur_conf)) {
+                        break;
+                    }
                 }
 
                 common_sampler_sample(smpl, ctx_dft, idx, true);
@@ -1813,6 +1972,10 @@ public:
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
+                if (!conf && cur_conf > 0.0 && (chain *= (double) cur_p->data[0].p) < cur_conf) {
+                    break;
+                }
+
                 const llama_token id = cur_p->data[0].id;
 
                 common_sampler_accept(smpl, id, true);
@@ -1823,6 +1986,7 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            dspark_ac.record_draft(seq_id, (int32_t) result.size(), draft_cap);
         }
     }
 };
@@ -2269,6 +2433,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     bool    consecutive_mask = false;
     double  draft_conf       = 0.0;
     bool    draft_conf_explicit = false;
+    arifi_auto_conf_state dmtp_ac;
 
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -2371,16 +2536,27 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             mask_token_id = meta_mask;
         }
 
+        bool dmtp_auto_conf = (this->params.p_min <= 0.0f);
+        if (const char * s = std::getenv("LLAMA_DMTP_AUTOCONF")) {
+            dmtp_auto_conf = dmtp_auto_conf && (std::atoi(s) != 0);
+        }
         if (const char * s = std::getenv("LLAMA_SPEC_DRAFT_CONF")) {
             draft_conf = std::atof(s);
             draft_conf_explicit = true;
+            dmtp_auto_conf = false;
         } else {
             char arch[64] = {};
             if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
                 std::strcmp(arch, "qwen4exp") == 0) {
                 draft_conf = 0.35;
+                dmtp_auto_conf = false; // qwen4exp D-MTP already calibrated at 0.35
             }
         }
+        const bool dmtp_moe_tgt = arifi_model_is_moe(model_tgt);
+        dmtp_ac.init(n_seq, dmtp_moe_tgt, draft_conf, draft_conf_explicit, dmtp_auto_conf,
+                /*floor_c=*/ dmtp_moe_tgt ? 0.20 : 0.0,
+                /*init_c=*/ dmtp_moe_tgt ? 0.30 : 0.0,
+                /*max_c=*/ dmtp_moe_tgt ? 0.55 : 0.45);
         if (const char * s = std::getenv("LLAMA_DMTP_DEBUG")) {
             dbg_level = std::atoi(s);
         }
@@ -2500,6 +2676,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             verify_tok[seq_id].clear();
             verify_pos[seq_id].clear();
             common_sampler_reset(smpls_mtp[seq_id].get());
+            dmtp_ac.reset_seq(seq_id);
         }
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
@@ -2710,6 +2887,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 }
             }
         }
+        dmtp_ac.on_accept(seq_id, n_accepted, !anchor_already_in_mtp[seq_id]);
         verify_tok[seq_id].clear();
         verify_pos[seq_id].clear();
     }
@@ -2811,7 +2989,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 t1_q[seq_id].assign(cur_p->data, cur_p->data + cur_p->size);
             }
 
-            const double eff_draft_conf = draft_conf;
+            const double eff_draft_conf = dmtp_ac.threshold(seq_id);
             if (eff_draft_conf > 0.0) {
                 float max_l = cur_p->data[0].logit;
                 for (size_t k = 1; k < cur_p->size; ++k) {
@@ -2902,6 +3080,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             // Walk DFlash2 selector lattice for T2..T7 (rows 1..n_tail in lattice, anchored at T1)
             const int32_t beg    = i_block_beg[seq_id];
             const int32_t n_tail = std::min(n_draft_req[seq_id] - 1, block_size - 2);
+            const double  eff_draft_conf = dmtp_ac.threshold(seq_id);
             if (beg >= 0 && lattice != nullptr && n_tail > 0) {
                 const float temp = sample ? dp.temp : 1.0f;
                 if (sample && dflash2_seed[seq_id] != dp.seed) {
@@ -2909,7 +3088,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                     dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
                 }
 
-                double  chain       = (draft_conf > 0.0) ? t1_prob[seq_id] : 1.0;
+                double  chain       = (eff_draft_conf > 0.0) ? t1_prob[seq_id] : 1.0;
                 int32_t predecessor = 0;
                 const int32_t top_k = selector_top_k;
                 for (int32_t i = 1; i <= n_tail; ++i) {
@@ -2917,7 +3096,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                     const float * scores = row + top_k + (size_t) predecessor * top_k;
 
                     predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f || sample || draft_conf > 0.0) {
+                    if (params.p_min > 0.0f || sample || eff_draft_conf > 0.0) {
                         probs.resize(top_k);
                         float sum = 0.0f;
                         for (int32_t k = 0; k < top_k; ++k) {
@@ -2928,7 +3107,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                         if (eff_p_min > 0.0f && 1.0f / sum < eff_p_min) {
                             break;
                         }
-                        const double eff_draft_conf = draft_conf;
                         if (eff_draft_conf > 0.0) {
                             float p_sum = sum;
                             if (temp != 1.0f) {
@@ -2986,6 +3164,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                     dbg_last_drafted[seq_id] = (int32_t) result.size();
                 }
             }
+            dmtp_ac.record_draft(seq_id, (int32_t) result.size(), n_draft_req[seq_id]);
         }
     }
 };
@@ -2994,6 +3173,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 // context features of the anchor; they come back from the injection and are kept per sequence
 struct common_speculative_impl_draft_lilicorr final : public common_speculative_impl_draft_dflash {
     int32_t lilicorr_top_k = 0;
+    arifi_auto_conf_state lili_ac;
 
     // context features of the last lilicorr_rows positions of each sequence, indexed by position
     size_t lilicorr_rows = 0;
@@ -3010,6 +3190,16 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
         const size_t lilicorr_slots = (size_t) n_seq * lilicorr_rows;
         lilicorr_embd.resize(lilicorr_slots * (size_t) n_embd_dec);
         lilicorr_pos.assign(lilicorr_slots, -1);
+
+        const bool moe_tgt = arifi_model_is_moe(llama_get_model(this->params.ctx_tgt));
+        bool enable_auto = (this->params.p_min <= 0.0f);
+        if (const char * s = std::getenv("LLAMA_LILICORR_AUTOCONF")) {
+            enable_auto = enable_auto && (std::atoi(s) != 0);
+        }
+        lili_ac.init(n_seq, moe_tgt, 0.0, false, enable_auto,
+                /*floor_c=*/ moe_tgt ? 0.20 : 0.0,
+                /*init_c=*/ moe_tgt ? 0.30 : 0.0,
+                /*max_c=*/ moe_tgt ? 0.60 : 0.45);
 
         // the context features are read back from h_nextn after a host copy injection
         init({
@@ -3041,6 +3231,16 @@ protected:
     }
 
 public:
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        lili_ac.reset_seq(seq_id);
+        common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        lili_ac.on_accept(seq_id, n_accepted, is_other);
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -3095,6 +3295,8 @@ public:
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "LiliCorr scorer produced no lattice");
 
+            const double cur_conf = lili_ac.threshold(seq_id);
+            double chain = 1.0;
             int32_t predecessor = 0;
             for (int32_t i = 1; i < params.n_max + 1; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -3103,13 +3305,17 @@ public:
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f) {
+                if (params.p_min > 0.0f || cur_conf > 0.0) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_step = 1.0f / sum;
+                    if (params.p_min > 0.0f && p_step < params.p_min) {
+                        break;
+                    }
+                    if (cur_conf > 0.0 && (chain *= (double) p_step) < cur_conf) {
                         break;
                     }
                 }
@@ -3119,6 +3325,7 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            lili_ac.record_draft(seq_id, (int32_t) result.size(), params.n_max);
         }
     }
 };
@@ -3129,6 +3336,8 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
 
     int32_t block_size = 6;
     int32_t n_embd     = 0;
+    bool    has_conf_head = false;
+    arifi_auto_conf_state dfly_ac;
 
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t>            verify_h_rows;
@@ -3163,9 +3372,34 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
                 block_size = std::max(2, std::atoi(buf));
                 got_bs = true;
             }
+            const std::string conf_key = std::string(arch_buf) + ".has_confidence_head";
+            if (llama_model_meta_val_str(model_dft, conf_key.c_str(), buf, sizeof(buf)) >= 0) {
+                has_conf_head = (std::strcmp(buf, "true") == 0);
+            }
         }
         if (!got_bs && llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
             block_size = std::max(2, std::atoi(buf));
+        }
+
+        {
+            const bool moe_tgt = arifi_model_is_moe(model_tgt);
+            double fixed_c = 0.0;
+            bool explicit_c = false;
+            bool enable_auto = (this->params.p_min <= 0.0f);
+            if (const char * s = std::getenv("LLAMA_DFLY_DRAFT_CONF")) {
+                fixed_c = std::atof(s);
+                explicit_c = true;
+                enable_auto = false;
+            } else if (const char * s = std::getenv("LLAMA_DFLY_AUTOCONF")) {
+                enable_auto = enable_auto && (std::atoi(s) != 0);
+            }
+            const double floor_c = moe_tgt ? (has_conf_head ? 0.35 : 0.20) : 0.0;
+            const double prior_c = moe_tgt ? (has_conf_head ? 0.45 : 0.35) : 0.0;
+            const double max_c   = moe_tgt ? (has_conf_head ? 0.65 : 0.48) : 0.45;
+            dfly_ac.init(n_seq, moe_tgt, fixed_c, explicit_c, enable_auto,
+                    /*floor_c=*/ floor_c,
+                    /*init_c=*/ prior_c,
+                    /*max_c=*/ max_c);
         }
 
         const int32_t n_draft_max = block_size - 1;
@@ -3193,8 +3427,9 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
             pending_h[s].assign((size_t) n_embd, 0.0f);
         }
 
-        SPC_INF("adding speculative implementation 'draft-dfly2' (block_size=%d, n_max=%d, n_min=%d, p_min=%.2f, ZERO extra draft KV cache)\n",
-                block_size, this->params.n_max, this->params.n_min, this->params.p_min);
+        SPC_INF("adding speculative implementation 'draft-dfly2' (block_size=%d, n_max=%d, n_min=%d, p_min=%.2f, has_conf_head=%d, auto_conf=%d, init=%.2f, ZERO extra draft KV cache)\n",
+                block_size, this->params.n_max, this->params.n_min, this->params.p_min,
+                (int) has_conf_head, (int) dfly_ac.enabled, dfly_ac.init_conf);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
@@ -3205,6 +3440,7 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
         verify_sel_row0[seq_id] = -1;
         has_pending_h[seq_id]   = false;
         pending_sel_row[seq_id] = -1;
+        dfly_ac.reset_seq(seq_id);
     }
 
     bool process(const common_batch & batch_in) override {
@@ -3290,11 +3526,8 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
                 continue;
             }
 
-            static const double dfly_draft_conf = [] {
-                const char * s = std::getenv("LLAMA_DFLY_DRAFT_CONF");
-                return (s && *s) ? std::atof(s) : 0.0;
-            }();
-            const bool need_probs = params.p_min > 0.0f || dfly_draft_conf > 0.0;
+            const double cur_conf = dfly_ac.threshold(seq_id);
+            const bool need_probs = params.p_min > 0.0f || cur_conf > 0.0;
             const int32_t n_got = llama_dfly_draft(
                     ctx_dft,
                     ctx_tgt,
@@ -3311,24 +3544,33 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
             result.clear();
             double chain = 1.0;
             for (int32_t i = 0; i < n_got; ++i) {
-                if (params.p_min > 0.0f && prob_buf[(size_t) i] < params.p_min) {
+                const double p_i = (double) prob_buf[(size_t) i];
+                if (params.p_min > 0.0f && p_i < (double) params.p_min) {
                     break;
                 }
-                if (dfly_draft_conf > 0.0 && (chain *= (double) prob_buf[(size_t) i]) < dfly_draft_conf) {
-                    break;
+                if (cur_conf > 0.0) {
+                    if (has_conf_head) {
+                        if (p_i < cur_conf) {
+                            break;
+                        }
+                    } else if ((chain *= p_i) < cur_conf) {
+                        break;
+                    }
                 }
                 result.push_back(draft_buf[(size_t) i]);
             }
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            dfly_ac.record_draft(seq_id, (int32_t) result.size(), cap);
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        dfly_ac.on_accept(seq_id, n_accepted, is_other);
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
