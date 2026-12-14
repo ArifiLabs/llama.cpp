@@ -41,6 +41,7 @@ struct llama_cparams {
     bool mtp_chain;               // chained MTP drafting (build_mtp_chain)
     int32_t     mtp_chain_top_k;
     int32_t     mtp_chain_sub;
+    int32_t     draft_vocab_cap = 0; // ArifiLabs v1.2.7: zero-copy top-K output.weight row cap for speculative drafters (0 = full vocab)
     int32_t     mtp_chain_pen_k;
     float       mtp_chain_pen_strength;
     bool        mtp_chain_check;
@@ -73,6 +74,7 @@ struct llama_cparams {
     float   photon_open      = -1.0f; // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio (< 0 = disabled)
     uint32_t kv_size_init    = 0;     // initial KV cells per sequence for dynamic KV growth (0 = disabled)
     uint32_t kv_tail         = 0;     // opt-in native Vulkan FP16 KV precision tail size (0 = disabled)
+    uint32_t moe_k           = 0;     // runtime MoE active-expert count override (0 = model default)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

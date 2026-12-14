@@ -1470,8 +1470,10 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_QWEN3A:
                 {
-                    aud_beg = "<|audio_start|>";
-                    aud_end = "<|audio_end|>";
+                    if (!models.a->mm_norm_pre_w) { // DuplexJev variant: plain <|audio|> placeholder, no start/end markers
+                        aud_beg = "<|audio_start|>";
+                        aud_end = "<|audio_end|>";
+                    }
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(models.a.get());
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
@@ -4495,9 +4497,15 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
 
     // gen_wav has no hidden-state input, the batch entry is an unused placeholder
     // TODO @ngxson : some models in the future may require hidden-state input, need to update this code later
+    // qwen3tts: its width carries the frame count, the code2wav graph is built for exactly that many frames
+    int nx_dyn = 1;
+    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && has_codes && state->ref.tokens.empty()) {
+        const size_t n_codes_dyn = (size_t) sctx->model.gen_code_head_w->ne[2] + 1;
+        nx_dyn = (int) (in_codes.size() / n_codes_dyn);
+    }
     mtmd_image_f32 dummy;
-    dummy.set_size({1, 1}, false, true);
-    dummy.cpy_buf(std::vector<float>(1, 0.0f));
+    dummy.set_size({nx_dyn, 1}, false, true);
+    dummy.cpy_buf(std::vector<float>((size_t) nx_dyn, 0.0f));
 
     mtmd_image_f32_batch batch;
     batch.is_audio = true;
@@ -4528,9 +4536,23 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
 
     params.codes = has_codes ? &in_codes : nullptr;
     params.feats = has_feats ? &in_feats : nullptr;
+    std::vector<std::vector<uint8_t>> snap;
+    if (inp->preview && state->gen_state) {
+        for (ggml_tensor * t : state->gen_state->slots) {
+            snap.emplace_back(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, snap.back().data(), 0, ggml_nbytes(t));
+        }
+    }
     if (!sctx->encode(&params)) {
         LOG_ERR("%s: encode failed (code2wav)\n", __func__);
         return 1;
+    }
+    if (!snap.empty()) {
+        size_t i = 0;
+        for (ggml_tensor * t : state->gen_state->slots) {
+            ggml_backend_tensor_set(t, snap[i].data(), 0, snap[i].size());
+            i++;
+        }
     }
 
     if (n_ref_used > 0) {

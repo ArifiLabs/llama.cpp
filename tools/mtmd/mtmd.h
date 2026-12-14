@@ -549,6 +549,7 @@ struct mtmd_gen_inp {
     const float * feats;
     size_t        n_feats;
     float speed; // kokoro: speaking speed, > 0 (default: 1.0)
+    int32_t preview; // GEN_WAV (qwen3tts): decode without updating the carried decoder state, for streaming a partial window
 
     // voxcpm2 GEN_CODE: embd is the hidden state of a backbone row and feats its input row (n_text_embd elements, null for a text row)
     //                   code0 >= 0 makes the next frame; code0 < 0 for prompt rows, the residual LM only reads them,

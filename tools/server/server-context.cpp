@@ -1420,7 +1420,16 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // ArifiLabs T1-12: defer target warmup until after draft/MTP context loads so an NVMe
+        // moe-pool doesn't warm-fill ~60 GiB twice (once for target, then yield + fill again for -md).
+        const bool defer_target_warmup = has_spec && params_base.warmup;
+        if (defer_target_warmup) {
+            params_base.warmup = false;
+        }
         llama_init = common_init_from_params(params_base);
+        if (defer_target_warmup) {
+            params_base.warmup = true;
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1474,14 +1483,22 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt          = ctx_tgt;
-                params_base.speculative.draft.ctx_dft          = ctx_dft;
-                params_base.speculative.draft.tgt_cache_type_k = params_base.cache_type_k;
-                params_base.speculative.draft.tgt_cache_type_v = params_base.cache_type_v;
-                params_base.speculative.draft.kv_size_init     = params_base.kv_size_init;
+                params_base.speculative.draft.ctx_tgt              = ctx_tgt;
+                params_base.speculative.draft.ctx_dft              = ctx_dft;
+                params_base.speculative.draft.tgt_cache_type_k     = params_base.cache_type_k;
+                params_base.speculative.draft.tgt_cache_type_v     = params_base.cache_type_v;
+                params_base.speculative.draft.kv_size_init         = params_base.kv_size_init;
+                params_base.speculative.draft.tgt_qsa_photon       = params_base.qsa_photon;
+                params_base.speculative.draft.tgt_qsa_photon_alpha = params_base.qsa_photon_alpha;
+                params_base.speculative.draft.tgt_qsa_photon_topk  = params_base.qsa_photon_topk;
+                params_base.speculative.draft.tgt_photon_open      = params_base.photon_open;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
+        }
+
+        if (defer_target_warmup) {
+            common_warmup_init_result(llama_init.get(), params_base);
         }
 
         if (has_mmproj) {
@@ -4649,6 +4666,13 @@ private:
                             break;
                         }
 
+                        // [sophon / T1-14+T1-7] checkpoint recurrent/SWA state right before a run of media chunks
+                        if (do_checkpoint && !has_mtmd && slot.prompt.n_tokens() > 0) {
+                            const auto pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                            const auto pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                            if (pmin >= 0) { create_checkpoint(slot, 0, pmin, pmax); }
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -4680,12 +4704,63 @@ private:
                         }
 
                         has_mtmd = true;
+
+                        // [sophon / T1-14+T1-7] checkpoint after each media chunk so audio/vision turns stay cached on GDN/SWA models
+                        if (do_checkpoint) {
+                            llama_synchronize(ctx_tgt);
+                            const auto pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                            const auto pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                            if (pmin >= 0) { create_checkpoint(slot, 0, pmin, pmax); }
+                        }
                     }
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                    // [sophon / T1-14+T1-7] checkpoint right before a trailing reasoning suffix (e.g. <think>\n\n</think>\n or
+                    // <think>\n\n</think>\n\n, which can exceed the fixed 4-token tail offset and otherwise force a full
+                    // n_ubatch+4 rollback on multi-turn GDN/SWA chats). Keyed on model_tgt for router-mode model reloads.
+                    int32_t think_ckpt_pos = -1;
+                    if (do_checkpoint) {
+                        static const llama_model * tok_think_model = nullptr;
+                        static llama_token tok_think_beg = LLAMA_TOKEN_NULL;
+                        static llama_token tok_think_end = LLAMA_TOKEN_NULL;
+                        if (tok_think_model != model_tgt) {
+                            tok_think_model = model_tgt;
+                            tok_think_beg = LLAMA_TOKEN_NULL;
+                            tok_think_end = LLAMA_TOKEN_NULL;
+                            const auto tb = common_tokenize(ctx_tgt, "<think>", false, true);
+                            if (tb.size() == 1) { tok_think_beg = tb[0]; }
+                            const auto te = common_tokenize(ctx_tgt, "</think>", false, true);
+                            if (te.size() == 1) { tok_think_end = te[0]; }
+                        }
+                        const int32_t n_task_toks = (int32_t) slot.task->n_tokens();
+                        const int32_t scan_lo = std::max<int32_t>(2, n_task_toks - 16);
+                        if (tok_think_end != LLAMA_TOKEN_NULL) {
+                            for (int32_t i = n_task_toks - 1; i >= scan_lo; i--) {
+                                if (slot.task->tokens[i] == tok_think_end) {
+                                    think_ckpt_pos = i - 2;
+                                    if (tok_think_beg != LLAMA_TOKEN_NULL) {
+                                        for (int32_t j = i - 1; j >= std::max<int32_t>(1, i - 4); j--) {
+                                            if (slot.task->tokens[j] == tok_think_beg) {
+                                                think_ckpt_pos = j;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        // Only override the built-in 4-token tail checkpoint when the trailing reasoning suffix
+                        // actually extends beyond 4 tokens (otherwise n_task - 4 already lands before <think>,
+                        // and splitting at both think_ckpt_pos and n_task - 4 adds a redundant 1-token forward pass).
+                        if (think_ckpt_pos < (int32_t) slot.prompt.n_tokens() || n_task_toks - think_ckpt_pos <= 4) {
+                            think_ckpt_pos = -1;
+                        }
+                    }
 
                     // lane-304 D1331 (HQ143 02:20 GO, form a2): LLAMA_ARIFI_PROMPT_SAME_PIECES=1. A repeat of this prompt restores the
                     // checkpoint made in front of the final batch and resumes at max(pos_min + 1, pos_max) (server-slot-sched.cpp:53), so
@@ -4793,6 +4868,11 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        // [sophon / T1-14+T1-7] stop batch right at think_ckpt_pos so checkpoint captures pre-<think> state
+                        if (think_ckpt_pos > 0 && (int32_t) slot.prompt.n_tokens() == think_ckpt_pos) {
+                            break;
+                        }
+
                         // ArifiLabs v1.2.5: split batch right at fork_pos so the fork checkpoint is taken after decoding [0..fork_pos-1]
                         if (slot.ra_state == server_slot::RA_PROBING && !slot.ra_ckpt_saved && slot.task->ra_plan &&
                             slot.prompt.n_tokens() == slot.task->ra_plan->fork_pos) {
@@ -4819,6 +4899,11 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                // When think_ckpt_pos already places the tail checkpoint > 4 tokens before the end,
+                                // skip the redundant 4-token split so prefill never runs an extra tiny forward pass.
+                                if (offset == 4 && think_ckpt_pos > 0) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4840,6 +4925,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_think_tail = think_ckpt_pos > 0 && (int32_t) n_tokens_start == think_ckpt_pos;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4866,8 +4952,8 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message, we are near the end of the prompt, or at the trailing reasoning suffix
+                        if (!is_user_start && !near_prompt_end && !is_think_tail) {
                             do_checkpoint = false;
                         }
                     }
@@ -4887,7 +4973,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || is_think_tail ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

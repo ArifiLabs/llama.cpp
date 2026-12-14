@@ -1396,6 +1396,91 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
     ggml_vk_submit_sync(dst->device, subctx);
 }
 
+void ggml_vk_buffer_memset_n(const vk_buffer_memset_region * regions, size_t n, uint8_t value) {
+    VK_LOG_DEBUG("ggml_vk_buffer_memset_n(" << n << ", " << (uint32_t) value << ")");
+    if (n == 0) {
+        return;
+    }
+
+    const uint32_t c = (uint32_t) value * 0x01010101u;
+    const uint8_t * c_bytes = (const uint8_t *) &c;
+
+    struct gpu_fill {
+        vk::Buffer buffer;
+        size_t offset;
+        size_t size;
+    };
+    struct dev_batch {
+        vk_device device;
+        std::vector<gpu_fill> fills;
+    };
+    std::vector<dev_batch> batches;
+    batches.reserve(2);
+
+    for (size_t i = 0; i < n; ++i) {
+        const vk_buffer_memset_region & r = regions[i];
+        if (r.size == 0 || !r.dst) {
+            continue;
+        }
+
+        if ((r.dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) && r.dst->device->uma) {
+            memset((uint8_t *) r.dst->ptr + r.offset, value, r.size);
+            continue;
+        }
+
+        const size_t end           = r.offset + r.size;
+        const size_t begin_aligned = std::min(GGML_PAD(r.offset, 4), end);
+        const size_t end_aligned   = std::max(end - end % 4, begin_aligned);
+
+        if (begin_aligned > r.offset) {
+            vk_buffer dst_copy = r.dst;
+            ggml_vk_buffer_write(dst_copy, r.offset, c_bytes + r.offset % 4, begin_aligned - r.offset);
+        }
+        if (end > end_aligned) {
+            vk_buffer dst_copy = r.dst;
+            ggml_vk_buffer_write(dst_copy, end_aligned, c_bytes, end - end_aligned);
+        }
+        if (end_aligned == begin_aligned) {
+            continue;
+        }
+
+        dev_batch * batch = nullptr;
+        for (auto & b : batches) {
+            if (b.device == r.dst->device) {
+                batch = &b;
+                break;
+            }
+        }
+        if (!batch) {
+            batches.push_back({ r.dst->device, {} });
+            batch = &batches.back();
+            batch->fills.reserve(n - i);
+        }
+
+        const size_t fill_sz = end_aligned - begin_aligned;
+        if (!batch->fills.empty()) {
+            gpu_fill & prev = batch->fills.back();
+            if (prev.buffer == r.dst->buffer && prev.offset + prev.size == begin_aligned) {
+                prev.size += fill_sz;
+                continue;
+            }
+        }
+        batch->fills.push_back({ r.dst->buffer, begin_aligned, fill_sz });
+    }
+
+    for (auto & b : batches) {
+        if (b.fills.empty()) {
+            continue;
+        }
+        std::lock_guard<std::recursive_mutex> guard(b.device->mutex);
+        vk_context subctx = ggml_vk_begin_sync_ctx(b.device, b.device->transfer_queue->cmd_pool);
+        for (const auto & f : b.fills) {
+            subctx->s->buffer->buf.fillBuffer(f.buffer, f.offset, f.size, c);
+        }
+        ggml_vk_submit_sync(b.device, subctx);
+    }
+}
+
 static size_t ggml_vk_staging_size_n(const vk_device & device, const std::vector<vk_buffer_region> & regions) {
     size_t total = 0;
     size_t max   = 0;

@@ -1739,12 +1739,48 @@ static bool llama_kv_zero_freed() {
     return on;
 }
 
-void llama_kv_cache::zero_cells(uint32_t strm, uint32_t i0, uint32_t i1, std::vector<uint8_t> & zeros) const {
+static bool llama_kv_zero_batch() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_ARIFI_KV_ZERO_BATCH");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void llama_kv_memset_batch(
+        std::vector<ggml_tensor *> & tensors,
+        uint8_t                      value,
+        std::vector<size_t>        & offsets,
+        std::vector<size_t>        & sizes) {
+    if (tensors.empty()) {
+        return;
+    }
+    if (tensors.size() > 1 && llama_kv_zero_batch()) {
+        using memset_regions_fn = bool (*)(ggml_tensor * const *, uint8_t, const size_t *, const size_t *, size_t);
+        static const memset_regions_fn vk_memset_regions = []() -> memset_regions_fn {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+            return reg ? (memset_regions_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_memset_regions") : nullptr;
+        }();
+        if (vk_memset_regions && vk_memset_regions(tensors.data(), value, offsets.data(), sizes.data(), tensors.size())) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        ggml_backend_tensor_memset(tensors[i], value, offsets[i], sizes[i]);
+    }
+}
+
+void llama_kv_cache::zero_cells(uint32_t strm, uint32_t i0, uint32_t i1, std::vector<uint8_t> & zeros,
+                                std::vector<ggml_tensor *> & b_tensors,
+                                std::vector<size_t> & b_offsets,
+                                std::vector<size_t> & b_sizes) const {
     const uint32_t kv_size = get_size();
 
     for (const auto & layer : layers) {
         if (ggml_tensor * k = layer.k_stream.empty() ? nullptr : layer.k_stream[strm]) {
-            ggml_backend_tensor_memset(k, 0, i0*k->nb[1], (size_t) (i1 - i0)*k->nb[1]);
+            b_tensors.push_back(k);
+            b_offsets.push_back(i0*k->nb[1]);
+            b_sizes.push_back((size_t) (i1 - i0)*k->nb[1]);
         }
 
         ggml_tensor * v = layer.v_stream.empty() ? nullptr : layer.v_stream[strm];
@@ -1753,7 +1789,9 @@ void llama_kv_cache::zero_cells(uint32_t strm, uint32_t i0, uint32_t i1, std::ve
         }
 
         if (!v_trans) {
-            ggml_backend_tensor_memset(v, 0, i0*v->nb[1], (size_t) (i1 - i0)*v->nb[1]);
+            b_tensors.push_back(v);
+            b_offsets.push_back(i0*v->nb[1]);
+            b_sizes.push_back((size_t) (i1 - i0)*v->nb[1]);
             continue;
         }
 
@@ -1777,6 +1815,9 @@ void llama_kv_cache::zero_stale_cells(const slot_info & sinfo, uint32_t lo, uint
     // watermark if that ever shows in a profile
     bool left = lo > 0 || sinfo.n_stream() < n_stream;
     std::vector<uint8_t> zeros;
+    std::vector<ggml_tensor *> b_tensors;
+    std::vector<size_t> b_offsets;
+    std::vector<size_t> b_sizes;
     uint32_t n_cells = 0;
     uint32_t n_runs  = 0;
 
@@ -1796,7 +1837,7 @@ void llama_kv_cache::zero_stale_cells(const slot_info & sinfo, uint32_t lo, uint
             while (j < n && dirty[j] && cells.is_empty(j)) {
                 dirty[j++] = 0;
             }
-            zero_cells(strm, i, j, zeros);
+            zero_cells(strm, i, j, zeros, b_tensors, b_offsets, b_sizes);
             n_cells += j - i;
             n_runs++;
             i = j;
@@ -1806,6 +1847,8 @@ void llama_kv_cache::zero_stale_cells(const slot_info & sinfo, uint32_t lo, uint
             left = dirty[i] && cells.is_empty(i);
         }
     }
+
+    llama_kv_memset_batch(b_tensors, 0, b_offsets, b_sizes);
 
     if (n_cells > 0) {
         LLAMA_LOG_INFO("%s: kv-zero %u freed cells in %u runs, window [%u, %u)\n", __func__, n_cells, n_runs, lo, n_kv);
@@ -3569,6 +3612,15 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const bool is_contiguous = sinfo.is_contiguous();
 
+    std::vector<ggml_tensor *> b_tensors;
+    std::vector<size_t> b_offsets;
+    std::vector<size_t> b_sizes;
+    auto push_zero = [&](ggml_tensor * t, size_t off, size_t sz) {
+        b_tensors.push_back(t);
+        b_offsets.push_back(off);
+        b_sizes.push_back(sz);
+    };
+
     for (const auto & layer : layers) {
         const uint32_t il = model.loop_mem_to_phys(layer.il);
 
@@ -3579,10 +3631,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
         if (is_contiguous) {
-            ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);
+            push_zero(k, sinfo.head() * k_size_row, cell_count * k_size_row);
         } else {
             for (uint32_t i = 0; i < cell_count; ++i) {
-                ggml_backend_tensor_memset(k, 0, sinfo.idxs[0][i] * k_size_row, k_size_row);
+                push_zero(k, sinfo.idxs[0][i] * k_size_row, k_size_row);
             }
         }
     }
@@ -3601,10 +3653,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
 
             if (is_contiguous) {
-                ggml_backend_tensor_memset(v, 0, sinfo.head() * v_size_row, cell_count * v_size_row);
+                push_zero(v, sinfo.head() * v_size_row, cell_count * v_size_row);
             } else {
                 for (uint32_t i = 0; i < cell_count; ++i) {
-                    ggml_backend_tensor_memset(v, 0, sinfo.idxs[0][i] * v_size_row, v_size_row);
+                    push_zero(v, sinfo.idxs[0][i] * v_size_row, v_size_row);
                 }
             }
         } else {
@@ -3614,17 +3666,19 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
                 const uint32_t h = sinfo.head();
 
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    ggml_backend_tensor_memset(v, 0, (h + j * cells.size()) * v_size_el, cell_count * v_size_el);
+                    push_zero(v, (h + j * cells.size()) * v_size_el, cell_count * v_size_el);
                 }
             } else {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                     for (uint32_t i = 0; i < cell_count; ++i) {
-                        ggml_backend_tensor_memset(v, 0, (sinfo.idxs[0][i] + j * cells.size()) * v_size_el, v_size_el);
+                        push_zero(v, (sinfo.idxs[0][i] + j * cells.size()) * v_size_el, v_size_el);
                     }
                 }
             }
         }
     }
+
+    llama_kv_memset_batch(b_tensors, 0, b_offsets, b_sizes);
 }
 
 //

@@ -1803,9 +1803,13 @@ struct test_case {
             n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
         }
 
-        // duplicate the op
-        for (int i = 1; i < n_runs; i++) {
-            ggml_graph_add_node(gf, out);
+        // duplicate the op (whole-graph fusion tests time the entire graph per iteration)
+        if (run_whole_graph()) {
+            n_runs = 1;
+        } else {
+            for (int i = 1; i < n_runs; i++) {
+                ggml_graph_add_node(gf, out);
+            }
         }
 
         // calculate memory
@@ -3285,6 +3289,7 @@ struct test_rms_norm_mul_q8 : public test_case {
     const ggml_type qtype;
     const int pattern; // 0 = single MUL_MAT, 1 = Q/K/V, 2 = GATE_UP_SWIGLU, 3 = ADD + RMS_NORM_MUL + MUL_MAT
     const bool unaligned;
+    const int64_t ne2;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3294,25 +3299,31 @@ struct test_rms_norm_mul_q8 : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR6(ne0, ne1, m_out, qtype, pattern, unaligned);
+        return VARS_TO_STR7(ne0, ne1, ne2, m_out, qtype, pattern, unaligned);
     }
 
-    test_rms_norm_mul_q8(int64_t ne0, int64_t ne1, int64_t m_out, ggml_type qtype, int pattern, bool unaligned = false)
-        : ne0(ne0), ne1(ne1), m_out(m_out), qtype(qtype), pattern(pattern), unaligned(unaligned) {}
+    test_rms_norm_mul_q8(int64_t ne0, int64_t ne1, int64_t m_out, ggml_type qtype, int pattern, bool unaligned = false, int64_t ne2 = 1)
+        : ne0(ne0), ne1(ne1), m_out(m_out), qtype(qtype), pattern(pattern), unaligned(unaligned), ne2(ne2) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = nullptr;
         if (unaligned) {
-            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 + 2);
-            x = ggml_view_2d(ctx, base, ne0, ne1, ne0 * sizeof(float), 2 * sizeof(float));
+            ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0 * ne1 * ne2 + 2);
+            x = ne2 > 1
+                ? ggml_view_3d(ctx, base, ne0, ne1, ne2, ne0 * sizeof(float), ne0 * ne1 * sizeof(float), 2 * sizeof(float))
+                : ggml_view_2d(ctx, base, ne0, ne1, ne0 * sizeof(float), 2 * sizeof(float));
             if (gf) {
                 ggml_build_forward_expand(gf, x);
             }
         } else {
-            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+            x = ne2 > 1
+                ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
+                : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
         }
-        if (pattern == 3) {
-            ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        if (pattern == 3 || pattern == 5) {
+            ggml_tensor * res = ne2 > 1
+                ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2)
+                : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
             x = ggml_add(ctx, x, res);
         }
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
@@ -3338,6 +3349,11 @@ struct test_rms_norm_mul_q8 : public test_case {
             ggml_tensor * mm = ggml_mul_mat(ctx, wm, h);
             ggml_tensor * z  = ggml_scale(ctx, ggml_view_1d(ctx, mm, 1, 0), 0.0f);
             out = ggml_add(ctx, h, z);
+        } else if (pattern == 5) {
+            // Verifies BOTH fused residual write h = ADD(a, r) AND fused Q8_1_X4 output simultaneously.
+            ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, ne0);
+            ggml_tensor * mm = ggml_mul_mat(ctx, wm, h);
+            out = ggml_add(ctx, mm, x);
         } else {
             ggml_tensor * wm = ggml_new_tensor_2d(ctx, qtype, ne0, m_out);
             out = ggml_mul_mat(ctx, wm, h);
@@ -3348,6 +3364,98 @@ struct test_rms_norm_mul_q8 : public test_case {
 
     double max_nmse_err() override {
         return pattern == 4 ? 1e-7 : 5e-4;
+    }
+};
+
+// ArifiLabs T1-5: 3D batched KV cache ROPE + VIEW + SET_ROWS (and 5-op RMS_NORM + MUL + ROPE + VIEW + SET_ROWS)
+// with Llama-3 freq_factors and both 3D-A ([hd, nh, T, B]) and 3D-B ([hd, nh, B, 1]) layouts.
+struct test_rope_set_rows_3d : public test_case {
+    const int64_t hd;
+    const int64_t nh;
+    const int64_t T;
+    const int64_t B;
+    const int64_t b_idx; // 1 = broadcast row_idx, B = per-batch row_idx
+    const int mode;      // GGML_ROPE_TYPE_NORMAL or GGML_ROPE_TYPE_NEOX
+    const ggml_type dst_type;
+    const bool layout_3db;
+    const bool with_rms_mul;
+    const bool with_ff;
+    const bool use_reshape;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_SET_ROWS_3D";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(hd, nh, T, B, b_idx, mode, dst_type, layout_3db) +
+               ",with_rms_mul=" + std::to_string(with_rms_mul) + ",with_ff=" + std::to_string(with_ff) +
+               (use_reshape ? ",use_reshape=1" : "");
+    }
+
+    test_rope_set_rows_3d(int64_t hd, int64_t nh, int64_t T, int64_t B, int64_t b_idx, int mode,
+                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff, bool use_reshape = false)
+        : hd(hd), nh(nh), T(T), B(B), b_idx(b_idx), mode(mode), dst_type(dst_type),
+          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff), use_reshape(use_reshape) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = layout_3db
+            ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, B)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, nh, T, B);
+        ggml_set_name(x, "x");
+        ggml_tensor * cur = x;
+        if (with_rms_mul) {
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+            ggml_set_name(w, "w");
+            cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), w);
+        }
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, layout_3db ? B : T);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * ff = with_ff ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd / 2) : nullptr;
+        if (ff) {
+            ggml_set_name(ff, "ff");
+        }
+        ggml_tensor * r = ggml_rope_ext(ctx, cur, pos, ff, (int) hd, mode, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * v = use_reshape
+            ? ggml_reshape_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B)
+            : ggml_view_3d(ctx, r, hd * nh, layout_3db ? 1 : T, B,
+                           hd * nh * sizeof(float), hd * nh * (layout_3db ? 1 : T) * sizeof(float), 0);
+        ggml_tensor * kv = ggml_new_tensor_3d(ctx, dst_type, hd * nh, 32, B);
+        ggml_set_name(kv, "kv");
+        ggml_tensor * row_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, layout_3db ? 1 : T, b_idx);
+        ggml_set_name(row_idx, "row_idx");
+        ggml_tensor * out = ggml_set_rows(ctx, kv, v, row_idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int32_t)(3 + i);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "row_idx") == 0) {
+                std::vector<int64_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int64_t)((5 + i * 3) % 32);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "ff") == 0) {
+                std::vector<float> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) vals[i] = 1.0f + 0.125f * (float)(i % 8);
+                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "kv") == 0) {
+                std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, zeros.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return dst_type == GGML_TYPE_F16 ? 5e-4 : 1e-5;
     }
 };
 
@@ -11606,9 +11714,14 @@ struct test_flash_attn_ext_photon_dense : public test_case {
     const ggml_type type_K;
     const ggml_type type_V;
     const int mask_mode; // 0 = causal with partial tail block, 1 = partial tail block with leading masked hole
+    const int64_t bias_bins; // >0 = banded relative-position bias + per-query sinks (Inkling-2 PHOTON union)
 
     std::string vars() override {
-        return "photon_dense=1," + VARS_TO_STR9(hs, nh, gqa, kv, nb, n_slices, type_K, type_V, mask_mode);
+        std::string s = "photon_dense=1," + VARS_TO_STR9(hs, nh, gqa, kv, nb, n_slices, type_K, type_V, mask_mode);
+        if (bias_bins > 0) {
+            s += ",bias_bins=" + std::to_string(bias_bins);
+        }
+        return s;
     }
 
     double max_nmse_err() override {
@@ -11618,9 +11731,9 @@ struct test_flash_attn_ext_photon_dense : public test_case {
     test_flash_attn_ext_photon_dense(int64_t hs = 128, int64_t nh = 4, int64_t gqa = 6, int64_t kv = 2048,
                                      int64_t nb = 8, int64_t n_slices = 1,
                                      ggml_type type_K = GGML_TYPE_IQ4_NL, ggml_type type_V = GGML_TYPE_IQ2_NL,
-                                     int mask_mode = 0)
+                                     int mask_mode = 0, int64_t bias_bins = 0)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_slices(n_slices),
-          type_K(type_K), type_V(type_V), mask_mode(mask_mode) {}
+          type_K(type_K), type_V(type_V), mask_mode(mask_mode), bias_bins(bias_bins) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -11633,6 +11746,16 @@ struct test_flash_attn_ext_photon_dense : public test_case {
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float)hs), 0.0f, 0.0f);
+        if (bias_bins > 0) {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh*gqa, nb*n_slices);
+            ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bias_bins, nh*gqa, nb*n_slices);
+            ggml_tensor * bias_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv + nb*n_slices);
+            ggml_set_name(s, "s");
+            ggml_set_name(bias, "bias");
+            ggml_set_name(bias_idxs, "bias_idxs");
+            ggml_flash_attn_ext_set_sinks(out, s);
+            ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        }
         ggml_flash_attn_ext_set_photon(out, 2, 1.0f, nullptr);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
@@ -11667,6 +11790,27 @@ struct test_flash_attn_ext_photon_dense : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 ggml_backend_tensor_set(t, mask_vals.data(), 0, mask_vals.size() * sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "bias_idxs") == 0) {
+                std::vector<int32_t> idx((size_t)(kv + nb * n_slices));
+                for (int64_t c = 0; c < kv; ++c) {
+                    idx[(size_t)c] = (int32_t)c;
+                }
+                for (int64_t s = 0; s < n_slices; ++s) {
+                    for (int64_t q = 0; q < nb; ++q) {
+                        idx[(size_t)(kv + s * nb + q)] = (int32_t)(tail_blk0 + (mask_mode == 0 ? 12 : 16) + q);
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "bias") == 0) {
+                std::mt19937 gen(0xB1A5);
+                std::uniform_real_distribution<float> dis(-2.5f, 2.5f);
+                std::vector<float> bv((size_t)ggml_nelements(t));
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    bv[(size_t)i] = ((i % bias_bins) == bias_bins - 1) ? 0.0f : dis(gen);
+                }
+                ggml_backend_tensor_set(t, bv.data(), 0, bv.size() * sizeof(float));
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -5.0f, 5.0f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -14652,9 +14796,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, false));
         test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 256, GGML_TYPE_Q5_K, 4, true));
     }
-    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096}) {
+    for (int64_t ne0 : {1024, 2048, 2560, 3072, 4096, 8192}) {
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, 256, GGML_TYPE_Q5_K, 3, false));
         test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, 256, GGML_TYPE_Q5_K, 3, true));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 1, ne0, GGML_TYPE_Q4_K, 5, false));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(ne0, 4, ne0, GGML_TYPE_Q4_K, 5, true));
+    }
+    // ArifiLabs T1-5: 3D batched B=2,3 Breeze-TTS-2 / Voice Design hot shapes (RMS_NORM_MUL_Q8 + ne12->ne11 MMVQ fold + fused GU)
+    for (int64_t ne2 : {2, 3}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 0, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 1, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 1024, GGML_TYPE_Q4_K, 3, false, ne2));
+    }
+    // ArifiLabs T1-5: 3D batched KV ROPE_VIEW_SET_ROWS & 5-op RMS_NORM_MUL_ROPE_VIEW_SET_ROWS (with Llama-3 freq_factors)
+    for (ggml_type dt : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+            for (bool with_rms : {false, true}) {
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, false, with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, false, with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 4, 3, 3, mode, dt, false, with_rms, false));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true, true));
+            }
+        }
     }
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
@@ -16423,6 +16592,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 2048, nb, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode));
             test_cases.emplace_back(new test_flash_attn_ext_photon_dense(512, 2, 4, 2048, nb, 1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode));
         }
+        // dense PHOTON v2 shared-group verify with banded relative-position bias + per-query sinks (gqa=3 Inkling & gqa=4 fast path)
+        test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 4, 3, 4096, 8,  1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ2_NL, mask_mode, 129));
+        test_cases.emplace_back(new test_flash_attn_ext_photon_dense(128, 2, 4, 4096, 16, 2, GGML_TYPE_F16,    GGML_TYPE_F16,    mask_mode, 129));
     }
     // HSK=512 dense GQA verify (Gemma4/Nemotron-3.5-Bolt FA_COOPMAT1 gqa_tok=4 promotion)
     for (int64_t nb : {2, 5, 8, 16}) {
@@ -17137,6 +17309,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, n_tokens, true)); // Qwen4-Exp (Qwen3.8-Flash-Next)
     }
 
+    // ArifiLabs T1-5 / T1-9 perf cases: Breeze-TTS-2 Dual-CFG (B=1,2,3), Qwen3-TTS-12Hz Q5_0, Qwen3/OmniVoice/LLM ADD+RMS_NORM_MUL_Q8, 3D ROPE+SET_ROWS
+    for (int64_t ne2 : {1, 2, 3}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 0, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 8192, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q4_K, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, 1, 6144, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 3072, GGML_TYPE_Q5_0, 2, false, ne2));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, 1, 1024, GGML_TYPE_Q4_K, 3, false, ne2));
+    }
+    for (int64_t ne1 : {1, 8, 64, 256}) {
+        test_cases.emplace_back(new test_rms_norm_mul_q8(1024, ne1, 3072, GGML_TYPE_Q5_0, 3, false, 1));
+        test_cases.emplace_back(new test_rms_norm_mul_q8(2048, ne1, 6144, GGML_TYPE_Q4_K, 3, false, 1));
+    }
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, false, true,  true));
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, true,  true,  true));
+    test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NEOX,   GGML_TYPE_F16, false, false, true));
+
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
@@ -17471,6 +17660,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // ArifiLabs voice hot shapes: OmniVoice Q5_0 / Reverb-TTS Q8_0 medium-M + Breeze-TTS-2 Q4_K Depth Decoder
+    for (ggml_type type_a : {GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+        for (int n : {88, 160, 225, 364, 523}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1024, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1024, n, 3072, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, n, 1024, {1, 1}, {1, 1}));
+        }
+    }
+    for (int n : {1, 2, 3, 6}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1024, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 2048, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2048, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1536, n, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1024, n, 1024, {1, 1}, {1, 1}));
+    }
+
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
@@ -17629,6 +17834,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {16, 1}, 32768, 5, true, false, 0, 0, GGML_PREC_UNDEFINED, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 0, 0, 1, true));
         test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 32768, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, 0, 0, 1, true));
         test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 32768, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16, {0, 2, 1, 3}, true, false, 0, 0, 1, true));
+    }
+
+    // ArifiLabs v1.2.7: shared llama-voice.cpp TTS hot shapes (Breeze-TTS-2 Depth Decoder, Qwen3-TTS-12Hz CodePredictor, OmniVoice/Reverb-TTS bidir)
+    for (int kv : { 16, 32, 64, 128 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 3}, kv, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, kv, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+    for (int m : { 128, 256, 512 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, m, m, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 
     for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1380,20 +1381,56 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 
     const uint32_t n_layer = (uint32_t) r_l.size();
 
+    std::vector<ggml_tensor *> b_tensors;
+    std::vector<size_t> b_offsets;
+    std::vector<size_t> b_sizes;
+    b_tensors.reserve(n_layer * 3);
+    b_offsets.reserve(n_layer * 3);
+    b_sizes.reserve(n_layer * 3);
+
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {
             const size_t r_size_row = r_l[il]->nb[1];
-            ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
+            b_tensors.push_back(r_l[il]);
+            b_offsets.push_back(cell_head * r_size_row);
+            b_sizes.push_back(cell_count * r_size_row);
         }
 
         if (s_l[il] != nullptr) {
             const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
+            b_tensors.push_back(s_l[il]);
+            b_offsets.push_back(cell_head * s_size_row);
+            b_sizes.push_back(cell_count * s_size_row);
         }
 
         if (p_l[il] != nullptr) {
             const size_t p_size_row = p_l[il]->nb[1];
-            ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+            b_tensors.push_back(p_l[il]);
+            b_offsets.push_back(cell_head * p_size_row);
+            b_sizes.push_back(cell_count * p_size_row);
+        }
+    }
+
+    if (!b_tensors.empty()) {
+        static const bool batch_on = [] {
+            const char * e = getenv("LLAMA_ARIFI_KV_ZERO_BATCH");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        bool done = false;
+        if (b_tensors.size() > 1 && batch_on) {
+            using memset_regions_fn = bool (*)(ggml_tensor * const *, uint8_t, const size_t *, const size_t *, size_t);
+            static const memset_regions_fn vk_memset_regions = []() -> memset_regions_fn {
+                ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+                return reg ? (memset_regions_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_memset_regions") : nullptr;
+            }();
+            if (vk_memset_regions) {
+                done = vk_memset_regions(b_tensors.data(), 0, b_offsets.data(), b_sizes.data(), b_tensors.size());
+            }
+        }
+        if (!done) {
+            for (size_t i = 0; i < b_tensors.size(); ++i) {
+                ggml_backend_tensor_memset(b_tensors[i], 0, b_offsets[i], b_sizes[i]);
+            }
         }
     }
 }

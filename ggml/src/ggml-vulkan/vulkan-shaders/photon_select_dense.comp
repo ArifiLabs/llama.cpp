@@ -37,6 +37,8 @@ layout (push_constant) uniform parameter {
     float open_ratio;
     uint gqa_tok;
     uint n_groups;
+    uint local_win_blks;
+    uint head_mode;
 } p;
 
 const uint WG_U = uint(WG_SIZE);
@@ -223,7 +225,8 @@ void main() {
     uint my_fixed_full = 0u;
     for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
         if (data_opened[om_base + blk] == 3u) {
-            if (blk == first_full || blk == last_full || blk == prev_full) {
+            if (blk == first_full || blk == last_full || blk == prev_full ||
+                (p.local_win_blks > 2u && last_full != 0xFFFFFFFFu && blk + p.local_win_blks > last_full)) {
                 data_opened[om_base + blk] = 1u;
                 my_fixed_full += 1u;
             } else {
@@ -319,16 +322,21 @@ void main() {
             }
             barrier();
 
+            const float inv_neq2 = 1.0 / max(float(p.neq2), 1.0);
             for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
                 const bool is_mid = use_mid_cache
                     ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
                     : (data_opened[om_base + blk] == 0u);
                 if (is_mid) {
-                    float mass = 0.0;
+                    float mass_sum = 0.0;
+                    float mass_max = 0.0;
                     for (uint h = 0u; h < p.neq2; ++h) {
                         const vec2 hs = data_hscore[hscore_row_base + h * p.n_blks + blk];
-                        mass += exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+                        const float ph = exp(max(hs.x - s_head_max[h], hs.y - s_head_hull_max[h]));
+                        mass_sum += ph;
+                        mass_max = max(mass_max, ph);
                     }
+                    const float mass = (p.head_mode != 0u) ? (mass_max + mass_sum * inv_neq2) : mass_sum;
                     const float acc_mass = (g == 0u) ? mass : max(data_bscore[om_base + blk], mass);
                     if (g + 1u == t_cnt) {
                         const float score = log(acc_mass + 1.0e-12);

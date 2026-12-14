@@ -619,14 +619,17 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { G
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_reshape_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+static constexpr std::initializer_list<ggml_op> rms_norm_rope_reshape_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_rope_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+static constexpr std::initializer_list<ggml_op> rope_reshape_set_rows_pattern { GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
@@ -1078,9 +1081,13 @@ struct vk_device_struct {
     // arifi lane-304 / lane-310 / v1.2.5: cross-subgroup column-split q8_1 MMVQ
     // [a_type][0 = k < 4096, 1 = 4096 <= k <= 8192, 2 = k > 8192][num_cols - 1]; null = fall through.
     vk_pipeline pipeline_mul_mat_vec_cs_q8_1[GGML_TYPE_COUNT][3][mul_mat_vec_max_cols];
-    // arifi v1.2.5: Q8_0 short-K (k <= 256) q8_1 DP4A sub-warp rows (32-lane for k<=256, 16-lane for k<=128).
+    // arifi v1.2.5 + v1.2.7 (Bonus I): short/mid-K q8_1 DP4A sub-warp rows (Q8_0 k<=256; K_PER_ITER=32 Q4_K/Q5_K/Q4_0/Q4_1/Q5_0/Q5_1 100% wave64 util on k=512,1024,1536,2560,3072,3584).
     vk_pipeline pipeline_mul_mat_vec_q8_0_q8_1_sub32[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q8_0_q8_1_sub16[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q8_1_sub32[GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q8_1_sub16[GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_gu_q8_1_sub32[GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_gu_q8_1_sub16[GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // arifi v1.1.0: MUL_MAT_ID expert-gather twins of the q8_1 id pipelines above
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1329,6 +1336,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_sigmoid_q8_only_f32;
     vk_pipeline pipeline_rms_norm_mul_q8_f32;
     vk_pipeline pipeline_rms_norm_mul_q8_only_f32;
+    vk_pipeline pipeline_add_rms_norm_mul_q8_f32;
+    vk_pipeline pipeline_add_rms_norm_mul_q8_only_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_q8_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_q8_only_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
@@ -1561,6 +1570,12 @@ struct vk_buffer_copy_region {
     size_t size;
 };
 
+struct vk_buffer_memset_region {
+    vk_buffer dst;
+    size_t offset;
+    size_t size;
+};
+
 struct vk_context_struct {
     vk_submission * s;
     std::vector<vk_sequence> seqs;
@@ -1685,6 +1700,18 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, small_upload_buf;
     vk_buffer photon_atom_buf, photon_hscore_buf, photon_opened_buf, photon_bscore_buf;
     vk_buffer kv_tail_mask_buf, kv_tail_idx_buf, kv_tail_sel_buf;
+    struct vk_mask_opt_cache_entry {
+        vk_buffer buf;
+        uint64_t  epoch   = 0;
+        VkBuffer  src_buf = VK_NULL_HANDLE;
+        vk::DeviceSize src_off = 0;
+        uint32_t  nem0 = 0, nem1 = 0, nem2 = 0, nem3 = 0;
+        uint32_t  nbm1 = 0, nbm2 = 0, nbm3 = 0;
+        uint32_t  Br   = 0, Bc   = 0;
+    };
+    vk_mask_opt_cache_entry mask_opt_cache[2];
+    uint64_t mask_opt_cache_epoch = 0;
+    uint32_t mask_opt_cache_next  = 0;
     size_t small_upload_off = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
@@ -1742,6 +1769,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_hc_post_rms_norm {};
+    bool fused_add_rms_norm_mul_q8 {};
     bool fused_shexp_gate_add {};
     bool fused_moe_weighted_sum {};
     bool fused_amax_scale_f16 {};

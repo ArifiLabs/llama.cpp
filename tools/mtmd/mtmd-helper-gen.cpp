@@ -203,7 +203,7 @@ public:
         seq_id = 0;
         pos = 0;
         codes_buf.clear();
-        next_window_frames = window_frames;
+        next_window_frames = dyn_first > 0 ? dyn_first : window_frames;
         gen_state.reset();
         audio_pcm.clear();
         overlay.clear();
@@ -265,6 +265,33 @@ public:
             return va;
         };
 
+        // CustomVoice checkpoints (e.g. Sophon-TTS-Flash) have no speaker encoder: the speaker is a row of the
+        // codec embedding, named <|spk_NAME|> by the converter. Pick it from QWEN3TTS_SPEAKER, else the first
+        // <|spk_*_<lang>|> or <|spk_*|> token of the vocab.
+        if (speaker_embd.empty()) {
+            const char * env = getenv("QWEN3TTS_SPEAKER");
+            const std::string want = env ? env : "";
+            const std::string lsuf = lang == "chinese" ? "_zh" : (lang == "english" ? "_en" : "");
+            llama_token spk = LLAMA_TOKEN_NULL;
+            if (!want.empty()) {
+                spk = find_special_token(vocab, ("<|spk_" + want + lsuf + "|>").c_str());
+                if (spk == LLAMA_TOKEN_NULL) spk = find_special_token(vocab, ("<|spk_" + want + "|>").c_str());
+            }
+            if (spk == LLAMA_TOKEN_NULL) {
+                const int n_vocab = llama_vocab_n_tokens(vocab);
+                for (int t = 0; t < n_vocab && spk == LLAMA_TOKEN_NULL; t++) {
+                    const std::string piece = llama_vocab_get_text(vocab, t);
+                    if (piece.rfind("<|spk_", 0) == 0 && piece.find("is_dialect") == std::string::npos &&
+                        (lsuf.empty() || (piece.size() > lsuf.size() + 2 && piece.compare(piece.size() - 2 - lsuf.size(), lsuf.size(), lsuf) == 0))) {
+                        spk = t;
+                    }
+                }
+            }
+            if (spk != LLAMA_TOKEN_NULL) {
+                speaker_embd = row(spk);
+            }
+        }
+
         // upstream chat wrap, then slices: [0:3] role, [3:-5] utterance body
         const std::string full = "<|im_start|>assistant\n" + std::string(inp->prompt, inp->prompt_len) +
                                   "<|im_end|>\n<|im_start|>assistant\n";
@@ -302,10 +329,22 @@ public:
         prompt.push_back(sum_row(tts_pad, c_think_e));
         if (!speaker_embd.empty()) prompt.push_back(sum_vec(tts_pad, speaker_embd));
         prompt.push_back(sum_row(tts_bos, codec_pad));
+        // streaming text layout (QWEN3TTS_TEXT_STREAM=1, the reference's non_streaming_mode=False): only the first text
+        // token is in the prompt, the rest (then tts_eos) is added to the input of each generated frame
+        const char * env_ts = getenv("QWEN3TTS_TEXT_STREAM");
+        text_stream = env_ts && env_ts[0] == '1' && !icl && n_ids - 5 > 3;
+        trail.clear();
+        trail_pos = 0;
+        if (text_stream) {
+            prompt.push_back(sum_row(ids[3], codec_bos));
+            for (int i = 4; i < n_ids - 5; i++) trail.push_back(ids[(size_t) i]);
+            trail.push_back(tts_eos);
+        } else {
         for (llama_token t : ref_ids) prompt.push_back(sum_row(t, codec_pad));
         for (int i = 3; i < n_ids - 5; i++) prompt.push_back(sum_row(ids[(size_t) i], codec_pad));
         prompt.push_back(sum_row(tts_eos, codec_pad));
         prompt.push_back(sum_row(tts_pad, codec_bos));
+        }
         // the reference frames, as if the talker had just spoken them
         if (icl) {
             for (size_t f = 0; f < n_ref_frames; f++) {
@@ -414,10 +453,24 @@ public:
             if (!flush_gen_wav()) {
                 return 1;
             }
+        } else if (stream && out.n_codes > 0 && prev_first > 0) {
+            const size_t nf = codes_buf.size() / out.n_codes;
+            if (nf < prev_frames) { prev_frames = 0; prev_samples = 0; }
+            const size_t need = audio_pcm.empty() && prev_frames == 0 ? prev_first : prev_step;
+            if (nf - prev_frames >= need) {
+                if (!preview_gen_wav(nf)) {
+                    return 1;
+                }
+            }
         }
 
         std::vector<float> fb(out.embd, out.embd + n_embd);
-        for (int i = 0; i < n_embd; i++) fb[(size_t) i] += overlay[(size_t) i];
+        if (text_stream && trail_pos < trail.size()) {
+            const float * tr = tok_embd.data() + (size_t) trail[trail_pos++] * n_embd;
+            for (int i = 0; i < n_embd; i++) fb[(size_t) i] += tr[i];
+        } else {
+            for (int i = 0; i < n_embd; i++) fb[(size_t) i] += overlay[(size_t) i];
+        }
 
         const int n_pos_per_embd = mrope ? 4 : 1;
         decode_embd_batch batch_embd(fb.data(), 1, n_pos_per_embd, n_embd);
@@ -540,15 +593,49 @@ private:
         inp.codes      = codes_buf.data();
         inp.n_codes    = codes_buf.size();
         mtmd_gen_out out{};
+        const int64_t t_c2w = ggml_time_us();
         if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: gen_wav process failed\n");
             return false;
         }
-        audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+        if (getenv("QWEN3TTS_TIMING")) { LOG_INF("qwen3tts code2wav: %zu frames, %.1f ms\n", codes_buf.size() / 16, (ggml_time_us() - t_c2w) / 1000.0); }
+        const size_t skip = std::min(prev_samples, (size_t) out.n_samples);   // already sent by a preview of this window
+        audio_pcm.insert(audio_pcm.end(), out.audio + skip, out.audio + out.n_samples);
         codes_buf.clear();
-        next_window_frames = window_frames;
+        prev_frames = 0; prev_samples = 0;
+        next_window_frames = dyn_first > 0 ? std::min(window_frames, dyn_step) : window_frames;
         return true;
     }
+
+    // the audio of the frames so far in this window, without committing the decoder state (see mtmd_gen_inp.preview)
+    bool preview_gen_wav(size_t nf) {
+        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+        inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+        inp.codes   = codes_buf.data();
+        inp.n_codes = codes_buf.size();
+        inp.preview = 1;
+        mtmd_gen_out out{};
+        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+            LOG_ERR("mtmd_helper_gen_audio: gen_wav preview failed\n");
+            return false;
+        }
+        if ((size_t) out.n_samples > prev_samples) {
+            audio_pcm.insert(audio_pcm.end(), out.audio + prev_samples, out.audio + out.n_samples);
+            prev_samples = out.n_samples;
+        }
+        prev_frames = nf;
+        return true;
+    }
+    size_t prev_frames = 0, prev_samples = 0;
+    // variable code2wav batches: decode (and commit) after QWEN3TTS_DYN_FIRST frames, then every QWEN3TTS_DYN_STEP frames
+    size_t dyn_first = getenv("QWEN3TTS_DYN_FIRST") ? (size_t) atoi(getenv("QWEN3TTS_DYN_FIRST")) : 0;
+    size_t dyn_step  = getenv("QWEN3TTS_DYN_STEP")  ? (size_t) atoi(getenv("QWEN3TTS_DYN_STEP"))  : 8;
+    size_t prev_first = getenv("QWEN3TTS_FIRST") ? (size_t) atoi(getenv("QWEN3TTS_FIRST")) : 0;   // 0 = no previews
+    size_t prev_step  = getenv("QWEN3TTS_STEP")  ? (size_t) atoi(getenv("QWEN3TTS_STEP"))  : 12;
+
+    bool text_stream = false;
+    std::vector<llama_token> trail; // text still to be fed, one token per generated frame (streaming text layout)
+    size_t trail_pos = 0;
 
     // vocab specials fixed across the whole session, looked up once
     bool specials_ok = false;

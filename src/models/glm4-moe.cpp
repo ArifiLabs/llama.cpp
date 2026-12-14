@@ -271,6 +271,9 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             : model.output;
     GGML_ASSERT(head_w && "GLM4_MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
 
+    if (cparams.draft_vocab_cap > 0 && cparams.draft_vocab_cap < head_w->ne[1]) {
+        head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], cparams.draft_vocab_cap, head_w->nb[1], 0);
+    }
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 

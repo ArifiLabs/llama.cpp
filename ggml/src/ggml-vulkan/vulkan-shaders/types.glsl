@@ -439,6 +439,7 @@ struct block_q4_K_packed128
 #define A_TYPE block_q4_K
 #define A_TYPE_PACKED16 block_q4_K_packed16
 #define A_TYPE_PACKED32 block_q4_K_packed32
+#define A_TYPE_PACKED128 block_q4_K_packed128
 #define DATA_A_QUANT_K
 #endif
 
@@ -479,6 +480,7 @@ struct block_q5_K_packed128
 #define A_TYPE block_q5_K
 #define A_TYPE_PACKED16 block_q5_K_packed16
 #define A_TYPE_PACKED32 block_q5_K_packed32
+#define A_TYPE_PACKED128 block_q5_K_packed128
 #define DATA_A_QUANT_K
 #endif
 

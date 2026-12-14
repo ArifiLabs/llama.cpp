@@ -1,4 +1,4 @@
-# ArifiLabs `llama.cpp` — Upstream Rebase Playbook
+# ArifiLabs `llama.cpp` - Upstream Rebase Playbook
 
 > **Goal:** Rebase cleanly onto any future `ggml-org/llama.cpp` release (`b13xxx+`) in under an hour with **zero lost wins**, **zero silent regressions**, and **green Windows + Linux CI**.
 

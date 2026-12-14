@@ -981,6 +981,8 @@ struct vk_op_rms_norm_mul_q8_push_constants {
     uint32_t d_off;
     uint32_t num_partials;
     float eps;
+    uint32_t r_off;
+    uint32_t h_off;
     uint32_t _pad;
 };
 static_assert(sizeof(vk_op_rms_norm_mul_q8_push_constants) <= 128, "rms_norm_mul_q8 pc > 128B");
@@ -1220,6 +1222,8 @@ struct vk_op_photon_select_dense_push_constants {
     float    open_ratio;
     uint32_t gqa_tok;
     uint32_t n_groups;
+    uint32_t local_win_blks;
+    uint32_t head_mode; // 0 = legacy sum_h, 1 = T1-11 retrieval-head max_h + mean_h
 };
 static_assert(sizeof(vk_op_photon_select_dense_push_constants) <= 128, "photon_select_dense pc > 128B");
 
@@ -1257,6 +1261,7 @@ struct vk_op_photon_prefill_prune_push_constants {
     uint32_t sink_blks;
     uint32_t local_win_blks;
     float    open_ratio;
+    uint32_t head_mode; // 0 = legacy sum_h, 1 = T1-11 retrieval-head max_h + mean_h
 };
 static_assert(sizeof(vk_op_photon_prefill_prune_push_constants) <= 128, "photon_prefill_prune pc > 128B");
 

@@ -143,6 +143,7 @@ struct llama_context {
     void set_mtp_chain(bool value);
     void set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
             const llama_token * hist, int32_t n_hist, bool check);
+    void set_draft_vocab_cap(int32_t cap);
     void set_causal_attn(bool value);
     void set_loop_passes(int32_t n_passes);
 

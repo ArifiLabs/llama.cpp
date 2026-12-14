@@ -154,6 +154,10 @@ LLAMA_API void llama_set_mtp_chain_pick(
         int32_t                n_hist,
         bool                   check);
 
+// ArifiLabs v1.2.7: cap draft LM head rows to [0, cap) via zero-copy ggml_view_2d (0 = full vocab).
+// Lossless for speculative drafting (target always verifies full vocab); ignored when model has d2t.
+LLAMA_API void llama_set_draft_vocab_cap(struct llama_context * ctx, int32_t cap);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0

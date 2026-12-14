@@ -41,7 +41,7 @@ layout(push_constant) uniform parameter
     uint w_offset;
     uint xn_offset;
 
-    uint  gate;                        // post = gate_scale_out * sigmoid(gate_scale_in * p)
+    uint  gate;                        // bit 0: sigmoid gate; bit 1: elide dead data_xn F32 write when FUSE_Q8_1_X4
     float gate_scale_in;
     float gate_scale_out;
     float eps;
@@ -70,7 +70,7 @@ void write_q8_1_x4(const uint ibx4_outer, const uint ibx4_inner, const uint iqs,
     const float d = amax / 127.0;
     const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
     vals = round(vals * d_inv);
-    data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(round(vals)));
+    data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(vals));
     const float thread_sum = vals.x + vals.y + vals.z + vals.w;
     const float sum = subgroupClusteredAdd(thread_sum, 8);
     if (iqs == 0u) {
@@ -173,10 +173,11 @@ void main() {
         const float p1 = data_p[pb + 1u * nbp0];
         const float p2 = data_p[pb + 2u * nbp0];
         const float p3 = data_p[pb + 3u * nbp0];
-        const float pw0 = gate != 0u ? (1.0f / (1.0f + exp(-(p0 * gate_scale_in)))) * gate_scale_out : p0;
-        const float pw1 = gate != 0u ? (1.0f / (1.0f + exp(-(p1 * gate_scale_in)))) * gate_scale_out : p1;
-        const float pw2 = gate != 0u ? (1.0f / (1.0f + exp(-(p2 * gate_scale_in)))) * gate_scale_out : p2;
-        const float pw3 = gate != 0u ? (1.0f / (1.0f + exp(-(p3 * gate_scale_in)))) * gate_scale_out : p3;
+        const bool do_gate = (gate & 1u) != 0u;
+        const float pw0 = do_gate ? (1.0f / (1.0f + exp(-(p0 * gate_scale_in)))) * gate_scale_out : p0;
+        const float pw1 = do_gate ? (1.0f / (1.0f + exp(-(p1 * gate_scale_in)))) * gate_scale_out : p1;
+        const float pw2 = do_gate ? (1.0f / (1.0f + exp(-(p2 * gate_scale_in)))) * gate_scale_out : p2;
+        const float pw3 = do_gate ? (1.0f / (1.0f + exp(-(p3 * gate_scale_in)))) * gate_scale_out : p3;
 
         const uint cb_t = c_offset + it * nbc2;
         const uint xb   = x_offset  + it * nbx1;
@@ -251,35 +252,46 @@ void main() {
             const uint x4_base = (it * 4u) * x4_ps + x4_col;
 #endif
             const VEC_T w0 = data_w[wb + tid];
+#if FUSE_Q8_1_X4
+            const bool write_xn = (gate & 2u) == 0u;
+#endif
             {
                 const VEC_T o = (sc.x * res0) * w0;
-                data_xn[xnb + 0u * nbxn1 + tid] = o;
 #if FUSE_Q8_1_X4
+                if (write_xn) { data_xn[xnb + 0u * nbxn1 + tid] = o; }
                 write_q8_1_x4(x4_base + 0u * x4_ps, x4_in, iqs, o);
+#else
+                data_xn[xnb + 0u * nbxn1 + tid] = o;
 #endif
             }
             {
                 const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 1u * nbw1 + tid];
                 const VEC_T o = (sc.y * res1) * w;
-                data_xn[xnb + 1u * nbxn1 + tid] = o;
 #if FUSE_Q8_1_X4
+                if (write_xn) { data_xn[xnb + 1u * nbxn1 + tid] = o; }
                 write_q8_1_x4(x4_base + 1u * x4_ps, x4_in, iqs, o);
+#else
+                data_xn[xnb + 1u * nbxn1 + tid] = o;
 #endif
             }
             {
                 const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 2u * nbw1 + tid];
                 const VEC_T o = (sc.z * res2) * w;
-                data_xn[xnb + 2u * nbxn1 + tid] = o;
 #if FUSE_Q8_1_X4
+                if (write_xn) { data_xn[xnb + 2u * nbxn1 + tid] = o; }
                 write_q8_1_x4(x4_base + 2u * x4_ps, x4_in, iqs, o);
+#else
+                data_xn[xnb + 2u * nbxn1 + tid] = o;
 #endif
             }
             {
                 const VEC_T w = (nbw1 == 0u) ? w0 : data_w[wb + 3u * nbw1 + tid];
                 const VEC_T o = (sc.w * res3) * w;
-                data_xn[xnb + 3u * nbxn1 + tid] = o;
 #if FUSE_Q8_1_X4
+                if (write_xn) { data_xn[xnb + 3u * nbxn1 + tid] = o; }
                 write_q8_1_x4(x4_base + 3u * x4_ps, x4_in, iqs, o);
+#else
+                data_xn[xnb + 3u * nbxn1 + tid] = o;
 #endif
             }
         }
@@ -289,7 +301,7 @@ void main() {
 
     // Workgroup-uniform gate weight for this (idst, it)
     const float p = data_p[p_offset + idst * nbp0 + it * nbp1];
-    const float post_w = gate != 0u ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+    const float post_w = (gate & 1u) != 0u ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     if (HAS_COMB == 1u) {
@@ -334,10 +346,12 @@ void main() {
         const float scale = reduce_scale(tid, sum);
         if (tid < n_vec) {
             const VEC_T out_v = (scale * v0) * data_w[wb + tid];
-            data_xn[xnb + tid] = out_v;
 #if FUSE_Q8_1_X4
+            if ((gate & 2u) == 0u) { data_xn[xnb + tid] = out_v; }
             const uint x4_ps = n_vec >> 5u;
             write_q8_1_x4((it * 4u + idst) * x4_ps + (tid >> 5u), (tid >> 3u) & 3u, tid & 7u, out_v);
+#else
+            data_xn[xnb + tid] = out_v;
 #endif
         }
     } else if (n_vec <= 2u * BLOCK_SIZE) {
@@ -365,10 +379,12 @@ void main() {
             const uint col = tid + k * BLOCK_SIZE;
             if (col < n_vec) {
                 const VEC_T out_v = (scale * v[k]) * data_w[wb + col];
-                data_xn[xnb + col] = out_v;
 #if FUSE_Q8_1_X4
+                if ((gate & 2u) == 0u) { data_xn[xnb + col] = out_v; }
                 const uint x4_ps = n_vec >> 5u;
                 write_q8_1_x4((it * 4u + idst) * x4_ps + (col >> 5u), (col >> 3u) & 3u, col & 7u, out_v);
+#else
+                data_xn[xnb + col] = out_v;
 #endif
             }
         }
@@ -390,10 +406,12 @@ void main() {
         const float scale = reduce_scale(tid, sum);
         for (uint col = tid; col < n_vec; col += BLOCK_SIZE) {
             const VEC_T out_v = (scale * data_d[db + col]) * data_w[wb + col];
-            data_xn[xnb + col] = out_v;
 #if FUSE_Q8_1_X4
+            if ((gate & 2u) == 0u) { data_xn[xnb + col] = out_v; }
             const uint x4_ps = n_vec >> 5u;
             write_q8_1_x4((it * 4u + idst) * x4_ps + (col >> 5u), (col >> 3u) & 3u, col & 7u, out_v);
+#else
+            data_xn[xnb + col] = out_v;
 #endif
         }
     }

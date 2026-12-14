@@ -819,7 +819,8 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
     cb(out_embd, "gen_audio_out", -1);
 
     // ---- MTMD_SUBCTX_GEN_PROCESS_GEN_WAV: 16 RVQ codes -> raw PCM ----
-    const int n_frames = hparams.wav_tfm_swa; // frames per batch, == the attention window
+    // frames per batch: the attention window, or the real frame count when the caller passes it as the placeholder width
+    const int n_frames = img.nx() > 1 && img.nx() <= hparams.wav_tfm_swa ? (int) img.nx() : hparams.wav_tfm_swa;
 
     ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_frames, n_codes);
     ggml_set_name(inp_codes, "inp_codes");

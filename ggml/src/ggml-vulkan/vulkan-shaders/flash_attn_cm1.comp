@@ -639,6 +639,7 @@ void fa_main() {
         if (USE_SPARSE && !MASK_ENABLE) {
             if (GQA_TOK > 1) {
                 // Packed union-sparse indices: bits 24..27 carry per-token membership bitmask.
+                // Also apply compact banded relative-position bias (USE_BIAS_BANDED) directly onto live cells.
                 [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                     uint32_t c = (idx + tid) / (Br / 4);
                     uint32_t r = (idx + tid) % (Br / 4);
@@ -648,17 +649,40 @@ void fa_main() {
                             sfsh[c * sfshstride + r] = ACC_TYPEV4(NEG_FLT_MAX_OVER_2);
                         } else {
                             const uint tmask = uint(entry) >> 24u;
+                            const uint kcol  = uint(entry) & 0x00FFFFFFu;
+                            const int32_t kp = (USE_BIAS && USE_BIAS_BANDED) ? data_bias_idx[kcol] : 0;
+                            const uint32_t extent = (USE_BIAS && USE_BIAS_BANDED) ? (BiasBins - 1u) : 0u;
                             if ((p.gqa_ratio & 3u) == 0u) {
                                 const uint tok = (r * 4u) / p.gqa_ratio;
                                 if ((tmask & (1u << tok)) == 0u) {
                                     sfsh[c * sfshstride + r] = ACC_TYPEV4(NEG_FLT_MAX_OVER_2);
+                                } else if (USE_BIAS && USE_BIAS_BANDED && row_valid(r * 4u)) {
+                                    const uint bq = iq3 * p.ne2 + row_tok(r * 4u);
+                                    const uint bh0 = row_head(r * 4u);
+                                    const int32_t qp = data_bias_idx[p.KV + bq];
+                                    const int32_t dist = (kp == int32_t(0x80000000u)) ? -1 : (qp - kp);
+                                    const uint32_t bin = (dist >= 0 && uint32_t(dist) < extent) ? uint32_t(dist) : extent;
+                                    const uint32_t bt0 = (bq * p.neq2 + bh0) * BiasBins + bin;
+                                    sfsh[c * sfshstride + r] += ACC_TYPEV4(
+                                        data_bias_table[bt0],
+                                        data_bias_table[bt0 + BiasBins],
+                                        data_bias_table[bt0 + 2u * BiasBins],
+                                        data_bias_table[bt0 + 3u * BiasBins]);
                                 }
                             } else {
                                 ACC_TYPEV4 s = sfsh[c * sfshstride + r];
                                 [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                                    const uint tok = (r * 4u + k) / p.gqa_ratio;
+                                    const uint rr = r * 4u + k;
+                                    const uint tok = rr / p.gqa_ratio;
                                     if ((tmask & (1u << tok)) == 0u) {
                                         s[k] = ACC_TYPE(NEG_FLT_MAX_OVER_2);
+                                    } else if (USE_BIAS && USE_BIAS_BANDED && row_valid(rr)) {
+                                        const uint bq = iq3 * p.ne2 + row_tok(rr);
+                                        const uint bh = row_head(rr);
+                                        const int32_t qp = data_bias_idx[p.KV + bq];
+                                        const int32_t dist = (kp == int32_t(0x80000000u)) ? -1 : (qp - kp);
+                                        const uint32_t bin = (dist >= 0 && uint32_t(dist) < extent) ? uint32_t(dist) : extent;
+                                        s[k] += ACC_TYPE(data_bias_table[(bq * p.neq2 + bh) * BiasBins + bin]);
                                     }
                                 }
                                 sfsh[c * sfshstride + r] = s;

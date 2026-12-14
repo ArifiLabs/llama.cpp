@@ -951,9 +951,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         chain.head = [&](ggml_tensor * h_next, int64_t n_rows_max) -> ggml_tensor * {
             ggml_tensor * head_w2 = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
 
-            if (n_rows_max > 0 && n_rows_max < head_w2->ne[1]) {
+            const int64_t eff_rows_max = n_rows_max > 0 ? n_rows_max : cparams.draft_vocab_cap;
+            if (eff_rows_max > 0 && eff_rows_max < head_w2->ne[1]) {
                 ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w2,
-                        head_w2->ne[0], n_rows_max, head_w2->nb[1], 0);
+                        head_w2->ne[0], eff_rows_max, head_w2->nb[1], 0);
                 return ggml_mul_mat(ctx0, head_sub, h_next);
             }
             return build_lora_mm(head_w2, h_next);
@@ -1105,6 +1106,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+    } else if (cparams.draft_vocab_cap > 0 && cparams.draft_vocab_cap < head_w->ne[1]) {
+        head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], cparams.draft_vocab_cap, head_w->nb[1], 0);
     }
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);

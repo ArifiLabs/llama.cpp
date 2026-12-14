@@ -380,6 +380,10 @@ struct common_params_speculative_draft {
     ggml_type tgt_cache_type_k = GGML_TYPE_F16; // target KV K type inherited by ctx_mtp when -ctkd is unset
     ggml_type tgt_cache_type_v = GGML_TYPE_F16; // target KV V type inherited by ctx_mtp when -ctvd is unset
     uint32_t  kv_size_init     = 0;             // target --kv-grow/--kv-init inherited by ctx_mtp
+    bool      tgt_qsa_photon       = false;     // target --qsa-photon inherited by ctx_mtp
+    float     tgt_qsa_photon_alpha = 1.0f;      // target --qsa-photon-alpha inherited by ctx_mtp
+    int32_t   tgt_qsa_photon_topk  = 0;         // target --qsa-photon-topk inherited by ctx_mtp
+    float     tgt_photon_open      = -1.0f;     // target --photon-open inherited by ctx_mtp
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -655,6 +659,7 @@ struct common_params {
     float photon_open      = -1.0f; // opt-in native Vulkan PHOTON-Hopfield dense KV open ratio [0.0, 1.0] (< 0 = disabled)
     uint32_t kv_size_init  = 0;     // initial KV cells per sequence for dynamic growth (--kv-init / --kv-grow, 0 = disabled)
     uint32_t kv_tail       = 0;     // opt-in native Vulkan FP16 KV precision tail size (--kv-tail N, 0 = disabled)
+    uint32_t moe_k         = 0;     // runtime MoE active-expert count override (--moe-k N, 0 = model default)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -1105,6 +1110,7 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+void common_warmup_init_result(common_init_result * res, const common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

@@ -215,6 +215,13 @@ void main() {
 
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
+#if GDN_PROLOGUE
+    const FLOAT_TYPE pro_eps      = FLOAT_TYPE(uintBitsToFloat(spk1));
+    const FLOAT_TYPE pro_qk_scale = FLOAT_TYPE(uintBitsToFloat(spk2));
+    const FLOAT_TYPE pro_dt_h     = FLOAT_TYPE(data_pk[spg1 + head_id]);
+    const FLOAT_TYPE pro_a_h      = FLOAT_TYPE(data_pv[spg2 + head_id]);
+#endif
+
     for (uint t = 0; t < n_tokens; t++) {
         const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
         const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
@@ -243,8 +250,6 @@ void main() {
             k_ss += kv * kv;
             q_ss += qv * qv;
         }
-        const FLOAT_TYPE pro_eps      = FLOAT_TYPE(uintBitsToFloat(spk1));
-        const FLOAT_TYPE pro_qk_scale = FLOAT_TYPE(uintBitsToFloat(spk2));
         const FLOAT_TYPE scale_k = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
         const FLOAT_TYPE scale_q = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
@@ -252,8 +257,8 @@ void main() {
             q_reg[r] *= scale_q;
         }
 
-        const FLOAT_TYPE alpha_val = FLOAT_TYPE(data_g[spv2 + gb_off]) + FLOAT_TYPE(data_pk[spg1 + head_id]);
-        const FLOAT_TYPE g_log = ((alpha_val > FLOAT_TYPE(20.0)) ? alpha_val : log(FLOAT_TYPE(1.0) + exp(alpha_val))) * FLOAT_TYPE(data_pv[spg2 + head_id]);
+        const FLOAT_TYPE alpha_val = FLOAT_TYPE(data_g[spv2 + gb_off]) + pro_dt_h;
+        const FLOAT_TYPE g_log = ((alpha_val > FLOAT_TYPE(20.0)) ? alpha_val : log(FLOAT_TYPE(1.0) + exp(alpha_val))) * pro_a_h;
         const FLOAT_TYPE g_val = exp(g_log);
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);

@@ -994,6 +994,12 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idg_gu);
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idg_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idg_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            } else if (tname == "q5_0") {
+                // arifi v1.2.7 (T1-5): dense fused gate+up+SwiGLU MMVQ for Q5_0 (OmniVoice + Qwen3-TTS-12Hz Talker).
+                std::map<std::string, std::string> mmvq_gu = merge_maps(mmvq_base, {{"ARIFI_GATE_UP_SWIGLU", "1"}});
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_gu);
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD", "1"}}));
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
             // arifi v1.2.2: expert-grouped multi-column q8_1 DP4A MUL_MAT_ID (MUL_MAT_ID_PACKED, BN=4 & BN=8 via spec const NUM_COLS)
             if (is_moe_packed_q8_1_type(tname)) {
@@ -1007,8 +1013,8 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_idp_gu, {{"USE_SUBGROUP_ADD", "1"}}));
                 string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_idp_gu, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
-            // arifi v1.1.6-rc3 + v1.2.2: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID, gather & packed (100% wave64 util on k=512).
-            if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "nvfp4") {
+            // arifi v1.1.6-rc3 + v1.2.2 + v1.2.7: short-K sub-warp rows (ARIFI_SUBROW) for q8_1 DP4A MUL_MAT_ID, gather & packed (100% wave64 util on k<=1024).
+            if (tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q4_0" || tname == "nvfp4") {
                 std::map<std::string, std::string> mmvq_id_sub = merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}});
                 string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", mmvq_id_sub);
                 if (is_moe_gather_q8_1_type(tname)) {
@@ -1026,9 +1032,12 @@ void process_shaders() {
                 tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "iq4_xs") {
                 string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));
             }
-            // arifi v1.2.5: Q8_0 short-K (k <= 256) q8_1 DP4A sub-warp rows (100% wave64 util on PLE k=256, bit-exact with q8_1 MMVQ).
-            if (tname == "q8_0") {
-                string_to_spv("mul_mat_vec_q8_0_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
+            // arifi v1.2.5 + v1.2.7 (Bonus I): short-K q8_1 DP4A sub-warp rows (Q8_0 k<=256; K_PER_ITER=32 Q4_K/Q5_K/Q4_0/Q4_1/Q5_0/Q5_1 k<=1024 for 100% wave64 util on Breeze-TTS-2 & OmniVoice).
+            if (tname == "q8_0" || tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q4_k" || tname == "q5_k") {
+                string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
+            }
+            if (tname == "q4_k" || tname == "q5_0") {
+                string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"ARIFI_GATE_UP_SWIGLU", "1"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
             }
         }
         // lane-304 F2: `precise` Q4_K/Q5_K MMVQ dot as its own SPIR-V (GGML_ARIFI_MMV_EXACT); a spec-constant branch moved default codegen (lane-300 cell 25).
@@ -1235,9 +1244,15 @@ void process_shaders() {
         string_to_spv("kv_tail_filter_idx_sg" + sg, "kv_tail_mask_split.comp", {{"SPARSE_IDX", "1"}, {"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
         string_to_spv("kv_tail_attn_sg"       + sg, "kv_tail_attn.comp",       {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}});
         if (sg == "32" || sg == "64") {
-            string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}});
+            const auto tail_hd128_defs = [&](std::map<std::string, std::string> m) {
+                if (sg == "64") {
+                    m["USE_VEC2"] = "1";
+                }
+                return m;
+            };
+            string_to_spv("kv_tail_attn_hd128_sg" + sg, "kv_tail_attn.comp", tail_hd128_defs({{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}}));
             string_to_spv("kv_tail_attn_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}});
-            string_to_spv("kv_tail_attn_q4_hd128_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
+            string_to_spv("kv_tail_attn_q4_hd128_sg" + sg, "kv_tail_attn.comp", tail_hd128_defs({{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "128"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}}));
             string_to_spv("kv_tail_attn_q4_hd256_sg" + sg, "kv_tail_attn.comp", {{"SG_SIZE", sg + "u"}, {"WG_SIZE", wg}, {"MAX_HD", "256"}, {"MAX_G", "8"}, {"TOK_BATCH", "4"}});
         }
     }
@@ -1591,6 +1606,7 @@ void process_shaders() {
     string_to_spv("rms_norm_mul_gated_f32_subgroup", "rms_norm_mul_gated.comp", {{"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("rms_norm_mul_gated_q8_f32_subgroup", "rms_norm_mul_gated.comp", {{"USE_SUBGROUP_ADD", "1"}, {"FUSE_Q8_1_X4", "1"}});
     string_to_spv("rms_norm_mul_q8_f32", "rms_norm_mul_q8.comp", {});
+    string_to_spv("add_rms_norm_mul_q8_f32", "rms_norm_mul_q8.comp", {{"FUSE_ADD", "1"}});
     string_to_spv("rms_norm_mul_partials_q8_f32", "rms_norm_mul_partials_q8.comp", {});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
@@ -1770,6 +1786,14 @@ void write_output_files() {
                     src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
                     src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
                 }
+            }
+        } else if (tname == "q5_0") {
+            const std::string n = "gu_" + tname + "_q8_1_f32";
+            hdr << "extern const void * arr_dmmv_"   << n << "_data[3];\n";
+            hdr << "extern const uint64_t arr_dmmv_" << n << "_len[3];\n";
+            if (basename(input_filepath) == "mul_mat_vec.comp") {
+                src << "const void * arr_dmmv_"   << n << "_data[3] = {mul_mat_vec_" << n << "_data, mul_mat_vec_" << n << "_subgroup_data, mul_mat_vec_" << n << "_subgroup_no_shmem_data};\n";
+                src << "const uint64_t arr_dmmv_" << n << "_len[3] = {mul_mat_vec_" << n << "_len, mul_mat_vec_" << n << "_subgroup_len, mul_mat_vec_" << n << "_subgroup_no_shmem_len};\n";
             }
         }
         if (is_moe_packed_q8_1_type(tname)) {

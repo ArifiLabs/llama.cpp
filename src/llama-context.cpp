@@ -225,6 +225,7 @@ llama_context::llama_context(
     cparams.mtp_chain               = false;
     cparams.mtp_chain_top_k         = 0;
     cparams.mtp_chain_sub           = 0;
+    cparams.draft_vocab_cap         = 0;
     cparams.mtp_chain_pen_k         = 0;
     cparams.mtp_chain_pen_strength  = 0.0f;
     cparams.mtp_chain_check         = false;
@@ -356,6 +357,20 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    // ArifiLabs v1.2.7 (T1-27): protect 512K-1M dense non-QSA models from silently exceeding Vulkan's 4 GiB
+    // maxStorageBufferRange on f16 attn_inp_kq_mask (which would silently fall FLASH_ATTN_EXT back to CPU).
+    if (hparams.indexer_top_k == 0 && cparams.flash_attn && cparams.n_ctx > 0 && cparams.n_ubatch > 64) {
+        constexpr uint64_t kq_mask_limit = (4ULL << 30) - (64ULL << 20);
+        if ((uint64_t) cparams.n_ctx * (uint64_t) cparams.n_ubatch * sizeof(ggml_fp16_t) >= kq_mask_limit) {
+            uint32_t capped = cparams.n_ubatch;
+            while (capped > 64 && (uint64_t) cparams.n_ctx * (uint64_t) capped * sizeof(ggml_fp16_t) >= kq_mask_limit) {
+                capped >>= 1;
+            }
+            LLAMA_LOG_WARN("%s: clamping n_ubatch %u -> %u so dense f16 kq_mask stays below 4 GiB SSBO limit at n_ctx=%u\n",
+                    __func__, cparams.n_ubatch, capped, cparams.n_ctx);
+            cparams.n_ubatch = capped;
+        }
+    }
 
     // LLM_ARCH_DFLASH never runs an encoder pass with per-token logit outputs; it injects target
     // features with logits=false and only decodes up to n_seq_max * block_size (or params.n_outputs_max) tokens.
@@ -399,6 +414,7 @@ llama_context::llama_context(
     cparams.photon_open       = params.photon_open;
     cparams.kv_size_init      = params.kv_size_init;
     cparams.kv_tail           = params.kv_tail;
+    cparams.moe_k             = params.moe_k;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -537,6 +553,10 @@ llama_context::llama_context(
     }
     if (cparams.kv_tail > 0) {
         LLAMA_LOG_INFO("%s: kv_tail               = %u\n", __func__, cparams.kv_tail);
+    }
+    if (cparams.moe_k > 0 && hparams.n_expert > 0) {
+        LLAMA_LOG_INFO("%s: moe_k                 = %u (train=%u, n_expert=%u, token_alpha=auto)\n",
+                __func__, cparams.moe_k, hparams.n_expert_used_max(), hparams.n_expert);
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -1007,7 +1027,15 @@ void llama_context::sched_reserve() {
             }
             llama_moe_pool_fit(need);
         }
-        llama_moe_pool_fill();
+        // ArifiLabs T1-12: defer warm_fill() until first decode/warmup (or post-draft reform) so
+        // speculative (-md / MTP) startup doesn't read ~60 GiB off NVMe twice before yielding.
+        static const bool lazy_fill = []() {
+            const char * e = std::getenv("LLAMA_ARIFI_MOE_POOL_LAZY_FILL");
+            return !(e && e[0] == '0');
+        }();
+        if (!lazy_fill) {
+            llama_moe_pool_fill();
+        }
     }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
@@ -1899,6 +1927,10 @@ void llama_context::set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k
     }
 }
 
+void llama_context::set_draft_vocab_cap(int32_t cap) {
+    cparams.draft_vocab_cap = std::max(0, cap);
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2228,8 +2260,17 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(logits.data != nullptr);
 
         // chain mode: logits are [2 or 4, n_chain] (token_id, prob) pairs, not [n_vocab, n_outputs]
-        const size_t logits_bytes = cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs*n_vocab*sizeof(float);
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, logits_bytes);
+        if (!cparams.mtp_chain && t_logits->ne[0] < n_vocab) {
+            const int64_t n_sub = t_logits->ne[0];
+            for (int64_t r = 0; r < n_outputs; ++r) {
+                float * row_dst = logits.data + r*n_vocab;
+                ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
+                std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+            }
+        } else {
+            const size_t logits_bytes = cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs*n_vocab*sizeof(float);
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, logits_bytes);
+        }
     }
 
     // extract embeddings
@@ -2833,7 +2874,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 const size_t extract_bytes = cparams.mtp_chain
                     ? ggml_nbytes(t_logits)
                     : (size_t) n_outputs*n_vocab*sizeof(float);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                if (!cparams.mtp_chain && t_logits->ne[0] < n_vocab) {
+                    const int64_t n_sub = t_logits->ne[0];
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        float * row_dst = logits_out + r*n_vocab;
+                        ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
+                        std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+                    }
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                }
 
                 // LoopCD-Logits (Maxrio9/TensorFold c0b2c27bc): margin-adaptive contrastive logits with
                 // bitwise control-token shielding and exact ordinary-mass log-sum-exp preservation.
@@ -3464,6 +3514,12 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    if (cparams.moe_k > 0 && model.hparams.n_expert > 0) {
+        const uint32_t extra_k = cparams.moe_k > model.hparams.n_expert_used_max()
+            ? (cparams.moe_k - model.hparams.n_expert_used_max()) : 0u;
+        res += (8u + 2u * extra_k) * model.hparams.n_layer_all;
     }
 
     // a looped recurrent-core adapter replays core layers with workspace/mixer/LoRA ops
@@ -5081,6 +5137,7 @@ llama_context_params llama_context_default_params() {
         /*.photon_open                 =*/ -1.0f,
         /*.kv_size_init                =*/ 0,
         /*.kv_tail                     =*/ 0,
+        /*.moe_k                       =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -5444,6 +5501,12 @@ void llama_set_mtp_chain(llama_context * ctx, bool value) {
 void llama_set_mtp_chain_pick(llama_context * ctx, int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
         const llama_token * hist, int32_t n_hist, bool check) {
     ctx->set_mtp_chain_pick(top_k, sub, pen_k, pen_strength, hist, n_hist, check);
+}
+
+void llama_set_draft_vocab_cap(llama_context * ctx, int32_t cap) {
+    if (ctx) {
+        ctx->set_draft_vocab_cap(cap);
+    }
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

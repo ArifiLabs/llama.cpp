@@ -2064,7 +2064,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
                     // frame-major input to group-major, rear-padded with code 0 up to one window
                     const int64_t n_codes  = model.gen_code_head_w->ne[2] + 1;
-                    const int64_t n_frames_w = hparams.wav_tfm_swa;
+                    const int64_t nx_dyn     = imgs.entries[0].nx();
+                    const int64_t n_frames_w = nx_dyn > 1 && nx_dyn <= hparams.wav_tfm_swa ? nx_dyn : hparams.wav_tfm_swa;
                     const int64_t n_frames   = (int64_t) params->codes->size() / n_codes;
                     GGML_ASSERT(n_frames > 0 && n_frames <= n_frames_w);
 
@@ -2951,7 +2952,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
                 model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
-            const int64_t n_frames_w = hparams.wav_tfm_swa;
+            const int64_t nx_dyn     = model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN ? imgs.entries[0].nx() : 1;
+            const int64_t n_frames_w = nx_dyn > 1 && nx_dyn <= hparams.wav_tfm_swa ? nx_dyn : hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
             if (n_frames < n_frames_w) {
                 const size_t hop = out_audio.size() / n_frames_w;
