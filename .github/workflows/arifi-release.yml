@@ -45,6 +45,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_VULKAN=ON `
             -DGGML_NATIVE=OFF `
+            -DLLAMA_BUILD_BORINGSSL=ON `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TESTS=OFF
           cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize -j
@@ -57,6 +58,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/*.dll $stage/
           Copy-Item README.md, LICENSE $stage/
+          # Verify packaged binaries have zero missing external runtime DLLs (e.g. libssl-3-x64.dll)
+          $savedPath = $env:PATH
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          try {
+            & "$stage\llama-server.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test failed: llama-server.exe --version exited $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $savedPath
+          }
           $zip = "arifilabs-llama.cpp-$tag-win-x64-vulkan.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
           (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content "$zip.sha256"
