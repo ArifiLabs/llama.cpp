@@ -4754,7 +4754,12 @@ private:
                                 }
                             }
                         }
-                        if (think_ckpt_pos < (int32_t) slot.prompt.n_tokens()) { think_ckpt_pos = -1; }
+                        // Only override the built-in 4-token tail checkpoint when the trailing reasoning suffix
+                        // actually extends beyond 4 tokens (otherwise n_task - 4 already lands before <think>,
+                        // and splitting at both think_ckpt_pos and n_task - 4 adds a redundant 1-token forward pass).
+                        if (think_ckpt_pos < (int32_t) slot.prompt.n_tokens() || n_task_toks - think_ckpt_pos <= 4) {
+                            think_ckpt_pos = -1;
+                        }
                     }
 
                     // lane-304 D1331 (HQ143 02:20 GO, form a2): LLAMA_ARIFI_PROMPT_SAME_PIECES=1. A repeat of this prompt restores the
@@ -4894,6 +4899,11 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                // When think_ckpt_pos already places the tail checkpoint > 4 tokens before the end,
+                                // skip the redundant 4-token split so prefill never runs an extra tiny forward pass.
+                                if (offset == 4 && think_ckpt_pos > 0) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
