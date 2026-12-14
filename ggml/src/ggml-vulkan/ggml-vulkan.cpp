@@ -5304,6 +5304,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 create_cs(ce, 0, n_tot, 2u);
                             } else if (ce.type == GGML_TYPE_IQ4_XS) {
                                 create_cs(ce, 0, n_tot, 1u);
+                            } else if (ce.type == GGML_TYPE_Q5_K || (ce.type == GGML_TYPE_Q4_K && i >= 5)) {
+                                // ArifiLabs Bonus K: K_PER_ITER=32 Q5_K/Q4_K have 10-VGPR mmvq_a_t; single-SG r=2 at kc=0 (k=2048)
+                                // eliminates both rows=4 VGPR spill (-11.7% on Qwen4 q5_K 12288x2048 n=8) and 2-SG double weight reads
+                                // (+2.14% Qwen4, +2.04% Nemotron 104.3 t/s, +1.31% Ornith, 100% bit-exact).
+                                create_cs(ce, 0, n_tot, 2u);
                             }
                         }
                     }
@@ -11923,12 +11928,14 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
     const ggml_tensor * next_0 = (next_1 != nullptr && next_1->op == GGML_OP_MUL_MAT) ? next_1->src[1] : nullptr;
     const uint64_t q8_y_ne = (uint64_t) 4u * n_embd * n_tokens;
     const uint64_t q8_y_sz = ggml_vk_align_size(q8_y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
-    static const bool hc_q8_enabled = []() {
+    static const int hc_q8_mode = []() {
         const char * e = getenv("GGML_ARIFI_HC_POST_Q8");
-        return !(e != nullptr && e[0] == '0');
+        return (e != nullptr && *e) ? atoi(e) : 2; // 0=off, 1=write F32+Q8, 2=auto (elide dead F32 data_xn when proven safe)
     }();
     const bool use_512 = use_vec4 && ((vec4_mode == 2) || (vec4_mode < 0 && n_tokens > 8u && n_embd > 1024u));
-    const bool can_fuse_q8 = hc_q8_enabled &&
+    bool next_1_uses_q8 = false;
+    bool elide_dead_xn  = false;
+    const bool can_fuse_q8_shape = hc_q8_mode > 0 &&
                              use_vec4 &&
                              (n_embd % 256u) == 0u &&
                              mul->view_src == nullptr &&
@@ -11944,6 +11951,61 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
                              ggml_is_quantized(next_1->src[0]->type) &&
                              ctx->device->pipeline_quantize_q8_1_x4 != nullptr &&
                              q8_y_sz <= ctx->device->properties.limits.maxStorageBufferRange;
+    if (can_fuse_q8_shape) {
+        if (hc_q8_mode == 1) {
+            next_1_uses_q8 = true;
+        } else {
+            const ggml_tensor * s0 = next_1->src[0];
+            const uint64_t max_ssbo = ctx->device->properties.limits.maxStorageBufferRange;
+            if (ggml_vk_dim01_contiguous(s0) && s0->ne[2] == 1 && s0->ne[3] == 1 &&
+                ggml_nbytes(s0) <= max_ssbo && ggml_vk_src1_prec_allows_q8(next_1)) {
+                const bool is_mmv = (next_1->ne[1] == 1 ||
+                    (next_1->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && next_0->ne[2] * next_0->ne[3] == 1));
+                if (is_mmv) {
+                    next_1_uses_q8 = ctx->device->integer_dot_signed &&
+                        !(ggml_vk_mmv_exact() && next_0->ne[1] > 1) &&
+                        ggml_vk_should_use_mmvq(ctx->device, s0->ne[1], next_0->ne[1], next_0->ne[0], s0->type) &&
+                        ggml_vk_get_dequantize_mul_mat_vec(ctx, s0->type, GGML_TYPE_Q8_1, next_0->ne[1], next_1->ne[0], s0->ne[0]) != nullptr;
+                } else {
+                    const bool cm1_ok = arifi_mm_cm1_int_width_ok(ctx, s0->type, s0->ne[1], next_0->ne[0], next_0->ne[1]);
+                    const bool can_q  = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) && cm1_ok;
+                    const bool is_cm  = ctx->device->coopmat_support || ctx->device->coopmat2;
+                    const bool pref_f16 = is_cm && (ctx->device->coopmat2 ||
+                                          ctx->device->cm1_f16b_mode == 1u ||
+                                          (ctx->device->cm1_f16b_mode == 0u && next_0->ne[1] >= ctx->device->cm1_int_min_n));
+                    next_1_uses_q8 = can_q &&
+                        ggml_vk_mul_mat_b_type(ctx, s0->type, next_0, GGML_TYPE_F16,
+                            ggml_prec_get_acc(next_1), false, true, pref_f16) == GGML_TYPE_Q8_1;
+                }
+            }
+            if (next_1_uses_q8 &&
+                (mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (next_0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                bool other_ref = false;
+                for (int j = end_idx + 1; j < cgraph->n_nodes; ++j) {
+                    const ggml_tensor * nd = cgraph->nodes[j];
+                    if (nd == next_0 || nd == next_1) {
+                        continue;
+                    }
+                    if (nd->view_src == mul || nd->view_src == next_0) {
+                        other_ref = true;
+                        break;
+                    }
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (nd->src[s] == mul || nd->src[s] == next_0) {
+                            other_ref = true;
+                            break;
+                        }
+                    }
+                    if (other_ref) {
+                        break;
+                    }
+                }
+                elide_dead_xn = !other_ref;
+            }
+        }
+    }
+    const bool can_fuse_q8 = can_fuse_q8_shape && next_1_uses_q8;
 
     vk_pipeline pipeline = nullptr;
     bool fuse_q8 = false;
@@ -12006,7 +12068,7 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
         static_cast<uint32_t>(d_mis  / sizeof(float)) >> vshift,
         static_cast<uint32_t>(w_mis  / sizeof(float)) >> vshift,
         static_cast<uint32_t>(xn_mis / sizeof(float)) >> vshift,
-        1u,
+        1u | ((fuse_q8 && elide_dead_xn) ? 2u : 0u),
         (gate_scale_in->op == GGML_OP_SCALE) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
         ggml_get_op_params_f32(post, 0),
         ggml_get_op_params_f32(rms, 0),
