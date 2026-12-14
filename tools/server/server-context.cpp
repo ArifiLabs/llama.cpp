@@ -1483,11 +1483,15 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt          = ctx_tgt;
-                params_base.speculative.draft.ctx_dft          = ctx_dft;
-                params_base.speculative.draft.tgt_cache_type_k = params_base.cache_type_k;
-                params_base.speculative.draft.tgt_cache_type_v = params_base.cache_type_v;
-                params_base.speculative.draft.kv_size_init     = params_base.kv_size_init;
+                params_base.speculative.draft.ctx_tgt              = ctx_tgt;
+                params_base.speculative.draft.ctx_dft              = ctx_dft;
+                params_base.speculative.draft.tgt_cache_type_k     = params_base.cache_type_k;
+                params_base.speculative.draft.tgt_cache_type_v     = params_base.cache_type_v;
+                params_base.speculative.draft.kv_size_init         = params_base.kv_size_init;
+                params_base.speculative.draft.tgt_qsa_photon       = params_base.qsa_photon;
+                params_base.speculative.draft.tgt_qsa_photon_alpha = params_base.qsa_photon_alpha;
+                params_base.speculative.draft.tgt_qsa_photon_topk  = params_base.qsa_photon_topk;
+                params_base.speculative.draft.tgt_photon_open      = params_base.photon_open;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);

@@ -380,6 +380,10 @@ struct common_params_speculative_draft {
     ggml_type tgt_cache_type_k = GGML_TYPE_F16; // target KV K type inherited by ctx_mtp when -ctkd is unset
     ggml_type tgt_cache_type_v = GGML_TYPE_F16; // target KV V type inherited by ctx_mtp when -ctvd is unset
     uint32_t  kv_size_init     = 0;             // target --kv-grow/--kv-init inherited by ctx_mtp
+    bool      tgt_qsa_photon       = false;     // target --qsa-photon inherited by ctx_mtp
+    float     tgt_qsa_photon_alpha = 1.0f;      // target --qsa-photon-alpha inherited by ctx_mtp
+    int32_t   tgt_qsa_photon_topk  = 0;         // target --qsa-photon-topk inherited by ctx_mtp
+    float     tgt_photon_open      = -1.0f;     // target --photon-open inherited by ctx_mtp
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
