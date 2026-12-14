@@ -9235,6 +9235,24 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     if (arifi_q80_large_wg_env() && a_type == GGML_TYPE_Q8_0 && m <= 128 && k >= 4096) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
+    // ArifiLabs Bonus N: small-M long-K quantized MMVQ at num_cols >= 3 (e.g. Breeze-TTS-2 Depth Decoder ffn_down
+    // Q4_K m=1024 k=8192, 26.9% of DD time) runs 4x waves/WG via DMMV_WG_SIZE_LARGE (col_stride=8192 -> 1 iter/wave,
+    // avoiding the n>=3 VGPR occupancy cliff: -14..-17% at n=3, -10..-12% at n=6, while keeping n=1..2 on 1 wave64
+    // with zero inter-wave LDS reduction overhead). Opt-out: GGML_ARIFI_SMALLM_LARGE_WG=0.
+    static const bool smallm_large_wg = [] {
+        const char * e = getenv("GGML_ARIFI_SMALLM_LARGE_WG");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (smallm_large_wg && b_type == GGML_TYPE_Q8_1 && ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+        num_cols >= 3u && m <= 1024u && k >= 8192u && (k % 8192u) == 0u) {
+        const bool is_k32_smallm = (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K ||
+                                    a_type == GGML_TYPE_Q5_0 || a_type == GGML_TYPE_Q4_0 ||
+                                    a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ4_NL ||
+                                    a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ3_XXS);
+        if (is_k32_smallm) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
+    }
 
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
@@ -9990,6 +10008,32 @@ static uint32_t ggml_vk_select_matmul_tile_idx(ggml_backend_vk_context * ctx,
                 const uint32_t tiles_l = CEIL_DIV(m, pl->wg_denoms[0]) * CEIL_DIV(n, pl->wg_denoms[1]);
                 if (tiles_l >= ctx->device->shader_core_count) {
                     return last;
+                }
+            }
+        }
+    }
+    // ArifiLabs Bonus N: quantized MUL_MAT wave-quantization step-down on non-coopmat2 GPUs.
+    // Whenever the large tile (e.g. 128x128) either under-fills a single wave (< CUs) or lands in a severe
+    // 2-wave tail (<= 75% CU fill, e.g. OmniVoice Q5_0 / Reverb-TTS Q8_0 m=1024 n=88..364 on 12-CU 780M & 16-CU 890M),
+    // step down to the medium 64x64 tile whenever it strictly improves CU fill efficiency and covers >= 1 full wave.
+    // Opt-out: GGML_ARIFI_QUANT_TILE_OCC=0.
+    if (!f32_occ && !mul_mat_id && !ctx->device->coopmat2 && ctx->device->shader_core_count > 0 && idx >= 2u) {
+        static const bool q_occ_en = [] {
+            const char * e = getenv("GGML_ARIFI_QUANT_TILE_OCC");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        if (q_occ_en) {
+            const auto & pl = configs[idx].unaligned ? configs[idx].unaligned : configs[idx].aligned;
+            const auto & pm = configs[1].unaligned ? configs[1].unaligned : configs[1].aligned;
+            if (pl && pm && pl->wg_denoms[0] > 0 && pl->wg_denoms[1] > 0 && pm->wg_denoms[0] > 0 && pm->wg_denoms[1] > 0) {
+                const uint32_t C       = ctx->device->shader_core_count;
+                const uint32_t tiles_l = CEIL_DIV(m, pl->wg_denoms[0]) * CEIL_DIV(n, pl->wg_denoms[1]);
+                const uint32_t tiles_m = CEIL_DIV(m, pm->wg_denoms[0]) * CEIL_DIV(n, pm->wg_denoms[1]);
+                const uint32_t waves_l = CEIL_DIV(tiles_l, C);
+                const uint32_t waves_m = CEIL_DIV(tiles_m, C);
+                const bool bad_l_fill  = (tiles_l < C) || (waves_l == 2u && tiles_l * 4u <= 6u * C);
+                if (bad_l_fill && tiles_m >= C && (uint64_t)tiles_m * waves_l > (uint64_t)tiles_l * waves_m) {
+                    idx = 1u;
                 }
             }
         }
