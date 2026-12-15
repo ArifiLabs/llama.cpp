@@ -42,27 +42,58 @@ static bool test_roundtrip(const char * label, const std::vector<uint16_t> & src
         return false;
     }
 
-    std::vector<uint16_t> dec_bf16(row_len);
-    std::vector<float>    dec_f32(row_len);
-    for (uint64_t r = 0; r < n_rows; ++r) {
-        rdr.decode_row_bf16(r, dec_bf16.data());
-        if (std::memcmp(dec_bf16.data(), src.data() + r * row_len, row_len * sizeof(uint16_t)) != 0) {
-            std::fprintf(stderr, "[FAIL] %s: BF16 bit mismatch at row %llu\n", label, (unsigned long long) r);
-            rdr.close();
-            std::remove(tmp.c_str());
-            return false;
-        }
-        rdr.decode_row_f32(r, dec_f32.data());
-        for (uint64_t d = 0; d < row_len; ++d) {
-            uint32_t expected_u = (uint32_t) src[r * row_len + d] << 16;
-            uint32_t got_u;
-            std::memcpy(&got_u, &dec_f32[d], 4);
-            if (got_u != expected_u) {
-                std::fprintf(stderr, "[FAIL] %s: F32 bit mismatch at row %llu col %llu\n", label,
-                        (unsigned long long) r, (unsigned long long) d);
+    // Test EVERY supported ISA tier (SCALAR oracle, AVX2, AVX-512) with both scale=1.0f & scale=0.375f
+    // and intentionally unaligned output buffers (+1 element offset) -> assert literally 0 bit error!
+    std::vector<arifi_df11::simd_isa> test_isas;
+    test_isas.push_back(arifi_df11::ISA_SCALAR);
+    if (arifi_df11::isa_supported(arifi_df11::ISA_AVX2))   test_isas.push_back(arifi_df11::ISA_AVX2);
+    if (arifi_df11::isa_supported(arifi_df11::ISA_AVX512)) test_isas.push_back(arifi_df11::ISA_AVX512);
+
+    std::vector<uint16_t> dec_bf16_buf(row_len + 3);
+    std::vector<float>    dec_f32_buf(row_len + 3);
+    std::vector<float>    ref_f32_scaled(row_len);
+    const float test_scale = 0.375f;
+
+    for (arifi_df11::simd_isa isa : test_isas) {
+        uint16_t * dec_bf16 = dec_bf16_buf.data() + 1; // intentionally unaligned!
+        float    * dec_f32  = dec_f32_buf.data() + 1;
+        for (uint64_t r = 0; r < n_rows; ++r) {
+            rdr.decode_row_bf16_isa(isa, r, dec_bf16);
+            if (std::memcmp(dec_bf16, src.data() + r * row_len, row_len * sizeof(uint16_t)) != 0) {
+                std::fprintf(stderr, "[FAIL] %s [%s]: BF16 bit mismatch at row %llu\n",
+                        label, arifi_df11::simd_isa_name(isa), (unsigned long long) r);
                 rdr.close();
                 std::remove(tmp.c_str());
                 return false;
+            }
+            rdr.decode_row_f32_isa(isa, r, dec_f32, 1.0f);
+            for (uint64_t d = 0; d < row_len; ++d) {
+                uint32_t expected_u = (uint32_t) src[r * row_len + d] << 16;
+                uint32_t got_u;
+                std::memcpy(&got_u, &dec_f32[d], 4);
+                if (got_u != expected_u) {
+                    std::fprintf(stderr, "[FAIL] %s [%s]: F32(scale=1) bit mismatch at row %llu col %llu\n",
+                            label, arifi_df11::simd_isa_name(isa), (unsigned long long) r, (unsigned long long) d);
+                    rdr.close();
+                    std::remove(tmp.c_str());
+                    return false;
+                }
+            }
+            // Verify scaled F32 bit-exact parity vs SCALAR oracle on first 64 rows
+            if (r < 64) {
+                if (isa == arifi_df11::ISA_SCALAR) {
+                    rdr.decode_row_f32_isa(arifi_df11::ISA_SCALAR, r, dec_f32, test_scale);
+                } else {
+                    rdr.decode_row_f32_isa(arifi_df11::ISA_SCALAR, r, ref_f32_scaled.data(), test_scale);
+                    rdr.decode_row_f32_isa(isa, r, dec_f32, test_scale);
+                    if (std::memcmp(dec_f32, ref_f32_scaled.data(), row_len * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "[FAIL] %s [%s]: F32(scale=%.3f) bit mismatch vs SCALAR oracle at row %llu\n",
+                                label, arifi_df11::simd_isa_name(isa), test_scale, (unsigned long long) r);
+                        rdr.close();
+                        std::remove(tmp.c_str());
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -71,11 +102,12 @@ static bool test_roundtrip(const char * label, const std::vector<uint16_t> & src
     const double ratio     = (double) out_bytes / raw_bytes;
     const double saved_pct = (1.0 - ratio) * 100.0;
     const double bpp       = ratio * 16.0;
-    std::printf("[PASS] %-28s rows=%6llu dim=%4llu raw=%7.2f MiB df11=%7.2f MiB (%.2f bpp, -%.2f%%, 0 bit err)\n",
+    std::printf("[PASS] %-28s rows=%6llu dim=%4llu raw=%7.2f MiB df11=%7.2f MiB (%.2f bpp, -%.2f%%, 0 bit err across %zu ISAs, active=%s)\n",
             label, (unsigned long long) n_rows, (unsigned long long) row_len,
-            raw_bytes / (1024.0 * 1024.0), (double) out_bytes / (1024.0 * 1024.0), bpp, saved_pct);
+            raw_bytes / (1024.0 * 1024.0), (double) out_bytes / (1024.0 * 1024.0), bpp, saved_pct,
+            test_isas.size(), arifi_df11::simd_isa_name(arifi_df11::active_isa()));
 
-    // Benchmark random-access row decode on large matrices
+    // Benchmark random-access row decode on large matrices across EVERY supported ISA!
     if (n_rows >= 4096) {
         std::mt19937 rng(42);
         std::uniform_int_distribution<uint64_t> dist(0, n_rows - 1);
@@ -85,24 +117,31 @@ static bool test_roundtrip(const char * label, const std::vector<uint16_t> & src
             idxs[i] = dist(rng);
         }
 
-        // Warmup
-        for (int i = 0; i < 2000; ++i) {
-            rdr.decode_row_f32(idxs[i], dec_f32.data());
-        }
+        double scalar_us = 0.0;
+        for (arifi_df11::simd_isa isa : test_isas) {
+            float * dec_f32 = dec_f32_buf.data();
+            for (int i = 0; i < 4000; ++i) {
+                rdr.decode_row_f32_isa(isa, idxs[i], dec_f32);
+            }
 
-        auto t0 = std::chrono::steady_clock::now();
-        volatile float sink = 0.0f;
-        for (int i = 0; i < N_LOOKUP; ++i) {
-            rdr.decode_row_f32(idxs[i], dec_f32.data());
-            sink = sink + dec_f32[0];
+            auto t0 = std::chrono::steady_clock::now();
+            volatile float sink = 0.0f;
+            for (int i = 0; i < N_LOOKUP; ++i) {
+                rdr.decode_row_f32_isa(isa, idxs[i], dec_f32);
+                sink = sink + dec_f32[0];
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            const double us_per_row = (sec * 1e6) / N_LOOKUP;
+            const double gb_s_bf16  = ((double) N_LOOKUP * row_len * 2.0) / (sec * 1e9);
+            const double gb_s_f32   = ((double) N_LOOKUP * row_len * 4.0) / (sec * 1e9);
+            if (isa == arifi_df11::ISA_SCALAR) {
+                scalar_us = us_per_row;
+            }
+            const double speedup = scalar_us > 0.0 ? (scalar_us / us_per_row) : 1.0;
+            std::printf("       [%-7s] 1-core decode: %.3f us/row (%.2fx vs SCALAR) | %.2f GB/s (BF16 eq) | %.2f GB/s (F32 out) [sink=%.2f]\n",
+                    arifi_df11::simd_isa_name(isa), us_per_row, speedup, gb_s_bf16, gb_s_f32, (float) sink);
         }
-        auto t1 = std::chrono::steady_clock::now();
-        const double sec = std::chrono::duration<double>(t1 - t0).count();
-        const double us_per_row = (sec * 1e6) / N_LOOKUP;
-        const double gb_s_bf16  = ((double) N_LOOKUP * row_len * 2.0) / (sec * 1e9);
-        const double gb_s_f32   = ((double) N_LOOKUP * row_len * 4.0) / (sec * 1e9);
-        std::printf("       Random-access 1-core decode: %.3f us/row | %.2f GB/s (BF16 eq) | %.2f GB/s (F32 out) [sink=%.2f]\n",
-                us_per_row, gb_s_bf16, gb_s_f32, (float) sink);
     }
 
     rdr.close();

@@ -48,7 +48,7 @@ jobs:
             -DLLAMA_BUILD_BORINGSSL=ON `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize -j
+          cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize llama-df11 -j
 
       - name: Package Windows ZIP
         shell: pwsh
@@ -56,7 +56,7 @@ jobs:
           $tag = if ("${{ inputs.tag_name }}") { "${{ inputs.tag_name }}" } else { "${{ github.ref_name }}" }
           $stage = "stage-win"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/*.dll $stage/
+          Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/llama-df11.exe, build-win/bin/*.dll $stage/
           Copy-Item README.md, LICENSE $stage/
           # Verify packaged binaries have zero missing external runtime DLLs (e.g. libssl-3-x64.dll)
           $savedPath = $env:PATH
@@ -107,14 +107,14 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize -j$(nproc)
+          cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize llama-df11 -j$(nproc)
 
       - name: Package Linux tar.gz
         run: |
           TAG="${{ inputs.tag_name || github.ref_name }}"
           STAGE="stage-linux"
           mkdir -p "$STAGE"
-          cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize "$STAGE/"
+          cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize build-linux/bin/llama-df11 "$STAGE/"
           cp build-linux/bin/*.so* "$STAGE/" 2>/dev/null || true
           cp README.md LICENSE "$STAGE/"
           TAR="arifilabs-llama.cpp-${TAG}-linux-x64-vulkan.tar.gz"

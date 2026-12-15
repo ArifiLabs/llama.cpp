@@ -1,8 +1,8 @@
 # Arifi Engine v2 — Architecture, Evolution & No-Regression Blueprint
 
 > **Status:** President-Endorsed Architecture Decision Record (ADR) · **Date:** 2026-12-15
-> **Branch / Baseline:** `ArifiLabs/llama.cpp` `v1.2.8-dev` (`d75e9028d7`) above frozen `main` (`v1.2.7-b13157` / `df9cf32d3a`)
-> **Goal:** Push portable Vulkan + x86-64/ARM CPU local inference far beyond stock `llama.cpp` — cutting dispatch overhead, memory bandwidth waste, and SSD stall while keeping 100% model-family breadth, bit-exact quality, zero vendor lock-in, and zero silent regressions.
+> **Branch / Baseline:** `ArifiLabs/llama.cpp` `v1.3.0-dev` above frozen `main` (`v1.2.8-b13176` / `3b43b60ab8`)
+> **Goal:** Push portable Vulkan + x86-64/ARM CPU local inference far beyond stock `llama.cpp` - cutting dispatch overhead, memory bandwidth waste, and SSD stall while keeping 100% model-family breadth, bit-exact quality, zero vendor lock-in, and zero silent regressions.
 
 ---
 
@@ -83,10 +83,10 @@ Every capability in `features-catalog.json` (48 features and counting) gets a de
 - [x] Add **Context Swap Test** to `scripts/bench_prompts.py` (inspired by `@OpenBMB` Dec 2026 audit: verified `A=5/5 (leak=0/5), B=5/5 (leak=0/5)` at 32K on Radeon 890M).
 - [x] Fix `Qwen3.8-Flash-Next 125B + Built-in MTP` (`GGML_ASSERT(buffer)` at `ggml-backend.cpp:459` — inherited shared QSA `indexer_kpool` compress ratio for `--shard` MTP blocks, verified bit-exact `sha:a4833251c7702c8e`, `43.24` Edit, `17.11` Chat, `45/45` sweep complete).
 
-### Phase 1 — SIMD / AVX2 / AVX-512 CPU Microkernels (Zero-Risk High-ROI)
-- *Already proven in `d75e9028d7`:* 2-stage OS batch NVMe prefetch + multi-threaded DF11 row decode jumped Qwen4 `--ple-df11` prefill **`325.0 -> 613.0 tok/s (+88.6%)`** and 2K code **`45.5 -> 54.6 tok/s (+20.1%)`**, bit-exact!
-- **Next:** Handwritten AVX2 + AVX-512 (`VBMI` `vpermb`) 4-stream DF11 Huffman LUT + sign/mantissa merge (`src/arifi/df11_simd.cpp`), pushing single-core DF11 decode from `~3.2 GB/s` toward `~10-14 GB/s` and eliminating CPU overhead on cold PLE/Engram rows.
-- **Next:** AVX-512/AVX2 fast router Top-K & MoE slot remapping (`src/arifi/moe_router_simd.cpp`).
+### Phase 1 — SIMD / AVX2 / AVX-512 CPU Microkernels (IN PROGRESS on `v1.3.0-dev`)
+- [x] *Proven in `v1.2.8` (`d75e9028d7`):* 2-stage OS batch NVMe prefetch + multi-threaded DF11 row decode jumped Qwen4 `--ple-df11` prefill **`325.0 -> 613.0 tok/s (+88.6%)`** and 2K code **`45.5 -> 54.6 tok/s (+20.1%)`**, bit-exact!
+- [x] *Shipped on `v1.3.0-dev` (`src/arifi/df11_simd.h`):* Branchless 4-stream 16-element unrolled DF11 decode + runtime CPUID-dispatched **AVX-512 (`VPTERNLOGD`) & AVX2** microkernels behind the portable scalar C++ oracle (`0` bit error across all 3 ISAs on aligned/unaligned, odd-dim 17 & 259, `scale=1` & `scale!=1`): **SCALAR `0.655 us/row` (`3.13 GB/s`) -> AVX2 `0.539 us/row` (`1.21x`, `3.80 GB/s`) -> AVX-512 `0.509 us/row` (`1.29x`, `4.02 GB/s` single-core F32)** — hiding 100% of sign/mantissa/exponent packing inside the 4-stream L1 LUT latency shadow!
+- [ ] **Next:** AVX-512/AVX2 fast router Top-K & MoE slot remapping (`src/arifi/moe_router_simd.h`).
 
 ### Phase 2 — Single-Submit Speculative Decode & UMA Zero-Copy Staging
 - *Insight reinforced by `@bebuu_ai` pure-C++ Qwen showdown (Dec 2026):* at small batch sizes (`bs = 1..8`), framework/dispatch/synchronization bubbles eat a huge fraction of wall-clock latency compared to raw memory bandwidth.

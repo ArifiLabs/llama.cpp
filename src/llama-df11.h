@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "arifi/df11_simd.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -253,9 +255,9 @@ struct codec {
         }
     }
 
-    // 4-stream branchless decode into raw BF16 [row_len] (100% bit-exact).
+    // Portable C++ scalar reference oracle: 4-stream decode into raw BF16 [row_len] (100% bit-exact).
     // Caller must ensure `row_ptr` has at least DF11_TAIL_GUARD valid readable bytes past end of row.
-    inline void decode_row_bf16(const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens = false) const {
+    inline void decode_row_bf16_scalar(const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens = false) const {
         const uint8_t * sm = row_ptr;
         uint32_t slens[DF11_STREAMS];
         const uint8_t * p0;
@@ -325,8 +327,29 @@ struct codec {
         }
     }
 
-    // Fused 4-stream decode directly to F32 [row_len] (zero intermediate buffer!)
-    inline void decode_row_f32(const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f, bool u8_slens = false) const {
+    // Explicit ISA selector for differential oracle testing & benchmarking
+    inline void decode_row_bf16_isa(simd_isa isa, const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens = false) const {
+#if ARIFI_DF11_X86_64
+        if (isa == ISA_AVX512 && isa_supported(ISA_AVX512)) {
+            detail::decode_row_bf16_avx512(dec_lut.data(), row_ptr, row_len, dst_bf16, u8_slens);
+            return;
+        }
+        if (isa >= ISA_AVX2 && isa_supported(ISA_AVX2)) {
+            detail::decode_row_bf16_avx2(dec_lut.data(), row_ptr, row_len, dst_bf16, u8_slens);
+            return;
+        }
+#else
+        (void) isa;
+#endif
+        decode_row_bf16_scalar(row_ptr, row_len, dst_bf16, u8_slens);
+    }
+
+    inline void decode_row_bf16(const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens = false) const {
+        decode_row_bf16_isa(active_isa(), row_ptr, row_len, dst_bf16, u8_slens);
+    }
+
+    // Portable C++ scalar reference oracle: fused 4-stream decode directly to F32 [row_len]
+    inline void decode_row_f32_scalar(const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f, bool u8_slens = false) const {
         const uint8_t * sm = row_ptr;
         uint32_t slens[DF11_STREAMS];
         const uint8_t * p0;
@@ -410,6 +433,26 @@ struct codec {
             float f = to_f32((uint16_t) (((uint16_t) (m & 0x80u) << 8) | ((uint16_t) (e & 0xFFu) << 7) | (m & 0x7Fu)));
             dst_f32[i] = do_scale ? (f * scale) : f;
         }
+    }
+
+    inline void decode_row_f32_isa(simd_isa isa, const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f, bool u8_slens = false) const {
+#if ARIFI_DF11_X86_64
+        if (isa == ISA_AVX512 && isa_supported(ISA_AVX512)) {
+            detail::decode_row_f32_avx512(dec_lut.data(), row_ptr, row_len, dst_f32, scale, u8_slens);
+            return;
+        }
+        if (isa >= ISA_AVX2 && isa_supported(ISA_AVX2)) {
+            detail::decode_row_f32_avx2(dec_lut.data(), row_ptr, row_len, dst_f32, scale, u8_slens);
+            return;
+        }
+#else
+        (void) isa;
+#endif
+        decode_row_f32_scalar(row_ptr, row_len, dst_f32, scale, u8_slens);
+    }
+
+    inline void decode_row_f32(const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f, bool u8_slens = false) const {
+        decode_row_f32_isa(active_isa(), row_ptr, row_len, dst_f32, scale, u8_slens);
     }
 };
 
@@ -587,8 +630,16 @@ public:
         codec_.decode_row_bf16(payload_ + offsets_[row], (size_t) row_len_, dst_bf16, u8_slens_);
     }
 
+    inline void decode_row_bf16_isa(simd_isa isa, uint64_t row, uint16_t * dst_bf16) const {
+        codec_.decode_row_bf16_isa(isa, payload_ + offsets_[row], (size_t) row_len_, dst_bf16, u8_slens_);
+    }
+
     inline void decode_row_f32(uint64_t row, float * dst_f32, float scale = 1.0f) const {
         codec_.decode_row_f32(payload_ + offsets_[row], (size_t) row_len_, dst_f32, scale, u8_slens_);
+    }
+
+    inline void decode_row_f32_isa(simd_isa isa, uint64_t row, float * dst_f32, float scale = 1.0f) const {
+        codec_.decode_row_f32_isa(isa, payload_ + offsets_[row], (size_t) row_len_, dst_f32, scale, u8_slens_);
     }
 
 private:
