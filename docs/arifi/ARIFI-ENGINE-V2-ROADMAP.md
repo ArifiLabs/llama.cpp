@@ -77,11 +77,11 @@ Every capability in `features-catalog.json` (48 features and counting) gets a de
 
 ## 4. Phased Engineering Roadmap (Phases 0 -> 6, Smallest Wins First)
 
-### Phase 0 — Verification Wall & Repo Hygiene (Immediate Next)
-- [ ] Add `.gitattributes` (`eol=lf` on code/shaders) and consolidate converters under `source/tools/arifi-converters/`.
-- [ ] Create `bench-ledger/catalog/capability-tests.json` + `scripts/run_tier1_canary.py` (~4-minute commit gate covering all 48 capabilities + 3 anchor models).
-- [ ] Add **Context Swap Test** to `scripts/bench_prompts.py` (inspired by `@OpenBMB` Dec 2026 audit: swap compressed/evicted context across two prompts and verify recall drops to 0/5 while true context holds 5/5 + 7747, guaranteeing zero NLL-shortcut cheating on future KV compressors).
-- [ ] Fix `Qwen3.8-Flash-Next 125B + Built-in MTP` (`GGML_ASSERT(buffer)` at `ggml-backend.cpp:459`) so 125B unlocks zero-extra-file MTP alongside DFlash2.
+### Phase 0 — Verification Wall & Repo Hygiene (DONE — 2026-12-15, `144b6f6386`)
+- [x] Add `.gitattributes` (`eol=lf` on code/shaders) and consolidate converters under `source/tools/arifi-converters/`.
+- [x] Create `bench-ledger/catalog/capability-tests.json` + `scripts/run_tier1_canary.py` (~2.6-minute commit gate covering all 48 capabilities + 3 anchor models).
+- [x] Add **Context Swap Test** to `scripts/bench_prompts.py` (inspired by `@OpenBMB` Dec 2026 audit: verified `A=5/5 (leak=0/5), B=5/5 (leak=0/5)` at 32K on Radeon 890M).
+- [x] Fix `Qwen3.8-Flash-Next 125B + Built-in MTP` (`GGML_ASSERT(buffer)` at `ggml-backend.cpp:459` — inherited shared QSA `indexer_kpool` compress ratio for `--shard` MTP blocks, verified bit-exact `sha:a4833251c7702c8e`, `43.24` Edit, `17.11` Chat, `45/45` sweep complete).
 
 ### Phase 1 — SIMD / AVX2 / AVX-512 CPU Microkernels (Zero-Risk High-ROI)
 - *Already proven in `d75e9028d7`:* 2-stage OS batch NVMe prefetch + multi-threaded DF11 row decode jumped Qwen4 `--ple-df11` prefill **`325.0 -> 613.0 tok/s (+88.6%)`** and 2K code **`45.5 -> 54.6 tok/s (+20.1%)`**, bit-exact!
