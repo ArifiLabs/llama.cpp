@@ -553,7 +553,7 @@ public:
         if (h_map) { CloseHandle(h_map); h_map = nullptr; }
         if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
 #else
-        if (base) { munmap((void *) base, file_size); base = nullptr; }
+        if (base) { munmap(const_cast<void *>(static_cast<const void *>(base)), file_size); base = nullptr; }
         if (fd >= 0) { ::close(fd); fd = -1; }
 #endif
         file_size = 0;
@@ -571,6 +571,17 @@ public:
     size_t   bytes()   const { return file_size; }
     bool     u8_slens() const { return u8_slens_; }
     const uint8_t * raw_base() const { return base; }
+
+    inline const uint64_t * offset_ptr(uint64_t row) const {
+        return offsets_ + row;
+    }
+
+    inline const uint8_t * row_ptr(uint64_t row, size_t & out_bytes) const {
+        const uint64_t off0 = offsets_[row];
+        const uint64_t off1 = offsets_[row + 1];
+        out_bytes = (size_t) (off1 - off0);
+        return payload_ + off0;
+    }
 
     inline void decode_row_bf16(uint64_t row, uint16_t * dst_bf16) const {
         codec_.decode_row_bf16(payload_ + offsets_[row], (size_t) row_len_, dst_bf16, u8_slens_);

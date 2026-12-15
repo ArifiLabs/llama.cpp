@@ -45,6 +45,8 @@ void llama_moe_pool_fill();
 // buffer twice (lane-308 D243: the drafted arm lost 2.2 GiB of pool to a reserve that still covered an allocated buffer).
 // No-op for other models; never shrinks the recorded bytes.
 void llama_moe_pool_note_ctx_bytes(const llama_model * model, size_t ctx_device_bytes);
+// Copy the current decode round's expert-id union prefix into `out` (up to `n_max`); returns count written.
+int32_t llama_moe_pool_round_prefix_union(int32_t * out, int32_t n_max);
 // The pool's device buffer type once an owner is named (null otherwise).
 ggml_backend_buffer_type_t llama_moe_pool_buft();
 // The pool device's host-visible (staging/UMA) buffer type once an owner is named (null otherwise).

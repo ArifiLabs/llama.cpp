@@ -4,6 +4,7 @@
 #include "llama-loop-adapter.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-mmap.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 // lane-299 layout copies: PLE taps skip per-tap CONT/CAST (one transpose-copy + one kernel cast; same bytes).
 // LLAMA_L299_LAYOUT_OFF=1 restores the old graph.
@@ -2353,6 +2355,22 @@ struct llama_model_qwen4exp::ple_row_cache {
         df11.decode_row_bf16((uint64_t) row, (uint16_t *) dst);
         return dst;
     }
+
+    void insert_predecoded_locked(int32_t row, const uint8_t * raw_bytes) {
+        const uint32_t si = set_index(row);
+        if (touch_locked(si, row) != nullptr) {
+            return;
+        }
+        set_meta & s = sets[si];
+        const uint8_t victim = s.order[WAYS - 1];
+        for (uint32_t q = WAYS - 1; q > 0; --q) {
+            s.order[q] = s.order[q - 1];
+        }
+        s.order[0] = victim;
+        s.rows[victim] = row;
+        uint8_t * dst = data.data() + ((size_t) si * WAYS + victim) * row_bytes;
+        std::memcpy(dst, raw_bytes, row_bytes);
+    }
 };
 
 // Optional T1-25 lossless DF11 BF16 PLE sidecar (--ple-df11 <path.df11> or LLAMA_PLE_DF11=<path.df11>).
@@ -2450,6 +2468,8 @@ public:
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx_buf;
     std::vector<int32_t>     miss_rows;
+    std::vector<uint32_t>    miss_slots;
+    std::vector<uint16_t>    df11_decode_buf;
     std::vector<float>       host_emb;
 };
 
@@ -2560,23 +2580,143 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
 
         if (df11 != nullptr) {
+            // 2-stage OS batch prefetch (offsets table -> compressed BF16 row payloads) so NVMe runs at full queue depth.
+            auto prefetch_df11_rows = [&](const int32_t * rids, size_t n_rids) {
+                if (n_rids < 4) {
+                    return;
+                }
+                llama_memory_ranges mr_off;
+                mr_off.reserve(n_rids);
+                for (size_t i = 0; i < n_rids; ++i) {
+                    mr_off.push_back({ df11->offset_ptr((uint64_t) rids[i]), 2 * sizeof(uint64_t) });
+                }
+                llama_prefetch(std::move(mr_off));
+
+                llama_memory_ranges mr_pay;
+                mr_pay.reserve(n_rids);
+                for (size_t i = 0; i < n_rids; ++i) {
+                    size_t nb = 0;
+                    const uint8_t * ptr = df11->row_ptr((uint64_t) rids[i], nb);
+                    if (nb > 0) {
+                        mr_pay.push_back({ ptr, nb });
+                    }
+                }
+                llama_prefetch(std::move(mr_pay));
+            };
+
+            auto bf16_to_host_emb = [&](const uint16_t * src_bf16, float * dst) {
+                ggml_bf16_to_fp32_row((const ggml_bf16_t *) src_bf16, dst, head_dim);
+                if (has_scale) {
+                    for (int64_t d = 0; d < head_dim; ++d) {
+                        dst[d] *= ple_scale;
+                    }
+                }
+            };
+
             if (cache != nullptr && cache->row_bytes == (size_t) head_dim * sizeof(uint16_t)) {
-                std::lock_guard<std::mutex> lock(cache->mtx);
-                for (size_t k = 0; k < n_total; ++k) {
-                    const uint8_t * raw_bf16 = cache->get_or_decode_df11_locked(idx[k], *df11, n_faulted);
-                    float * dst = host_emb.data() + k * (size_t) head_dim;
-                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw_bf16, dst, head_dim);
-                    if (has_scale) {
-                        for (int64_t d = 0; d < head_dim; ++d) {
-                            dst[d] *= ple_scale;
+                miss_rows.clear();
+                miss_slots.clear();
+                {
+                    std::lock_guard<std::mutex> lock(cache->mtx);
+                    for (size_t k = 0; k < n_total; ++k) {
+                        if (const uint8_t * hit = cache->lookup_locked(idx[k])) {
+                            bf16_to_host_emb((const uint16_t *) hit, host_emb.data() + k * (size_t) head_dim);
+                        } else {
+                            miss_slots.push_back((uint32_t) k);
+                            miss_rows.push_back(idx[k]);
                         }
                     }
+                }
+
+                if (!miss_rows.empty()) {
+                    std::sort(miss_rows.begin(), miss_rows.end());
+                    miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+                    const size_t n_unique = miss_rows.size();
+                    n_faulted += n_unique;
+
+                    prefetch_df11_rows(miss_rows.data(), n_unique);
+
+                    df11_decode_buf.resize(n_unique * (size_t) head_dim);
+                    const unsigned hw = std::thread::hardware_concurrency();
+                    const unsigned n_thr = (n_unique >= 128 && hw > 1) ? std::min<unsigned>(8u, std::max<unsigned>(2u, hw / 2)) : 1u;
+                    if (n_thr > 1) {
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_thr - 1);
+                        const size_t chunk = (n_unique + n_thr - 1) / n_thr;
+                        auto run_slice = [&](size_t beg, size_t end) {
+                            for (size_t u = beg; u < end; ++u) {
+                                df11->decode_row_bf16((uint64_t) miss_rows[u], df11_decode_buf.data() + u * (size_t) head_dim);
+                            }
+                        };
+                        for (unsigned t = 1; t < n_thr; ++t) {
+                            const size_t beg = t * chunk;
+                            if (beg >= n_unique) {
+                                break;
+                            }
+                            const size_t end = std::min(n_unique, beg + chunk);
+                            workers.emplace_back(run_slice, beg, end);
+                        }
+                        run_slice(0, std::min(n_unique, chunk));
+                        for (auto & w : workers) {
+                            w.join();
+                        }
+                    } else {
+                        for (size_t u = 0; u < n_unique; ++u) {
+                            df11->decode_row_bf16((uint64_t) miss_rows[u], df11_decode_buf.data() + u * (size_t) head_dim);
+                        }
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(cache->mtx);
+                        for (size_t u = 0; u < n_unique; ++u) {
+                            cache->insert_predecoded_locked(miss_rows[u], (const uint8_t *) (df11_decode_buf.data() + u * (size_t) head_dim));
+                        }
+                    }
+
+                    for (const uint32_t k : miss_slots) {
+                        const auto it = std::lower_bound(miss_rows.begin(), miss_rows.end(), idx[k]);
+                        const size_t u = (size_t) (it - miss_rows.begin());
+                        bf16_to_host_emb(df11_decode_buf.data() + u * (size_t) head_dim, host_emb.data() + (size_t) k * (size_t) head_dim);
+                    }
+                    miss_rows.clear();
+                    miss_slots.clear();
                 }
             } else {
                 n_faulted = n_total;
                 const float scale = has_scale ? ple_scale : 1.0f;
-                for (size_t k = 0; k < n_total; ++k) {
-                    df11->decode_row_f32((uint64_t) idx[k], host_emb.data() + k * (size_t) head_dim, scale);
+                miss_rows.assign(idx, idx + n_total);
+                std::sort(miss_rows.begin(), miss_rows.end());
+                miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+                prefetch_df11_rows(miss_rows.data(), miss_rows.size());
+                miss_rows.clear();
+
+                const unsigned hw = std::thread::hardware_concurrency();
+                const unsigned n_thr = (n_total >= 128 && hw > 1) ? std::min<unsigned>(8u, std::max<unsigned>(2u, hw / 2)) : 1u;
+                if (n_thr > 1) {
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_thr - 1);
+                    const size_t chunk = (n_total + n_thr - 1) / n_thr;
+                    auto run_slice = [&](size_t beg, size_t end) {
+                        for (size_t k = beg; k < end; ++k) {
+                            df11->decode_row_f32((uint64_t) idx[k], host_emb.data() + k * (size_t) head_dim, scale);
+                        }
+                    };
+                    for (unsigned t = 1; t < n_thr; ++t) {
+                        const size_t beg = t * chunk;
+                        if (beg >= n_total) {
+                            break;
+                        }
+                        const size_t end = std::min(n_total, beg + chunk);
+                        workers.emplace_back(run_slice, beg, end);
+                    }
+                    run_slice(0, std::min(n_total, chunk));
+                    for (auto & w : workers) {
+                        w.join();
+                    }
+                } else {
+                    for (size_t k = 0; k < n_total; ++k) {
+                        df11->decode_row_f32((uint64_t) idx[k], host_emb.data() + k * (size_t) head_dim, scale);
+                    }
                 }
             }
         } else if (cache != nullptr) {
