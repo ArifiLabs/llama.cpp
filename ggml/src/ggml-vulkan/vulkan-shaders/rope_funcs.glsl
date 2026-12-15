@@ -26,7 +26,7 @@ void rope_yarn(const float theta_extrap, const uint i0, out float cos_theta, out
         // Get n-d magnitude scaling corrected for interpolation
         mscale *= 1.0f + 0.1f * log(1.0f / p.freq_scale);
     }
-    // Backprogagation uses inverted rotation (is_back == 2 tags 3D-B set_rows batch layout)
+    // Backpropagation uses inverted rotation (when set_rows_stride != 0, bit 1 tags 3D-B layout and bit 2 tags I32 row_idx)
     if (p.is_back == 1u) {
         theta = -theta;
     }
@@ -42,12 +42,14 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     uint idst = i0 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache).
+    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache, I64 and I32 row indices).
     // The rope output is viewed as [ne0*ne1, T, B] and scattered via rope_data_i.
     if (p.set_rows_stride != 0) {
-        const uint b_i   = (p.is_back == 2u) ? i2 : i3;
-        const uint row_i = (p.is_back == 2u) ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
-        idst = i1*p.nb11 + i0 + rope_data_i[row_i].x * p.set_rows_stride + b_i * p.nb13;
+        const bool is_3db = (p.is_back & 2u) != 0u;
+        const uint b_i    = is_3db ? i2 : i3;
+        const uint row_i  = is_3db ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
+        const uint r_idx  = rope_data_i[((p.is_back & 4u) != 0u) ? row_i : (row_i * 2u)];
+        idst = i1*p.nb11 + i0 + r_idx * p.set_rows_stride + b_i * p.nb13;
     }
     idst += p.d_offset;
 
@@ -82,12 +84,14 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0/2, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache).
+    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache, I64 and I32 row indices).
     // The rope output is viewed as [ne0*ne1, T, B] and scattered via rope_data_i.
     if (p.set_rows_stride != 0) {
-        const uint b_i   = (p.is_back == 2u) ? i2 : i3;
-        const uint row_i = (p.is_back == 2u) ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
-        idst = i1*p.nb11 + i0/2 + rope_data_i[row_i].x * p.set_rows_stride + b_i * p.nb13;
+        const bool is_3db = (p.is_back & 2u) != 0u;
+        const uint b_i    = is_3db ? i2 : i3;
+        const uint row_i  = is_3db ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
+        const uint r_idx  = rope_data_i[((p.is_back & 4u) != 0u) ? row_i : (row_i * 2u)];
+        idst = i1*p.nb11 + i0/2 + r_idx * p.set_rows_stride + b_i * p.nb13;
     }
     idst += p.d_offset;
 
@@ -124,12 +128,14 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
     uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0/2, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache).
+    // Fusion optimization: ROPE + VIEW + SET_ROWS (2D and 3D batched KV cache, I64 and I32 row indices).
     // The rope output is viewed as [ne0*ne1, T, B] and scattered via rope_data_i.
     if (p.set_rows_stride != 0) {
-        const uint b_i   = (p.is_back == 2u) ? i2 : i3;
-        const uint row_i = (p.is_back == 2u) ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
-        idst = i1*p.nb11 + i0/2 + rope_data_i[row_i].x * p.set_rows_stride + b_i * p.nb13;
+        const bool is_3db = (p.is_back & 2u) != 0u;
+        const uint b_i    = is_3db ? i2 : i3;
+        const uint row_i  = is_3db ? (i2 * p.nb12) : (i2 + i3 * p.nb12);
+        const uint r_idx  = rope_data_i[((p.is_back & 4u) != 0u) ? row_i : (row_i * 2u)];
+        idst = i1*p.nb11 + i0/2 + r_idx * p.set_rows_stride + b_i * p.nb13;
     }
     idst += p.d_offset;
 

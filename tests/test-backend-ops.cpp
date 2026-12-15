@@ -3381,6 +3381,7 @@ struct test_rope_set_rows_3d : public test_case {
     const bool with_rms_mul;
     const bool with_ff;
     const bool use_reshape;
+    const bool use_i32_idx;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3392,13 +3393,13 @@ struct test_rope_set_rows_3d : public test_case {
     std::string vars() override {
         return VARS_TO_STR8(hd, nh, T, B, b_idx, mode, dst_type, layout_3db) +
                ",with_rms_mul=" + std::to_string(with_rms_mul) + ",with_ff=" + std::to_string(with_ff) +
-               (use_reshape ? ",use_reshape=1" : "");
+               (use_reshape ? ",use_reshape=1" : "") + (use_i32_idx ? ",use_i32_idx=1" : "");
     }
 
     test_rope_set_rows_3d(int64_t hd, int64_t nh, int64_t T, int64_t B, int64_t b_idx, int mode,
-                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff, bool use_reshape = false)
+                          ggml_type dst_type, bool layout_3db, bool with_rms_mul, bool with_ff, bool use_reshape = false, bool use_i32_idx = false)
         : hd(hd), nh(nh), T(T), B(B), b_idx(b_idx), mode(mode), dst_type(dst_type),
-          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff), use_reshape(use_reshape) {}
+          layout_3db(layout_3db), with_rms_mul(with_rms_mul), with_ff(with_ff), use_reshape(use_reshape), use_i32_idx(use_i32_idx) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = layout_3db
@@ -3424,7 +3425,7 @@ struct test_rope_set_rows_3d : public test_case {
                            hd * nh * sizeof(float), hd * nh * (layout_3db ? 1 : T) * sizeof(float), 0);
         ggml_tensor * kv = ggml_new_tensor_3d(ctx, dst_type, hd * nh, 32, B);
         ggml_set_name(kv, "kv");
-        ggml_tensor * row_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, layout_3db ? 1 : T, b_idx);
+        ggml_tensor * row_idx = ggml_new_tensor_2d(ctx, use_i32_idx ? GGML_TYPE_I32 : GGML_TYPE_I64, layout_3db ? 1 : T, b_idx);
         ggml_set_name(row_idx, "row_idx");
         ggml_tensor * out = ggml_set_rows(ctx, kv, v, row_idx);
         ggml_set_name(out, "out");
@@ -3438,9 +3439,15 @@ struct test_rope_set_rows_3d : public test_case {
                 for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int32_t)(3 + i);
                 ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
             } else if (strcmp(t->name, "row_idx") == 0) {
-                std::vector<int64_t> vals(ggml_nelements(t));
-                for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int64_t)((5 + i * 3) % 32);
-                ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+                if (t->type == GGML_TYPE_I32) {
+                    std::vector<int32_t> vals(ggml_nelements(t));
+                    for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int32_t)((5 + i * 3) % 32);
+                    ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+                } else {
+                    std::vector<int64_t> vals(ggml_nelements(t));
+                    for (size_t i = 0; i < vals.size(); ++i) vals[i] = (int64_t)((5 + i * 3) % 32);
+                    ggml_backend_tensor_set(t, vals.data(), 0, ggml_nbytes(t));
+                }
             } else if (strcmp(t->name, "ff") == 0) {
                 std::vector<float> vals(ggml_nelements(t));
                 for (size_t i = 0; i < vals.size(); ++i) vals[i] = 1.0f + 0.125f * (float)(i % 8);
@@ -14822,6 +14829,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true));
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, mode, dt, true,  with_rms, true, true));
                 test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true, true));
+                // ArifiLabs v1.2.8: I32 row_idx fusion (2D Qwen3-TTS-12Hz + 3D-A + 3D-B legacy Breeze-TTS-2)
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 4, 1, 1, mode, dt, false, with_rms, false, false, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, false, with_rms, true,  false, true));
+                test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 3, mode, dt, true,  with_rms, true,  true,  true));
             }
         }
     }

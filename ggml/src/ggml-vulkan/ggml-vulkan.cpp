@@ -19038,12 +19038,15 @@ static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *
     if (set_rows_stride != 0) {
         nb12 = 0u;
         nb13 = 0u;
+        if (set_rows != nullptr && set_rows->src[1] != nullptr && set_rows->src[1]->type == GGML_TYPE_I32) {
+            is_back_u |= 4u;
+        }
         if (view != nullptr && set_rows != nullptr && view->ne[2] > 1) {
             const ggml_tensor * idx_t = set_rows->src[1];
             const bool case_3d_b = (dst->ne[3] == 1 && view->ne[1] == 1 && view->ne[2] == dst->ne[2]);
             nb13 = (uint32_t)(set_rows->nb[2] / ggml_type_size(set_rows->type));
             if (case_3d_b) {
-                is_back_u = 2u;
+                is_back_u |= 2u;
                 nb12 = (idx_t->ne[1] == view->ne[2]) ? 1u : 0u;
             } else {
                 nb12 = (idx_t->ne[1] == view->ne[2]) ? (uint32_t)dst->ne[2] : 0u;
@@ -24935,9 +24938,15 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
         return false;
     }
 
-    // The shader reads each aligned I64 index as a uvec2 and uses its low 32 bits.
+    // The shader reads aligned I64 indices at stride 2 uints (low 32 bits) and I32 indices at stride 1 uint.
+    // Opt-out for I32: GGML_ARIFI_ROPE_SET_ROWS_I32=0.
+    static const bool rope_sr_i32_env = [] {
+        const char * e = getenv("GGML_ARIFI_ROPE_SET_ROWS_I32");
+        return !(e != nullptr && e[0] == '0');
+    }();
     const ggml_tensor * idx_t = set_rows->src[1];
-    if (idx_t->type != GGML_TYPE_I64 || !ggml_is_contiguous(idx_t) ||
+    const bool idx_type_ok = idx_t->type == GGML_TYPE_I64 || (rope_sr_i32_env && idx_t->type == GGML_TYPE_I32);
+    if (!idx_type_ok || !ggml_is_contiguous(idx_t) ||
         set_rows->nb[0] != ggml_type_size(set_rows->type) || get_misalign_bytes(ctx, idx_t) != 0) {
         return false;
     }
