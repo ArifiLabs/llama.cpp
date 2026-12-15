@@ -1040,6 +1040,8 @@ struct llm_graph_params {
             cparams.mtp_chain_check         == other.cparams.mtp_chain_check         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.loop_passes_override    == other.cparams.loop_passes_override    &&
+            cparams.lora_enabled            == other.cparams.lora_enabled            &&
+            cparams.lora_row_start          == other.cparams.lora_row_start          &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&

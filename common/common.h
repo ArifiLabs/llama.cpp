@@ -185,6 +185,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DMTP,     // D-MTP speculative decoding (Native MTP T1 -> DFlash2 T2..T7 cascade)
     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,    // DFly2 speculative decoding (target KV + sparse indexer sharing)
+    COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, // SoloSpec LoRA self-drafting on target weights (NVIDIA NVlabs/SoloSpec)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -439,8 +440,14 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    bool is_solospec() const {
+        return std::any_of(types.begin(), types.end(), [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
+        });
+    }
+
     bool has_dft() const {
-        return !draft.mparams.empty();
+        return !draft.mparams.empty() && !is_solospec();
     }
 
     bool has_synth() const {
@@ -457,10 +464,11 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP    ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2   ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        return needs_rs_seq ? std::max<uint32_t>(draft.n_max + 1, 16u) : 0u;
     }
 };
 

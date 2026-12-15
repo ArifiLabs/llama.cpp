@@ -68,6 +68,8 @@ struct llama_cparams {
     bool loop_prompt_split = false; // Prompt-Split (T_prompt=1 -> T_gen=T): bypass bridges on prompt prefill, apply on decode
     bool loop_adaptive = false; // 4-stream HC syndrome adaptive early-exit (T=3)
     int32_t loop_passes_override = 0; // 0 = adapter default T, 1 = 1-pass base model, 2 = prompt-split prefill (no bridges, emit m0)
+    bool    lora_enabled         = true; // SoloSpec fast zero-reserve LoRA toggle (false skips LoRA matmuls on verify)
+    int32_t lora_row_start       = 0;    // SoloSpec one-pass row-selective LoRA start row (0 = all rows)
     bool    qsa_photon       = false; // opt-in native Vulkan PHOTON-Hopfield QSA residual
     float   qsa_photon_alpha = 1.0f;  // QSA Hopfield residual mass multiplier
     int32_t qsa_photon_topk  = 0;     // clamp QSA raw selection budget (0 = model default)

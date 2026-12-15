@@ -1952,6 +1952,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     prec_policy.apply(res, w);
 
+    const int64_t row_start = cparams.lora_row_start;
+    const bool row_selective = row_start > 0 && row_start < cur->ne[1] && cur->ne[2] == 1 && cur->ne[3] == 1;
+
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
@@ -1961,13 +1964,26 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        if (row_selective) {
+            // SoloSpec one-pass row-selective LoRA: rows [0..row_start-1] stay frozen base weights,
+            // rows [row_start..ne[1]-1] receive the LoRA draft update in the same forward pass.
+            const int64_t n_tail = cur->ne[1] - row_start;
+            ggml_tensor * cur_tail = ggml_view_2d(ctx0, cur, cur->ne[0], n_tail, cur->nb[1], (size_t) row_start * cur->nb[1]);
+            ggml_tensor * ab_tail  = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur_tail));
+            ab_tail = ggml_scale(ctx0, ab_tail, scale);
 
-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
-        res = ggml_add(ctx0, res, ab_cur);
+            ggml_tensor * res_head = ggml_view_2d(ctx0, res, res->ne[0], row_start, res->nb[1], 0);
+            ggml_tensor * res_tail = ggml_view_2d(ctx0, res, res->ne[0], n_tail,    res->nb[1], (size_t) row_start * res->nb[1]);
+            res = ggml_concat(ctx0, res_head, ggml_add(ctx0, res_tail, ab_tail), 1);
+        } else {
+            ggml_tensor * ab_cur = ggml_mul_mat(
+                    ctx0, lw->b,
+                    ggml_mul_mat(ctx0, lw->a, cur)
+                    );
+
+            ab_cur = ggml_scale(ctx0, ab_cur, scale);
+            res = ggml_add(ctx0, res, ab_cur);
+        }
     }
 
     return res;

@@ -3954,6 +3954,38 @@ int32_t llama_model_n_embd(const llama_model * model) {
     return model->hparams.n_embd;
 }
 
+bool llama_model_get_token_embd(const llama_model * model, llama_token token, float * out, int32_t n_embd) {
+    if (!model || !model->tok_embd || !out || token < 0) {
+        return false;
+    }
+    const ggml_tensor * t = model->tok_embd;
+    if (token >= t->ne[1] || n_embd != t->ne[0]) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(t->type, n_embd);
+    const size_t offset    = (size_t) token * t->nb[1];
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out, offset, row_bytes);
+        return true;
+    }
+    std::vector<uint8_t> raw(row_bytes);
+    ggml_backend_tensor_get(t, raw.data(), offset, row_bytes);
+    if (t->type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out, n_embd);
+        return true;
+    }
+    if (t->type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw.data(), out, n_embd);
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    if (traits && traits->to_float) {
+        traits->to_float(raw.data(), out, n_embd);
+        return true;
+    }
+    return false;
+}
+
 int32_t llama_model_n_embd_inp(const llama_model * model) {
     return model->hparams.n_embd_inp();
 }

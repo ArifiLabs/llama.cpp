@@ -1232,6 +1232,21 @@ extern "C" {
     // Override recurrent loop passes for subsequent decode calls (0 = adapter default T, 1 = 1-pass base speed)
     LLAMA_API void llama_set_loop_passes(struct llama_context * ctx, int32_t n_passes);
 
+    // SoloSpec zero-reserve LoRA fast toggle & row-selective LoRA (one-pass foundation)
+    // Attaches a dedicated SoloSpec LoRA (never cleared by per-request server LoRA updates)
+    // and toggles it ON for draft passes / OFF for verify passes without re-reserving buffers.
+    LLAMA_API void    llama_set_solospec_lora(struct llama_context * ctx, struct llama_adapter_lora * adapter);
+    LLAMA_API void    llama_set_lora_enabled(struct llama_context * ctx, bool enabled);
+    LLAMA_API bool    llama_get_lora_enabled(const struct llama_context * ctx);
+    LLAMA_API void    llama_set_lora_row_start(struct llama_context * ctx, int32_t row_start);
+    LLAMA_API int32_t llama_get_lora_row_start(const struct llama_context * ctx);
+
+    // Temporarily suspend/restore attached backend samplers (used when self-drafting on ctx_tgt)
+    LLAMA_API void    llama_set_samplers_suspended(struct llama_context * ctx, bool suspended);
+
+    // Read and dequantize a single token embedding row [n_embd] from model->tok_embd into `out`
+    LLAMA_API bool    llama_model_get_token_embd(const struct llama_model * model, llama_token token, float * out, int32_t n_embd);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 

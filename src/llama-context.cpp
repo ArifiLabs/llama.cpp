@@ -180,6 +180,7 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    solospec_loras(std::make_unique<llama_adapter_loras>()),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -955,6 +956,19 @@ void llama_context::sched_reserve() {
     }
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+
+    // Ensure LoRA scratch buffers are always included in the reserved compute budget even if lora_enabled == false
+    struct lora_reserve_guard {
+        llama_cparams & cp;
+        bool    prev_enabled;
+        int32_t prev_row_start;
+        ~lora_reserve_guard() {
+            cp.lora_enabled   = prev_enabled;
+            cp.lora_row_start = prev_row_start;
+        }
+    } lora_guard { cparams, cparams.lora_enabled, cparams.lora_row_start };
+    cparams.lora_enabled   = true;
+    cparams.lora_row_start = 0;
 
     synchronize();
     vsc_clear();
@@ -1974,6 +1988,44 @@ void llama_context::set_loop_passes(int32_t n_passes) {
 
     // 1 = 1-pass base speed, anything else (0 or >= 2) = adapter default T passes
     cparams.loop_passes_override = (n_passes == 1) ? 1 : 0;
+}
+
+void llama_context::set_solospec_lora(llama_adapter_lora * adapter) {
+    solospec_loras.reset(new llama_adapter_loras());
+    if (adapter && !adapter->ab_map.empty()) {
+        solospec_loras->insert({adapter, 1.0f});
+    }
+    sched_need_reserve = true;
+}
+
+void llama_context::set_lora_enabled(bool enabled) {
+    cparams.lora_enabled = enabled;
+}
+
+bool llama_context::get_lora_enabled() const {
+    return cparams.lora_enabled;
+}
+
+void llama_context::set_lora_row_start(int32_t row_start) {
+    cparams.lora_row_start = std::max<int32_t>(0, row_start);
+}
+
+int32_t llama_context::get_lora_row_start() const {
+    return cparams.lora_row_start;
+}
+
+void llama_context::set_samplers_suspended(bool suspended) {
+    if (suspended == sampling.samplers_suspended) {
+        return;
+    }
+    sampling.samplers_suspended = suspended;
+    if (suspended) {
+        sampling.saved_samplers = std::move(sampling.samplers);
+        sampling.samplers.clear();
+    } else {
+        sampling.samplers = std::move(sampling.saved_samplers);
+        sampling.saved_samplers.clear();
+    }
 }
 
 bool llama_context::get_causal_attn() const {
@@ -3765,7 +3817,7 @@ llm_graph_params llama_context::graph_params(
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
-        /*.loras       =*/ loras.get(),
+        /*.loras       =*/ (cparams.lora_enabled && solospec_loras && !solospec_loras->empty()) ? solospec_loras.get() : loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
@@ -5426,6 +5478,30 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_set_loop_passes(llama_context * ctx, int32_t n_passes) {
     ctx->set_loop_passes(n_passes);
+}
+
+void llama_set_solospec_lora(llama_context * ctx, llama_adapter_lora * adapter) {
+    ctx->set_solospec_lora(adapter);
+}
+
+void llama_set_lora_enabled(llama_context * ctx, bool enabled) {
+    ctx->set_lora_enabled(enabled);
+}
+
+bool llama_get_lora_enabled(const llama_context * ctx) {
+    return ctx->get_lora_enabled();
+}
+
+void llama_set_lora_row_start(llama_context * ctx, int32_t row_start) {
+    ctx->set_lora_row_start(row_start);
+}
+
+int32_t llama_get_lora_row_start(const llama_context * ctx) {
+    return ctx->get_lora_row_start();
+}
+
+void llama_set_samplers_suspended(llama_context * ctx, bool suspended) {
+    ctx->set_samplers_suspended(suspended);
 }
 
 void llama_synchronize(llama_context * ctx) {

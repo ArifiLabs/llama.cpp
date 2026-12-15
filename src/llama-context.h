@@ -146,6 +146,12 @@ struct llama_context {
     void set_draft_vocab_cap(int32_t cap);
     void set_causal_attn(bool value);
     void set_loop_passes(int32_t n_passes);
+    void set_solospec_lora(llama_adapter_lora * adapter);
+    void set_lora_enabled(bool enabled);
+    bool get_lora_enabled() const;
+    void set_lora_row_start(int32_t row_start);
+    int32_t get_lora_row_start() const;
+    void set_samplers_suspended(bool suspended);
 
     // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
     void set_dfly_capture(const int32_t * layers, int32_t n_layers);
@@ -369,6 +375,7 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    llama_adapter_loras_ptr solospec_loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
@@ -395,6 +402,8 @@ private:
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+        std::map<llama_seq_id, llama_sampler *> saved_samplers;
+        bool samplers_suspended = false;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};

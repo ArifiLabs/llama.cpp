@@ -619,6 +619,11 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         params.speculative.draft.n_max = 7;
     }
 
+    // SoloSpec self-drafting defaults to width=16 (15 proposals) on consumer iGPUs unless --draft-max is set
+    if (!params.speculative.draft.n_max_set && params.speculative.is_solospec()) {
+        params.speculative.draft.n_max = 15;
+    }
+
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
