@@ -947,9 +947,23 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const bool is_dfly2 = (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_HY_V4_NEXT_DFLY) && model.hparams.n_dflash_target_kv_layers > 0;
+    // ArifiLabs v1.2.8: DFlash/DFlash2/D-MTP/DSpine/DSpark drafters never run attention on n_ubatch tokens
+    // (prompt injection only stores K/V with no attn_mask; decode attention is bounded by n_seqs * block_size).
+    // Capping sched_reserve's token-mode attention graph to n_seqs * block_size eliminates up to 4.1 GiB of
+    // phantom GPU+Host f16 kq_mask buffers on 1M-context non-SWA/hybrid drafters (e.g. D-MTP Qwen4).
+    static const bool dflash_reserve_cap = []() {
+        const char * e = std::getenv("LLAMA_ARIFI_DFLASH_RESERVE_CAP");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool is_dflash_block = dflash_reserve_cap &&
+        (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_HY_V4_NEXT_DFLY) &&
+        model.hparams.dflash_block_size > 0;
     const uint32_t n_tokens = is_dfly2
         ? std::max<uint32_t>(1u, model.hparams.dflash_block_size)
-        : std::min(cparams.n_ctx, cparams.n_ubatch);
+        : (is_dflash_block
+            ? std::min(std::min(cparams.n_ctx, cparams.n_ubatch),
+                       n_seqs * std::max<uint32_t>(1u, model.hparams.dflash_block_size))
+            : std::min(cparams.n_ctx, cparams.n_ubatch));
 
     const size_t max_nodes = this->graph_max_nodes();
 

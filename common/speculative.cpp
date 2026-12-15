@@ -2473,12 +2473,17 @@ static void arifi_apply_draft_kv_tier(
     const int64_t n_embd    = std::max<int64_t>(1, (int64_t) llama_model_n_embd(model));
     const int64_t head_dim  = std::max<int64_t>(64, n_embd / n_head);
     int64_t swa = 0;
+    int64_t n_layer_swa = 0;
     if (!effective_mtp) {
         swa = llama_model_n_swa(model);
         if (swa <= 0) {
             swa = llama_model_dflash_swa_window(model);
         }
+        if (swa > 0) {
+            n_layer_swa = llama_model_n_layer_swa(model);
+        }
     }
+    const int64_t n_layer_full = std::max<int64_t>(0, n_layer - n_layer_swa);
     bool is_qsa_mtp = false;
     if (effective_mtp) {
         char arch[64] = {};
@@ -2488,10 +2493,11 @@ static void arifi_apply_draft_kv_tier(
                           std::strcmp(arch, "deepseek4") == 0);
         }
     }
-    const int64_t eff_ctx = (swa > 0 && swa < (int64_t) cparams.n_ctx)
+    const int64_t eff_ctx_swa = (swa > 0 && swa < (int64_t) cparams.n_ctx)
         ? std::min<int64_t>(cparams.n_ctx, swa + (int64_t) cparams.n_ubatch + 256)
         : (int64_t) cparams.n_ctx;
-    const double f16_kv_mib = (double)(n_layer * n_head_kv * head_dim * eff_ctx * 4LL) / (1024.0 * 1024.0);
+    const int64_t eff_ctx_total = n_layer_swa * eff_ctx_swa + n_layer_full * (int64_t) cparams.n_ctx;
+    const double f16_kv_mib = (double)(eff_ctx_total * n_head_kv * head_dim * 4LL) / (1024.0 * 1024.0);
     auto is_sub_q8 = [](ggml_type t) {
         return ggml_is_quantized(t) && t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q8_1 && t != GGML_TYPE_Q8_K;
     };
@@ -2507,8 +2513,8 @@ static void arifi_apply_draft_kv_tier(
             if (!v_explicit && is_sub_q8(cparams.type_v)) cparams.type_v = GGML_TYPE_Q8_0;
         }
     }
-    LOG_INF("%s: %s KV auto-tier: est_f16 = %.1f MiB (n_layer = %" PRId64 ", eff_ctx = %" PRId64 ", dense_long_mtp = %d) -> type_k = %s, type_v = %s\n",
-            __func__, tag, f16_kv_mib, n_layer, eff_ctx, (int) dense_long_mtp, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v));
+    LOG_INF("%s: %s KV auto-tier: est_f16 = %.1f MiB (n_layer = %" PRId64 " [swa=%" PRId64 ", full=%" PRId64 "], n_ctx = %u, dense_long_mtp = %d) -> type_k = %s, type_v = %s\n",
+            __func__, tag, f16_kv_mib, n_layer, n_layer_swa, n_layer_full, cparams.n_ctx, (int) dense_long_mtp, ggml_type_name(cparams.type_k), ggml_type_name(cparams.type_v));
 }
 
 struct common_speculative_impl_draft_dmtp final : public common_speculative_impl_draft_dflash {
@@ -5846,6 +5852,23 @@ common_speculative_init_result::common_speculative_init_result(
                 params.speculative.draft.cache_type_k_explicit,
                 params.speculative.draft.cache_type_v_explicit,
                 /*is_mtp=*/ false, "draft");
+
+        // ArifiLabs v1.2.8: when target enables --qsa-photon at long context (>= 128K) and the drafter
+        // has dense full-attention layer(s) (e.g. D-MTP Qwen4's layer 4), auto-enable lossless dense PHOTON
+        // on ctx_dft only (target verifies every drafted token 100% losslessly; opt-out LLAMA_ARIFI_DFT_PHOTON=0).
+        static const bool dft_photon_auto = []() {
+            const char * e = std::getenv("LLAMA_ARIFI_DFT_PHOTON");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        if (dft_photon_auto && cparams.qsa_photon && cparams.photon_open < 0.0f && cparams.n_ctx >= 131072u) {
+            const int32_t dft_n_layer     = llama_model_n_layer(model_dft);
+            const int32_t dft_n_layer_swa = llama_model_n_layer_swa(model_dft);
+            if (dft_n_layer > dft_n_layer_swa) {
+                cparams.photon_open = 0.15f;
+                LOG_INF("%s: auto-enabling dense PHOTON (photon_open=0.15) on hybrid full-attn drafter (%d full / %d total layers, n_ctx=%u)\n",
+                        __func__, dft_n_layer - dft_n_layer_swa, dft_n_layer, cparams.n_ctx);
+            }
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {

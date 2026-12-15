@@ -763,6 +763,9 @@ extern "C" {
     // DFlash/DSpine all-SWA window: returns n_swa (> 0) if every layer of the draft uses standard SWA, else 0
     LLAMA_API int32_t llama_model_dflash_swa_window(const struct llama_model * model);
 
+    // Number of layers using sliding-window attention (0..n_layer)
+    LLAMA_API int32_t llama_model_n_layer_swa(const struct llama_model * model);
+
     // DFlash/D-MTP: true if slots 1..B-1 use consecutive mask IDs (mask_token_id + 0, +1, ...)
     LLAMA_API bool llama_model_dflash_consecutive_mask(const struct llama_model * model);
 

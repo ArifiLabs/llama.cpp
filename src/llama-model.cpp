@@ -4463,6 +4463,19 @@ int32_t llama_model_dflash_swa_window(const llama_model * model) {
     return (int32_t) model->hparams.n_swa;
 }
 
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    if (!model || model->hparams.swa_type == LLAMA_SWA_TYPE_NONE || model->hparams.n_swa == 0 || model->hparams.n_layer() == 0) {
+        return 0;
+    }
+    int32_t count = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        if (model->hparams.is_swa(il)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 bool llama_model_dflash_consecutive_mask(const llama_model * model) {
     return model && model->hparams.dflash_consecutive_mask;
 }
