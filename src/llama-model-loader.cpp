@@ -760,7 +760,7 @@ llama_model_loader::llama_model_loader(
             out_blk_cnt = bc;
             return true;
         };
-        bool skip_shard_order_validation = false;
+        bool skip_shard_order_validation = llama_has_ple_df11_path();
         for (size_t idx = n_backbone; idx < paths.size(); idx++) {
             struct gguf_init_params probe_params = {
                 /*.no_alloc = */ true,

@@ -1247,6 +1247,7 @@ extern "C" {
     // Register a lossless DF11 compressed BF16 PLE sidecar file (T1-25, --ple-df11 <path.df11>).
     // Pass nullptr or empty string to clear; zero overhead when unset.
     LLAMA_API void    llama_set_ple_df11_path(const char * path);
+    LLAMA_API bool    llama_has_ple_df11_path(void);
 
     // Read and dequantize a single token embedding row [n_embd] from model->tok_embd into `out`
     LLAMA_API bool    llama_model_get_token_embd(const struct llama_model * model, llama_token token, float * out, int32_t n_embd);

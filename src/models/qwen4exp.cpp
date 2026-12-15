@@ -34,6 +34,8 @@ static bool qwen4exp_mtp_red() {
     return red;
 }
 
+static const arifi_df11::mmap_reader * qwen4exp_df11_ple_for_shape(int64_t expected_head_dim, int64_t min_rows);
+
 // row 52 (lane-307): a zero-output MTP ubatch (the catch-up rows) runs only up to its K/V store, as Strata does
 // (mtp.cpp:461-538, record_forward(T, -1)). Default ON (1); LLAMA_ARIFI_MTP_KV_ONLY=0 restores the full block for A/B;
 // LLAMA_QWEN4EXP_MTP_KV_RED=1 is the selfcheck plant (K and V stored as zeros, returns 2).
@@ -266,8 +268,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
+        // T1-25: if --ple-df11 provides a validated lossless DF11 BF16 PLE sidecar, allow
+        // split-PLE base models (e.g. Dondon Q3_K_S or shard 1-of-2) to load without a redundant GGUF PLE shard.
+        int ple_flags = TENSOR_READ_LAZY;
+        if (llama_has_ple_df11_path()) {
+            const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple_for_shape(hparams.ple_head_dim, ple_rows);
+            if (df11 == nullptr) {
+                throw std::runtime_error(format("DF11 PLE sidecar (--ple-df11) failed to open or shape mismatch (expected [%" PRId64 ", >=%" PRId64 "])",
+                                                (int64_t) hparams.ple_head_dim, ple_rows));
+            }
+            ple_flags |= TENSOR_NOT_REQUIRED;
+        }
+
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { hparams.ple_head_dim, ple_rows }, ple_flags);
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -2355,7 +2369,16 @@ void llama_set_ple_df11_path(const char * path) {
     g_ple_df11_init = false;
 }
 
-static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple) {
+bool llama_has_ple_df11_path(void) {
+    std::lock_guard<std::mutex> lock(g_ple_df11_mtx);
+    if (!g_ple_df11_path.empty()) {
+        return true;
+    }
+    const char * env = std::getenv("LLAMA_PLE_DF11");
+    return env != nullptr && *env != '\0';
+}
+
+static const arifi_df11::mmap_reader * qwen4exp_df11_ple_for_shape(int64_t expected_head_dim, int64_t min_rows) {
     if (!g_ple_df11_init) {
         std::lock_guard<std::mutex> lock(g_ple_df11_mtx);
         if (!g_ple_df11_init) {
@@ -2382,13 +2405,18 @@ static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple
         }
     }
 
-    if (!g_ple_df11_reader.is_open() || ple == nullptr) {
+    if (!g_ple_df11_reader.is_open()) {
         return nullptr;
     }
-    if (g_ple_df11_reader.n_rows() != (uint64_t) ple->ne[1] || g_ple_df11_reader.row_len() != (uint64_t) ple->ne[0]) {
+    if (g_ple_df11_reader.row_len() != (uint64_t) expected_head_dim || g_ple_df11_reader.n_rows() < (uint64_t) min_rows) {
         return nullptr;
     }
     return &g_ple_df11_reader;
+}
+
+static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple, int64_t head_dim) {
+    const int64_t min_rows = (ple != nullptr) ? ple->ne[1] : 1;
+    return qwen4exp_df11_ple_for_shape(head_dim, min_rows);
 }
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
@@ -2492,12 +2520,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     size_t n_faulted = 0;
 
     if (emb != nullptr) {
-        const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple);
-        GGML_ASSERT(ple != nullptr && (df11 != nullptr || ple->data != nullptr));
         const int64_t head_dim = hparams.ple_head_dim;
+        const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple, head_dim);
+        GGML_ASSERT(df11 != nullptr || (ple != nullptr && ple->data != nullptr));
         const size_t  n_total  = idx_buf.size();
-        const uint8_t * ple_base = (const uint8_t *) ple->data;
-        const ggml_to_float_t to_float = ggml_get_type_traits(ple->type)->to_float;
+        const uint8_t * ple_base = (ple != nullptr) ? (const uint8_t *) ple->data : nullptr;
+        const ggml_to_float_t to_float = (ple != nullptr) ? ggml_get_type_traits(ple->type)->to_float : nullptr;
         const bool has_scale = model.per_layer_tok_embd_s != nullptr;
         const float ple_scale = has_scale ? model.per_layer_tok_embd_scale : 1.0f;
 
@@ -2526,8 +2554,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         };
 
+        const int64_t max_rows = (df11 != nullptr) ? (int64_t) df11->n_rows() : ple->ne[1];
         for (size_t k = 0; k < n_total; ++k) {
-            GGML_ASSERT(idx[k] >= 0 && idx[k] < ple->ne[1]);
+            GGML_ASSERT(idx[k] >= 0 && idx[k] < max_rows);
         }
 
         if (df11 != nullptr) {
@@ -2597,19 +2626,33 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     static size_t since = 0;
     static bool mapped = true;
     const ggml_tensor * tab = model.per_layer_tok_embd;
-    const arifi_df11::mmap_reader * df11_trim = qwen4exp_df11_ple(tab);
-    if (release && mapped && n_faulted > 0 && df11_trim == nullptr && tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
-        since += n_faulted * std::max<size_t>(tab->nb[1], 4096); // upper bound: each row on its own page
-        if (since >= budget) {
-            const int64_t t0 = ggml_time_us();
-            if (!llama_release_mapped_pages(tab->data, ggml_nbytes(tab))) {
-                mapped = false; // not a file mapping (or no OS call): never try again
-                LLAMA_LOG_WARN("%s: PLE release off: table is not a file mapping\n", __func__);
-            } else {
-                LLAMA_LOG_WARN("%s: PLE trim: %zu MiB budget hit, table unlock %.2f ms\n", __func__, budget >> 20,
-                        (ggml_time_us() - t0) / 1000.0);
+    const arifi_df11::mmap_reader * df11_trim = qwen4exp_df11_ple(tab, hparams.ple_head_dim);
+    if (release && mapped && n_faulted > 0) {
+        if (df11_trim != nullptr && df11_trim->raw_base() != nullptr) {
+            since += n_faulted * 8192; // upper bound: 1 offset page + 1 payload page per novel row
+            if (since >= budget) {
+                const int64_t t0 = ggml_time_us();
+                if (!llama_release_mapped_pages(const_cast<void *>(static_cast<const void *>(df11_trim->raw_base())), df11_trim->bytes())) {
+                    mapped = false;
+                } else {
+                    LLAMA_LOG_INFO("%s: DF11 PLE trim: %zu MiB budget hit, table unlock %.2f ms\n", __func__, budget >> 20,
+                            (ggml_time_us() - t0) / 1000.0);
+                }
+                since = 0;
             }
-            since = 0;
+        } else if (tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
+            since += n_faulted * std::max<size_t>(tab->nb[1], 4096); // upper bound: each row on its own page
+            if (since >= budget) {
+                const int64_t t0 = ggml_time_us();
+                if (!llama_release_mapped_pages(tab->data, ggml_nbytes(tab))) {
+                    mapped = false; // not a file mapping (or no OS call): never try again
+                    LLAMA_LOG_WARN("%s: PLE release off: table is not a file mapping\n", __func__);
+                } else {
+                    LLAMA_LOG_WARN("%s: PLE trim: %zu MiB budget hit, table unlock %.2f ms\n", __func__, budget >> 20,
+                            (ggml_time_us() - t0) / 1000.0);
+                }
+                since = 0;
+            }
         }
     }
 }
@@ -2667,7 +2710,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
             ple->type == GGML_TYPE_F16 ||
             ple->type == GGML_TYPE_BF16 ||
             ggml_get_type_traits(ple->type)->to_float != nullptr);
-    const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple);
+    const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple, hparams.ple_head_dim);
     const bool use_direct_ple = df11 != nullptr || (ple_cache_enabled && type_ok &&
         ple->buffer != nullptr && ggml_backend_buffer_is_host(ple->buffer));
 
