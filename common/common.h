@@ -424,7 +424,10 @@ struct common_params_speculative {
     int32_t curvek_probe  = 10;    // probe interval (steps) when k* == 0
 
     // Prompt-copy n-gram lookup fast-path layered ahead of neural drafters (0 = disabled, e.g. 4 = 4-token suffix match)
-    int32_t prompt_copy_n = 0;
+    // fast zero-cost suffix/prompt-copy lookup layered ahead of neural drafters:
+    // -1 = auto (default ON ahead of neural drafters, min match 6; opt-out LLAMA_ARIFI_SPEC_SUFFIX=0),
+    //  0 = disabled, N > 0 = custom min match length
+    int32_t prompt_copy_n = -1;
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;

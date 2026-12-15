@@ -4593,9 +4593,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CURVEK_PROBE"));
     add_opt(common_arg(
         {"--spec-prompt-copy"}, "N",
-        "fast zero-cost prompt-copy n-gram lookup layered ahead of neural drafters (N = min match length, e.g. 4; 0 = disabled)",
+        "fast O(1) lossless suffix/prompt-copy lookup layered ahead of neural drafters (-1 = auto default ON min-match 6, 0 = disabled, N > 0 = custom min match length)",
         [](common_params & params, int value) {
-            params.speculative.prompt_copy_n = std::max(0, value);
+            params.speculative.prompt_copy_n = (value < 0) ? -1 : value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_PROMPT_COPY"));
     add_opt(common_arg(

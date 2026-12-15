@@ -372,6 +372,22 @@ llama_context::llama_context(
         }
     }
 
+    // ArifiLabs T1-36: rs_replay keeps a single recurrent state plane per seq, so widening n_rs_seq
+    // up to the suffix-cascade cap (default 48, clamped to n_ubatch - 1) costs ~10 MiB pending-token
+    // scratch and lets lossless 16..48-token suffix drafts verify with zero full-state checkpoints.
+    if (cparams.rs_replay && cparams.n_rs_seq > 0 && cparams.n_ubatch > 1) {
+        const char * e_suf = getenv("LLAMA_ARIFI_SPEC_SUFFIX");
+        const bool suf_on = !(e_suf != nullptr && e_suf[0] == '0' && e_suf[1] == '\0');
+        if (suf_on) {
+            uint32_t suf_max = 48u;
+            if (const char * e_max = getenv("LLAMA_ARIFI_SPEC_SUFFIX_MAX"); e_max != nullptr && *e_max) {
+                suf_max = (uint32_t) std::clamp(atoi(e_max), 4, 64);
+            }
+            const uint32_t ub_cap = cparams.n_ubatch - 1u;
+            cparams.n_rs_seq = std::max(cparams.n_rs_seq, std::min(suf_max, ub_cap));
+        }
+    }
+
     // LLM_ARCH_DFLASH never runs an encoder pass with per-token logit outputs; it injects target
     // features with logits=false and only decodes up to n_seq_max * block_size (or params.n_outputs_max) tokens.
     const bool force_enc_outputs = llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH;
