@@ -1032,7 +1032,10 @@ struct vk_op_conv2d_push_constants {
     uint32_t knl_offset;
     uint32_t src_offset;
     uint32_t dst_offset;
+    uint32_t has_bias;
+    uint32_t bias_offset;
 };
+static_assert(sizeof(vk_op_conv2d_push_constants) <= 128, "conv2d pc > 128B");
 
 template <> inline void init_pushconst_fastdiv(vk_op_conv2d_push_constants &p) {
     // Compute magic values to divide by OW, OW*OH
@@ -1661,11 +1664,11 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
 }
 
 template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_conv2d_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
-    p.knl_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
-    p.src_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
-    p.dst_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+    p.knl_offset  = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.src_offset  = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.dst_offset  = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+    p.bias_offset = src2 ? (uint32_t)(get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type)) : 0u;
 
-    GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }
 

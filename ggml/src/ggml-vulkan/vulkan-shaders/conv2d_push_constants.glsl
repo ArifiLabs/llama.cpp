@@ -38,6 +38,8 @@ layout(push_constant) uniform parameter {
     uint knl_offset;
     uint src_offset;
     uint dst_offset;
+    uint has_bias;
+    uint bias_offset;
 } p;
 
 #endif

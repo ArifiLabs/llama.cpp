@@ -34,6 +34,10 @@ layout(binding = 2) writeonly buffer D {
     D_TYPE dst_data[];
 };  // dst - result:    [OW, OH, Cout, N]
 
+layout(binding = 3) readonly buffer Bias {
+    float bias_data[];
+};  // optional channel bias [1, 1, Cout, 1]
+
 #include "conv2d_push_constants.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -185,7 +189,11 @@ ACC_TYPE perElemOpStore(const in uint32_t r, const in uint32_t c, const in ACC_T
     uint32_t OW_idx  = NPQ_idx - N_idx * p.OH * p.OW - OH_idx * p.OW;
     uint32_t dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
     if (aligned != 0 || (K_idx < p.OC && NPQ_idx < p.N * p.OH * p.OW)) {
-        dst_data[dst_idx + p.dst_offset + split_base] = D_TYPE(elem);
+        D_TYPE val = D_TYPE(elem);
+        if (p.has_bias != 0u && split_base == 0u) {
+            val += D_TYPE(bias_data[p.bias_offset + K_idx]);
+        }
+        dst_data[dst_idx + p.dst_offset + split_base] = val;
     }
     return elem;
 }
@@ -427,7 +435,11 @@ void main() {
             uint32_t OW_idx  = NPQ_idx - N_idx * p.OH * p.OW - OH_idx * p.OW;
             uint32_t dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
             if (aligned != 0 || (K_idx < K && NPQ_idx < NPQ)) {
-                dst_data[dst_idx + p.dst_offset + split_offset] = D_TYPE(Csh[k_local * Csh_stride + npq_thread]);
+                D_TYPE val = D_TYPE(Csh[k_local * Csh_stride + npq_thread]);
+                if (p.has_bias != 0u && split_offset == 0u) {
+                    val += D_TYPE(bias_data[p.bias_offset + K_idx]);
+                }
+                dst_data[dst_idx + p.dst_offset + split_offset] = val;
             }
         }
     }
@@ -447,7 +459,11 @@ void main() {
                 uint32_t OW_idx  = NPQ_idx - N_idx * p.OH * p.OW - OH_idx * p.OW;
                 uint32_t dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
                 if (aligned != 0 || (K_idx < K && NPQ_idx < NPQ)) {
-                    dst_data[dst_idx + p.dst_offset + split_offset] = regC[T_ly][T_lx];
+                    D_TYPE val = regC[T_ly][T_lx];
+                    if (p.has_bias != 0u && split_offset == 0u) {
+                        val += D_TYPE(bias_data[p.bias_offset + K_idx]);
+                    }
+                    dst_data[dst_idx + p.dst_offset + split_offset] = val;
                 }
             }
         }

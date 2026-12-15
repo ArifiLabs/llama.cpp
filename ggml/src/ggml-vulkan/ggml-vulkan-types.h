@@ -1780,6 +1780,8 @@ struct ggml_backend_vk_context {
     bool fused_gate_up_swiglu_wmma {};
     bool fused_mm_hc_pre_gated {};
     bool fused_group_norm {};
+    bool fused_conv2d_bias {};
+    const ggml_tensor * fused_conv2d_node {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,

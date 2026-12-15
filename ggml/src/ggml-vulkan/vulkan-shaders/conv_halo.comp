@@ -62,6 +62,9 @@ layout(binding = 0) readonly buffer A4 { uvec4 knl4[]; };    // Filter copy, 8 o
 layout(binding = 0) readonly buffer A2 { uvec2 knl2[]; };    // Original filter, 4 halves per packet
 layout(binding = 1) readonly buffer B { float src_data[]; };
 layout(binding = 2) writeonly buffer D { float dst_data[]; };
+#ifndef CONV3D
+layout(binding = 3) readonly buffer Bias { float bias_data[]; };
+#endif
 
 #ifdef CONV3D
 #include "conv3d_push_constants.glsl"
@@ -308,7 +311,13 @@ void storeOut(const uint r, const uint c, const float16_t e) {
     const uint col = c - row * OUT_COLS;
     const uint oh = oh0 + row, ow = ow0 + col, k = k0 + r;
     if (oh < p.OH && ow < p.OW && k < p.OC) {
-        dst_data[dst_index(n, k, od, oh, ow) + split_off] = float(e);
+        float val = float(e);
+#ifndef CONV3D
+        if (p.has_bias != 0u && split_off == 0u) {
+            val += bias_data[p.bias_offset + k];
+        }
+#endif
+        dst_data[dst_index(n, k, od, oh, ow) + split_off] = val;
     }
 }
 

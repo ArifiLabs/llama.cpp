@@ -11029,6 +11029,52 @@ struct test_group_norm_fused : public test_case {
     }
 };
 
+// ArifiLabs T1-37: CONV_2D / CONV_TRANSPOSE_2D + channel-bias ADD(1, 1, OC, 1) epilogue fusion
+struct test_conv_2d_bias : public test_case {
+    const ggml_type knl_type;
+    const int64_t KW, KH, IC, OC, W, H, N;
+    const int s0, s1, p0, p1, d0, d1;
+    const bool transpose;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return transpose ? "CONV_TRANSPOSE_2D_BIAS" : "CONV_2D_BIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(knl_type, KW, KH, IC, OC, W, H, N) +
+               ",s=(" + std::to_string(s0) + "," + std::to_string(s1) + ")" +
+               ",p=(" + std::to_string(p0) + "," + std::to_string(p1) + ")" +
+               ",t=" + std::to_string(transpose);
+    }
+
+    test_conv_2d_bias(ggml_type knl_type, int64_t KW, int64_t KH, int64_t IC, int64_t OC,
+                      int64_t W, int64_t H, int64_t N, int s0, int s1, int p0, int p1, int d0 = 1, int d1 = 1, bool transpose = false)
+        : knl_type(knl_type), KW(KW), KH(KH), IC(IC), OC(OC), W(W), H(H), N(N),
+          s0(s0), s1(s1), p0(p0), p1(p1), d0(d0), d1(d1), transpose(transpose) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * knl = transpose
+            ? ggml_new_tensor_4d(ctx, knl_type, KW, KH, OC, IC)
+            : ggml_new_tensor_4d(ctx, knl_type, KW, KH, IC, OC);
+        ggml_tensor * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, H, IC, N);
+        ggml_tensor * bias = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, OC, 1);
+        ggml_set_name(knl, "knl"); ggml_set_name(src, "src"); ggml_set_name(bias, "bias");
+        ggml_tensor * c = transpose
+            ? ggml_conv_transpose_2d_p0(ctx, knl, src, s0)
+            : ggml_conv_2d_direct(ctx, knl, src, s0, s1, p0, p1, d0, d1);
+        ggml_tensor * out = ggml_add(ctx, c, bias);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return 1e-3;
+    }
+};
+
 // GGML_OP_L2_NORM x N: independent same-shape norms in one graph (strided qkv views or
 // contiguous), consuming adds nested so the norms stay adjacent in the graph.
 struct test_l2_norm_batch : public test_case {
@@ -14908,6 +14954,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_group_norm_fused({64, 32, 32, 1},   8, 1e-5f, false, true,  true,  true));
     test_cases.emplace_back(new test_group_norm_fused({255, 128, 64, 1}, 8, 1e-5f, true,  true,  true,  true));
 
+    // ArifiLabs T1-37: CONV_2D / CONV_TRANSPOSE_2D + channel-bias ADD(1, 1, OC, 1) parity
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 64,  64,  33, 64, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 64, 128,  32, 32, 1, 2, 2, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 1, 1, 64,  64,  33, 64, 1, 1, 1, 0, 0));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 3, 3, 32,  48,  17, 23, 2, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 1, 1, 64, 128,  16, 32, 1, 1, 1, 0, 0));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 64,  16, 16, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 2, 2, 32,  64,  16, 16, 1, 2, 2, 0, 0, 1, 1, true));
+
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -17413,6 +17468,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_group_norm_fused({255, 1024, 64, 1}, 8, 1e-5f, true, true, true, true));
     test_cases.emplace_back(new test_group_norm_fused({128,  512, 128, 1}, 8, 1e-5f, true, true, true, true));
     test_cases.emplace_back(new test_group_norm_fused({255, 1024, 64, 1}, 8, 1e-5f, true, true, true, false));
+    // ArifiLabs T1-37 perf cases: Overtone 48 kHz CONV_2D + channel-bias ADD
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3,  64,  64, 255, 1024, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 128, 128,  512, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 1, 1,  64,  64, 255, 1024, 1, 1, 1, 0, 0));
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
