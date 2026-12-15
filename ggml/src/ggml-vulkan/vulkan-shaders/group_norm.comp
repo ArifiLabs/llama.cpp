@@ -1,5 +1,294 @@
 #version 450
 
+#if defined(GROUP_NORM_STATS) || defined(GROUP_NORM_APPLY)
+
+#include "types.glsl"
+#extension GL_EXT_control_flow_attributes : enable
+
+#define GN_BLOCK_SIZE 256u
+layout(local_size_x = GN_BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint  spatial;
+    uint  n_channels;
+    uint  n_groups;
+    uint  ch_per_group;
+    uint  total_groups;
+    uint  split_k;
+    float eps;
+    uint  flags;
+    uint  a_offset;
+    uint  d_offset;
+    uint  w_offset;
+    uint  b_offset;
+} p;
+
+#ifdef GROUP_NORM_STATS
+layout (binding = 0) readonly  buffer X { A_TYPE data_a[]; };
+layout (binding = 1) writeonly buffer P { vec4   partials[]; };
+
+shared float sh_n[GN_BLOCK_SIZE];
+shared float sh_m[GN_BLOCK_SIZE];
+shared float sh_m2[GN_BLOCK_SIZE];
+
+void main() {
+    const uint tid      = gl_LocalInvocationID.x;
+    const uint split_id = gl_WorkGroupID.x;
+    const uint grp      = gl_WorkGroupID.y;
+    if (grp >= p.total_groups || split_id >= p.split_k) {
+        return;
+    }
+
+    const uint g     = grp % p.n_groups;
+    const uint batch = grp / p.n_groups;
+    const uint c0    = g * p.ch_per_group;
+    const uint c1    = min(c0 + p.ch_per_group, p.n_channels);
+    if (c0 >= c1) {
+        if (tid == 0u) {
+            partials[grp * p.split_k + split_id] = vec4(0.0f);
+        }
+        return;
+    }
+
+    const bool spatial_split = (p.flags & 32u) != 0u;
+    float n  = 0.0f;
+    float x0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+
+    if (spatial_split) {
+        const uint s_chunk = (p.spatial + p.split_k - 1u) / p.split_k;
+        const uint s_lo    = split_id * s_chunk;
+        const uint s_hi    = min(s_lo + s_chunk, p.spatial);
+        if (s_lo + tid < s_hi) {
+            x0 = float(data_a[p.a_offset + (batch * p.n_channels + c0) * p.spatial + s_lo + tid]);
+            for (uint c = c0; c < c1; ++c) {
+                const uint base = p.a_offset + (batch * p.n_channels + c) * p.spatial;
+                for (uint s = s_lo + tid; s < s_hi; s += GN_BLOCK_SIZE) {
+                    const float d = float(data_a[base + s]) - x0;
+                    s1 += d;
+                    s2 = fma(d, d, s2);
+                    n += 1.0f;
+                }
+            }
+        }
+    } else {
+        const uint elem_base  = (batch * p.n_channels + c0) * p.spatial;
+        const uint elem_count = (c1 - c0) * p.spatial;
+        const uint chunk      = (elem_count + p.split_k - 1u) / p.split_k;
+        const uint lo         = split_id * chunk;
+        const uint hi         = min(lo + chunk, elem_count);
+        if (lo + tid < hi) {
+            x0 = float(data_a[p.a_offset + elem_base + lo + tid]);
+            for (uint i = lo + tid; i < hi; i += GN_BLOCK_SIZE) {
+                const float d = float(data_a[p.a_offset + elem_base + i]) - x0;
+                s1 += d;
+                s2 = fma(d, d, s2);
+                n += 1.0f;
+            }
+        }
+    }
+
+    sh_n[tid]  = n;
+    sh_m[tid]  = (n > 0.0f) ? (x0 + s1 / n) : 0.0f;
+    sh_m2[tid] = (n > 0.0f) ? max(0.0f, s2 - (s1 * s1) / n) : 0.0f;
+    barrier();
+
+    [[unroll]] for (uint s = GN_BLOCK_SIZE / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const float na = sh_n[tid];
+            const float nb = sh_n[tid + s];
+            if (nb > 0.0f) {
+                if (na == 0.0f) {
+                    sh_n[tid]  = nb;
+                    sh_m[tid]  = sh_m[tid + s];
+                    sh_m2[tid] = sh_m2[tid + s];
+                } else {
+                    const float nab   = na + nb;
+                    const float delta = sh_m[tid + s] - sh_m[tid];
+                    sh_m[tid]  += delta * (nb / nab);
+                    sh_m2[tid] += sh_m2[tid + s] + delta * delta * (na * nb / nab);
+                    sh_n[tid]   = nab;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        partials[grp * p.split_k + split_id] = vec4(sh_n[0], sh_m[0], sh_m2[0], 0.0f);
+    }
+}
+
+#else // GROUP_NORM_APPLY
+
+layout (binding = 0) readonly  buffer X { A_TYPE data_a[]; };
+layout (binding = 1) readonly  buffer P { vec4   partials[]; };
+layout (binding = 2) readonly  buffer W { float  data_w[]; };
+layout (binding = 3) readonly  buffer B { float  data_b[]; };
+layout (binding = 4) writeonly buffer D { D_TYPE data_d[]; };
+
+shared float sh_n[64];
+shared float sh_m[64];
+shared float sh_m2[64];
+shared float g_mean;
+shared float g_inv_std;
+
+void main() {
+    const uint tid      = gl_LocalInvocationID.x;
+    const uint split_id = gl_WorkGroupID.x;
+    const uint grp      = gl_WorkGroupID.y;
+    if (grp >= p.total_groups || split_id >= p.split_k) {
+        return;
+    }
+
+    const uint g     = grp % p.n_groups;
+    const uint batch = grp / p.n_groups;
+    const uint c0    = g * p.ch_per_group;
+    const uint c1    = min(c0 + p.ch_per_group, p.n_channels);
+    if (c0 >= c1) {
+        return;
+    }
+
+    if (tid < 64u) {
+        if (tid < p.split_k) {
+            const vec4 v = partials[grp * p.split_k + tid];
+            sh_n[tid]  = v.x;
+            sh_m[tid]  = v.y;
+            sh_m2[tid] = v.z;
+        } else {
+            sh_n[tid]  = 0.0f;
+            sh_m[tid]  = 0.0f;
+            sh_m2[tid] = 0.0f;
+        }
+    }
+    barrier();
+
+    [[unroll]] for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const float na = sh_n[tid];
+            const float nb = sh_n[tid + s];
+            if (nb > 0.0f) {
+                if (na == 0.0f) {
+                    sh_n[tid]  = nb;
+                    sh_m[tid]  = sh_m[tid + s];
+                    sh_m2[tid] = sh_m2[tid + s];
+                } else {
+                    const float nab   = na + nb;
+                    const float delta = sh_m[tid + s] - sh_m[tid];
+                    sh_m[tid]  += delta * (nb / nab);
+                    sh_m2[tid] += sh_m2[tid + s] + delta * delta * (na * nb / nab);
+                    sh_n[tid]   = nab;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const float n_tot = max(sh_n[0], 1.0f);
+        g_mean    = sh_m[0];
+        g_inv_std = inversesqrt(sh_m2[0] / n_tot + p.eps);
+    }
+    barrier();
+
+    const float mean    = g_mean;
+    const float inv_std = g_inv_std;
+
+    const uint w_mode        = p.flags & 3u;
+    const uint b_mode        = (p.flags >> 2u) & 3u;
+    const bool do_silu       = (p.flags & 16u) != 0u;
+    const bool spatial_split = (p.flags & 32u) != 0u;
+
+    if (spatial_split && w_mode != 2u && b_mode != 2u) {
+        const uint s_chunk = (p.spatial + p.split_k - 1u) / p.split_k;
+        const uint s_lo    = split_id * s_chunk;
+        const uint s_hi    = min(s_lo + s_chunk, p.spatial);
+        const float w_scal = (w_mode == 3u) ? data_w[p.w_offset] : 1.0f;
+        const float b_scal = (b_mode == 3u) ? data_b[p.b_offset] : 0.0f;
+        if (do_silu) {
+            for (uint c = c0; c < c1; ++c) {
+                const float wc        = (w_mode == 1u) ? data_w[p.w_offset + c] : w_scal;
+                const float bc        = (b_mode == 1u) ? data_b[p.b_offset + c] : b_scal;
+                const float eff_scale = inv_std * wc;
+                const float eff_bias  = fma(-mean, eff_scale, bc);
+                const uint  base_a    = p.a_offset + (batch * p.n_channels + c) * p.spatial;
+                const uint  base_d    = p.d_offset + (batch * p.n_channels + c) * p.spatial;
+                for (uint s = s_lo + tid; s < s_hi; s += GN_BLOCK_SIZE) {
+                    const float y = fma(float(data_a[base_a + s]), eff_scale, eff_bias);
+                    data_d[base_d + s] = D_TYPE(y / (1.0f + exp(-y)));
+                }
+            }
+        } else {
+            for (uint c = c0; c < c1; ++c) {
+                const float wc        = (w_mode == 1u) ? data_w[p.w_offset + c] : w_scal;
+                const float bc        = (b_mode == 1u) ? data_b[p.b_offset + c] : b_scal;
+                const float eff_scale = inv_std * wc;
+                const float eff_bias  = fma(-mean, eff_scale, bc);
+                const uint  base_a    = p.a_offset + (batch * p.n_channels + c) * p.spatial;
+                const uint  base_d    = p.d_offset + (batch * p.n_channels + c) * p.spatial;
+                for (uint s = s_lo + tid; s < s_hi; s += GN_BLOCK_SIZE) {
+                    data_d[base_d + s] = D_TYPE(fma(float(data_a[base_a + s]), eff_scale, eff_bias));
+                }
+            }
+        }
+    } else if (spatial_split) {
+        const uint s_chunk = (p.spatial + p.split_k - 1u) / p.split_k;
+        const uint s_lo    = split_id * s_chunk;
+        const uint s_hi    = min(s_lo + s_chunk, p.spatial);
+        const float w_scal = (w_mode == 3u) ? data_w[p.w_offset] : 1.0f;
+        const float b_scal = (b_mode == 3u) ? data_b[p.b_offset] : 0.0f;
+        for (uint c = c0; c < c1; ++c) {
+            const float wc     = (w_mode == 1u) ? data_w[p.w_offset + c] : w_scal;
+            const float bc     = (b_mode == 1u) ? data_b[p.b_offset + c] : b_scal;
+            const uint  ch_off = (batch * p.n_channels + c) * p.spatial;
+            for (uint s = s_lo + tid; s < s_hi; s += GN_BLOCK_SIZE) {
+                const uint idx = ch_off + s;
+                float y = (float(data_a[p.a_offset + idx]) - mean) * inv_std;
+                if (w_mode == 2u) {
+                    y *= data_w[p.w_offset + idx];
+                } else if (w_mode != 0u) {
+                    y *= wc;
+                }
+                if (b_mode == 2u) {
+                    y += data_b[p.b_offset + idx];
+                } else if (b_mode != 0u) {
+                    y += bc;
+                }
+                if (do_silu) {
+                    y = y / (1.0f + exp(-y));
+                }
+                data_d[p.d_offset + idx] = D_TYPE(y);
+            }
+        }
+    } else {
+        const uint elem_base  = (batch * p.n_channels + c0) * p.spatial;
+        const uint elem_count = (c1 - c0) * p.spatial;
+        const uint chunk      = (elem_count + p.split_k - 1u) / p.split_k;
+        const uint lo         = split_id * chunk;
+        const uint hi         = min(lo + chunk, elem_count);
+        for (uint i = lo + tid; i < hi; i += GN_BLOCK_SIZE) {
+            const uint idx = elem_base + i;
+            float y = (float(data_a[p.a_offset + idx]) - mean) * inv_std;
+            if (w_mode != 0u) {
+                const uint w_idx = (w_mode == 2u) ? idx : ((w_mode == 1u) ? (c0 + i / p.spatial) : 0u);
+                y *= data_w[p.w_offset + w_idx];
+            }
+            if (b_mode != 0u) {
+                const uint b_idx = (b_mode == 2u) ? idx : ((b_mode == 1u) ? (c0 + i / p.spatial) : 0u);
+                y += data_b[p.b_offset + b_idx];
+            }
+            if (do_silu) {
+                y = y / (1.0f + exp(-y));
+            }
+            data_d[p.d_offset + idx] = D_TYPE(y);
+        }
+    }
+}
+#endif
+
+#else // Legacy 1-WG group_norm_f32
+
 #include "generic_head.glsl"
 #include "types.glsl"
 
@@ -68,3 +357,5 @@ void main() {
         data_d[col] *= D_TYPE(scale);
     }
 }
+
+#endif

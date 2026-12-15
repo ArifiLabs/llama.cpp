@@ -987,6 +987,22 @@ struct vk_op_rms_norm_mul_q8_push_constants {
 };
 static_assert(sizeof(vk_op_rms_norm_mul_q8_push_constants) <= 128, "rms_norm_mul_q8 pc > 128B");
 
+struct vk_op_group_norm_push_constants {
+    uint32_t spatial;
+    uint32_t n_channels;
+    uint32_t n_groups;
+    uint32_t ch_per_group;
+    uint32_t total_groups;
+    uint32_t split_k;
+    float    eps;
+    uint32_t flags;
+    uint32_t a_offset;
+    uint32_t d_offset;
+    uint32_t w_offset;
+    uint32_t b_offset;
+};
+static_assert(sizeof(vk_op_group_norm_push_constants) <= 128, "group_norm pc > 128B");
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;

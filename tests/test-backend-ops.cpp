@@ -10970,6 +10970,65 @@ struct test_group_norm_mul_add : public test_case {
     }
 };
 
+// ArifiLabs T1-37: multi-WG GROUP_NORM + channel-broadcast MUL + ADD + optional SILU (Overtone / U-Net ResBlock)
+struct test_group_norm_fused : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const int num_groups;
+    const float eps;
+    const bool ch_broadcast;
+    const bool with_mul;
+    const bool with_add;
+    const bool with_silu;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GROUP_NORM_FUSED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, ne, num_groups, eps) +
+               ",ch=" + std::to_string(ch_broadcast) +
+               ",mul=" + std::to_string(with_mul) +
+               ",add=" + std::to_string(with_add) +
+               ",silu=" + std::to_string(with_silu);
+    }
+
+    test_group_norm_fused(std::array<int64_t, 4> ne, int num_groups, float eps,
+                          bool ch_broadcast, bool with_mul, bool with_add, bool with_silu)
+        : type(GGML_TYPE_F32), ne(ne), num_groups(num_groups), eps(eps),
+          ch_broadcast(ch_broadcast), with_mul(with_mul), with_add(with_add), with_silu(with_silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * cur = ggml_group_norm(ctx, a, num_groups, eps);
+        if (with_mul) {
+            std::array<int64_t, 4> wne = ch_broadcast ? std::array<int64_t, 4>{1, 1, ne[2], 1} : ne;
+            ggml_tensor * w = ggml_new_tensor(ctx, type, 4, wne.data());
+            ggml_set_name(w, "w");
+            cur = ggml_mul(ctx, cur, w);
+        }
+        if (with_add) {
+            std::array<int64_t, 4> bne = ch_broadcast ? std::array<int64_t, 4>{1, 1, ne[2], 1} : ne;
+            ggml_tensor * b = ggml_new_tensor(ctx, type, 4, bne.data());
+            ggml_set_name(b, "b");
+            cur = ggml_add(ctx, cur, b);
+        }
+        if (with_silu) {
+            cur = ggml_silu(ctx, cur);
+        }
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+};
+
 // GGML_OP_L2_NORM x N: independent same-shape norms in one graph (strided qkv views or
 // contiguous), consuming adds nested so the norms stay adjacent in the graph.
 struct test_l2_norm_batch : public test_case {
@@ -14837,6 +14896,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // ArifiLabs T1-37: multi-WG GROUP_NORM + channel-broadcast MUL/ADD/SILU parity
+    test_cases.emplace_back(new test_group_norm_fused({64, 64, 64, 1},   8, 1e-5f, true,  true,  true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({64, 64, 64, 1},   8, 1e-5f, true,  true,  true,  false));
+    test_cases.emplace_back(new test_group_norm_fused({64, 64, 64, 1},   8, 1e-5f, true,  true,  false, true));
+    test_cases.emplace_back(new test_group_norm_fused({64, 64, 64, 1},   8, 1e-5f, true,  false, true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({64, 64, 64, 1},   8, 1e-5f, true,  false, false, true));
+    test_cases.emplace_back(new test_group_norm_fused({33, 47, 16, 2},   4, 1e-6f, true,  true,  true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({16, 16, 10, 1},   3, 1e-5f, true,  true,  true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({32,  4, 16, 1},   4, 1e-5f, true,  true,  true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({64, 32, 32, 1},   8, 1e-5f, false, true,  true,  true));
+    test_cases.emplace_back(new test_group_norm_fused({255, 128, 64, 1}, 8, 1e-5f, true,  true,  true,  true));
+
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -17336,6 +17407,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, false, true,  true));
     test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NORMAL, GGML_TYPE_F16, true,  true,  true));
     test_cases.emplace_back(new test_rope_set_rows_3d(128, 2, 1, 3, 1, GGML_ROPE_TYPE_NEOX,   GGML_TYPE_F16, false, false, true));
+
+    // ArifiLabs T1-37 perf cases: Overtone 48 kHz GROUP_NORM + MUL + ADD + SILU hot shapes
+    test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {255, 1024, 64, 1}, 8, 1e-5f));
+    test_cases.emplace_back(new test_group_norm_fused({255, 1024, 64, 1}, 8, 1e-5f, true, true, true, true));
+    test_cases.emplace_back(new test_group_norm_fused({128,  512, 128, 1}, 8, 1e-5f, true, true, true, true));
+    test_cases.emplace_back(new test_group_norm_fused({255, 1024, 64, 1}, 8, 1e-5f, true, true, true, false));
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {

@@ -1166,6 +1166,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
+    vk_pipeline pipeline_group_norm_stats_f32;
+    vk_pipeline pipeline_group_norm_apply_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
@@ -1777,6 +1779,7 @@ struct ggml_backend_vk_context {
     bool fused_gate_up_swiglu_cm1 {};
     bool fused_gate_up_swiglu_wmma {};
     bool fused_mm_hc_pre_gated {};
+    bool fused_group_norm {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,

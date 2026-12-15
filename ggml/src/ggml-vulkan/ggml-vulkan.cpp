@@ -6094,6 +6094,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_group_norm_stats_f32, "group_norm_stats_f32", group_norm_stats_f32_len, group_norm_stats_f32_data, "main", 2, sizeof(vk_op_group_norm_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_group_norm_apply_f32, "group_norm_apply_f32", group_norm_apply_f32_len, group_norm_apply_f32_data, "main", 5, sizeof(vk_op_group_norm_push_constants), {1, 1, 1}, {}, 1);
 
     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
     const uint32_t rms_set_rows_block_size = 128;
@@ -18978,16 +18980,219 @@ void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
 }
 
-void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    const int * int_op_params = (const int *)dst->op_params;
-    const float * float_op_params = (const float *)dst->op_params;
+static bool arifi_gn_opt_env() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_GROUP_NORM_OPT");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
 
-    const uint32_t num_groups = int_op_params[0];
+static uint32_t arifi_gn_operand_mode(const ggml_tensor * base, const ggml_tensor * op) {
+    if (!op || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return 0u;
+    }
+    if (ggml_are_same_shape(base, op)) {
+        return 2u; // full elementwise
+    }
+    if (op->ne[0] == 1 && op->ne[1] == 1 && op->ne[2] == base->ne[2] && op->ne[3] == 1) {
+        return 1u; // channel broadcast [1, 1, C, 1]
+    }
+    if (ggml_nelements(op) == 1) {
+        return 3u; // scalar
+    }
+    return 0u;
+}
+
+struct arifi_gn_chain {
+    const ggml_tensor * w = nullptr;
+    const ggml_tensor * b = nullptr;
+    ggml_tensor * dst = nullptr;
+    uint32_t w_mode = 0u;
+    uint32_t b_mode = 0u;
+    bool do_silu = false;
+    int extra_ops = 0;
+    const char * fusion_name = nullptr;
+};
+
+static bool arifi_match_group_norm_chain(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, arifi_gn_chain & out) {
+    out = {};
+    if (!arifi_gn_opt_env() || cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * gn = cgraph->nodes[node_idx];
+    if (gn->op != GGML_OP_GROUP_NORM || gn->type != GGML_TYPE_F32 || gn->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(gn->src[0]) || !ggml_is_contiguous(gn)) {
+        return false;
+    }
+    const uint32_t num_groups = (uint32_t) ((const int *) gn->op_params)[0];
+    const uint64_t total_groups = (uint64_t) num_groups * (uint64_t) gn->src[0]->ne[3];
+    if (num_groups == 0u || total_groups > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return false;
+    }
+
+    auto try_chain = [&](std::initializer_list<enum ggml_op> ops, bool has_mul, bool has_add, bool has_silu, const char * name) -> bool {
+        if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+            return false;
+        }
+        int cur_i = node_idx;
+        ggml_tensor * cur = gn;
+        const ggml_tensor * w = nullptr;
+        const ggml_tensor * b = nullptr;
+        uint32_t wm = 0u;
+        uint32_t bm = 0u;
+        if (has_mul) {
+            ggml_tensor * mul = cgraph->nodes[++cur_i];
+            if (mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
+                return false;
+            }
+            const ggml_tensor * other = (mul->src[0] == cur) ? mul->src[1] : (mul->src[1] == cur ? mul->src[0] : nullptr);
+            if (!other || (mul->src[1] == cur && !ggml_are_same_shape(mul->src[0], cur))) {
+                return false;
+            }
+            wm = arifi_gn_operand_mode(gn, other);
+            if (wm == 0u) {
+                return false;
+            }
+            w = other;
+            cur = mul;
+        }
+        if (has_add) {
+            ggml_tensor * add = cgraph->nodes[++cur_i];
+            if (add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add)) {
+                return false;
+            }
+            const ggml_tensor * other = (add->src[0] == cur) ? add->src[1] : (add->src[1] == cur ? add->src[0] : nullptr);
+            if (!other || (add->src[1] == cur && !ggml_are_same_shape(add->src[0], cur))) {
+                return false;
+            }
+            bm = arifi_gn_operand_mode(gn, other);
+            if (bm == 0u) {
+                return false;
+            }
+            b = other;
+            cur = add;
+        }
+        if (has_silu) {
+            ggml_tensor * act = cgraph->nodes[++cur_i];
+            if (act->op != GGML_OP_UNARY || ggml_get_unary_op(act) != GGML_UNARY_OP_SILU ||
+                act->src[0] != cur || act->type != GGML_TYPE_F32 || !ggml_is_contiguous(act)) {
+                return false;
+            }
+            cur = act;
+        }
+        out.w = w;
+        out.b = b;
+        out.dst = cur;
+        out.w_mode = wm;
+        out.b_mode = bm;
+        out.do_silu = has_silu;
+        out.extra_ops = (int) ops.size() - 1;
+        out.fusion_name = name;
+        return true;
+    };
+
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY }, true,  true,  true,  "GROUP_NORM_MUL_ADD_SILU")) return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD },                true,  true,  false, "GROUP_NORM_MUL_ADD"))      return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_UNARY },              true,  false, true,  "GROUP_NORM_MUL_SILU"))     return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_ADD, GGML_OP_UNARY },              false, true,  true,  "GROUP_NORM_ADD_SILU"))     return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_MUL },                             true,  false, false, "GROUP_NORM_MUL"))          return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_ADD },                             false, true,  false, "GROUP_NORM_ADD"))          return true;
+    if (try_chain({ GGML_OP_GROUP_NORM, GGML_OP_UNARY },                           false, false, true,  "GROUP_NORM_SILU"))         return true;
+    return false;
+}
+
+void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * gn = cgraph->nodes[node_idx];
+    const ggml_tensor * src0 = gn->src[0];
+    const int * int_op_params = (const int *)gn->op_params;
+    const float * float_op_params = (const float *)gn->op_params;
+
+    const uint32_t num_groups = (uint32_t) int_op_params[0];
     const float eps = float_op_params[1];
-    const uint32_t group_size = src0->ne[0] * src0->ne[1] * ((src0->ne[2] + num_groups - 1) / num_groups);
-    const uint32_t num_workgroups = num_groups * src0->ne[3];
+    const uint64_t spatial64 = (uint64_t) src0->ne[0] * (uint64_t) src0->ne[1];
+    const uint32_t n_channels = (uint32_t) src0->ne[2];
+    const uint32_t ch_per_group = (n_channels + num_groups - 1u) / num_groups;
+    const uint64_t total_groups64 = (uint64_t) num_groups * (uint64_t) src0->ne[3];
+    const uint64_t elem_per_group = spatial64 * (uint64_t) ch_per_group;
 
-    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_GROUP_NORM, { group_size, num_workgroups, eps, 0.0f, 0.0f, 0.0f });
+    arifi_gn_chain chain;
+    bool fused = false;
+    if (ctx->fused_group_norm && ctx->num_additional_fused_ops > 0) {
+        fused = arifi_match_group_norm_chain(ctx, cgraph, node_idx, chain);
+        GGML_ASSERT(fused && chain.extra_ops == ctx->num_additional_fused_ops);
+    } else {
+        chain.dst = gn;
+    }
+
+    const bool use_multi = arifi_gn_opt_env() &&
+                           src0->type == GGML_TYPE_F32 && chain.dst->type == GGML_TYPE_F32 &&
+                           ggml_is_contiguous(src0) && ggml_is_contiguous(chain.dst) &&
+                           spatial64 <= UINT32_MAX && total_groups64 > 0u &&
+                           total_groups64 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+                           (fused || elem_per_group >= 4096u || (n_channels % num_groups) != 0u);
+
+    if (!use_multi) {
+        const uint32_t group_size = (uint32_t) elem_per_group;
+        const uint32_t num_workgroups = (uint32_t) total_groups64;
+        ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, gn, GGML_OP_GROUP_NORM, { group_size, num_workgroups, eps, 0.0f, 0.0f, 0.0f });
+        return;
+    }
+
+    const uint32_t total_groups = (uint32_t) total_groups64;
+    const uint32_t spatial = (uint32_t) spatial64;
+    const uint32_t cus = std::max(ctx->device->shader_core_count, 16u);
+    const uint32_t target_wgs = std::max(128u, cus * 12u);
+    uint32_t split_k = std::max(1u, (target_wgs + total_groups - 1u) / total_groups);
+    const bool spatial_split = (spatial >= 256u);
+    const uint64_t split_axis = spatial_split ? spatial64 : elem_per_group;
+    // Keep at least 1024 elements per WG so Pass 1 + Pass 2 stay memory-bandwidth saturated
+    const uint32_t max_useful_split = std::max(1u, (uint32_t) std::min<uint64_t>(64u, split_axis / 1024u));
+    split_k = std::min(split_k, max_useful_split);
+    split_k = std::clamp(split_k, 1u, 64u);
+
+    const uint64_t partials_bytes = (uint64_t) total_groups * (uint64_t) split_k * 4u * sizeof(float);
+    if (ctx->prealloc_size_x < partials_bytes || ctx->prealloc_x == nullptr) {
+        ctx->prealloc_size_x = std::max<uint64_t>(ctx->prealloc_size_x, partials_bytes);
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+
+    vk_pipeline pl_stats = ctx->device->pipeline_group_norm_stats_f32;
+    vk_pipeline pl_apply = ctx->device->pipeline_group_norm_apply_f32;
+    GGML_ASSERT(pl_stats != nullptr && pl_apply != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pl_stats, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pl_apply, 1);
+
+    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0, true);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, chain.dst, true);
+    vk_subbuffer d_W = chain.w ? ggml_vk_tensor_subbuffer(ctx, chain.w, true) : d_A;
+    vk_subbuffer d_B = chain.b ? ggml_vk_tensor_subbuffer(ctx, chain.b, true) : d_A;
+    vk_subbuffer d_P = { ctx->prealloc_x, 0, partials_bytes };
+
+    const uint32_t flags = (chain.w_mode & 3u) | ((chain.b_mode & 3u) << 2u) |
+                           (chain.do_silu ? 16u : 0u) | (spatial_split ? 32u : 0u);
+    const vk_op_group_norm_push_constants pc = {
+        spatial,
+        n_channels,
+        num_groups,
+        ch_per_group,
+        total_groups,
+        split_k,
+        eps,
+        flags,
+        (uint32_t) (get_misalign_bytes(ctx, src0) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, chain.dst) / sizeof(float)),
+        chain.w ? (uint32_t) (get_misalign_bytes(ctx, chain.w) / sizeof(float)) : 0u,
+        chain.b ? (uint32_t) (get_misalign_bytes(ctx, chain.b) / sizeof(float)) : 0u,
+    };
+
+    if (ctx->prealloc_x_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    ggml_vk_dispatch_pipeline(ctx, subctx, pl_stats, { d_A, d_P }, pc, { split_k, total_groups, 1u });
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pl_apply, { d_A, d_P, d_W, d_B, d_D }, pc, { split_k, total_groups, 1u });
+    ctx->prealloc_x_need_sync = true;
 }
 
 static uint32_t ggml_vk_rms_num_partials(ggml_backend_vk_context * ctx, const ggml_tensor *node) {
@@ -22387,7 +22592,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_GROUP_NORM:
-        ggml_vk_group_norm(ctx, compute_ctx, src0, node);
+        ggml_vk_group_norm(ctx, compute_ctx, cgraph, node_idx);
 
         break;
     case GGML_OP_RMS_NORM:
@@ -28891,6 +29096,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_gate_up_swiglu_cm1 = false;
         ctx->fused_gate_up_swiglu_wmma = false;
         ctx->fused_mm_hc_pre_gated = false;
+        ctx->fused_group_norm = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_NONE;
         const char *fusion_string {};
@@ -29076,6 +29282,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "RMS_NORM_SCALE";
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (arifi_gn_chain gn_chain; arifi_match_group_norm_chain(ctx, cgraph, i, gn_chain)) {
+                ctx->num_additional_fused_ops = gn_chain.extra_ops;
+                ctx->fused_group_norm = true;
+                fusion_string = gn_chain.fusion_name;
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
             } else if (ggml_can_fuse_subgraph(cgraph, i, shexp_gate_add2_pattern, { i + 3 }) &&
                        ggml_check_edges(cgraph, i, shexp_gate_add2_edges) &&
                        ggml_vk_can_fuse_shexp_gate_add(cgraph, i, true)) {
@@ -29235,6 +29446,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     ctx->fused_gate_up_swiglu_cm1 = false;
                     ctx->fused_gate_up_swiglu_wmma = false;
                     ctx->fused_mm_hc_pre_gated = false;
+                    ctx->fused_group_norm = false;
                     ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                     ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_NONE;
                     fusion_string = nullptr;
@@ -29308,6 +29520,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_gate_up_swiglu_cm1 = false;
                 ctx->fused_gate_up_swiglu_wmma = false;
                 ctx->fused_mm_hc_pre_gated = false;
+                ctx->fused_group_norm = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
