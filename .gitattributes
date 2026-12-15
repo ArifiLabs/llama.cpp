@@ -1,0 +1,35 @@
+# ArifiLabs llama.cpp line-ending governance (Phase 0 — Engine v2 Roadmap)
+# Prevents Windows (X1) <-> Linux (SER7) CRLF/LF patch drift across all code, shaders, scripts, and docs.
+* text=auto eol=lf
+
+*.c     text eol=lf
+*.cc    text eol=lf
+*.cpp   text eol=lf
+*.cxx   text eol=lf
+*.h     text eol=lf
+*.hpp   text eol=lf
+*.comp  text eol=lf
+*.glsl  text eol=lf
+*.metal text eol=lf
+*.cu    text eol=lf
+*.cuh   text eol=lf
+*.py    text eol=lf
+*.sh    text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+*.gguf  binary
+*.df11  binary
+*.png   binary
+*.jpg   binary
+*.webp  binary
+*.wav   binary
+*.mp4   binary

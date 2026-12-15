@@ -121,6 +121,17 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
         hparams.indexer_kpool = r;
     }
+    // MTP sidecars overlaid via --shard onto a base GGUF without MTP metadata leave dsv4_compress_ratios[il] == 0
+    // even when the MTP block ships QSA indexer weights (e.g. Qwen3.8-Flash-Next blk.48.indexer.k_proj.weight).
+    // Inherit the model's shared QSA compress ratio so build_inp_kpool() and build_layer_attn() agree.
+    if (hparams.indexer_kpool > 0) {
+        for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+            if (hparams.dsv4_compress_ratios[il] == 0 &&
+                ml.get_tensor_meta(format("blk.%u.indexer.k_proj.weight", il).c_str()) != nullptr) {
+                hparams.dsv4_compress_ratios[il] = hparams.indexer_kpool;
+            }
+        }
+    }
     if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
         throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
                                         hparams.indexer_kpool, hparams.indexer_top_k));
@@ -1190,7 +1201,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const bool kv_only = n_outputs == 0 && cparams.embeddings_nextn_masked && qwen4exp_mtp_kv_only() > 0;
 
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && layer.index_k_proj != nullptr) {
+    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0 && layer.index_k_proj != nullptr) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb, kv_only);
