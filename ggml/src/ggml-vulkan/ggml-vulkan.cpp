@@ -6102,6 +6102,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
 #define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
+    ggml_vk_create_pipeline2(device, device->pipeline_norm_affine_f32, "norm_affine_f32", RMS_SHADER(norm_affine_f32), "main", 4, sizeof(vk_op_norm_affine_push_constants), {1, 1, 1}, {}, 1, true, rms_subgroups);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_add_f32, "mul_add_f32", mul_add_f32_len, mul_add_f32_data, "main", 4, sizeof(vk_op_mul_add_push_constants), {1, 1, 1}, {}, 1, true);
     // 128/256/512 block sizes, picked by row length
     for (uint32_t i = 0; i < 3; ++i) {
         const uint32_t block_size = 128u << i;
@@ -18993,12 +18995,220 @@ void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const 
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SILU_BACK, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f, 0.0f, 0.0f });
 }
 
-void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    float * op_params = (float *)dst->op_params;
-    vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
-    p.param1 = op_params[0];
+static bool arifi_norm_affine_opt_env() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_NORM_AFFINE_OPT");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
 
-    ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
+static bool arifi_bcast_strides_f32(const ggml_tensor * base, const ggml_tensor * op, uint32_t s[4]) {
+    if (!base || !op || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    uint64_t max_elem = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (op->ne[k] == 1) {
+            s[k] = 0u;
+        } else if (op->ne[k] == base->ne[k]) {
+            if ((op->nb[k] % sizeof(float)) != 0) {
+                return false;
+            }
+            const uint64_t stride = op->nb[k] / sizeof(float);
+            if (stride > UINT32_MAX) {
+                return false;
+            }
+            s[k] = (uint32_t) stride;
+            max_elem += (uint64_t) (base->ne[k] - 1) * stride;
+        } else {
+            return false;
+        }
+    }
+    return max_elem <= UINT32_MAX;
+}
+
+static bool arifi_tensor_f32_elem_strides_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * t, uint32_t s[4], uint32_t & off) {
+    if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const size_t mis = get_misalign_bytes(ctx, t);
+    if ((mis % sizeof(float)) != 0 || (mis / sizeof(float)) > UINT32_MAX) {
+        return false;
+    }
+    off = (uint32_t) (mis / sizeof(float));
+    uint64_t max_elem = off;
+    s[0] = 1u;
+    for (int k = 1; k < 4; ++k) {
+        if ((t->nb[k] % sizeof(float)) != 0) {
+            return false;
+        }
+        const uint64_t stride = t->nb[k] / sizeof(float);
+        if (stride > UINT32_MAX) {
+            return false;
+        }
+        s[k] = (uint32_t) stride;
+        if (t->ne[k] > 1) {
+            max_elem += (uint64_t) (t->ne[k] - 1) * stride;
+        }
+    }
+    if (t->ne[0] > 1) {
+        max_elem += (uint64_t) (t->ne[0] - 1);
+    }
+    return max_elem <= UINT32_MAX;
+}
+
+struct arifi_norm_affine_chain {
+    const ggml_tensor * w = nullptr;
+    const ggml_tensor * b = nullptr;
+    ggml_tensor * dst = nullptr;
+    int extra_ops = 0;
+    const char * fusion_name = nullptr;
+};
+
+static bool arifi_match_norm_affine(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, arifi_norm_affine_chain & out) {
+    out = {};
+    if (!arifi_norm_affine_opt_env() || cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * norm = cgraph->nodes[node_idx];
+    if (norm->op != GGML_OP_NORM || norm->type != GGML_TYPE_F32 || norm->src[0] == nullptr ||
+        norm->src[0]->type != GGML_TYPE_F32 || norm->src[0]->ne[0] <= 0 || norm->src[0]->ne[0] > UINT32_MAX) {
+        return false;
+    }
+    uint32_t a_s[4], d_s[4], a_off = 0, d_off = 0;
+    if (!arifi_tensor_f32_elem_strides_ok(ctx, norm->src[0], a_s, a_off)) {
+        return false;
+    }
+    const uint64_t total_rows = (uint64_t) norm->ne[1] * (uint64_t) norm->ne[2] * (uint64_t) norm->ne[3];
+    if (total_rows == 0 || total_rows > UINT32_MAX ||
+        total_rows > 32768ull * (uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return false;
+    }
+
+    auto try_chain = [&](std::initializer_list<enum ggml_op> ops, bool has_mul, bool has_add, const char * name) -> bool {
+        if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+            return false;
+        }
+        int cur_i = node_idx;
+        ggml_tensor * cur = norm;
+        const ggml_tensor * w = nullptr;
+        const ggml_tensor * b = nullptr;
+        uint32_t tmp_s[4];
+        if (has_mul) {
+            ggml_tensor * mul = cgraph->nodes[++cur_i];
+            if (mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(norm, mul) || mul->src[0] == mul->src[1]) {
+                return false;
+            }
+            const ggml_tensor * other = (mul->src[0] == cur) ? mul->src[1] : (mul->src[1] == cur ? mul->src[0] : nullptr);
+            if (!other || !arifi_bcast_strides_f32(norm, other, tmp_s)) {
+                return false;
+            }
+            const size_t mis = get_misalign_bytes(ctx, other);
+            if ((mis % sizeof(float)) != 0 || (mis / sizeof(float)) > UINT32_MAX) {
+                return false;
+            }
+            w = other;
+            cur = mul;
+        }
+        if (has_add) {
+            ggml_tensor * add = cgraph->nodes[++cur_i];
+            if (add->type != GGML_TYPE_F32 || !ggml_are_same_shape(norm, add) || add->src[0] == add->src[1]) {
+                return false;
+            }
+            const ggml_tensor * other = (add->src[0] == cur) ? add->src[1] : (add->src[1] == cur ? add->src[0] : nullptr);
+            if (!other || !arifi_bcast_strides_f32(norm, other, tmp_s)) {
+                return false;
+            }
+            const size_t mis = get_misalign_bytes(ctx, other);
+            if ((mis % sizeof(float)) != 0 || (mis / sizeof(float)) > UINT32_MAX) {
+                return false;
+            }
+            b = other;
+            cur = add;
+        }
+        if (!arifi_tensor_f32_elem_strides_ok(ctx, cur, d_s, d_off)) {
+            return false;
+        }
+        out.w = w;
+        out.b = b;
+        out.dst = cur;
+        out.extra_ops = (int) ops.size() - 1;
+        out.fusion_name = name;
+        return true;
+    };
+
+    if (try_chain({ GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, true,  true,  "NORM_MUL_ADD")) return true;
+    if (try_chain({ GGML_OP_NORM, GGML_OP_MUL },              true,  false, "NORM_MUL"))     return true;
+    if (try_chain({ GGML_OP_NORM, GGML_OP_ADD },              false, true,  "NORM_ADD"))     return true;
+    return false;
+}
+
+void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * src0 = norm->src[0];
+    const float eps = ggml_get_op_params_f32(norm, 0);
+
+    arifi_norm_affine_chain chain;
+    bool fused = false;
+    if (ctx->fused_norm_affine && ctx->num_additional_fused_ops > 0) {
+        fused = arifi_match_norm_affine(ctx, cgraph, node_idx, chain);
+        GGML_ASSERT(fused && chain.extra_ops == ctx->num_additional_fused_ops);
+    } else {
+        chain.dst = norm;
+    }
+
+    uint32_t a_s[4] = {}, d_s[4] = {}, a_off = 0, d_off = 0;
+    const uint64_t total_rows = (uint64_t) norm->ne[1] * (uint64_t) norm->ne[2] * (uint64_t) norm->ne[3];
+    const bool use_fast = arifi_norm_affine_opt_env() &&
+                          src0->ne[0] > 0 && src0->ne[0] <= UINT32_MAX &&
+                          total_rows > 0 && total_rows <= UINT32_MAX &&
+                          total_rows <= 32768ull * (uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+                          arifi_tensor_f32_elem_strides_ok(ctx, src0, a_s, a_off) &&
+                          arifi_tensor_f32_elem_strides_ok(ctx, chain.dst, d_s, d_off);
+
+    if (!use_fast) {
+        GGML_ASSERT(!fused);
+        vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, norm);
+        p.param1 = eps;
+        ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, norm, GGML_OP_NORM, std::move(p));
+        return;
+    }
+
+    uint32_t w_s[4] = {}, b_s[4] = {};
+    if (chain.w) {
+        GGML_ASSERT(arifi_bcast_strides_f32(norm, chain.w, w_s));
+    }
+    if (chain.b) {
+        GGML_ASSERT(arifi_bcast_strides_f32(norm, chain.b, b_s));
+    }
+
+    vk_pipeline pl = ctx->device->pipeline_norm_affine_f32;
+    GGML_ASSERT(pl != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pl, 1);
+
+    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, src0, true);
+    vk_subbuffer d_W = chain.w ? ggml_vk_tensor_subbuffer(ctx, chain.w, true) : d_A;
+    vk_subbuffer d_B = chain.b ? ggml_vk_tensor_subbuffer(ctx, chain.b, true) : d_A;
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, chain.dst, true);
+
+    const vk_op_norm_affine_push_constants pc = {
+        (uint32_t) norm->ne[0], (uint32_t) norm->ne[1], (uint32_t) norm->ne[2], (uint32_t) norm->ne[3],
+        a_s[1], a_s[2], a_s[3],
+        d_s[1], d_s[2], d_s[3],
+        w_s[0], w_s[1], w_s[2], w_s[3],
+        b_s[0], b_s[1], b_s[2], b_s[3],
+        a_off,
+        chain.w ? (uint32_t) (get_misalign_bytes(ctx, chain.w) / sizeof(float)) : 0u,
+        chain.b ? (uint32_t) (get_misalign_bytes(ctx, chain.b) / sizeof(float)) : 0u,
+        d_off,
+        eps,
+        (chain.w ? 1u : 0u) | (chain.b ? 2u : 0u),
+    };
+
+    const uint32_t wg_x = (total_rows <= 32768ull) ? (uint32_t) total_rows : 32768u;
+    const uint32_t wg_y = (uint32_t) ((total_rows + 32767ull) / 32768ull);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pl, { d_A, d_W, d_B, d_D }, pc, { wg_x, wg_y, 1u });
 }
 
 static bool arifi_gn_opt_env() {
@@ -20678,6 +20888,65 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
 
     std::array<uint32_t, 3> elements = { pc.ne0, pc.ne1, 1 };
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, elements);
+}
+
+static bool arifi_mul_add_fuse_env() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_ARIFI_MUL_ADD_FUSE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
+
+static void ggml_vk_mul_add_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 0];
+    ggml_tensor *       add = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * a   = mul->src[0];
+    const ggml_tensor * b   = mul->src[1];
+    const ggml_tensor * c   = (add->src[0] == mul) ? add->src[1] : add->src[0];
+
+    uint32_t a_s[4] = {}, b_s[4] = {}, c_s[4] = {}, d_s[4] = {}, d_off = 0;
+    GGML_ASSERT(arifi_bcast_strides_f32(add, a, a_s));
+    GGML_ASSERT(arifi_bcast_strides_f32(add, b, b_s));
+    GGML_ASSERT(arifi_bcast_strides_f32(add, c, c_s));
+    GGML_ASSERT(arifi_tensor_f32_elem_strides_ok(ctx, add, d_s, d_off));
+
+    const uint64_t ne64 = (uint64_t) ggml_nelements(add);
+    GGML_ASSERT(ne64 > 0 && ne64 <= UINT32_MAX);
+    const uint32_t ne = (uint32_t) ne64;
+
+    vk_pipeline pl = ctx->device->pipeline_mul_add_f32;
+    GGML_ASSERT(pl != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pl, 1);
+
+    vk_subbuffer d_A = ggml_vk_tensor_subbuffer(ctx, a, true);
+    vk_subbuffer d_B = ggml_vk_tensor_subbuffer(ctx, b, true);
+    vk_subbuffer d_C = ggml_vk_tensor_subbuffer(ctx, c, true);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, add, true);
+
+    const bool all_flat = ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                          ggml_is_contiguous(c) && ggml_is_contiguous(add) &&
+                          ggml_are_same_shape(a, add) && ggml_are_same_shape(b, add) &&
+                          ggml_are_same_shape(c, add);
+
+    const vk_op_mul_add_push_constants pc = {
+        ne,
+        (uint32_t) add->ne[0], (uint32_t) add->ne[1], (uint32_t) add->ne[2],
+        a_s[0], a_s[1], a_s[2], a_s[3],
+        b_s[0], b_s[1], b_s[2], b_s[3],
+        c_s[0], c_s[1], c_s[2], c_s[3],
+        d_s[1], d_s[2], d_s[3],
+        (uint32_t) (get_misalign_bytes(ctx, a) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, b) / sizeof(float)),
+        (uint32_t) (get_misalign_bytes(ctx, c) / sizeof(float)),
+        d_off,
+        all_flat ? 1u : 0u,
+    };
+
+    const uint64_t total_wgs = (ne64 + 1023ull) / 1024ull;
+    const uint32_t wg_x = (total_wgs <= 32768ull) ? (uint32_t) total_wgs : 32768u;
+    const uint32_t wg_y = (uint32_t) ((total_wgs + 32767ull) / 32768ull);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pl, { d_A, d_B, d_C, d_D }, pc, { wg_x, wg_y, 1u });
 }
 
 // arifi v1.2.1: fused MoE weighted expert reduction: MUL(experts, weights) + K*VIEW + (K-1)*ADD
@@ -22549,6 +22818,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_rms_norm_mul_gated(ctx, compute_ctx, node);
         } else if (ctx->fused_moe_weighted_sum) {
             ggml_vk_moe_weighted_sum_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->fused_mul_add) {
+            ggml_vk_mul_add_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -22654,7 +22925,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_NORM:
-        ggml_vk_norm(ctx, compute_ctx, src0, node);
+        ggml_vk_norm(ctx, compute_ctx, cgraph, node_idx);
 
         break;
     case GGML_OP_GROUP_NORM:
@@ -25330,6 +25601,60 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
     // so every operand must be contiguous.
     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(add) ||
         !ggml_is_contiguous(a) || !ggml_is_contiguous(inv_b)) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_vk_can_fuse_mul_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!arifi_mul_add_fuse_env() || !ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_ADD })) {
+        return false;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+
+    // Preserve LLM ADD_RMS_NORM / ADD_RMS_NORM_MUL_Q8 fusions starting at `add`
+    if (node_idx + 2 < cgraph->n_nodes &&
+        cgraph->nodes[node_idx + 2]->op == GGML_OP_RMS_NORM &&
+        cgraph->nodes[node_idx + 2]->src[0] == add) {
+        if (ggml_vk_can_fuse_add_rms_norm_mul_q8(ctx, cgraph, node_idx + 1) ||
+            (ctx->device->add_rms_fusion && ggml_vk_add_rms_rows_ok(ctx, cgraph, node_idx + 1, cgraph->nodes[node_idx + 2]))) {
+            return false;
+        }
+    }
+
+    if (mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || add->src[0] == add->src[1]) {
+        return false;
+    }
+    const ggml_tensor * a = mul->src[0];
+    const ggml_tensor * b = mul->src[1];
+    const ggml_tensor * c = (add->src[0] == mul) ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+    if (!a || !b || !c) {
+        return false;
+    }
+
+    uint32_t tmp_s[4], d_s[4], d_off = 0;
+    if (!arifi_bcast_strides_f32(add, a, tmp_s) ||
+        !arifi_bcast_strides_f32(add, b, tmp_s) ||
+        !arifi_bcast_strides_f32(add, c, tmp_s) ||
+        !arifi_tensor_f32_elem_strides_ok(ctx, add, d_s, d_off)) {
+        return false;
+    }
+    const size_t ma = get_misalign_bytes(ctx, a);
+    const size_t mb = get_misalign_bytes(ctx, b);
+    const size_t mc = get_misalign_bytes(ctx, c);
+    if ((ma % sizeof(float)) != 0 || (ma / sizeof(float)) > UINT32_MAX ||
+        (mb % sizeof(float)) != 0 || (mb / sizeof(float)) > UINT32_MAX ||
+        (mc % sizeof(float)) != 0 || (mc / sizeof(float)) > UINT32_MAX) {
+        return false;
+    }
+
+    const uint64_t ne64 = (uint64_t) ggml_nelements(add);
+    if (ne64 == 0 || ne64 > UINT32_MAX) {
+        return false;
+    }
+    const uint64_t total_wgs = (ne64 + 1023ull) / 1024ull;
+    if (total_wgs > 32768ull * (uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
         return false;
     }
     return true;
@@ -29165,6 +29490,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_group_norm = false;
         ctx->fused_conv2d_bias = false;
         ctx->fused_conv2d_node = nullptr;
+        ctx->fused_norm_affine = false;
+        ctx->fused_mul_add = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_NONE;
         const char *fusion_string {};
@@ -29355,6 +29682,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_group_norm = true;
                 fusion_string = gn_chain.fusion_name;
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (arifi_norm_affine_chain na_chain; arifi_match_norm_affine(ctx, cgraph, i, na_chain)) {
+                ctx->num_additional_fused_ops = na_chain.extra_ops;
+                ctx->fused_norm_affine = true;
+                fusion_string = na_chain.fusion_name;
+                const bool d_contig = ggml_is_contiguous(na_chain.dst);
+                op_srcs_fused_elementwise[0] = d_contig && ggml_is_contiguous(cgraph->nodes[i]->src[0]);
+                for (int k = 1; k <= na_chain.extra_ops; ++k) {
+                    const ggml_tensor * nd   = cgraph->nodes[i + k];
+                    const ggml_tensor * prev = cgraph->nodes[i + k - 1];
+                    const ggml_tensor * oth  = (nd->src[0] == prev) ? nd->src[1] : nd->src[0];
+                    op_srcs_fused_elementwise[k] = d_contig && ggml_is_contiguous(oth);
+                }
             } else if (ggml_vk_can_fuse_conv2d_bias(cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_conv2d_bias = true;
@@ -29491,6 +29830,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else if (const char * ink_name = ggml_vk_try_fuse_inkling2(ctx, cgraph, i)) {
                 fusion_string = ink_name;
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_can_fuse_mul_add(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_mul_add = true;
+                fusion_string = "MUL_ADD";
+                const ggml_tensor * mul = cgraph->nodes[i];
+                const ggml_tensor * add = cgraph->nodes[i + 1];
+                const ggml_tensor * c   = (add->src[0] == mul) ? add->src[1] : add->src[0];
+                const bool d_contig = ggml_is_contiguous(add);
+                op_srcs_fused_elementwise[0] = d_contig && ggml_is_contiguous(mul->src[0]) && ggml_is_contiguous(mul->src[1]);
+                op_srcs_fused_elementwise[1] = d_contig && ggml_is_contiguous(c);
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
@@ -29524,6 +29873,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     ctx->fused_group_norm = false;
                     ctx->fused_conv2d_bias = false;
                     ctx->fused_conv2d_node = nullptr;
+                    ctx->fused_norm_affine = false;
+                    ctx->fused_mul_add = false;
                     ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                     ctx->fused_inkling2_mode = ggml_backend_vk_context::INKLING2_FUSE_NONE;
                     fusion_string = nullptr;
@@ -29600,6 +29951,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_group_norm = false;
                 ctx->fused_conv2d_bias = false;
                 ctx->fused_conv2d_node = nullptr;
+                ctx->fused_norm_affine = false;
+                ctx->fused_mul_add = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }

@@ -1003,6 +1003,30 @@ struct vk_op_group_norm_push_constants {
 };
 static_assert(sizeof(vk_op_group_norm_push_constants) <= 128, "group_norm pc > 128B");
 
+struct vk_op_norm_affine_push_constants {
+    uint32_t ne00, ne01, ne02, ne03;
+    uint32_t a_s1, a_s2, a_s3;
+    uint32_t d_s1, d_s2, d_s3;
+    uint32_t w_s0, w_s1, w_s2, w_s3;
+    uint32_t b_s0, b_s1, b_s2, b_s3;
+    uint32_t a_off, w_off, b_off, d_off;
+    float    eps;
+    uint32_t flags;
+};
+static_assert(sizeof(vk_op_norm_affine_push_constants) <= 128, "norm_affine pc > 128B");
+
+struct vk_op_mul_add_push_constants {
+    uint32_t ne;
+    uint32_t ne0, ne1, ne2;
+    uint32_t a_s0, a_s1, a_s2, a_s3;
+    uint32_t b_s0, b_s1, b_s2, b_s3;
+    uint32_t c_s0, c_s1, c_s2, c_s3;
+    uint32_t d_s1, d_s2, d_s3;
+    uint32_t a_off, b_off, c_off, d_off;
+    uint32_t flags;
+};
+static_assert(sizeof(vk_op_mul_add_push_constants) <= 128, "mul_add pc > 128B");
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;

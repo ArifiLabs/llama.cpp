@@ -11075,6 +11075,94 @@ struct test_conv_2d_bias : public test_case {
     }
 };
 
+// ArifiLabs T1-37 #3: Fused NORM -> MUL -> ADD (AdaLN-Zero)
+struct test_norm_affine : public test_case {
+    const std::array<int64_t, 4> ne;
+    const std::array<int64_t, 4> w_ne;
+    const std::array<int64_t, 4> b_ne;
+    const float eps;
+    const bool has_mul;
+    const bool has_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_AFFINE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(ne, w_ne, b_ne, eps, has_mul, has_add);
+    }
+
+    test_norm_affine(std::array<int64_t, 4> ne, std::array<int64_t, 4> w_ne, std::array<int64_t, 4> b_ne,
+                     float eps, bool has_mul, bool has_add)
+        : ne(ne), w_ne(w_ne), b_ne(b_ne), eps(eps), has_mul(has_mul), has_add(has_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * cur = ggml_norm(ctx, a, eps);
+        if (has_mul) {
+            ggml_tensor * w = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, w_ne.data());
+            ggml_set_name(w, "w");
+            cur = ggml_mul(ctx, cur, w);
+        }
+        if (has_add) {
+            ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, b_ne.data());
+            ggml_set_name(b, "b");
+            cur = ggml_add(ctx, cur, b);
+        }
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+};
+
+// ArifiLabs T1-37 #3: Fused MUL -> ADD (Gated residual tokens + g * ao)
+struct test_mul_add : public test_case {
+    const std::array<int64_t, 4> a_ne;
+    const std::array<int64_t, 4> b_ne;
+    const std::array<int64_t, 4> c_ne;
+    const bool c_first;
+    const bool inplace_c;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(a_ne, b_ne, c_ne, c_first, inplace_c);
+    }
+
+    test_mul_add(std::array<int64_t, 4> a_ne, std::array<int64_t, 4> b_ne, std::array<int64_t, 4> c_ne,
+                 bool c_first = true, bool inplace_c = false)
+        : a_ne(a_ne), b_ne(b_ne), c_ne(c_ne), c_first(c_first), inplace_c(inplace_c) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, a_ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, b_ne.data());
+        ggml_tensor * c = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, c_ne.data());
+        ggml_set_name(a, "a"); ggml_set_name(b, "b"); ggml_set_name(c, "c");
+        ggml_tensor * m = ggml_mul(ctx, a, b);
+        ggml_tensor * out = inplace_c
+            ? ggml_add_inplace(ctx, c, m)
+            : (c_first ? ggml_add(ctx, c, m) : ggml_add(ctx, m, c));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+};
+
 // GGML_OP_L2_NORM x N: independent same-shape norms in one graph (strided qkv views or
 // contiguous), consuming adds nested so the norms stay adjacent in the graph.
 struct test_l2_norm_batch : public test_case {
@@ -14963,6 +15051,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 64,  16, 16, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 2, 2, 32,  64,  16, 16, 1, 2, 2, 0, 0, 1, 1, true));
 
+    // ArifiLabs T1-37 #3: Fused NORM -> MUL -> ADD (AdaLN-Zero) parity
+    test_cases.emplace_back(new test_norm_affine({384, 64, 8, 1},  {384, 1, 1, 1},  {384, 1, 1, 1},  1e-5f, true,  true));
+    test_cases.emplace_back(new test_norm_affine({384, 64, 8, 1},  {384, 1, 8, 1},  {384, 1, 8, 1},  1e-5f, true,  true));
+    test_cases.emplace_back(new test_norm_affine({384, 32, 4, 2},  {384, 32, 4, 2}, {384, 1, 4, 2},  1e-6f, true,  true));
+    test_cases.emplace_back(new test_norm_affine({384, 64, 8, 1},  {384, 1, 1, 1},  {1, 1, 1, 1},    1e-5f, true,  false));
+    test_cases.emplace_back(new test_norm_affine({384, 64, 8, 1},  {1, 1, 1, 1},    {384, 1, 1, 1},  1e-5f, false, true));
+    test_cases.emplace_back(new test_norm_affine({1536, 16, 2, 1}, {1536, 1, 1, 1}, {1536, 1, 1, 1}, 1e-5f, true,  true)); // >1024 two-pass path
+    test_cases.emplace_back(new test_norm_affine({13, 17, 5, 2},   {13, 1, 5, 1},   {1, 1, 1, 1},    1e-5f, true,  true));
+
+    // ArifiLabs T1-37 #3: Fused MUL -> ADD (Gated residual) parity
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 1, 1, 1},  {384, 64, 8, 1}, true,  false));
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 1, 8, 1},  {384, 64, 8, 1}, true,  false));
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 1, 1, 1},  {384, 64, 8, 1}, false, false));
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 64, 8, 1}, {384, 64, 8, 1}, true,  false)); // flat path
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 1, 1, 1},  {384, 64, 8, 1}, true,  true));  // in-place residual
+    test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 64, 8, 1}, {384, 64, 8, 1}, true,  true));  // flat in-place
+    test_cases.emplace_back(new test_mul_add({17, 19, 7, 3},  {1, 19, 1, 3},   {17, 19, 7, 3},  false, false));
+
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -17472,6 +17578,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3,  64,  64, 255, 1024, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 128, 128,  512, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 1, 1,  64,  64, 255, 1024, 1, 1, 1, 0, 0));
+    // ArifiLabs T1-37 #3 perf cases: Overtone 48 kHz AdaLN-Zero (NORM+MUL+ADD) & Gated Residual (MUL+ADD) on [384, 255, 68, 1]
+    test_cases.emplace_back(new test_norm_affine({384, 255, 68, 1}, {384, 1, 1, 1},  {384, 1, 1, 1},  1e-5f, true, true));
+    test_cases.emplace_back(new test_norm_affine({384, 255, 68, 1}, {384, 1, 68, 1}, {384, 1, 68, 1}, 1e-5f, true, true));
+    test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 1, 1, 1},      {384, 255, 68, 1}, true, false));
+    test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 1, 68, 1},     {384, 255, 68, 1}, true, true));
+    test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 255, 68, 1},   {384, 255, 68, 1}, true, false));
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {

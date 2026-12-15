@@ -1,5 +1,67 @@
 #version 450
 
+#ifdef FUSED_MUL_ADD
+
+#include "types.glsl"
+#extension GL_EXT_control_flow_attributes : enable
+
+#define MA_THREADS 256u
+#define MA_ITERS   4u
+layout(local_size_x = MA_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer A { float data_a[]; };
+layout (binding = 1) readonly  buffer B { float data_b[]; };
+layout (binding = 2) readonly  buffer C { float data_c[]; };
+layout (binding = 3) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint ne0, ne1, ne2;
+    uint a_s0, a_s1, a_s2, a_s3;
+    uint b_s0, b_s1, b_s2, b_s3;
+    uint c_s0, c_s1, c_s2, c_s3;
+    uint d_s1, d_s2, d_s3;
+    uint a_off, b_off, c_off, d_off;
+    uint flags;
+} p;
+
+void main() {
+    const uint wg = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint idx = wg * (MA_THREADS * MA_ITERS) + gl_LocalInvocationID.x;
+
+    if ((p.flags & 1u) != 0u) {
+        [[unroll]] for (uint k = 0u; k < MA_ITERS; ++k) {
+            if (idx < p.ne) {
+                data_d[p.d_off + idx] = fma(data_a[p.a_off + idx], data_b[p.b_off + idx], data_c[p.c_off + idx]);
+            }
+            idx += MA_THREADS;
+        }
+        return;
+    }
+
+    const uint ne01 = p.ne0 * p.ne1;
+    const uint ne012 = ne01 * p.ne2;
+    [[unroll]] for (uint k = 0u; k < MA_ITERS; ++k) {
+        if (idx < p.ne) {
+            const uint i3  = idx / ne012;
+            const uint r3  = idx - i3 * ne012;
+            const uint i2  = r3 / ne01;
+            const uint r2  = r3 - i2 * ne01;
+            const uint i1  = r2 / p.ne0;
+            const uint i0  = r2 - i1 * p.ne0;
+
+            const uint ia = p.a_off + i0 * p.a_s0 + i1 * p.a_s1 + i2 * p.a_s2 + i3 * p.a_s3;
+            const uint ib = p.b_off + i0 * p.b_s0 + i1 * p.b_s1 + i2 * p.b_s2 + i3 * p.b_s3;
+            const uint ic = p.c_off + i0 * p.c_s0 + i1 * p.c_s1 + i2 * p.c_s2 + i3 * p.c_s3;
+            const uint id = p.d_off + i0          + i1 * p.d_s1 + i2 * p.d_s2 + i3 * p.d_s3;
+            data_d[id] = fma(data_a[ia], data_b[ib], data_c[ic]);
+        }
+        idx += MA_THREADS;
+    }
+}
+
+#else
+
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
@@ -25,3 +87,5 @@ void main() {
         idx += num_threads;
     }
 }
+
+#endif

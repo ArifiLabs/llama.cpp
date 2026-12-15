@@ -1165,6 +1165,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    vk_pipeline pipeline_norm_affine_f32;
+    vk_pipeline pipeline_mul_add_f32;
     vk_pipeline pipeline_group_norm_f32;
     vk_pipeline pipeline_group_norm_stats_f32;
     vk_pipeline pipeline_group_norm_apply_f32;
@@ -1782,6 +1784,8 @@ struct ggml_backend_vk_context {
     bool fused_group_norm {};
     bool fused_conv2d_bias {};
     const ggml_tensor * fused_conv2d_node {};
+    bool fused_norm_affine {};
+    bool fused_mul_add {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     enum inkling2_fuse_mode {
         INKLING2_FUSE_NONE = 0,
