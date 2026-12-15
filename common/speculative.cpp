@@ -6183,6 +6183,17 @@ static bool arifi_spec_suffix_config(const common_params_speculative * spec, int
                 break;
         }
     }
+    // Giant MoEs (>= 150B params, typically NVMe-streamed via arifi_auto_moe_pool) pay high
+    // per-token cold-expert NVMe latency on oversized mispredicted drafts (48 tokens can trigger
+    // 10+ cold experts/layer). Keep suffix-cascade active with a tighter match/cap (8 / 10)
+    // so verbatim code edits still accelerate while avoiding NVMe miss storms on 32K+ haystacks.
+    if (spec->draft.ctx_tgt != nullptr) {
+        const llama_model * mtgt = llama_get_model(spec->draft.ctx_tgt);
+        if (mtgt != nullptr && llama_model_n_params(mtgt) >= 150000000000ULL) {
+            match_n = 8;
+            cap_max = 10;
+        }
+    }
     if (const char * e_max = std::getenv("LLAMA_ARIFI_SPEC_SUFFIX_MAX"); e_max != nullptr && *e_max) {
         cap_max = std::clamp(std::atoi(e_max), 4, 64);
     }
