@@ -150,6 +150,205 @@ void main() {
     }
 }
 
+#elif defined(FUSED_NORM_AFFINE_Q8)
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint WRITE_F32 = 1u;
+
+#define NORM_Q8_BLOCK_SIZE 128u
+layout(local_size_x = NORM_Q8_BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly  buffer A  { float         data_a[]; };
+layout (binding = 1, std430) readonly  buffer W  { float         data_w[]; };
+layout (binding = 2, std430) readonly  buffer B  { float         data_b[]; };
+layout (binding = 3, std430) writeonly buffer D  { float         data_d[]; };
+layout (binding = 4, std430) writeonly buffer Q8 { block_q8_1_x4 data_q8[]; };
+
+layout (push_constant) uniform parameter {
+    uint  ne00, ne01, ne02, ne03;
+    uint  a_s1, a_s2, a_s3;
+    uint  d_s1, d_s2, d_s3;
+    uint  w_s0, w_s1, w_s2, w_s3;
+    uint  b_s0, b_s1, b_s2, b_s3;
+    uint  a_off, w_off, b_off, d_off;
+    float eps;
+    uint  flags;
+} p;
+
+shared float sumsh[32];
+
+float wg_reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return v;
+    }
+    if (subgroupElect()) {
+        sumsh[gl_SubgroupID] = v;
+    }
+    barrier();
+    float tot = 0.0f;
+    if (gl_NumSubgroups <= 8u) {
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tot += sumsh[s];
+        }
+    } else {
+        for (uint s = gl_SubgroupInvocationID; s < gl_NumSubgroups; s += gl_SubgroupSize) {
+            tot += sumsh[s];
+        }
+        tot = subgroupAdd(tot);
+    }
+    barrier();
+    return tot;
+}
+
+vec4 load_a4(uint a_base, uint col4) {
+    const uint i = a_base + (col4 << 2u);
+    return vec4(data_a[i], data_a[i + 1u], data_a[i + 2u], data_a[i + 3u]);
+}
+
+vec4 load_w4(uint w_base, uint col4) {
+    if (p.w_s0 == 0u) {
+        return vec4(data_w[w_base]);
+    }
+    const uint i = w_base + (col4 << 2u);
+    return vec4(data_w[i], data_w[i + 1u], data_w[i + 2u], data_w[i + 3u]);
+}
+
+vec4 load_b4(uint b_base, uint col4) {
+    if (p.b_s0 == 0u) {
+        return vec4(data_b[b_base]);
+    }
+    const uint i = b_base + (col4 << 2u);
+    return vec4(data_b[i], data_b[i + 1u], data_b[i + 2u], data_b[i + 3u]);
+}
+
+void emit_q8_vec4(vec4 dval, uint col4, uint ncols4, uint d_base, uint w_base, uint b_base, uint ibx4_row, float inv_std, bool has_mul, bool has_add) {
+    const bool valid = col4 < ncols4;
+    vec4 vals = vec4(0.0f);
+    if (valid) {
+        vals = dval * inv_std;
+        if (has_mul) {
+            vals *= load_w4(w_base, col4);
+        }
+        if (has_add) {
+            vals += load_b4(b_base, col4);
+        }
+        if (WRITE_F32 != 0u) {
+            const uint i = d_base + (col4 << 2u);
+            data_d[i]      = vals.x;
+            data_d[i + 1u] = vals.y;
+            data_d[i + 2u] = vals.z;
+            data_d[i + 3u] = vals.w;
+        }
+    }
+    const vec4  av    = abs(vals);
+    const float tmax  = max(max(av.x, av.y), max(av.z, av.w));
+    const float amax  = subgroupClusteredMax(tmax, 8);
+    const float d     = amax / 127.0f;
+    const float d_inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const vec4  qv    = round(vals * d_inv);
+    const float tsum  = qv.x + qv.y + qv.z + qv.w;
+    const float qsum  = subgroupClusteredAdd(tsum, 8);
+    if (valid) {
+        const uint ibx4_outer = ibx4_row + (col4 >> 5u);
+        const uint ibx4_inner = (col4 >> 3u) & 3u;
+        const uint iqs        = col4 & 7u;
+        data_q8[ibx4_outer].qs[ibx4_inner * 8u + iqs] = pack32(i8vec4(qv));
+        if (iqs == 0u) {
+            data_q8[ibx4_outer].ds[ibx4_inner] = f16vec2(vec2(d, qsum * d));
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    const uint total_rows = p.ne01 * p.ne02 * p.ne03;
+    if (row >= total_rows) {
+        return;
+    }
+
+    const uint i1    = row % p.ne01;
+    const uint tmp12 = row / p.ne01;
+    const uint i2    = tmp12 % p.ne02;
+    const uint i3    = tmp12 / p.ne02;
+
+    const uint ncols4   = p.ne00 >> 2u;
+    const uint a_base   = p.a_off + row * p.ne00;
+    const uint d_base   = p.d_off + row * p.ne00;
+    const uint w_base   = p.w_off + i1 * p.w_s1 + i2 * p.w_s2 + i3 * p.w_s3;
+    const uint b_base   = p.b_off + i1 * p.b_s1 + i2 * p.b_s2 + i3 * p.b_s3;
+    const uint ibx4_row = row * (ncols4 >> 5u);
+
+    const bool has_mul = (p.flags & 1u) != 0u;
+    const bool has_add = (p.flags & 2u) != 0u;
+    const float inv_n  = 1.0f / float(p.ne00);
+
+    if (ncols4 <= NORM_Q8_BLOCK_SIZE) {
+        const bool valid = tid < ncols4;
+        const vec4 x = valid ? load_a4(a_base, tid) : vec4(0.0f);
+        const float mean = wg_reduce_sum(x.x + x.y + x.z + x.w) * inv_n;
+        const vec4 d = valid ? (x - vec4(mean)) : vec4(0.0f);
+        const float inv_std = inversesqrt(wg_reduce_sum(dot(d, d)) * inv_n + p.eps);
+        emit_q8_vec4(d, tid, ncols4, d_base, w_base, b_base, ibx4_row, inv_std, has_mul, has_add);
+    } else if (ncols4 <= 4u * NORM_Q8_BLOCK_SIZE) {
+        vec4 rx[4];
+        float s = 0.0f;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint col4 = tid + k * NORM_Q8_BLOCK_SIZE;
+            if (col4 < ncols4) {
+                const vec4 x = load_a4(a_base, col4);
+                rx[k] = x;
+                s += x.x + x.y + x.z + x.w;
+            } else {
+                rx[k] = vec4(0.0f);
+            }
+        }
+        const float mean = wg_reduce_sum(s) * inv_n;
+        float v = 0.0f;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint col4 = tid + k * NORM_Q8_BLOCK_SIZE;
+            if (col4 < ncols4) {
+                const vec4 d = rx[k] - vec4(mean);
+                rx[k] = d;
+                v += dot(d, d);
+            }
+        }
+        const float inv_std = inversesqrt(wg_reduce_sum(v) * inv_n + p.eps);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint col4 = tid + k * NORM_Q8_BLOCK_SIZE;
+            if (k * NORM_Q8_BLOCK_SIZE < ncols4) {
+                emit_q8_vec4(rx[k], col4, ncols4, d_base, w_base, b_base, ibx4_row, inv_std, has_mul, has_add);
+            }
+        }
+    } else {
+        float s = 0.0f;
+        for (uint col4 = tid; col4 < ncols4; col4 += NORM_Q8_BLOCK_SIZE) {
+            const vec4 x = load_a4(a_base, col4);
+            s += x.x + x.y + x.z + x.w;
+        }
+        const float mean = wg_reduce_sum(s) * inv_n;
+        float v = 0.0f;
+        for (uint col4 = tid; col4 < ncols4; col4 += NORM_Q8_BLOCK_SIZE) {
+            const vec4 d = load_a4(a_base, col4) - vec4(mean);
+            v += dot(d, d);
+        }
+        const float inv_std = inversesqrt(wg_reduce_sum(v) * inv_n + p.eps);
+        for (uint base = 0u; base < ncols4; base += NORM_Q8_BLOCK_SIZE) {
+            const uint col4 = base + tid;
+            const vec4 d = (col4 < ncols4) ? (load_a4(a_base, col4) - vec4(mean)) : vec4(0.0f);
+            emit_q8_vec4(d, col4, ncols4, d_base, w_base, b_base, ibx4_row, inv_std, has_mul, has_add);
+        }
+    }
+}
+
 #else
 
 #include "types.glsl"

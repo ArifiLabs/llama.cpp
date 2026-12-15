@@ -1086,6 +1086,7 @@ void process_shaders() {
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("norm_affine_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"FUSED_NORM_AFFINE", "1"}, {"USE_SUBGROUP_ADD", "0"}}));
     string_to_spv("norm_affine_f32_subgroup", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"FUSED_NORM_AFFINE", "1"}, {"USE_SUBGROUP_ADD", "1"}}));
+    string_to_spv("norm_affine_q8_f32", "norm.comp", {{"FUSED_NORM_AFFINE_Q8", "1"}});
     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("group_norm_stats_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"GROUP_NORM_STATS", "1"}}));
     string_to_spv("group_norm_apply_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"GROUP_NORM_APPLY", "1"}}));

@@ -11163,6 +11163,54 @@ struct test_mul_add : public test_case {
     }
 };
 
+// ArifiLabs T1-37 #4: Fused NORM_AFFINE -> Q8_1_X4 -> MUL_MAT q8_0 (Overtone AdaLN-Zero + QKV / FFN)
+struct test_norm_affine_q8 : public test_case {
+    const std::array<int64_t, 4> ne;
+    const std::array<int64_t, 4> wb_ne;
+    const int64_t m_out;
+    const bool use_reshape;
+    const bool keep_f32_use;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_AFFINE_Q8";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(ne, wb_ne, m_out, use_reshape, keep_f32_use);
+    }
+
+    test_norm_affine_q8(std::array<int64_t, 4> ne, std::array<int64_t, 4> wb_ne, int64_t m_out,
+                        bool use_reshape = true, bool keep_f32_use = false)
+        : ne(ne), wb_ne(wb_ne), m_out(m_out), use_reshape(use_reshape), keep_f32_use(keep_f32_use) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * sc = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, wb_ne.data());
+        ggml_tensor * sh = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, wb_ne.data());
+        ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, ne[0], m_out);
+        ggml_set_name(x, "x"); ggml_set_name(sc, "sc"); ggml_set_name(sh, "sh"); ggml_set_name(wq, "wq");
+        ggml_tensor * h = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-5f), sc), sh);
+        ggml_tensor * in_mm = use_reshape ? ggml_reshape_2d(ctx, h, ne[0], ne[1] * ne[2] * ne[3]) : h;
+        ggml_tensor * y = ggml_mul_mat(ctx, wq, in_mm);
+        if (keep_f32_use) {
+            // Also read h as F32 to exercise WRITE_F32=1 path (q8_only = false)
+            ggml_tensor * h_same = (m_out == ne[0]) ? (use_reshape ? ggml_reshape_2d(ctx, h, ne[0], ne[1] * ne[2] * ne[3]) : h) : nullptr;
+            if (h_same) {
+                y = ggml_add(ctx, y, h_same);
+            }
+        }
+        ggml_set_name(y, "out");
+        return y;
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+};
+
 // GGML_OP_L2_NORM x N: independent same-shape norms in one graph (strided qkv views or
 // contiguous), consuming adds nested so the norms stay adjacent in the graph.
 struct test_l2_norm_batch : public test_case {
@@ -15069,6 +15117,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_add({384, 64, 8, 1}, {384, 64, 8, 1}, {384, 64, 8, 1}, true,  true));  // flat in-place
     test_cases.emplace_back(new test_mul_add({17, 19, 7, 3},  {1, 19, 1, 3},   {17, 19, 7, 3},  false, false));
 
+    // ArifiLabs T1-37 #4: Fused NORM_AFFINE -> Q8_1_X4 -> MUL_MAT q8_0 parity
+    test_cases.emplace_back(new test_norm_affine_q8({384, 64, 4, 1},  {384, 1, 1, 1},  384, true,  false));
+    test_cases.emplace_back(new test_norm_affine_q8({384, 64, 4, 1},  {384, 1, 4, 1},  384, true,  false));
+    test_cases.emplace_back(new test_norm_affine_q8({384, 64, 1, 1},  {384, 1, 1, 1},  384, false, false));
+    test_cases.emplace_back(new test_norm_affine_q8({384, 64, 1, 1},  {384, 1, 1, 1},  384, false, true));
+    test_cases.emplace_back(new test_norm_affine_q8({1024, 64, 1, 1}, {1024, 1, 1, 1}, 384, false, false));
+    test_cases.emplace_back(new test_norm_affine_q8({2560, 64, 1, 1}, {2560, 1, 1, 1}, 256, false, false)); // >2048 streaming path
+
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -17584,6 +17640,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 1, 1, 1},      {384, 255, 68, 1}, true, false));
     test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 1, 68, 1},     {384, 255, 68, 1}, true, true));
     test_cases.emplace_back(new test_mul_add({384, 255, 68, 1}, {384, 255, 68, 1},   {384, 255, 68, 1}, true, false));
+    // ArifiLabs T1-37 #4 perf cases: Overtone 48 kHz Q8_0 CoopMat1 hot shapes (n=17340)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  384, 17340,  384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  384, 17340, 1024, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, 17340,  384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_norm_affine_q8({384, 255, 68, 1}, {384, 1, 1, 1}, 384, true, false));
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {

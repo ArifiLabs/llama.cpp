@@ -7020,6 +7020,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 "rms_norm_mul_partials_q8_only_f32",
                 rms_norm_mul_partials_q8_f32_len, rms_norm_mul_partials_q8_f32_data,
                 "main", 5, sizeof(vk_op_rms_norm_mul_q8_push_constants), {1, 1, 1}, {64, 0}, 1, false, true);
+            ggml_vk_create_pipeline(device, device->pipeline_norm_affine_q8_f32,
+                "norm_affine_q8_f32",
+                norm_affine_q8_f32_len, norm_affine_q8_f32_data,
+                "main", 5, sizeof(vk_op_norm_affine_push_constants), {1, 1, 1}, {1}, 1, true, true);
+            ggml_vk_create_pipeline(device, device->pipeline_norm_affine_q8_only_f32,
+                "norm_affine_q8_only_f32",
+                norm_affine_q8_f32_len, norm_affine_q8_f32_data,
+                "main", 5, sizeof(vk_op_norm_affine_push_constants), {1, 1, 1}, {0}, 1, true, true);
         }
     }
 
@@ -19208,6 +19216,38 @@ void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struc
 
     const uint32_t wg_x = (total_rows <= 32768ull) ? (uint32_t) total_rows : 32768u;
     const uint32_t wg_y = (uint32_t) ((total_rows + 32767ull) / 32768ull);
+
+    if (!ctx->norm_affine_q8.empty() &&
+        ctx->device->pipeline_norm_affine_q8_f32 != nullptr &&
+        ctx->device->pipeline_norm_affine_q8_only_f32 != nullptr &&
+        (norm->ne[0] % 128) == 0 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(chain.dst) &&
+        (!chain.w || w_s[0] <= 1u) && (!chain.b || b_s[0] <= 1u)) {
+        auto it_q8 = ctx->norm_affine_q8.find(chain.dst);
+        if (it_q8 != ctx->norm_affine_q8.end()) {
+            const uint64_t q8_y_ne = (uint64_t) ggml_nelements(chain.dst);
+            const uint64_t q8_y_sz = ggml_vk_align_size(q8_y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
+            if (ctx->prealloc_y == nullptr || ctx->prealloc_size_y < q8_y_sz) {
+                ctx->prealloc_size_y = std::max(ctx->prealloc_size_y, q8_y_sz);
+                ggml_vk_preallocate_buffers(ctx, subctx);
+            }
+            if (ctx->prealloc_y_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            vk_pipeline pl_q8 = it_q8->second.q8_only
+                ? ctx->device->pipeline_norm_affine_q8_only_f32
+                : ctx->device->pipeline_norm_affine_q8_f32;
+            const vk_subbuffer q8_buf = { ctx->prealloc_y, 0, q8_y_sz };
+            ggml_pipeline_request_descriptor_sets(ctx, pl_q8, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pl_q8, { d_A, d_W, d_B, d_D, q8_buf }, pc, { wg_x, wg_y, 1u });
+            ctx->prealloc_y_last_pipeline_used = ctx->device->pipeline_quantize_q8_1_x4.get();
+            ctx->prealloc_y_last_tensor_used   = it_q8->second.q8_alias;
+            ctx->prealloc_y_last_k_padded      = false;
+            ctx->prealloc_y_need_sync          = true;
+            return;
+        }
+    }
+
     ggml_vk_dispatch_pipeline(ctx, subctx, pl, { d_A, d_W, d_B, d_D }, pc, { wg_x, wg_y, 1u });
 }
 
@@ -27455,10 +27495,10 @@ static int ggml_vk_rms_mul_q8_mode() {
 // references to mul are covered by prealloc_y Q8_1_X4 reuse before any prealloc_y clobber.
 static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
     ctx->rms_norm_mul_q8.clear();
+    ctx->norm_affine_q8.clear();
     const int mode = ggml_vk_rms_mul_q8_mode();
     if (mode <= 0 || ctx->device->disable_fusion ||
-        ctx->device->pipeline_quantize_q8_1_x4 == nullptr ||
-        ctx->device->pipeline_rms_norm_mul_q8_f32 == nullptr) {
+        ctx->device->pipeline_quantize_q8_1_x4 == nullptr) {
         return;
     }
 
@@ -27469,14 +27509,60 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
         int total_refs;
         bool has_view;
     };
+    struct na_cand_t {
+        int end_i;
+        const ggml_tensor * src0;
+        const ggml_tensor * dst;
+        const ggml_tensor * alias;
+        int alias_i;
+        int dst_refs;
+        int alias_refs;
+        bool dst_has_other_view;
+        bool alias_has_view;
+    };
     std::vector<cand_t> cands;
+    std::vector<na_cand_t> na_cands;
     cands.reserve(128);
+    na_cands.reserve(64);
 
     const uint64_t max_wg_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
     const uint64_t max_ssbo = ctx->device->properties.limits.maxStorageBufferRange;
+    const bool do_rms = ctx->device->pipeline_rms_norm_mul_q8_f32 != nullptr;
+    const bool do_na  = arifi_norm_affine_opt_env() &&
+                        ctx->device->pipeline_norm_affine_q8_f32 != nullptr &&
+                        ctx->device->pipeline_norm_affine_q8_only_f32 != nullptr;
 
-    for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
-        const ggml_tensor * rms = cgraph->nodes[i];
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n0 = cgraph->nodes[i];
+        if (do_na && n0->op == GGML_OP_NORM && (n0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+            arifi_norm_affine_chain ch;
+            const bool matched = arifi_match_norm_affine(ctx, cgraph, i, ch);
+            const ggml_tensor * dst = matched ? ch.dst : n0;
+            const int extra_ops = matched ? ch.extra_ops : 0;
+            const ggml_tensor * src0 = n0->src[0];
+            uint32_t ws[4] = {}, bs[4] = {};
+            const bool w_ok = !matched || !ch.w || (arifi_bcast_strides_f32(n0, ch.w, ws) && ws[0] <= 1u);
+            const bool b_ok = !matched || !ch.b || (arifi_bcast_strides_f32(n0, ch.b, bs) && bs[0] <= 1u);
+            const uint64_t total_rows = (uint64_t) n0->ne[1] * (uint64_t) n0->ne[2] * (uint64_t) n0->ne[3];
+            const uint64_t q8_y_ne = (uint64_t) ggml_nelements(dst);
+            const uint64_t q8_y_sz = ggml_vk_align_size(q8_y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
+            if (src0 && src0->buffer && dst && dst->buffer &&
+                src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+                n0->ne[0] > 0 && (n0->ne[0] % 128) == 0 &&
+                total_rows > 0 && total_rows <= UINT32_MAX &&
+                total_rows <= 32768ull * (uint64_t) ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+                (get_misalign_bytes(ctx, src0) % sizeof(float)) == 0 &&
+                (get_misalign_bytes(ctx, dst)  % sizeof(float)) == 0 &&
+                w_ok && b_ok && q8_y_sz <= max_ssbo) {
+                na_cands.push_back({ i + extra_ops, src0, dst, nullptr, -1, 0, 0, false, false });
+            }
+            continue;
+        }
+        if (!do_rms || i + 2 >= cgraph->n_nodes) {
+            continue;
+        }
+        const ggml_tensor * rms = n0;
         const ggml_tensor * mul = cgraph->nodes[i + 1];
         if (rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL) {
             continue;
@@ -27522,7 +27608,7 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
         }
         cands.push_back({ i, src0, mul, 0, false });
     }
-    if (cands.empty()) {
+    if (cands.empty() && na_cands.empty()) {
         return;
     }
 
@@ -27688,6 +27774,153 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
                                  !ranges_overlap(c.src0, c.mul) &&
                                  (q8_hits == c.total_refs);
             ctx->rms_norm_mul_q8.emplace(c.mul, q8_only);
+        }
+    }
+
+    if (!na_cands.empty()) {
+        std::unordered_map<const ggml_tensor *, int> na_watch;
+        na_watch.reserve(na_cands.size() * 2);
+        for (int idx = 0; idx < (int) na_cands.size(); ++idx) {
+            na_watch.emplace(na_cands[idx].dst, idx);
+        }
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * nd = cgraph->nodes[j];
+            const ggml_tensor * vsrc = nd->view_src;
+            if (vsrc != nullptr) {
+                auto it = na_watch.find(vsrc);
+                if (it != na_watch.end()) {
+                    auto & c = na_cands[it->second];
+                    const bool is_clean_reshape = (nd->op == GGML_OP_RESHAPE &&
+                                                   nd->src[0] == c.dst && nd->view_offs == 0 &&
+                                                   ggml_is_contiguous(nd) && nd->type == GGML_TYPE_F32 &&
+                                                   nd->ne[0] == c.dst->ne[0] &&
+                                                   ggml_nelements(nd) == ggml_nelements(c.dst) &&
+                                                   (nd->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                    if (is_clean_reshape && c.alias == nullptr && j > c.end_i) {
+                        c.alias = nd;
+                        c.alias_i = j;
+                    } else {
+                        c.dst_has_other_view = true;
+                    }
+                }
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (nd->src[s] == nullptr) continue;
+                auto it = na_watch.find(nd->src[s]);
+                if (it != na_watch.end()) {
+                    na_cands[it->second].dst_refs++;
+                }
+            }
+        }
+        std::unordered_map<const ggml_tensor *, int> alias_watch;
+        alias_watch.reserve(na_cands.size() * 2);
+        for (int idx = 0; idx < (int) na_cands.size(); ++idx) {
+            if (na_cands[idx].alias != nullptr && na_cands[idx].dst_refs == 1 && !na_cands[idx].dst_has_other_view) {
+                alias_watch.emplace(na_cands[idx].alias, idx);
+            } else {
+                na_cands[idx].alias = nullptr;
+            }
+        }
+        if (!alias_watch.empty()) {
+            for (int j = 0; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor * nd = cgraph->nodes[j];
+                if (nd->view_src != nullptr) {
+                    auto it = alias_watch.find(nd->view_src);
+                    if (it != alias_watch.end()) {
+                        na_cands[it->second].alias_refs++;
+                        na_cands[it->second].alias_has_view = true;
+                    }
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (nd->src[s] == nullptr) continue;
+                    auto it = alias_watch.find(nd->src[s]);
+                    if (it != alias_watch.end()) {
+                        na_cands[it->second].alias_refs++;
+                    }
+                }
+            }
+        }
+        for (const auto & c : na_cands) {
+            const bool use_alias = (c.alias != nullptr);
+            const ggml_tensor * target = use_alias ? c.alias : c.dst;
+            const int target_refs = use_alias ? c.alias_refs : c.dst_refs;
+            if (target_refs <= 0) {
+                continue;
+            }
+            int q8_hits = 0;
+            for (int k = c.end_i + 1; k < cgraph->n_nodes && q8_hits < target_refs; ++k) {
+                const ggml_tensor * nd = cgraph->nodes[k];
+                if (use_alias && nd == c.alias) {
+                    continue;
+                }
+                if (ggml_is_empty(nd) || ggml_op_is_empty(nd->op) || (nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    if (node_refs_tensor(nd, target)) {
+                        break;
+                    }
+                    continue;
+                }
+                if (nd->op == GGML_OP_MUL_MAT && nd->src[1] == target) {
+                    if (ggml_vk_can_fuse_mm_hc_pre_gated(ctx, cgraph, k)) {
+                        break;
+                    }
+                    const int gu_kind = ggml_vk_can_fuse_gate_up_swiglu(ctx, cgraph, k);
+                    if (gu_kind == 1 || gu_kind == 2) {
+                        q8_hits += 2;
+                        k += 2;
+                        continue;
+                    }
+                    if (gu_kind == 3) {
+                        break;
+                    }
+                    if (mm_node_uses_q8_x4(nd, target)) {
+                        q8_hits += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if (node_refs_tensor(nd, target) || (use_alias && node_refs_tensor(nd, c.dst))) {
+                    break;
+                }
+                if (nd->op == GGML_OP_RMS_NORM) {
+                    if ((k + 2 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_MUL && cgraph->nodes[k + 2]->op == GGML_OP_ROPE) ||
+                        (k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_ROPE)) {
+                        continue;
+                    }
+                    break;
+                }
+                if (nd->op == GGML_OP_MUL && !ctx->rms_norm_gated.empty() && ctx->rms_norm_gated.count(nd)) {
+                    break;
+                }
+                switch (nd->op) {
+                    case GGML_OP_ADD:
+                    case GGML_OP_MUL:
+                    case GGML_OP_SCALE:
+                    case GGML_OP_ROPE:
+                    case GGML_OP_SET_ROWS:
+                    case GGML_OP_TRANSPOSE:
+                    case GGML_OP_PERMUTE:
+                    case GGML_OP_RESHAPE:
+                    case GGML_OP_VIEW:
+                    case GGML_OP_CONT:
+                    case GGML_OP_CPY:
+                    case GGML_OP_UNARY:
+                    case GGML_OP_GET_ROWS:
+                        continue;
+                    default:
+                        break;
+                }
+                break;
+            }
+            if (q8_hits >= 1) {
+                const bool has_view = use_alias ? c.alias_has_view : c.dst_has_other_view;
+                const bool q8_only = (mode >= 2) &&
+                                     !has_view &&
+                                     (c.dst->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                     c.dst->view_src == nullptr &&
+                                     !ranges_overlap(c.src0, c.dst) &&
+                                     (q8_hits == target_refs);
+                ctx->norm_affine_q8.emplace(c.dst, ggml_backend_vk_context::norm_affine_q8_entry { q8_only, target });
+            }
         }
     }
 }
@@ -28936,6 +29169,7 @@ static void ggml_vk_swap_prepass_slot(ggml_backend_vk_context * ctx, ggml_backen
     ctx->ssm_conv_hist.swap(s.ssm_conv_hist);
     ctx->rms_norm_gated.swap(s.rms_norm_gated);
     ctx->rms_norm_mul_q8.swap(s.rms_norm_mul_q8);
+    ctx->norm_affine_q8.swap(s.norm_affine_q8);
     ctx->dflash2_conv.swap(s.dflash2_conv);
     ctx->moe_wsum_shexp.swap(s.moe_wsum_shexp);
     ctx->prepass_node_flags.swap(s.node_flags);
@@ -28963,6 +29197,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         clear_if(ctx->ssm_conv_concat, ctx->ssm_conv_concat_skip);
         clear_if(ctx->rms_norm_gated,  ctx->rms_norm_gated_skip);
         if (!ctx->rms_norm_mul_q8.empty()) ctx->rms_norm_mul_q8.clear();
+        if (!ctx->norm_affine_q8.empty()) ctx->norm_affine_q8.clear();
         clear_if(ctx->gdn_prologue,    ctx->gdn_prologue_skip);
         clear_if(ctx->ssm_conv_hist,   ctx->ssm_conv_hist_skip);
         clear_if(ctx->dflash2_conv,    ctx->dflash2_conv_skip);
@@ -28993,6 +29228,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         OP_BIT_ADD      = 1u << 9,
         OP_BIT_VIEW     = 1u << 10,
         OP_BIT_MUL_MAT  = 1u << 11,
+        OP_BIT_NORM     = 1u << 12,
     };
 
     ggml_tensor * const * nodes = cgraph->nodes;
@@ -29018,6 +29254,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
             case GGML_OP_ADD:             op_mask |= OP_BIT_ADD;      break;
             case GGML_OP_VIEW:            op_mask |= OP_BIT_VIEW;     break;
             case GGML_OP_MUL_MAT:         op_mask |= OP_BIT_MUL_MAT;  break;
+            case GGML_OP_NORM:            op_mask |= OP_BIT_NORM;     break;
             case GGML_OP_MUL:
                 op_mask |= OP_BIT_MUL;
                 if (!has_rms_gated_cand && n->src[0] && n->src[1]) {
@@ -29045,11 +29282,12 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
                                (OP_BIT_REPEAT | OP_BIT_CONT | OP_BIT_MUL | OP_BIT_VIEW);
     const bool want_moe_sh     = has_moe_wsum_cand && (op_mask & (OP_BIT_VIEW | OP_BIT_ADD)) == (OP_BIT_VIEW | OP_BIT_ADD);
     const bool want_rms_mul_q8 = ggml_vk_rms_mul_q8_mode() > 0 &&
-                                 (op_mask & (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) == (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT);
+                                 (((op_mask & (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) == (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) ||
+                                  (arifi_norm_affine_opt_env() && (op_mask & (OP_BIT_NORM | OP_BIT_MUL_MAT)) == (OP_BIT_NORM | OP_BIT_MUL_MAT)));
 
     if (prepass_cache_on && !(want_gdn_bank || want_ssm_cc || want_rms_g || want_gdn_pro || want_ssm_hist || want_df2 || want_moe_sh || want_rms_mul_q8)) {
         // Save live valid cache entry into standby if needed before clearing live, so e.g. tiny aux graphs don't clobber cached GDN/DFlash2 graphs
-        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty())) {
+        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty())) {
             if (!ctx->prepass_standby) {
                 ctx->prepass_standby = std::make_unique<std::array<ggml_backend_vk_context::prepass_cache_slot, 7>>();
             }
@@ -29161,7 +29399,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
             }
         }
         // Full cache miss: save current valid live state into LRU standby slot before overwriting live
-        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty())) {
+        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty())) {
             if (!ctx->prepass_standby) {
                 ctx->prepass_standby = std::make_unique<std::array<ggml_backend_vk_context::prepass_cache_slot, 7>>();
             }
@@ -29195,7 +29433,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         if (want_ssm_hist)   { ggml_vk_ssm_conv_hist_prepass(ctx, cgraph);   } else { clear_if(ctx->ssm_conv_hist, ctx->ssm_conv_hist_skip); }
         if (want_df2)        { ggml_vk_dflash2_conv_prepass(ctx, cgraph);    } else { clear_if(ctx->dflash2_conv, ctx->dflash2_conv_skip); }
         if (want_moe_sh)     { ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);  } else { clear_if(ctx->moe_wsum_shexp, ctx->moe_wsum_shexp_skip); }
-        if (want_rms_mul_q8) { ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph); } else if (!ctx->rms_norm_mul_q8.empty()) { ctx->rms_norm_mul_q8.clear(); }
+        if (want_rms_mul_q8) { ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph); } else { if (!ctx->rms_norm_mul_q8.empty()) ctx->rms_norm_mul_q8.clear(); if (!ctx->norm_affine_q8.empty()) ctx->norm_affine_q8.clear(); }
     }
 
     const bool any_gdn_bank = !ctx->gdn_bank.empty() || !ctx->gdn_bank_skip.empty();
