@@ -327,11 +327,9 @@ static int cmd_encode(const std::string & gguf_path, const std::string & tensor_
     return 0;
 }
 
-static int cmd_verify(const std::string & df11_path, const std::string & gguf_path, const std::string & tensor_name) {
-    arifi_df11::mmap_reader rdr;
-    if (!rdr.open(df11_path)) {
-        std::fprintf(stderr, "error: cannot open DF11 '%s'\n", df11_path.c_str());
-        return 1;
+static int cmd_verify(const std::string & df11_path, const std::string & gguf_path, const std::string & tensor_name, int threads = 0) {
+    if (threads <= 0) {
+        threads = std::max(1, (int) std::thread::hardware_concurrency());
     }
     std::vector<gguf_tensor_loc> tensors;
     if (!open_gguf_tensors(gguf_path, tensors)) {
@@ -348,36 +346,123 @@ static int cmd_verify(const std::string & df11_path, const std::string & gguf_pa
         std::fprintf(stderr, "error: BF16 tensor '%s' not found in '%s'\n", tensor_name.c_str(), gguf_path.c_str());
         return 1;
     }
-    if (rdr.n_rows() != target->n_rows || rdr.row_len() != target->row_len) {
-        std::fprintf(stderr, "error: shape mismatch DF11 [%" PRIu64 "x%" PRIu64 "] vs GGUF [%" PRIu64 "x%" PRIu64 "]\n",
-                rdr.n_rows(), rdr.row_len(), target->n_rows, target->row_len);
+
+    FILE * fdf = std::fopen(df11_path.c_str(), "rb");
+    if (!fdf) {
+        std::fprintf(stderr, "error: cannot open DF11 '%s'\n", df11_path.c_str());
         return 1;
     }
+    arifi_df11::file_header hdr = {};
+    if (std::fread(&hdr, sizeof(hdr), 1, fdf) != 1 || std::memcmp(hdr.magic, arifi_df11::DF11_MAGIC, 8) != 0 || hdr.version != arifi_df11::DF11_VERSION) {
+        std::fprintf(stderr, "error: invalid DF11 header in '%s'\n", df11_path.c_str());
+        std::fclose(fdf);
+        return 1;
+    }
+    if (hdr.n_rows != target->n_rows || hdr.row_len != target->row_len) {
+        std::fprintf(stderr, "error: shape mismatch DF11 [%" PRIu64 "x%" PRIu64 "] vs GGUF [%" PRIu64 "x%" PRIu64 "]\n",
+                hdr.n_rows, hdr.row_len, target->n_rows, target->row_len);
+        std::fclose(fdf);
+        return 1;
+    }
+    arifi_df11::codec c;
+    if (!c.build_tables(hdr.code_lens)) {
+        std::fprintf(stderr, "error: invalid DF11 Huffman table in '%s'\n", df11_path.c_str());
+        std::fclose(fdf);
+        return 1;
+    }
+    const bool u8_slens = (hdr.flags & arifi_df11::DF11_FLAG_U8_SLENS) != 0;
+    const uint64_t n_rows = hdr.n_rows;
+    const uint64_t row_len = hdr.row_len;
+    const uint64_t payload_base = sizeof(hdr) + (n_rows + 1) * sizeof(uint64_t);
 
     FILE * fin = std::fopen(gguf_path.c_str(), "rb");
     if (!fin || FSEEK64(fin, (int64_t) target->file_off, SEEK_SET) != 0) {
         std::fprintf(stderr, "error: cannot seek '%s'\n", gguf_path.c_str());
         if (fin) std::fclose(fin);
+        std::fclose(fdf);
         return 1;
     }
-    std::vector<uint16_t> raw((size_t) target->row_len);
-    std::vector<uint16_t> dec((size_t) target->row_len);
-    for (uint64_t r = 0; r < target->n_rows; ++r) {
-        if (std::fread(raw.data(), sizeof(uint16_t), raw.size(), fin) != raw.size()) {
-            std::fprintf(stderr, "error: short read at row %" PRIu64 "\n", r);
+
+    auto t0 = std::chrono::steady_clock::now();
+    // Streaming bounded-RAM (~64 MiB) multi-threaded verification: zero mmap working-set bloat even on 38+ GiB PLE shards!
+    const uint64_t rows_per_batch = std::max<uint64_t>(1, (32ULL << 20) / std::max<uint64_t>(1, row_len * 2ULL));
+    std::vector<uint16_t> raw_buf((size_t) (rows_per_batch * row_len));
+    std::vector<uint64_t> batch_offs((size_t) (rows_per_batch + 1));
+    std::vector<uint8_t>  comp_buf;
+
+    for (uint64_t r0 = 0; r0 < n_rows; r0 += rows_per_batch) {
+        const uint64_t nr = std::min(rows_per_batch, n_rows - r0);
+        const size_t ne = (size_t) (nr * row_len);
+        if (std::fread(raw_buf.data(), sizeof(uint16_t), ne, fin) != ne) {
+            std::fprintf(stderr, "error: short GGUF read at row %" PRIu64 "\n", r0);
             std::fclose(fin);
+            std::fclose(fdf);
             return 1;
         }
-        rdr.decode_row_bf16(r, dec.data());
-        if (std::memcmp(raw.data(), dec.data(), raw.size() * sizeof(uint16_t)) != 0) {
-            std::fprintf(stderr, "[FAIL] bit mismatch at row %" PRIu64 "\n", r);
+        if (FSEEK64(fdf, (int64_t) (sizeof(hdr) + r0 * sizeof(uint64_t)), SEEK_SET) != 0 ||
+            std::fread(batch_offs.data(), sizeof(uint64_t), (size_t) (nr + 1), fdf) != (size_t) (nr + 1)) {
+            std::fprintf(stderr, "error: short DF11 offset read at row %" PRIu64 "\n", r0);
             std::fclose(fin);
+            std::fclose(fdf);
             return 1;
+        }
+        const uint64_t comp_start = batch_offs[0];
+        const uint64_t comp_end   = batch_offs[(size_t) nr];
+        if (comp_end < comp_start) {
+            std::fprintf(stderr, "error: corrupt DF11 offsets at row %" PRIu64 "\n", r0);
+            std::fclose(fin);
+            std::fclose(fdf);
+            return 1;
+        }
+        const size_t comp_len = (size_t) (comp_end - comp_start);
+        comp_buf.assign(comp_len + arifi_df11::DF11_TAIL_GUARD, 0);
+        if (FSEEK64(fdf, (int64_t) (payload_base + comp_start), SEEK_SET) != 0 ||
+            std::fread(comp_buf.data(), 1, comp_len, fdf) != comp_len) {
+            std::fprintf(stderr, "error: short DF11 payload read at row %" PRIu64 "\n", r0);
+            std::fclose(fin);
+            std::fclose(fdf);
+            return 1;
+        }
+
+        const int used_threads = (int) std::min<uint64_t>((uint64_t) threads, nr);
+        std::vector<int64_t> bad_row((size_t) used_threads, -1);
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) used_threads);
+        for (int ti = 0; ti < used_threads; ++ti) {
+            const uint64_t a = (nr * (uint64_t) ti) / (uint64_t) used_threads;
+            const uint64_t b = (nr * (uint64_t) (ti + 1)) / (uint64_t) used_threads;
+            workers.emplace_back([&, ti, a, b]() {
+                std::vector<uint16_t> dec((size_t) row_len);
+                for (uint64_t k = a; k < b; ++k) {
+                    const uint64_t rel = batch_offs[(size_t) k] - comp_start;
+                    c.decode_row_bf16(comp_buf.data() + rel, (size_t) row_len, dec.data(), u8_slens);
+                    if (std::memcmp(raw_buf.data() + k * row_len, dec.data(), (size_t) row_len * sizeof(uint16_t)) != 0) {
+                        bad_row[(size_t) ti] = (int64_t) (r0 + k);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        for (int ti = 0; ti < used_threads; ++ti) {
+            if (bad_row[(size_t) ti] >= 0) {
+                std::fprintf(stderr, "[FAIL] bit mismatch at row %" PRId64 "\n", bad_row[(size_t) ti]);
+                std::fclose(fin);
+                std::fclose(fdf);
+                return 1;
+            }
         }
     }
+
+    FSEEK64(fdf, 0, SEEK_END);
+    const double df_mib = (double) FTELL64(fdf) / (1024.0 * 1024.0);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fclose(fin);
-    std::printf("[PASS] Bit-exact 0-error verification: %" PRIu64 "x%" PRIu64 " (%.2f MiB DF11, u8_slens=%d)\n",
-            rdr.n_rows(), rdr.row_len(), (double) rdr.bytes() / (1024.0 * 1024.0), (int) rdr.u8_slens());
+    std::fclose(fdf);
+    std::printf("[PASS] Bit-exact 0-error verification: %" PRIu64 "x%" PRIu64 " (%.2f MiB DF11, u8_slens=%d) in %.2f s (%d threads)\n",
+            n_rows, row_len, df_mib, (int) u8_slens, sec, threads);
     return 0;
 }
 
