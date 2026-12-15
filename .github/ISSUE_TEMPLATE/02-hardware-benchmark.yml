@@ -1,0 +1,37 @@
+name: Hardware / Benchmark Report
+description: Share your iGPU or GPU throughput results on ArifiLabs llama.cpp
+title: "[Bench]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Testing **ArifiLabs llama.cpp** on a mini-PC, laptop iGPU, or discrete GPU? Share your verified numbers here so we can optimize for your hardware too.
+  - type: input
+    id: hardware
+    attributes:
+      label: System Specs (CPU / GPU / RAM / OS / Driver)
+      placeholder: "Radeon 860M / 32 GB LPDDR5X / Linux Mesa RADV ..."
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: ArifiLabs Release / Build
+      placeholder: "v1.2.7-b13157"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Model, Drafter & Command
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured Results (prefill tok/s, decode tok/s, context length, VRAM/RAM)
+      description: Include `prompt_per_second` and `predicted_per_second` (and whether any manual env vars were set).
+    validations:
+      required: true

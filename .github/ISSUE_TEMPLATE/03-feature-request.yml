@@ -1,0 +1,17 @@
+name: Feature / Model / Kernel Request
+description: Request support for a new model architecture, drafter, quant format, or Vulkan optimization
+title: "[Request]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: request
+    attributes:
+      label: What would you like to see?
+      description: Link the Hugging Face model/GGUF, paper, or describe the bottleneck you hit.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Target Hardware (optional)
+      placeholder: "Mini-PC / Laptop iGPU / Discrete GPU"

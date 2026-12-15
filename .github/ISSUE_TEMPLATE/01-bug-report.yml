@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a crash, Vulkan/GPU error, wrong output, or speed regression in ArifiLabs llama.cpp
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **ArifiLabs llama.cpp**! Please share the hardware and command details below so we can reproduce and fix it quickly.
+  - type: input
+    id: release
+    attributes:
+      label: ArifiLabs Release / Commit
+      description: Output of `llama-server --version` or the GitHub Release tag you downloaded.
+      placeholder: "v1.2.7-b13157"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware, OS & Vulkan Driver
+      description: CPU/APU, GPU/iGPU, RAM size, OS, and GPU driver version (e.g. Radeon 780M, 32 GB DDR5, CachyOS / Mesa RADV 25.x, or Radeon 890M, 64 GB, Windows 11 Adrenalin 26.x).
+      placeholder: "Ryzen AI 9 HX 370 / Radeon 890M, 64 GB, Windows 11, Adrenalin ..."
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model, Quant & Drafter (if any)
+      description: Exact GGUF file name(s) and source repo (plus draft model if using speculative decoding).
+      placeholder: "Qwen4-35B-A3B-UD-IQ3_S.gguf + dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Command Line
+      description: Paste the exact command you ran (and mention any custom env vars, or write "none").
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. what you expected
+      description: Describe the crash, gibberish, GPU reset, or speed drop.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log Output (optional but very helpful)
+      description: Paste relevant console output or startup/error lines.
+      render: text

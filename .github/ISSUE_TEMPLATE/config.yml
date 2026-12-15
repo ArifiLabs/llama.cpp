@@ -1,11 +1,11 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Got an idea?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/ideas
-    about: Pop it there. It may then become an enhancement ticket.
-  - name: Got a question?
-    url: https://github.com/ggml-org/llama.cpp/discussions/categories/q-a
-    about: Ask a question there!
-  - name: Want to contribute?
-    url: https://github.com/ggml-org/llama.cpp/wiki/contribute
-    about: Head to the contribution guide page of the wiki for areas you can help with
+  - name: Questions, Setup Help & Hardware Showcases (GitHub Discussions)
+    url: https://github.com/ArifiLabs/llama.cpp/discussions
+    about: Ask setup questions, share your iGPU/GPU benchmark runs, or request models and quant recipes.
+  - name: Official Benchmarks, Model Lab & Launch Commands
+    url: https://arifilabs.com/llama-cpp/
+    about: Browse verified 2K to ~1M Vulkan benchmark results and copy-paste launch commands.
+  - name: Follow Releases & Updates on X (@ArifiLabs)
+    url: https://x.com/ArifiLabs
+    about: Release threads, engine deep dives, and quick community feedback.
