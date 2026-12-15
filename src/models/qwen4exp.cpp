@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-df11.h"
 #include "llama-impl.h"
 #include "llama-loop-adapter.h"
 #include "llama-memory-hybrid-idx.h"
@@ -2320,7 +2321,60 @@ struct llama_model_qwen4exp::ple_row_cache {
         std::memcpy(dst, ple_base + (size_t) row * row_bytes, row_bytes);
         return dst;
     }
+
+    const uint8_t * get_or_decode_df11_locked(int32_t row, const arifi_df11::mmap_reader & df11, size_t & n_faulted) {
+        const uint32_t si = set_index(row);
+        if (const uint8_t * hit = touch_locked(si, row)) {
+            return hit;
+        }
+        ++n_faulted;
+        set_meta & s = sets[si];
+        const uint8_t victim = s.order[WAYS - 1];
+        for (uint32_t q = WAYS - 1; q > 0; --q) {
+            s.order[q] = s.order[q - 1];
+        }
+        s.order[0] = victim;
+        s.rows[victim] = row;
+        uint8_t * dst = data.data() + ((size_t) si * WAYS + victim) * row_bytes;
+        df11.decode_row_bf16((uint64_t) row, (uint16_t *) dst);
+        return dst;
+    }
 };
+
+// Optional T1-25 lossless DF11 BF16 PLE sidecar (LLAMA_PLE_DF11=<path.df11>).
+// Zero overhead when env var is unset.
+static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple) {
+    static std::mutex mtx;
+    static bool initialized = false;
+    static arifi_df11::mmap_reader reader;
+
+    if (!initialized) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!initialized) {
+            const char * env = std::getenv("LLAMA_PLE_DF11");
+            if (env != nullptr && *env != '\0') {
+                if (reader.open(env)) {
+                    const double raw_gib = (double) (reader.n_rows() * reader.row_len() * 2ULL) / (1024.0 * 1024.0 * 1024.0);
+                    const double df11_gib = (double) reader.bytes() / (1024.0 * 1024.0 * 1024.0);
+                    const double save_pct = raw_gib > 0.0 ? (1.0 - df11_gib / raw_gib) * 100.0 : 0.0;
+                    LLAMA_LOG_INFO("%s: loaded lossless DF11 BF16 PLE sidecar '%s' (%" PRIu64 "x%" PRIu64 ", %.2f GiB vs %.2f GiB BF16, -%.1f%%)\n",
+                            __func__, env, reader.n_rows(), reader.row_len(), df11_gib, raw_gib, save_pct);
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to open LLAMA_PLE_DF11='%s'; falling back to GGUF PLE table\n", __func__, env);
+                }
+            }
+            initialized = true;
+        }
+    }
+
+    if (!reader.is_open() || ple == nullptr) {
+        return nullptr;
+    }
+    if (reader.n_rows() != (uint64_t) ple->ne[1] || reader.row_len() != (uint64_t) ple->ne[0]) {
+        return nullptr;
+    }
+    return &reader;
+}
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
@@ -2423,7 +2477,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     size_t n_faulted = 0;
 
     if (emb != nullptr) {
-        GGML_ASSERT(ple != nullptr && ple->data != nullptr);
+        const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple);
+        GGML_ASSERT(ple != nullptr && (df11 != nullptr || ple->data != nullptr));
         const int64_t head_dim = hparams.ple_head_dim;
         const size_t  n_total  = idx_buf.size();
         const uint8_t * ple_base = (const uint8_t *) ple->data;
@@ -2460,7 +2515,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             GGML_ASSERT(idx[k] >= 0 && idx[k] < ple->ne[1]);
         }
 
-        if (cache != nullptr) {
+        if (df11 != nullptr) {
+            if (cache != nullptr && cache->row_bytes == (size_t) head_dim * sizeof(uint16_t)) {
+                std::lock_guard<std::mutex> lock(cache->mtx);
+                for (size_t k = 0; k < n_total; ++k) {
+                    const uint8_t * raw_bf16 = cache->get_or_decode_df11_locked(idx[k], *df11, n_faulted);
+                    float * dst = host_emb.data() + k * (size_t) head_dim;
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw_bf16, dst, head_dim);
+                    if (has_scale) {
+                        for (int64_t d = 0; d < head_dim; ++d) {
+                            dst[d] *= ple_scale;
+                        }
+                    }
+                }
+            } else {
+                n_faulted = n_total;
+                const float scale = has_scale ? ple_scale : 1.0f;
+                for (size_t k = 0; k < n_total; ++k) {
+                    df11->decode_row_f32((uint64_t) idx[k], host_emb.data() + k * (size_t) head_dim, scale);
+                }
+            }
+        } else if (cache != nullptr) {
             if (model.can_prefetch.count(ple)) {
                 miss_rows.clear();
                 std::lock_guard<std::mutex> lock(cache->mtx);
@@ -2507,7 +2582,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     static size_t since = 0;
     static bool mapped = true;
     const ggml_tensor * tab = model.per_layer_tok_embd;
-    if (release && mapped && n_faulted > 0 && tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
+    const arifi_df11::mmap_reader * df11_trim = qwen4exp_df11_ple(tab);
+    if (release && mapped && n_faulted > 0 && df11_trim == nullptr && tab && tab->data && tab->buffer && ggml_backend_buffer_is_host(tab->buffer)) {
         since += n_faulted * std::max<size_t>(tab->nb[1], 4096); // upper bound: each row on its own page
         if (since >= budget) {
             const int64_t t0 = ggml_time_us();
@@ -2576,17 +2652,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
             ple->type == GGML_TYPE_F16 ||
             ple->type == GGML_TYPE_BF16 ||
             ggml_get_type_traits(ple->type)->to_float != nullptr);
-    const bool use_direct_ple = ple_cache_enabled && type_ok &&
-        ple->buffer != nullptr && ggml_backend_buffer_is_host(ple->buffer);
+    const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple);
+    const bool use_direct_ple = df11 != nullptr || (ple_cache_enabled && type_ok &&
+        ple->buffer != nullptr && ggml_backend_buffer_is_host(ple->buffer));
 
     if (use_direct_ple) {
         std::shared_ptr<llama_model_qwen4exp::ple_row_cache> cache;
-        if (ple->data != nullptr && model.can_prefetch.count(ple) > 0) {
+        if (df11 != nullptr || (ple->data != nullptr && model.can_prefetch.count(ple) > 0)) {
             std::lock_guard<std::mutex> lock(qwen4_model.ple_cache_mtx);
             if (!qwen4_model.ple_cache) {
-                qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(ple->nb[1]);
+                const size_t row_bytes = df11 != nullptr ? (size_t) hparams.ple_head_dim * sizeof(uint16_t) : ple->nb[1];
+                qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(row_bytes);
                 LLAMA_LOG_INFO("%s: enabled 4-way RAM hot-row cache (%zu MiB) with direct GPU PLE upload (type=%s)\n",
-                    __func__, (qwen4_model.ple_cache->data.size()) >> 20, ggml_type_name(ple->type));
+                    __func__, (qwen4_model.ple_cache->data.size()) >> 20, df11 != nullptr ? "DF11-BF16" : ggml_type_name(ple->type));
             }
             cache = qwen4_model.ple_cache;
         }
