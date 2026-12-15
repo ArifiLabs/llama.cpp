@@ -2341,39 +2341,54 @@ struct llama_model_qwen4exp::ple_row_cache {
     }
 };
 
-// Optional T1-25 lossless DF11 BF16 PLE sidecar (LLAMA_PLE_DF11=<path.df11>).
-// Zero overhead when env var is unset.
-static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple) {
-    static std::mutex mtx;
-    static bool initialized = false;
-    static arifi_df11::mmap_reader reader;
+// Optional T1-25 lossless DF11 BF16 PLE sidecar (--ple-df11 <path.df11> or LLAMA_PLE_DF11=<path.df11>).
+// Zero overhead when neither CLI flag nor env var is set.
+static std::mutex  g_ple_df11_mtx;
+static std::string g_ple_df11_path;
+static bool        g_ple_df11_init = false;
+static arifi_df11::mmap_reader g_ple_df11_reader;
 
-    if (!initialized) {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (!initialized) {
-            const char * env = std::getenv("LLAMA_PLE_DF11");
-            if (env != nullptr && *env != '\0') {
-                if (reader.open(env)) {
-                    const double raw_gib = (double) (reader.n_rows() * reader.row_len() * 2ULL) / (1024.0 * 1024.0 * 1024.0);
-                    const double df11_gib = (double) reader.bytes() / (1024.0 * 1024.0 * 1024.0);
-                    const double save_pct = raw_gib > 0.0 ? (1.0 - df11_gib / raw_gib) * 100.0 : 0.0;
-                    LLAMA_LOG_INFO("%s: loaded lossless DF11 BF16 PLE sidecar '%s' (%" PRIu64 "x%" PRIu64 ", %.2f GiB vs %.2f GiB BF16, -%.1f%%)\n",
-                            __func__, env, reader.n_rows(), reader.row_len(), df11_gib, raw_gib, save_pct);
-                } else {
-                    LLAMA_LOG_WARN("%s: failed to open LLAMA_PLE_DF11='%s'; falling back to GGUF PLE table\n", __func__, env);
+void llama_set_ple_df11_path(const char * path) {
+    std::lock_guard<std::mutex> lock(g_ple_df11_mtx);
+    g_ple_df11_reader.close();
+    g_ple_df11_path = (path != nullptr) ? std::string(path) : std::string();
+    g_ple_df11_init = false;
+}
+
+static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple) {
+    if (!g_ple_df11_init) {
+        std::lock_guard<std::mutex> lock(g_ple_df11_mtx);
+        if (!g_ple_df11_init) {
+            std::string path = g_ple_df11_path;
+            if (path.empty()) {
+                const char * env = std::getenv("LLAMA_PLE_DF11");
+                if (env != nullptr && *env != '\0') {
+                    path = env;
                 }
             }
-            initialized = true;
+            if (!path.empty()) {
+                if (g_ple_df11_reader.open(path)) {
+                    const double raw_gib = (double) (g_ple_df11_reader.n_rows() * g_ple_df11_reader.row_len() * 2ULL) / (1024.0 * 1024.0 * 1024.0);
+                    const double df11_gib = (double) g_ple_df11_reader.bytes() / (1024.0 * 1024.0 * 1024.0);
+                    const double save_pct = raw_gib > 0.0 ? (1.0 - df11_gib / raw_gib) * 100.0 : 0.0;
+                    LLAMA_LOG_INFO("%s: loaded lossless DF11 BF16 PLE sidecar '%s' (%" PRIu64 "x%" PRIu64 ", %.2f GiB vs %.2f GiB BF16, -%.1f%%, u8_slens=%d)\n",
+                            __func__, path.c_str(), g_ple_df11_reader.n_rows(), g_ple_df11_reader.row_len(),
+                            df11_gib, raw_gib, save_pct, (int) g_ple_df11_reader.u8_slens());
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to open DF11 PLE sidecar '%s'; falling back to GGUF PLE table\n", __func__, path.c_str());
+                }
+            }
+            g_ple_df11_init = true;
         }
     }
 
-    if (!reader.is_open() || ple == nullptr) {
+    if (!g_ple_df11_reader.is_open() || ple == nullptr) {
         return nullptr;
     }
-    if (reader.n_rows() != (uint64_t) ple->ne[1] || reader.row_len() != (uint64_t) ple->ne[0]) {
+    if (g_ple_df11_reader.n_rows() != (uint64_t) ple->ne[1] || g_ple_df11_reader.row_len() != (uint64_t) ple->ne[0]) {
         return nullptr;
     }
-    return &reader;
+    return &g_ple_df11_reader;
 }
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {

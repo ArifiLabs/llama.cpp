@@ -2882,6 +2882,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--ple-df11"}, "FNAME",
+        "path to a lossless DF11-compressed BF16 PLE sidecar (.df11) created with llama-df11 or scripts/df11_ple_codec.py\n"
+        "(0 bit error, 0.0000 KLD, ~30-33% smaller SSD & NVMe footprint than raw BF16; feeds 4-way RAM PLE cache)",
+        [](common_params & /*params*/, const std::string & value) {
+            llama_set_ple_df11_path(value.c_str());
+        }
+    ).set_env("LLAMA_PLE_DF11"));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

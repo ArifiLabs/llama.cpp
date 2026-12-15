@@ -37,9 +37,10 @@
 
 namespace arifi_df11 {
 
-static constexpr char     DF11_MAGIC[8]   = { 'A', 'R', 'I', 'F', 'I', 'D', 'F', '1' };
-static constexpr uint32_t DF11_VERSION    = 1u;
-static constexpr int      DF11_LMAX       = 11;
+static constexpr char     DF11_MAGIC[8]     = { 'A', 'R', 'I', 'F', 'I', 'D', 'F', '1' };
+static constexpr uint32_t DF11_VERSION      = 1u;
+static constexpr uint32_t DF11_FLAG_U8_SLENS = 1u; // compact uint8_t slens[4] when row_len <= 512 (saves 4 B/row)
+static constexpr int      DF11_LMAX         = 11;
 static constexpr int      DF11_LUT_BITS   = DF11_LMAX;
 static constexpr int      DF11_LUT_SIZE   = 1 << DF11_LUT_BITS; // 2048 entries * 2B = 4 KiB
 static constexpr int      DF11_STREAMS    = 4;
@@ -184,10 +185,11 @@ struct codec {
     }
 
     // Encode one BF16 row [row_len] into DF11 4-stream format:
-    //   [sm_bytes: row_len] [stream_len_u16 x 4] [stream0] [stream1] [stream2] [stream3]
-    void encode_row(const uint16_t * bf16_row, size_t row_len, std::vector<uint8_t> & out) const {
+    //   [sm_bytes: row_len] [stream_len x 4 (u8 if u8_slens else u16)] [stream0..3]
+    void encode_row(const uint16_t * bf16_row, size_t row_len, std::vector<uint8_t> & out, bool u8_slens = false) const {
+        const size_t slen_bytes = u8_slens ? (size_t) DF11_STREAMS : (size_t) DF11_STREAMS * sizeof(uint16_t);
         const size_t start_off = out.size();
-        out.resize(start_off + row_len + DF11_STREAMS * sizeof(uint16_t));
+        out.resize(start_off + row_len + slen_bytes);
         uint8_t * sm_dst = out.data() + start_off;
 
         std::array<std::vector<uint8_t>, DF11_STREAMS> streams;
@@ -213,14 +215,25 @@ struct codec {
             }
         }
 
-        uint16_t slens[DF11_STREAMS];
-        for (int lane = 0; lane < DF11_STREAMS; ++lane) {
-            if (cnt[lane] > 0) {
-                streams[lane].push_back((uint8_t) (acc[lane] & 0xFFu));
+        if (u8_slens) {
+            uint8_t slens[DF11_STREAMS];
+            for (int lane = 0; lane < DF11_STREAMS; ++lane) {
+                if (cnt[lane] > 0) {
+                    streams[lane].push_back((uint8_t) (acc[lane] & 0xFFu));
+                }
+                slens[lane] = (uint8_t) streams[lane].size();
             }
-            slens[lane] = (uint16_t) streams[lane].size();
+            std::memcpy(out.data() + start_off + row_len, slens, sizeof(slens));
+        } else {
+            uint16_t slens[DF11_STREAMS];
+            for (int lane = 0; lane < DF11_STREAMS; ++lane) {
+                if (cnt[lane] > 0) {
+                    streams[lane].push_back((uint8_t) (acc[lane] & 0xFFu));
+                }
+                slens[lane] = (uint16_t) streams[lane].size();
+            }
+            std::memcpy(out.data() + start_off + row_len, slens, sizeof(slens));
         }
-        std::memcpy(out.data() + start_off + row_len, slens, sizeof(slens));
         for (int lane = 0; lane < DF11_STREAMS; ++lane) {
             out.insert(out.end(), streams[lane].begin(), streams[lane].end());
         }
@@ -242,12 +255,20 @@ struct codec {
 
     // 4-stream branchless decode into raw BF16 [row_len] (100% bit-exact).
     // Caller must ensure `row_ptr` has at least DF11_TAIL_GUARD valid readable bytes past end of row.
-    inline void decode_row_bf16(const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16) const {
+    inline void decode_row_bf16(const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens = false) const {
         const uint8_t * sm = row_ptr;
-        uint16_t slens[DF11_STREAMS];
-        std::memcpy(slens, row_ptr + row_len, sizeof(slens));
-
-        const uint8_t * p0 = row_ptr + row_len + sizeof(slens);
+        uint32_t slens[DF11_STREAMS];
+        const uint8_t * p0;
+        if (u8_slens) {
+            const uint8_t * s8 = row_ptr + row_len;
+            slens[0] = s8[0]; slens[1] = s8[1]; slens[2] = s8[2]; slens[3] = s8[3];
+            p0 = s8 + 4;
+        } else {
+            uint16_t s16[DF11_STREAMS];
+            std::memcpy(s16, row_ptr + row_len, sizeof(s16));
+            slens[0] = s16[0]; slens[1] = s16[1]; slens[2] = s16[2]; slens[3] = s16[3];
+            p0 = row_ptr + row_len + sizeof(s16);
+        }
         const uint8_t * p1 = p0 + slens[0];
         const uint8_t * p2 = p1 + slens[1];
         const uint8_t * p3 = p2 + slens[2];
@@ -305,12 +326,20 @@ struct codec {
     }
 
     // Fused 4-stream decode directly to F32 [row_len] (zero intermediate buffer!)
-    inline void decode_row_f32(const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f) const {
+    inline void decode_row_f32(const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale = 1.0f, bool u8_slens = false) const {
         const uint8_t * sm = row_ptr;
-        uint16_t slens[DF11_STREAMS];
-        std::memcpy(slens, row_ptr + row_len, sizeof(slens));
-
-        const uint8_t * p0 = row_ptr + row_len + sizeof(slens);
+        uint32_t slens[DF11_STREAMS];
+        const uint8_t * p0;
+        if (u8_slens) {
+            const uint8_t * s8 = row_ptr + row_len;
+            slens[0] = s8[0]; slens[1] = s8[1]; slens[2] = s8[2]; slens[3] = s8[3];
+            p0 = s8 + 4;
+        } else {
+            uint16_t s16[DF11_STREAMS];
+            std::memcpy(s16, row_ptr + row_len, sizeof(s16));
+            slens[0] = s16[0]; slens[1] = s16[1]; slens[2] = s16[2]; slens[3] = s16[3];
+            p0 = row_ptr + row_len + sizeof(s16);
+        }
         const uint8_t * p1 = p0 + slens[0];
         const uint8_t * p2 = p1 + slens[1];
         const uint8_t * p3 = p2 + slens[2];
@@ -412,9 +441,10 @@ inline bool write_file(const std::string & path, const uint16_t * bf16_data, uin
     std::vector<uint8_t>  payload;
     payload.reserve((size_t) (total * 11 / 8) + (size_t) n_rows * 16 + DF11_TAIL_GUARD);
 
+    const bool u8_slens = (row_len <= 512);
     for (uint64_t r = 0; r < n_rows; ++r) {
         offsets[r] = payload.size();
-        c.encode_row(bf16_data + r * row_len, (size_t) row_len, payload);
+        c.encode_row(bf16_data + r * row_len, (size_t) row_len, payload, u8_slens);
     }
     offsets[n_rows] = payload.size();
     payload.resize(payload.size() + DF11_TAIL_GUARD, 0);
@@ -422,7 +452,7 @@ inline bool write_file(const std::string & path, const uint16_t * bf16_data, uin
     file_header hdr = {};
     std::memcpy(hdr.magic, DF11_MAGIC, 8);
     hdr.version = DF11_VERSION;
-    hdr.flags   = 0;
+    hdr.flags   = u8_slens ? DF11_FLAG_U8_SLENS : 0u;
     hdr.n_rows  = n_rows;
     hdr.row_len = row_len;
     std::memcpy(hdr.code_lens, c.code_len.data(), 256);
@@ -499,8 +529,9 @@ public:
             close();
             return false;
         }
-        n_rows_  = hdr.n_rows;
-        row_len_ = hdr.row_len;
+        n_rows_   = hdr.n_rows;
+        row_len_  = hdr.row_len;
+        u8_slens_ = (hdr.flags & DF11_FLAG_U8_SLENS) != 0;
         const size_t off_bytes = (size_t) (n_rows_ + 1) * sizeof(uint64_t);
         if (sizeof(file_header) + off_bytes > file_size) {
             close();
@@ -528,6 +559,7 @@ public:
         file_size = 0;
         n_rows_ = 0;
         row_len_ = 0;
+        u8_slens_ = false;
         offsets_ = nullptr;
         payload_ = nullptr;
         payload_size_ = 0;
@@ -537,14 +569,15 @@ public:
     uint64_t n_rows()  const { return n_rows_; }
     uint64_t row_len() const { return row_len_; }
     size_t   bytes()   const { return file_size; }
+    bool     u8_slens() const { return u8_slens_; }
     const uint8_t * raw_base() const { return base; }
 
     inline void decode_row_bf16(uint64_t row, uint16_t * dst_bf16) const {
-        codec_.decode_row_bf16(payload_ + offsets_[row], (size_t) row_len_, dst_bf16);
+        codec_.decode_row_bf16(payload_ + offsets_[row], (size_t) row_len_, dst_bf16, u8_slens_);
     }
 
     inline void decode_row_f32(uint64_t row, float * dst_f32, float scale = 1.0f) const {
-        codec_.decode_row_f32(payload_ + offsets_[row], (size_t) row_len_, dst_f32, scale);
+        codec_.decode_row_f32(payload_ + offsets_[row], (size_t) row_len_, dst_f32, scale, u8_slens_);
     }
 
 private:
@@ -558,6 +591,7 @@ private:
     size_t           file_size    = 0;
     uint64_t         n_rows_      = 0;
     uint64_t         row_len_     = 0;
+    bool             u8_slens_    = false;
     const uint64_t * offsets_     = nullptr;
     const uint8_t  * payload_     = nullptr;
     size_t           payload_size_= 0;

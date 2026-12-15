@@ -36,6 +36,7 @@ import gguf  # noqa: E402
 
 DF11_MAGIC = b"ARIFIDF1"
 DF11_VERSION = 1
+DF11_FLAG_U8_SLENS = 1
 DF11_LMAX = 11
 DF11_TAIL_GUARD = 32
 
@@ -106,7 +107,7 @@ def build_canonical_tables(lens: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return enc_bits, dec_lut
 
 
-def encode_row_py(bf16_row: np.ndarray, lens: np.ndarray, enc_bits: np.ndarray) -> bytes:
+def encode_row_py(bf16_row: np.ndarray, lens: np.ndarray, enc_bits: np.ndarray, u8_slens: bool = False) -> bytes:
     """Encode one 1D uint16 BF16 row into exact ARIFIDF1 4-stream bytes."""
     exps = ((bf16_row >> 7) & 0xFF).astype(np.uint8)
     sm = (((bf16_row >> 8) & 0x80) | (bf16_row & 0x7F)).astype(np.uint8).tobytes()
@@ -124,7 +125,7 @@ def encode_row_py(bf16_row: np.ndarray, lens: np.ndarray, enc_bits: np.ndarray) 
     for lane in range(4):
         if cnt[lane] > 0:
             streams[lane].append(acc[lane] & 0xFF)
-    hdr = struct.pack("<4H", *(len(s) for s in streams))
+    hdr = struct.pack("<4B" if u8_slens else "<4H", *(len(s) for s in streams))
     return sm + hdr + b"".join(streams)
 
 
@@ -208,17 +209,19 @@ def main() -> None:
         lens = build_package_merge_lens(hist)
         enc_bits, _ = build_canonical_tables(lens)
 
+        u8_slens = row_len <= 512
         offsets = [0]
         chunks: list[bytes] = []
         off = 0
         for r in range(n_rows):
-            enc = encode_row_py(mat[r], lens, enc_bits)
+            enc = encode_row_py(mat[r], lens, enc_bits, u8_slens=u8_slens)
             chunks.append(enc)
             off += len(enc)
             offsets.append(off)
         chunks.append(b"\x00" * DF11_TAIL_GUARD)
 
-        hdr = struct.pack("<8sIIQQ", DF11_MAGIC, DF11_VERSION, 0, n_rows, row_len) + lens.tobytes()
+        flags = DF11_FLAG_U8_SLENS if u8_slens else 0
+        hdr = struct.pack("<8sIIQQ", DF11_MAGIC, DF11_VERSION, flags, n_rows, row_len) + lens.tobytes()
         off_bytes = np.asarray(offsets, dtype=np.uint64).tobytes()
         args.out.write_bytes(hdr + off_bytes + b"".join(chunks))
         raw_sz = n_rows * row_len * 2
