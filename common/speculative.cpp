@@ -4834,7 +4834,7 @@ struct common_speculative_impl_prompt_copy final : public common_speculative_imp
     static constexpr uint32_t HASH_BITS  = 16u;
     static constexpr uint32_t HASH_SIZE  = 1u << HASH_BITS;
     static constexpr uint32_t HASH_MASK  = HASH_SIZE - 1u;
-    static constexpr int32_t  MAX_WIN    = 131072;
+    static constexpr int32_t  MAX_WIN    = 1048576; // 1M-token window (~4 MiB CPU RAM, 0 GPU VRAM)
     static constexpr int32_t  MAX_CHAIN  = 24;
     static constexpr int32_t  MAX_EXT    = 64;
 
