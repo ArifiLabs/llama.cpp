@@ -1816,7 +1816,15 @@ struct ggml_backend_vk_context {
     } fused_inkling2 {};
     // GDN_BANK (lane-299 c474cc1d93): per graph, GDN nodes that read/write the recurrent state cache in place,
     // and the state GET_ROWS / state CPY nodes they absorb (skipped)
-    struct gdn_bank_fusion { const ggml_tensor * bank; const ggml_tensor * ridx; uint32_t n_written, wrow0, wstride, rrow0; };
+    struct gdn_bank_fusion {
+        const ggml_tensor * bank;
+        const ggml_tensor * ridx;
+        uint32_t n_written, wrow0, wstride, rrow0;
+        const ggml_tensor * bank_pk;
+        const ggml_tensor * bank_pv;
+        const ggml_tensor * bank_pgb;
+        const ggml_tensor * pend_ridx;
+    };
     std::unordered_map<const ggml_tensor *, gdn_bank_fusion> gdn_bank;
     std::set<const ggml_tensor *> gdn_bank_skip;
 

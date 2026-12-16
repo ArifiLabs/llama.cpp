@@ -5125,7 +5125,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         hoist = mmvq_a_hoist_iq1;
                     } else if (i + 1 >= 6 && (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_Q4_1 ||
                                               shader.type == GGML_TYPE_Q5_0 || shader.type == GGML_TYPE_Q5_1 ||
-                                              shader.type == GGML_TYPE_Q8_0 || shader.type == GGML_TYPE_MXFP4 || shader.type == GGML_TYPE_IQ4_NL
+                                              (shader.type == GGML_TYPE_Q8_0 && shader_four_rows) ||
+                                              shader.type == GGML_TYPE_MXFP4 || shader.type == GGML_TYPE_IQ4_NL
 #ifdef GGML_ARIFI_ROCMFPX_FORMATS
                                               || shader.type == GGML_TYPE_Q4_0_ROCMFP4_FAST
 #endif
@@ -5349,11 +5350,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const char * e = getenv("GGML_ARIFI_MMVQ_DENSE_SUB");
                     return !(e && e[0] == '0' && e[1] == '\0');
                 }();
-                if (dense_sub_en && device->subgroup_shuffle && cs_sg_ok && w == DMMV_WG_SIZE_SUBGROUP && reduc == SHADER_REDUCTION_MODE_SUBGROUP &&
-                    32u < subgroup_size_int && (subgroup_size_int % 32u) == 0u) {
+                if (dense_sub_en && device->subgroup_shuffle && cs_sg_ok && w == DMMV_WG_SIZE_SUBGROUP && reduc == SHADER_REDUCTION_MODE_SUBGROUP) {
                     const uint32_t n_tot = i + 1;
-                    const uint32_t sr32 = subgroup_size_int / 32u;
+                    const bool has32 = (32u < subgroup_size_int && (subgroup_size_int % 32u) == 0u);
                     const bool has16 = (16u < subgroup_size_int && (subgroup_size_int % 16u) == 0u);
+                    if (has32 || has16) {
+                    const uint32_t sr32 = has32 ? (subgroup_size_int / 32u) : 1u;
                     const uint32_t sr16 = has16 ? (subgroup_size_int / 16u) : 1u;
                     struct dsub_entry { ggml_type type; const char * name; const char * name16; size_t len; const void * data; };
                     const dsub_entry dsub_shaders[] = {
@@ -5365,10 +5367,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         {GGML_TYPE_Q5_K, "mul_mat_vec_q5_k_q8_1_f32_sub32", "mul_mat_vec_q5_k_q8_1_f32_sub16", mul_mat_vec_q5_k_q8_1_f32_sub_len, mul_mat_vec_q5_k_q8_1_f32_sub_data},
                     };
                     for (const auto & ds : dsub_shaders) {
-                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_1_sub32[ds.type][i], ds.name,
-                            ds.len, ds.data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
-                            {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
-                            1, true, use_subgroups, subgroup_size_int);
+                        if (has32) {
+                            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_1_sub32[ds.type][i], ds.name,
+                                ds.len, ds.data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
+                                {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
+                                1, true, use_subgroups, subgroup_size_int);
+                        }
                         if (has16) {
                             ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_1_sub16[ds.type][i], ds.name16,
                                 ds.len, ds.data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {sr16, 1, 1},
@@ -5381,16 +5385,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         {GGML_TYPE_Q5_0, "mul_mat_vec_gu_q5_0_q8_1_f32_sub32", "mul_mat_vec_gu_q5_0_q8_1_f32_sub16", mul_mat_vec_gu_q5_0_q8_1_f32_sub_len, mul_mat_vec_gu_q5_0_q8_1_f32_sub_data},
                     };
                     for (const auto & gs : gu_sub_shaders) {
-                        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_gu_q8_1_sub32[gs.type][i], gs.name,
-                            gs.len, gs.data, "main", mul_mat_vec_num_bindings + 1, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
-                            {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
-                            1, true, use_subgroups, subgroup_size_int);
+                        if (has32) {
+                            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_gu_q8_1_sub32[gs.type][i], gs.name,
+                                gs.len, gs.data, "main", mul_mat_vec_num_bindings + 1, sizeof(vk_mat_vec_push_constants), {sr32, 1, 1},
+                                {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 32u, sr32},
+                                1, true, use_subgroups, subgroup_size_int);
+                        }
                         if (has16) {
                             ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_gu_q8_1_sub16[gs.type][i], gs.name16,
                                 gs.len, gs.data, "main", mul_mat_vec_num_bindings + 1, sizeof(vk_mat_vec_push_constants), {sr16, 1, 1},
                                 {wg_size_subgroup_int, 1u, n_tot, mmvq_a_hoist, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, sr16},
                                 1, true, use_subgroups, subgroup_size_int);
                         }
+                    }
                     }
                 }
             }
@@ -9240,7 +9247,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             }
         }
     }
-    // hq145: F32 mat-vec small-M large-K (e.g. m=24 k=16384) & Q8_0 small-M large-K (m<=128 k>=4096) -> DMMV_WG_SIZE_LARGE (4x waves/CU).
+    // hq145: F32 mat-vec small-M large-K (m<=64, k>=4096) -> DMMV_WG_SIZE_LARGE (4x waves/CU).
     if (arifi_f32_mv_opt_env() && a_type == GGML_TYPE_F32 && m <= 64 && k >= 4096) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
@@ -18199,6 +18206,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         bool allow_mis = false;
         if (bank && i == 5) {
             s = bank_it->second.bank;
+        } else if (bank && bank_it->second.bank_pk != nullptr && i >= 6 && i <= 8) {
+            s = (i == 6) ? bank_it->second.bank_pk : (i == 7) ? bank_it->second.bank_pv : bank_it->second.bank_pgb;
         } else if (pro) {
             switch (i) {
                 case 0: s = pro_it->second.q_raw;    allow_mis = true; break;
@@ -18297,9 +18306,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         // selfcheck plant: wrong-sign cache write, test GATED_DELTA_NET_BANK must go RED
         static const bool plant = getenv("GGML_VK_GDN_BANK_PLANT") != nullptr;
         const bool direct_rrow = bank_it->second.ridx == nullptr;
+        const bool pend_bank   = bank_it->second.bank_pk != nullptr;
+        const ggml_tensor * bind_ridx = bank_it->second.ridx ? bank_it->second.ridx : bank_it->second.pend_ridx;
+        if (pend_bank) {
+            bpc.spk3 = (uint32_t)(bank_it->second.bank_pk->nb[1]  / sizeof(float));
+            bpc.spv3 = (uint32_t)(bank_it->second.bank_pv->nb[1]  / sizeof(float));
+            bpc.spg3 = (uint32_t)(bank_it->second.bank_pgb->nb[1] / sizeof(float));
+        }
         bpc.keep  = (keep ? 1u : 0u)
                   | ((bank_it->second.n_written & 0x7FFFu) << 1u)
-                  | ((bank_it->second.wstride   & 0x3FFFu) << 16u)
+                  | ((bank_it->second.wstride   & 0x1FFFu) << 16u)
+                  | (pend_bank   ? 0x20000000u : 0u)
                   | (direct_rrow ? 0x40000000u : 0u)
                   | (plant ? 0x80000000u : 0u);
         bpc.wrow0 = direct_rrow
@@ -18308,7 +18325,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
              src_buf[6], src_buf[7], src_buf[8], src_buf[9],
-             direct_rrow ? src_buf[0] : ggml_vk_tensor_subbuffer(ctx, bank_it->second.ridx)},
+             bind_ridx ? ggml_vk_tensor_subbuffer(ctx, bind_ridx) : src_buf[0]},
             bpc, { H, n_seqs, S_v });
         return;
     }
@@ -22557,7 +22574,13 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 need_sync = overlaps_unsynced(bank_t, ctx->unsynced_nodes_written) ||
                             overlaps_unsynced(bank_t, ctx->unsynced_nodes_read) ||
                             (f_gdn_bank->ridx != nullptr &&
-                             overlaps_unsynced(f_gdn_bank->ridx, ctx->unsynced_nodes_written));
+                             overlaps_unsynced(f_gdn_bank->ridx, ctx->unsynced_nodes_written)) ||
+                            (f_gdn_bank->bank_pk != nullptr &&
+                             (overlaps_unsynced(f_gdn_bank->bank_pk, ctx->unsynced_nodes_written) ||
+                              overlaps_unsynced(f_gdn_bank->bank_pv, ctx->unsynced_nodes_written) ||
+                              overlaps_unsynced(f_gdn_bank->bank_pgb, ctx->unsynced_nodes_written) ||
+                              (f_gdn_bank->pend_ridx != nullptr &&
+                               overlaps_unsynced(f_gdn_bank->pend_ridx, ctx->unsynced_nodes_written))));
             }
 
             // GDN_PROLOGUE: the fused GDN reads q_raw, k_raw, alpha, dt, a, beta_raw directly
@@ -22701,6 +22724,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ctx->unsynced_nodes_written.push_back(f_gdn_bank->bank);
                 if (f_gdn_bank->ridx != nullptr) {
                     ctx->unsynced_nodes_read.push_back(f_gdn_bank->ridx);
+                }
+                if (f_gdn_bank->bank_pk != nullptr) {
+                    ctx->unsynced_nodes_read.push_back(f_gdn_bank->bank_pk);
+                    ctx->unsynced_nodes_read.push_back(f_gdn_bank->bank_pv);
+                    ctx->unsynced_nodes_read.push_back(f_gdn_bank->bank_pgb);
+                    if (f_gdn_bank->pend_ridx != nullptr) {
+                        ctx->unsynced_nodes_read.push_back(f_gdn_bank->pend_ridx);
+                    }
                 }
             }
             if (f_gdn_pro) {
@@ -26770,7 +26801,7 @@ static void ggml_vk_gdn_bank_prepass(ggml_backend_vk_context * ctx, ggml_cgraph 
             }
             n_written = tail->ne[2];
             wstride   = (int64_t) (dstv->nb[2] / row);
-            if (n_written > 0x7FFF || wstride > 0x3FFF) {
+            if (n_written > 0x7FFF || wstride > 0x1FFF) {
                 continue;
             }
         }
@@ -26813,7 +26844,106 @@ static void ggml_vk_gdn_bank_prepass(ggml_backend_vk_context * ctx, ggml_cgraph 
         if (clash) {
             continue;
         }
-        ctx->gdn_bank[n] = { bank, ridx, (uint32_t) n_written, (uint32_t) (off / (ptrdiff_t) row), (uint32_t) wstride, rrow0 };
+
+        // ArifiLabs v1.3.0: absorb the 3 replay pending GET_ROWS (pk, pv, pgb) into GDN_BANK so GDN reads
+        // spk/spv/spgb directly from row data_ridx[seq_id] (eliminates 72-90 GET_ROWS/step on Qwen3.5/Qwen4).
+        static const bool gdn_bank_pend_on = [] {
+            const char * e = getenv("GGML_VK_GDN_BANK_PEND");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const ggml_tensor * bank_pk   = nullptr;
+        const ggml_tensor * bank_pv   = nullptr;
+        const ggml_tensor * bank_pgb  = nullptr;
+        const ggml_tensor * pend_ridx = nullptr;
+        const ggml_tensor * gr_pend[3] = { nullptr, nullptr, nullptr };
+        if (gdn_bank_pend_on && n->src[6] != nullptr && n->src[7] != nullptr && n->src[8] != nullptr && n->src[9] != nullptr) {
+            const ggml_tensor * p_banks[3] = { nullptr, nullptr, nullptr };
+            int p_idx[3] = { -1, -1, -1 };
+            bool pend_ok = true;
+            for (int pi = 0; pi < 3 && pend_ok; ++pi) {
+                const ggml_tensor * pt = n->src[6 + pi];
+                if (!pt || pt->op != GGML_OP_RESHAPE || !pt->src[0] || !ggml_is_contiguous(pt) || use_count(pt) != 1) {
+                    pend_ok = false; break;
+                }
+                const ggml_tensor * pvw = pt->src[0]->op == GGML_OP_VIEW ? pt->src[0] : nullptr;
+                if (pvw && (!pvw->view_src || pvw->view_offs != 0 || use_count(pvw) != 1)) {
+                    pend_ok = false; break;
+                }
+                const ggml_tensor * pgr = pvw ? pvw->view_src : pt->src[0];
+                if (!pgr || pgr->op != GGML_OP_GET_ROWS || pgr->type != GGML_TYPE_F32 ||
+                    gr_readers[pgr] != 1 || (pgr->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                    (pgr->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    !pgr->src[0] || !pgr->src[1]) {
+                    pend_ok = false; break;
+                }
+                const ggml_tensor * pbank = pgr->src[0];
+                const ggml_tensor * pridx = pgr->src[1];
+                const int64_t prow_elems = ggml_nelements(pt);
+                const size_t  prow_bytes = (size_t) prow_elems * sizeof(float);
+                if (pbank->type != GGML_TYPE_F32 || pridx->type != GGML_TYPE_I32 ||
+                    !ggml_is_contiguous(pbank) || !ggml_is_contiguous(pridx) ||
+                    pbank->ne[0] != prow_elems || pbank->nb[1] != prow_bytes || pridx->ne[0] < n_seqs) {
+                    pend_ok = false; break;
+                }
+                while (pbank->op == GGML_OP_RESHAPE && pbank->view_src && pbank->view_offs == 0 &&
+                       ggml_is_contiguous(pbank->view_src) &&
+                       pbank->view_src->ne[0] == pbank->ne[0] && pbank->view_src->nb[1] == pbank->nb[1]) {
+                    pbank = pbank->view_src;
+                }
+                if (root(pbank) == bank_root) {
+                    pend_ok = false; break;
+                }
+                if (ridx != nullptr && pridx != ridx) {
+                    pend_ok = false; break;
+                }
+                if (pend_ridx == nullptr) {
+                    pend_ridx = pridx;
+                } else if (pend_ridx != pridx) {
+                    pend_ok = false; break;
+                }
+                int pa = -1;
+                for (int k = i - 1; k >= 0; --k) {
+                    if (cgraph->nodes[k] == pgr) { pa = k; break; }
+                }
+                if (pa < 0) {
+                    pend_ok = false; break;
+                }
+                const ggml_tensor * pbank_root = root(pbank);
+                const ggml_tensor * pridx_root = root(pridx);
+                for (int k = pa + 1; k < i && pend_ok; ++k) {
+                    ggml_tensor * m = cgraph->nodes[k];
+                    if (ggml_vk_is_empty(m) || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    if (root(m) == pbank_root || root(m) == pridx_root) {
+                        pend_ok = false; break;
+                    }
+                    if (m->op == GGML_OP_CPY || m->op == GGML_OP_SET_ROWS || m->op == GGML_OP_FILL) {
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (m->src[s] && (root(m->src[s]) == pbank_root || root(m->src[s]) == pridx_root)) {
+                                pend_ok = false; break;
+                            }
+                        }
+                    }
+                }
+                p_banks[pi] = pbank;
+                gr_pend[pi] = pgr;
+                p_idx[pi]   = pa;
+            }
+            if (pend_ok && p_idx[0] >= 0 && p_idx[1] >= 0 && p_idx[2] >= 0) {
+                bank_pk  = p_banks[0];
+                bank_pv  = p_banks[1];
+                bank_pgb = p_banks[2];
+                for (int pi = 0; pi < 3; ++pi) {
+                    ctx->gdn_bank_skip.insert(gr_pend[pi]);
+                }
+            } else {
+                pend_ridx = nullptr;
+            }
+        }
+
+        ctx->gdn_bank[n] = { bank, ridx, (uint32_t) n_written, (uint32_t) (off / (ptrdiff_t) row), (uint32_t) wstride, rrow0,
+                             bank_pk, bank_pv, bank_pgb, pend_ridx };
         if (gr != nullptr) {
             ctx->gdn_bank_skip.insert(gr);
         }

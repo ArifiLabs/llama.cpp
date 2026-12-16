@@ -5248,8 +5248,31 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all.
+    // ArifiLabs v1.3.0: skip the full-vocab PAD copy when t_logits already has >= 1 row and no sampler mutates
+    // logits_seq in-place (only pre-top-k penalties uses ggml_set_rows on data->logits).
+    bool need_logits_copy = (res->t_logits->ne[1] == 0);
+    if (!need_logits_copy) {
+        for (const auto & entry : samplers) {
+            const int n_smpl = llama_sampler_chain_n(entry.second);
+            bool has_top_k = false;
+            for (int k = 0; k < n_smpl; ++k) {
+                const char * nm = llama_sampler_name(llama_sampler_chain_get(entry.second, k));
+                if (nm && std::strcmp(nm, "top-k") == 0) {
+                    has_top_k = true;
+                } else if (nm && std::strcmp(nm, "penalties") == 0 && !has_top_k) {
+                    need_logits_copy = true;
+                    break;
+                }
+            }
+            if (need_logits_copy) {
+                break;
+            }
+        }
+    }
+    ggml_tensor * logits_t = need_logits_copy
+        ? ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0)
+        : res->t_logits;
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

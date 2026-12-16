@@ -138,11 +138,13 @@ void main() {
 #if GDN_BANK
     const uint bank_row            = state_size * H;
     const bool direct_rrow         = (keep & 0x40000000u) != 0u;
+    const bool pend_bank           = (keep & 0x20000000u) != 0u;
     const uint bank_rrow           = direct_rrow ? ((wrow0 >> 16u) + seq_id) : uint(data_ridx[seq_id]);
+    const uint pend_rrow           = pend_bank ? uint(data_ridx[seq_id]) : seq_id;
     const uint bank_wrow0          = direct_rrow ? (wrow0 & 0xFFFFu) : wrow0;
     const uint state_in_base       = bank_rrow * bank_row + head_id * state_size;
     const uint bank_n_written      = (keep >> 1u) & 0x7FFFu;
-    const uint bank_wstride        = (keep >> 16u) & 0x3FFFu;
+    const uint bank_wstride        = (keep >> 16u) & 0x1FFFu;
     const FLOAT_TYPE bank_wsign    = (keep & 0x80000000u) != 0u ? FLOAT_TYPE(-1.0) : FLOAT_TYPE(1.0);
 #else
     const uint state_in_base       = (seq_id * H + head_id) * state_size;
@@ -161,9 +163,15 @@ void main() {
         const uint n_r = uint(clamp(data_n_rep[seq_id], 0, int(n_pend)));
 
         for (uint t = 0; t < n_r; t++) {
+#if GDN_BANK
+            const uint k_off = pend_rrow * spk3 + t * spk2 + iq1 * spk1;
+            const uint v_off = pend_rrow * spv3 + t * spv2 + head_id * spv1;
+            const uint g_off = pend_rrow * spg3 + t * spg2 + head_id * spg1;
+#else
             const uint k_off = seq_id * spk3 + t * spk2 + iq1 * spk1;
             const uint v_off = seq_id * spv3 + t * spv2 + head_id * spv1;
             const uint g_off = seq_id * spg3 + t * spg2 + head_id * spg1;
+#endif
             const FLOAT_TYPE beta_val = FLOAT_TYPE(data_pgb[g_off + n_pend * spg2]);
 
             FLOAT_TYPE k_reg[ROWS_PER_LANE];

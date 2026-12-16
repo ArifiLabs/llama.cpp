@@ -7254,6 +7254,7 @@ struct test_gated_delta_net_bank : public test_case {
     const int32_t n_rep_val;
     const bool    keep;
     const bool    kda;
+    const bool    pend_bank;
 
     ggml_tensor * cpy_node  = nullptr;
     ggml_tensor * attn_node = nullptr;
@@ -7261,15 +7262,16 @@ struct test_gated_delta_net_bank : public test_case {
     static constexpr int64_t n_rows = 8;
 
     std::string vars() override {
-        return VARS_TO_STR10(head_count, head_size, n_seq_tokens, ridx_row, wrow0, replay, n_pend, n_rep_val, keep, kda);
+        return VARS_TO_STR10(head_count, head_size, n_seq_tokens, ridx_row, wrow0, replay, n_pend, n_rep_val, keep, kda)
+             + (pend_bank ? ",pend_bank=1" : "");
     }
 
     test_gated_delta_net_bank(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 1,
             int32_t ridx_row = 2, int64_t wrow0 = 2, bool replay = false, int64_t n_pend = 0,
-            int32_t n_rep_val = 0, bool keep = false, bool kda = false)
+            int32_t n_rep_val = 0, bool keep = false, bool kda = false, bool pend_bank = false)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens),
           ridx_row(ridx_row), wrow0(wrow0), replay(replay), n_pend(n_pend),
-          n_rep_val(n_rep_val), keep(keep), kda(kda) {}
+          n_rep_val(n_rep_val), keep(keep), kda(kda), pend_bank(pend_bank) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -7301,7 +7303,26 @@ struct test_gated_delta_net_bank : public test_case {
         ggml_tensor * state = ggml_reshape_4d(ctx, view, S_v, S_v, H, 1);
 
         ggml_tensor * gdn;
-        if (replay) {
+        if (replay && pend_bank) {
+            const int64_t D_pk  = S_v * H * n_pend;
+            const int64_t D_pv  = S_v * H * n_pend;
+            const int64_t D_pgb = g0  * H * 2 * n_pend;
+            ggml_tensor * bpk  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_pk,  n_rows);
+            ggml_tensor * bpv  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_pv,  n_rows);
+            ggml_tensor * bpgb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_pgb, n_rows);
+            ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(bpk,   "pend_k");
+            ggml_set_name(bpv,   "pend_v");
+            ggml_set_name(bpgb,  "pend_gb");
+            ggml_set_name(n_rep, "n_rep");
+            ggml_tensor * r_pk  = ggml_get_rows(ctx, bpk,  ridx);
+            ggml_tensor * r_pv  = ggml_get_rows(ctx, bpv,  ridx);
+            ggml_tensor * r_pgb = ggml_get_rows(ctx, bpgb, ridx);
+            ggml_tensor * pk  = ggml_reshape_4d(ctx, ggml_view_2d(ctx, r_pk,  D_pk,  1, r_pk->nb[1],  0), S_v, H,   n_pend, 1);
+            ggml_tensor * pv  = ggml_reshape_4d(ctx, ggml_view_2d(ctx, r_pv,  D_pv,  1, r_pv->nb[1],  0), S_v, H,   n_pend, 1);
+            ggml_tensor * pgb = ggml_reshape_4d(ctx, ggml_view_2d(ctx, r_pgb, D_pgb, 1, r_pgb->nb[1], 0), g0,  H, 2*n_pend, 1);
+            gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
+        } else if (replay) {
             ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_pend + 1, 1);
             ggml_tensor * pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_pend,     1);
             ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0,  H, 2*n_pend,   1);
@@ -7373,13 +7394,17 @@ struct test_gated_delta_net_bank : public test_case {
             } else if (strcmp(t->name, "pend_gb") == 0) {
                 std::vector<float> data(ggml_nelements(t), 0.0f);
                 std::uniform_real_distribution<float> u(0.0f, 1.0f);
-                for (int64_t r = 0; r < 2*n_pend; ++r) {
-                    float * row = data.data() + r*g0*H;
-                    for (int64_t h = 0; h < H; ++h) {
-                        if (r < n_pend) {
-                            for (int64_t j = 0; j < g0; ++j) { row[h*g0 + j] = -20.0f*u(rng) - 1e-4f; }
-                        } else {
-                            row[h*g0] = u(rng);
+                const int64_t row_elems = 2*n_pend*g0*H;
+                const int64_t n_brows = ggml_nelements(t) / row_elems;
+                for (int64_t br = 0; br < n_brows; ++br) {
+                    for (int64_t r = 0; r < 2*n_pend; ++r) {
+                        float * row = data.data() + br*row_elems + r*g0*H;
+                        for (int64_t h = 0; h < H; ++h) {
+                            if (r < n_pend) {
+                                for (int64_t j = 0; j < g0; ++j) { row[h*g0 + j] = -20.0f*u(rng) - 1e-4f; }
+                            } else {
+                                row[h*g0] = u(rng);
+                            }
                         }
                     }
                 }
@@ -17515,6 +17540,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_bank(48, 128, n, 0, 0, false, 0, 0, false, false));
         test_cases.emplace_back(new test_gated_delta_net_bank(48, 128, n, 1, 0, true,  6, 3, true,  false));
     }
+    // v1.3.0 pend_bank: direct replay pending gather (absorbs 3 GET_ROWS on bank_pk/pv/pgb into GDN_BANK)
+    test_cases.emplace_back(new test_gated_delta_net_bank(4,  128, 4, 2, 2, true, 6, 3, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net_bank(4,  128, 4, 5, 2, true, 6, 3, true,  false, true));
+    test_cases.emplace_back(new test_gated_delta_net_bank(4,   32, 3, 6, 1, true, 4, 4, true,  true,  true));
+    test_cases.emplace_back(new test_gated_delta_net_bank(48, 128, 8, 3, 1, true, 8, 5, true,  false, true));
     // lane-299 layout copies: mode, C, hist, n_t (GDN conv tail 10240x3, PLE conv 10240 hist 9)
     test_cases.emplace_back(new test_l299_layout(0, 10240, 3, 1));
     test_cases.emplace_back(new test_l299_layout(0, 10240, 3, 4));
