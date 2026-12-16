@@ -882,10 +882,12 @@ llama_model_loader::llama_model_loader(
             int declared_tensors = gguf_get_n_tensors(metadata);
             get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
             if (declared_tensors != (int) weights_map.size()) {
-                if (n_split > 1 && !has_extras) {
+                if (n_split > 1 && !has_extras && !(llama_has_ple_df11_path() && n_skipped == 1 && (int) weights_map.size() + 1 == declared_tensors)) {
                     throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
                 }
-                LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n", __func__, weights_map.size(), declared_tensors);
+                LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors%s\n",
+                    __func__, weights_map.size(), declared_tensors,
+                    (llama_has_ple_df11_path() && n_skipped == 1) ? " (1 PLE tensor supplied by --ple-df11)" : "");
             }
         }
         if (files.size() > 1) {
