@@ -227,6 +227,8 @@ llama_context::llama_context(
     cparams.mtp_chain_top_k         = 0;
     cparams.mtp_chain_sub           = 0;
     cparams.draft_vocab_cap         = 0;
+    cparams.draft_vocab_extra_beg   = 0;
+    cparams.draft_vocab_extra_len   = 0;
     cparams.mtp_chain_pen_k         = 0;
     cparams.mtp_chain_pen_strength  = 0.0f;
     cparams.mtp_chain_check         = false;
@@ -1201,6 +1203,34 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // ArifiLabs v1.3.0: remap backend-sampled token IDs for dual-slice draft vocab cap ([0, cap) U [extra_beg, extra_beg+extra_len))
+    if (draft_vocab_remap_pending) {
+        draft_vocab_remap_pending = false;
+        const int32_t cap  = draft_vocab_remap_cap;
+        const int32_t base = draft_vocab_remap_extra_beg;
+        const int32_t end  = cap + draft_vocab_remap_extra_len;
+        if (sampling.sampled.has_data()) {
+            for (uint32_t i = 0; i < n_outputs && i < (uint32_t) sampling.sampled.size; ++i) {
+                llama_token & tok = sampling.sampled.data[i];
+                if (tok >= cap && tok < end) {
+                    tok = base + (tok - cap);
+                }
+            }
+        }
+        if (sampling.candidates.has_data()) {
+            const int64_t stride = model.vocab.n_tokens();
+            for (uint32_t i = 0; i < n_outputs && i < (uint32_t) sampling.candidates_count.size(); ++i) {
+                const size_t cnt = sampling.candidates_count[i];
+                llama_token * row = sampling.candidates.data + (int64_t) i * stride;
+                for (size_t k = 0; k < cnt; ++k) {
+                    if (row[k] >= cap && row[k] < end) {
+                        row[k] = base + (row[k] - cap);
+                    }
+                }
+            }
+        }
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -1972,7 +2002,20 @@ void llama_context::set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k
 }
 
 void llama_context::set_draft_vocab_cap(int32_t cap) {
+    cparams.draft_vocab_cap       = std::max(0, cap);
+    cparams.draft_vocab_extra_beg = 0;
+    cparams.draft_vocab_extra_len = 0;
+}
+
+void llama_context::set_draft_vocab_slice(int32_t cap, int32_t extra_beg, int32_t extra_len) {
     cparams.draft_vocab_cap = std::max(0, cap);
+    if (cparams.draft_vocab_cap > 0 && extra_beg >= cparams.draft_vocab_cap && extra_len > 0) {
+        cparams.draft_vocab_extra_beg = extra_beg;
+        cparams.draft_vocab_extra_len = extra_len;
+    } else {
+        cparams.draft_vocab_extra_beg = 0;
+        cparams.draft_vocab_extra_len = 0;
+    }
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -2344,10 +2387,23 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         // chain mode: logits are [2 or 4, n_chain] (token_id, prob) pairs, not [n_vocab, n_outputs]
         if (!cparams.mtp_chain && t_logits->ne[0] < n_vocab) {
             const int64_t n_sub = t_logits->ne[0];
+            const bool dual_slice = cparams.draft_vocab_cap > 0 && cparams.draft_vocab_extra_len > 0 &&
+                n_sub == (int64_t) cparams.draft_vocab_cap + (int64_t) cparams.draft_vocab_extra_len &&
+                (int64_t) cparams.draft_vocab_extra_beg >= (int64_t) cparams.draft_vocab_cap &&
+                (int64_t) cparams.draft_vocab_extra_beg + (int64_t) cparams.draft_vocab_extra_len <= n_vocab;
             for (int64_t r = 0; r < n_outputs; ++r) {
                 float * row_dst = logits.data + r*n_vocab;
-                ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
-                std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+                if (dual_slice) {
+                    const int64_t cap = cparams.draft_vocab_cap;
+                    const int64_t eb  = cparams.draft_vocab_extra_beg;
+                    const int64_t el  = cparams.draft_vocab_extra_len;
+                    std::fill(row_dst + cap, row_dst + n_vocab, -INFINITY);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) cap*sizeof(float));
+                    ggml_backend_tensor_get_async(backend_res, t_logits, row_dst + eb, (size_t) r*t_logits->nb[1] + (size_t) cap*sizeof(float), (size_t) el*sizeof(float));
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
+                    std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+                }
             }
         } else {
             const size_t logits_bytes = cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs*n_vocab*sizeof(float);
@@ -2808,6 +2864,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     };
 
     // start a new sampling transaction for this logical batch
+    draft_vocab_remap_pending = false;
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
     }
@@ -2958,10 +3015,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     : (size_t) n_outputs*n_vocab*sizeof(float);
                 if (!cparams.mtp_chain && t_logits->ne[0] < n_vocab) {
                     const int64_t n_sub = t_logits->ne[0];
+                    const bool dual_slice = cparams.draft_vocab_cap > 0 && cparams.draft_vocab_extra_len > 0 &&
+                        n_sub == (int64_t) cparams.draft_vocab_cap + (int64_t) cparams.draft_vocab_extra_len &&
+                        (int64_t) cparams.draft_vocab_extra_beg >= (int64_t) cparams.draft_vocab_cap &&
+                        (int64_t) cparams.draft_vocab_extra_beg + (int64_t) cparams.draft_vocab_extra_len <= n_vocab;
                     for (int64_t r = 0; r < n_outputs; ++r) {
                         float * row_dst = logits_out + r*n_vocab;
-                        ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
-                        std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+                        if (dual_slice) {
+                            const int64_t cap = cparams.draft_vocab_cap;
+                            const int64_t eb  = cparams.draft_vocab_extra_beg;
+                            const int64_t el  = cparams.draft_vocab_extra_len;
+                            std::fill(row_dst + cap, row_dst + n_vocab, -INFINITY);
+                            ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) cap*sizeof(float));
+                            ggml_backend_tensor_get_async(backend_res, t_logits, row_dst + eb, (size_t) r*t_logits->nb[1] + (size_t) cap*sizeof(float), (size_t) el*sizeof(float));
+                        } else {
+                            ggml_backend_tensor_get_async(backend_res, t_logits, row_dst, (size_t) r*t_logits->nb[1], (size_t) n_sub*sizeof(float));
+                            std::fill(row_dst + n_sub, row_dst + n_vocab, -INFINITY);
+                        }
                     }
                 } else {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
@@ -3206,6 +3276,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+
+            if (t_logits && !cparams.mtp_chain &&
+                cparams.draft_vocab_cap > 0 && cparams.draft_vocab_extra_len > 0 &&
+                t_logits->ne[0] == (int64_t) cparams.draft_vocab_cap + (int64_t) cparams.draft_vocab_extra_len &&
+                (int64_t) cparams.draft_vocab_extra_beg >= (int64_t) cparams.draft_vocab_cap &&
+                (int64_t) cparams.draft_vocab_extra_beg + (int64_t) cparams.draft_vocab_extra_len <= n_vocab) {
+                draft_vocab_remap_pending   = true;
+                draft_vocab_remap_cap       = cparams.draft_vocab_cap;
+                draft_vocab_remap_extra_beg = cparams.draft_vocab_extra_beg;
+                draft_vocab_remap_extra_len = cparams.draft_vocab_extra_len;
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -5612,6 +5693,12 @@ void llama_set_mtp_chain_pick(llama_context * ctx, int32_t top_k, int32_t sub, i
 void llama_set_draft_vocab_cap(llama_context * ctx, int32_t cap) {
     if (ctx) {
         ctx->set_draft_vocab_cap(cap);
+    }
+}
+
+void llama_set_draft_vocab_slice(llama_context * ctx, int32_t cap, int32_t extra_beg, int32_t extra_len) {
+    if (ctx) {
+        ctx->set_draft_vocab_slice(cap, extra_beg, extra_len);
     }
 }
 

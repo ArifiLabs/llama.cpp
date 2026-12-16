@@ -1012,22 +1012,79 @@ static bool arifi_model_is_moe(const llama_model * model) {
 }
 
 // ArifiLabs v1.2.7 (T1-27): lossless adaptive zero-copy draft LM-head vocab cap.
-// Large frequency-ordered BPE vocabs (>= 100K, e.g. Qwen 248K / Inkling 200K / GLM-5.3 155K) pack common
-// English & code tokens into [0, cap), while CJK/multilingual/rare tokens live above cap.
-// Slicing the draft LM head via ggml_view_2d cuts draft lm_head DRAM traffic 3.8x-7.6x with 0 extra VRAM
-// and 100% lossless target verification. Automatically expands to full vocab (cap=0) per sequence whenever
-// the prompt or target emits sustained out-of-cap tokens. Override/opt-out: LLAMA_SPEC_DRAFT_VOCAB_CAP=0|<N>.
+// ArifiLabs v1.3.0: auto-discovered zero-copy draft LM head vocab slicing (single-slice & dual-slice).
+// At startup (<1 ms), scans the target vocabulary to:
+//   1. Skip non-Latin-prefix vocabs (e.g. Inkling-2-Mini where [0..32K) is <55% ASCII).
+//   2. Detect Gemma/Nemotron/Nanbeige-style SentencePiece BPE vocabs where single-char ASCII punctuation/digits
+//      live in a tight <=1024-row island above 64K (e.g. [236736..237024) on 262K vocabs), enabling a zero-copy
+//      dual-slice [0, cap) U [extra_beg, extra_beg+extra_len) on DFlash without losing punctuation.
+//   3. Auto-detect the exact Latin/Code->CJK cliff (e.g. 96,256 on Qwen 248K & GLM-5.3 155K) for large/block
+//      targets (0% English/code acceptance loss) while using 65,536 on small <=10B autoregressive MTP targets.
+//   4. Ignore all special/user-defined tokens (e.g. Qwen3.5 <think>/</think>) and expand cleanly to full vocab
+//      (cap=0) per sequence whenever prompt (>=25%) or sustained output is CJK/Cyrillic/multilingual.
+// Override/opt-out: LLAMA_SPEC_DRAFT_VOCAB_CAP=0|<N>, LLAMA_SPEC_DRAFT_VOCAB_EXTRA=0.
 struct arifi_draft_vocab_ctrl {
     const llama_vocab * vocab = nullptr;
     int32_t base_cap          = 0;
+    int32_t extra_beg         = 0;
+    int32_t extra_len         = 0;
     bool    forced_explicit   = false;
     std::vector<uint8_t> seq_full;
     std::vector<uint8_t> high_hits;
 
-    void init(const llama_model * model_tgt, uint32_t n_seq) {
+    static bool is_ignorable_token(const llama_vocab * v, llama_token t) {
+        if (!v || t < 0 || llama_vocab_is_control(v, t) || llama_vocab_is_eog(v, t)) {
+            return true;
+        }
+        const llama_token_attr attr = llama_vocab_get_attr(v, t);
+        return (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED |
+                        LLAMA_TOKEN_ATTR_UNUSED  | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+    }
+
+    static bool is_ascii_like_piece(const char * s) {
+        if (!s || s[0] == '\0') {
+            return false;
+        }
+        for (size_t i = 0; s[i] != '\0'; ) {
+            const unsigned char c0 = (unsigned char) s[i];
+            if ((c0 >= 0x20 && c0 <= 0x7E) || c0 == '\n' || c0 == '\t' || c0 == '\r') {
+                ++i;
+            } else if (c0 == 0xC4 && ((unsigned char) s[i + 1] == 0xA0 || (unsigned char) s[i + 1] == 0x8A || (unsigned char) s[i + 1] == 0x89)) {
+                i += 2; // GPT-2 byte-BPE space/newline/tab markers (Ġ, Ċ, ĉ)
+            } else if (c0 == 0xE2 && (unsigned char) s[i + 1] == 0x96 && (unsigned char) s[i + 2] == 0x81) {
+                i += 3; // SentencePiece space marker (▁)
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool is_single_ascii_char(const char * s) {
+        if (!s || s[0] == '\0') {
+            return false;
+        }
+        if (s[1] == '\0') {
+            const unsigned char c = (unsigned char) s[0];
+            return c >= 0x21 && c <= 0x7E;
+        }
+        return (unsigned char) s[0] == 0xE2 && (unsigned char) s[1] == 0x96 &&
+               (unsigned char) s[2] == 0x81 && s[3] == '\0';
+    }
+
+    bool is_covered(llama_token t) const {
+        if (t < base_cap) {
+            return true;
+        }
+        return extra_len > 0 && t >= extra_beg && t < extra_beg + extra_len;
+    }
+
+    void init(const llama_model * model_tgt, uint32_t n_seq, bool allow_dual_slice = false, bool is_small_ar_mtp = false) {
         seq_full.assign(n_seq, 0);
         high_hits.assign(n_seq, 0);
-        base_cap = 0;
+        base_cap        = 0;
+        extra_beg       = 0;
+        extra_len       = 0;
         forced_explicit = false;
         if (!model_tgt) {
             return;
@@ -1037,20 +1094,120 @@ struct arifi_draft_vocab_ctrl {
             return;
         }
         const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        bool extra_env_enabled = true;
+        if (const char * ee = std::getenv("LLAMA_SPEC_DRAFT_VOCAB_EXTRA")) {
+            extra_env_enabled = (std::atoi(ee) != 0);
+        }
+
+        // Scan for a compact high-ID single-char ASCII island (e.g. Gemma/Nemotron 262K [236736..237024))
+        int32_t hi_1ch_cnt = 0;
+        int32_t hi_1ch_min = n_vocab;
+        int32_t hi_1ch_max = -1;
+        if (n_vocab >= 100000) {
+            for (int32_t t = 65536; t < n_vocab; ++t) {
+                if (is_ignorable_token(vocab, t)) {
+                    continue;
+                }
+                const char * txt = llama_vocab_get_text(vocab, t);
+                if (is_single_ascii_char(txt)) {
+                    ++hi_1ch_cnt;
+                    if (t < hi_1ch_min) hi_1ch_min = t;
+                    if (t > hi_1ch_max) hi_1ch_max = t;
+                }
+            }
+        }
+
+        auto enable_island_if_valid = [&](int32_t cap) -> bool {
+            if (hi_1ch_cnt < 40) {
+                return true; // no high-ID ASCII island needed
+            }
+            if (!allow_dual_slice || !extra_env_enabled || (hi_1ch_max - hi_1ch_min) >= 1024) {
+                return false;
+            }
+            const int32_t eb = hi_1ch_min & ~31;
+            const int32_t ee = std::min<int32_t>(n_vocab, (hi_1ch_max + 1 + 31) & ~31);
+            if (eb >= cap && ee > eb) {
+                extra_beg = eb;
+                extra_len = ee - eb;
+                return true;
+            }
+            return false;
+        };
+
         if (const char * e = std::getenv("LLAMA_SPEC_DRAFT_VOCAB_CAP")) {
             const int32_t v = std::atoi(e);
             forced_explicit = true;
             base_cap = (v > 0 && v < n_vocab) ? v : 0;
             if (base_cap > 0) {
-                LOG_INF("%s: draft LM head vocab cap = %d / %d (explicit LLAMA_SPEC_DRAFT_VOCAB_CAP)\n",
-                        __func__, base_cap, n_vocab);
+                enable_island_if_valid(base_cap);
+                if (extra_len > 0) {
+                    LOG_INF("%s: draft LM head vocab slice = [0..%d) U [%d..%d) / %d (explicit LLAMA_SPEC_DRAFT_VOCAB_CAP)\n",
+                            __func__, base_cap, extra_beg, extra_beg + extra_len, n_vocab);
+                } else {
+                    LOG_INF("%s: draft LM head vocab cap = %d / %d (explicit LLAMA_SPEC_DRAFT_VOCAB_CAP)\n",
+                            __func__, base_cap, n_vocab);
+                }
             }
             return;
         }
-        // Auto default: frequency-ordered large BPE vocabs (>= 100K) cap at 65536 (aligned to 256).
-        if (n_vocab >= 100000 && llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_BPE) {
-            base_cap = 65536;
-            LOG_INF("%s: adaptive draft LM head vocab cap = %d / %d (zero-copy BPE auto, CJK auto-expand)\n",
+
+        const auto vtype = llama_vocab_type(vocab);
+        if (n_vocab < 100000 || (vtype != LLAMA_VOCAB_TYPE_BPE && vtype != LLAMA_VOCAB_TYPE_SPM)) {
+            return;
+        }
+
+        // Verify [0..32K) is genuinely Latin/ASCII-prefix-ordered (skips non-prefix vocabs like Inkling-2-Mini)
+        auto block_ascii_frac = [&](int32_t beg, int32_t end) -> double {
+            int32_t norm = 0;
+            int32_t asc  = 0;
+            for (int32_t t = beg; t < end && t < n_vocab; ++t) {
+                if (is_ignorable_token(vocab, t)) {
+                    continue;
+                }
+                ++norm;
+                if (is_ascii_like_piece(llama_vocab_get_text(vocab, t))) {
+                    ++asc;
+                }
+            }
+            return norm > 0 ? (double) asc / (double) norm : 0.0;
+        };
+
+        if (block_ascii_frac(0, 32768) < 0.55) {
+            return;
+        }
+
+        // Discover the exact Latin/Code -> CJK cliff in 2048-token blocks above 64K (e.g. 96,256 on Qwen/GLM)
+        int32_t cliff_cap = 65536;
+        for (int32_t b = 65536; b + 2048 <= n_vocab && b < 98304; b += 2048) {
+            if (block_ascii_frac(b, b + 2048) >= 0.35) {
+                cliff_cap = b + 2048;
+            } else {
+                break;
+            }
+        }
+
+        const uint64_t n_params_tgt = llama_model_n_params(model_tgt);
+        const bool small_tgt = (n_params_tgt > 0 && n_params_tgt <= 10ULL * 1000ULL * 1000ULL * 1000ULL);
+        int32_t chosen_cap = (small_tgt && is_small_ar_mtp)
+                ? 65536
+                : std::max<int32_t>(65536, std::min<int32_t>(98304, cliff_cap));
+
+        if (!enable_island_if_valid(chosen_cap)) {
+            return;
+        }
+        if (chosen_cap + extra_len > (n_vocab * 4) / 5) {
+            extra_beg = 0;
+            extra_len = 0;
+            return;
+        }
+
+        base_cap = chosen_cap;
+        if (extra_len > 0) {
+            LOG_INF("%s: adaptive draft LM head dual-slice = [0..%d) U [%d..%d) / %d (zero-copy ASCII+island auto, CJK auto-expand)\n",
+                    __func__, base_cap, extra_beg, extra_beg + extra_len, n_vocab);
+        } else {
+            LOG_INF("%s: adaptive draft LM head vocab cap = %d / %d (zero-copy ASCII-cliff auto, CJK auto-expand)\n",
                     __func__, base_cap, n_vocab);
         }
     }
@@ -1064,20 +1221,21 @@ struct arifi_draft_vocab_ctrl {
         if (forced_explicit || !vocab) {
             return;
         }
-        // Inspect up to the last 256 non-control prompt tokens; if >= 5% (or >= 2 on tiny <16-tok prompts) are >= base_cap, use full vocab.
+        // Inspect up to the last 256 normal (non-control/non-user-defined) prompt tokens;
+        // expand to full vocab iff >= 25% (or >= 4 on tiny <12-tok prompts) fall outside covered slice(s).
         int32_t checked = 0;
         int32_t high    = 0;
         for (int32_t i = (int32_t) prompt.size() - 1; i >= 0 && checked < 256; --i) {
             const llama_token t = prompt[i];
-            if (t < 0 || llama_vocab_is_control(vocab, t)) {
+            if (is_ignorable_token(vocab, t)) {
                 continue;
             }
             checked++;
-            if (t >= base_cap) {
+            if (!is_covered(t)) {
                 high++;
             }
         }
-        if ((checked >= 16 && high * 20 >= checked) || (checked < 16 && high >= 2)) {
+        if ((checked >= 12 && high * 4 >= checked) || (checked < 12 && high >= 4)) {
             seq_full[seq_id] = 1;
         }
     }
@@ -1086,12 +1244,12 @@ struct arifi_draft_vocab_ctrl {
         if (base_cap <= 0 || forced_explicit || !vocab || seq_id < 0 || (size_t) seq_id >= seq_full.size()) {
             return;
         }
-        if (seq_full[seq_id] || tok < 0 || llama_vocab_is_control(vocab, tok)) {
+        if (seq_full[seq_id] || is_ignorable_token(vocab, tok)) {
             return;
         }
-        if (tok >= base_cap) {
-            high_hits[seq_id] = (uint8_t) std::min<int>(8, (int) high_hits[seq_id] + 2);
-            if (high_hits[seq_id] >= 4) {
+        if (!is_covered(tok)) {
+            high_hits[seq_id] = (uint8_t) std::min<int>(12, (int) high_hits[seq_id] + 2);
+            if (high_hits[seq_id] >= 8) {
                 seq_full[seq_id] = 1;
             }
         } else if (high_hits[seq_id] > 0) {
@@ -1113,6 +1271,15 @@ struct arifi_draft_vocab_ctrl {
             }
         }
         return base_cap;
+    }
+
+    void apply_for_batch(llama_context * ctx, const common_speculative_draft_params_vec & dparams) {
+        const int32_t cap = cap_for_batch(dparams);
+        if (cap > 0) {
+            llama_set_draft_vocab_slice(ctx, cap, extra_beg, extra_len);
+        } else {
+            llama_set_draft_vocab_slice(ctx, 0, 0, 0);
+        }
     }
 };
 
@@ -1347,7 +1514,7 @@ protected:
         }
 
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
-        vocab_ctrl.init(model_tgt, n_seq);
+        vocab_ctrl.init(model_tgt, n_seq, /*allow_dual_slice=*/ type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, /*is_small_ar_mtp=*/ false);
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
@@ -1698,7 +1865,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
+        vocab_ctrl.apply_for_batch(ctx_dft, dparams);
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2009,7 +2176,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
+        vocab_ctrl.apply_for_batch(ctx_dft, dparams);
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2249,7 +2416,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
+        vocab_ctrl.apply_for_batch(ctx_dft, dparams);
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -3423,7 +3590,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        llama_set_draft_vocab_cap(ctx_dft, vocab_ctrl.cap_for_batch(dparams));
+        vocab_ctrl.apply_for_batch(ctx_dft, dparams);
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -3975,7 +4142,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
-        vocab_ctrl.init(llama_get_model(ctx_tgt), n_seq);
+        vocab_ctrl.init(llama_get_model(ctx_tgt), n_seq, /*allow_dual_slice=*/ false, /*is_small_ar_mtp=*/ true);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);

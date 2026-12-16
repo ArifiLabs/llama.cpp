@@ -1035,6 +1035,8 @@ struct llm_graph_params {
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
             cparams.mtp_chain_sub           == other.cparams.mtp_chain_sub           &&
             cparams.draft_vocab_cap         == other.cparams.draft_vocab_cap         &&
+            cparams.draft_vocab_extra_beg   == other.cparams.draft_vocab_extra_beg   &&
+            cparams.draft_vocab_extra_len   == other.cparams.draft_vocab_extra_len   &&
             cparams.mtp_chain_pen_k         == other.cparams.mtp_chain_pen_k         &&
             cparams.mtp_chain_pen_strength  == other.cparams.mtp_chain_pen_strength  &&
             cparams.mtp_chain_check         == other.cparams.mtp_chain_check         &&

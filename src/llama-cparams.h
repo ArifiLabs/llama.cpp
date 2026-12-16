@@ -41,7 +41,9 @@ struct llama_cparams {
     bool mtp_chain;               // chained MTP drafting (build_mtp_chain)
     int32_t     mtp_chain_top_k;
     int32_t     mtp_chain_sub;
-    int32_t     draft_vocab_cap = 0; // ArifiLabs v1.2.7: zero-copy top-K output.weight row cap for speculative drafters (0 = full vocab)
+    int32_t     draft_vocab_cap       = 0; // ArifiLabs v1.2.7/v1.3.0: zero-copy [0, cap) output.weight row cap for speculative drafters (0 = full vocab)
+    int32_t     draft_vocab_extra_beg = 0; // ArifiLabs v1.3.0: optional 2nd zero-copy ASCII-char slice start (Gemma/Nemotron/Nanbeige 262K vocabs)
+    int32_t     draft_vocab_extra_len = 0; // ArifiLabs v1.3.0: optional 2nd zero-copy ASCII-char slice length (0 = single slice)
     int32_t     mtp_chain_pen_k;
     float       mtp_chain_pen_strength;
     bool        mtp_chain_check;

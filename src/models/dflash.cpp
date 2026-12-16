@@ -645,8 +645,27 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     if (!model.dflash_selector_hidden && n_outputs > 0 && cur->ne[1] > max_draft_rows && cur->ne[1] > (int64_t) n_outputs) {
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs, cur->nb[1], 0);
     }
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    ggml_tensor * raw_head = model.output;
+    if (!raw_head && cparams.ctx_other != nullptr) {
+        raw_head = llama_get_model(cparams.ctx_other)->output;
+    }
+    const bool dual_slice = !model.d2t && !model.dflash_selector_hidden && !model.dspark_markov_w1 &&
+        raw_head != nullptr &&
+        cparams.draft_vocab_cap > 0 && cparams.draft_vocab_extra_len > 0 &&
+        cparams.draft_vocab_extra_beg >= cparams.draft_vocab_cap &&
+        (int64_t) cparams.draft_vocab_extra_beg + (int64_t) cparams.draft_vocab_extra_len <= raw_head->ne[1] &&
+        (int64_t) cparams.draft_vocab_cap + (int64_t) cparams.draft_vocab_extra_len < (int64_t) model.vocab.n_tokens();
+    if (dual_slice) {
+        ggml_tensor * head_lo = ggml_view_2d(ctx0, raw_head, raw_head->ne[0], cparams.draft_vocab_cap, raw_head->nb[1], 0);
+        ggml_tensor * head_hi = ggml_view_2d(ctx0, raw_head, raw_head->ne[0], cparams.draft_vocab_extra_len,
+                raw_head->nb[1], (size_t) cparams.draft_vocab_extra_beg * raw_head->nb[1]);
+        ggml_tensor * lo = build_lora_mm(head_lo, cur);
+        ggml_tensor * hi = build_lora_mm(head_hi, cur);
+        cur = ggml_concat(ctx0, lo, hi, 0);
+    } else {
+        auto * output = get_lm_head(*this, model);
+        cur = build_lora_mm(output, cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

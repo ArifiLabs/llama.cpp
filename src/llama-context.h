@@ -144,6 +144,7 @@ struct llama_context {
     void set_mtp_chain_pick(int32_t top_k, int32_t sub, int32_t pen_k, float pen_strength,
             const llama_token * hist, int32_t n_hist, bool check);
     void set_draft_vocab_cap(int32_t cap);
+    void set_draft_vocab_slice(int32_t cap, int32_t extra_beg, int32_t extra_len);
     void set_causal_attn(bool value);
     void set_loop_passes(int32_t n_passes);
     void set_solospec_lora(llama_adapter_lora * adapter);
@@ -558,6 +559,12 @@ private:
     std::unordered_map<llama_seq_id, loop_think_seq_state> loop_think_states;
 
     bool has_evaluated_once = false;
+
+    // ArifiLabs v1.3.0: pending post-sync token-id remap for dual-slice draft vocab cap
+    bool    draft_vocab_remap_pending   = false;
+    int32_t draft_vocab_remap_cap       = 0;
+    int32_t draft_vocab_remap_extra_beg = 0;
+    int32_t draft_vocab_remap_extra_len = 0;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
