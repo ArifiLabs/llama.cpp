@@ -872,9 +872,11 @@ struct vk_kv_tail_bank {
     std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
 };
 
-// ArifiLabs v1.3.0: Exact 2-stage Bit-Plane LM Head sidecar cache (Q8_0, Q6_K, Q5_K)
-static constexpr uint32_t VK_BITPLANE_MAX_T = 8;
-static constexpr uint32_t VK_BITPLANE_NUM_TYPES = 3; // 0=Q8_0, 1=Q6_K, 2=Q5_K
+// ArifiLabs v1.3.0: Exact 2-stage Bit-Plane LM Head sidecar cache (Q8_0, Q6_K, Q5_K; argmax + exact top-k)
+static constexpr uint32_t VK_BITPLANE_MAX_T      = 8;
+static constexpr uint32_t VK_BITPLANE_NUM_TYPES  = 3; // 0=Q8_0, 1=Q6_K, 2=Q5_K
+static constexpr uint32_t VK_BITPLANE_MAX_TOPK   = 32;
+static constexpr uint32_t VK_BITPLANE_TOPK_PARTS = 64;
 
 struct vk_bitplane_sidecar {
     const vk_buffer_struct * src_buf = nullptr;
@@ -901,6 +903,9 @@ struct vk_bitplane_cache {
     vk_buffer best_bits;
     vk_buffer thresh;
     vk_buffer n_surv;
+    vk_buffer topk_part_vals;
+    vk_buffer topk_part_ids;
+    vk_buffer topk_seed_ids;
     uint32_t scratch_max_v = 0;
     uint32_t scratch_max_k = 0;
 };
@@ -1436,6 +1441,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_bp_repack[VK_BITPLANE_NUM_TYPES];
     vk_pipeline pipeline_bp_xprep;
     vk_pipeline pipeline_bp_stage1[VK_BITPLANE_MAX_T];
+    vk_pipeline pipeline_bp_topk_part;
+    vk_pipeline pipeline_bp_topk_merge;
     vk_pipeline pipeline_bp_filter;
     vk_pipeline pipeline_bp_seed[VK_BITPLANE_NUM_TYPES];
     vk_pipeline pipeline_bp_stage2[VK_BITPLANE_NUM_TYPES];

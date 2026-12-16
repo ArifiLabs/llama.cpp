@@ -3977,6 +3977,10 @@ void llm_graph_context::build_mtp_chain(
             // the sequential draft pick (common/speculative.cpp draft-mtp): top_k candidates; a
             // candidate among the last pen_k tokens (this chain's picks newest first, then the
             // host history) loses pen_strength; argmax; p = softmax over the penalized top_k
+            if (!check && top_k >= 1 && top_k <= 32 && logits != nullptr &&
+                    logits->op == GGML_OP_MUL_MAT && logits->op_params[1] == GGML_HINT_NONE) {
+                ggml_mul_mat_set_hint(logits, (enum ggml_op_hint) (GGML_HINT_TOPK_BASE + top_k));
+            }
             ggml_tensor * idx  = ggml_top_k(ctx0, logits, top_k);
             ggml_tensor * vals = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, logits, 1, logits->ne[0]), idx);
             vals = ggml_reshape_2d(ctx0, vals, top_k, 1);
@@ -5168,9 +5172,10 @@ void llm_graph_context::build_logits() const {
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
-        if (cparams.logits_argmax_only) {
+        const int32_t hint_k = cparams.logits_argmax_only ? 1 : cparams.logits_top_k;
+        if (hint_k >= 1 && hint_k <= 32) {
             // Unwrap strictly monotonic logit softcapping (Gemma 2/3/4: scale(cap) -> tanh -> scale(1/cap))
-            // so both direct LM heads (Qwen/Nemotron/Llama/DeepSeek/GLM/MiniMax) and softcapped LM heads qualify.
+            // and positive scaling so direct and softcapped LM heads both qualify.
             auto is_pos_scale = [](const ggml_tensor * t) -> bool {
                 if (t == nullptr || t->op != GGML_OP_SCALE || t->src[0] == nullptr) {
                     return false;
@@ -5188,10 +5193,14 @@ void llm_graph_context::build_logits() const {
                     if (is_pos_scale(s2)) {
                         mm = s2->src[0];
                     }
+                } else {
+                    mm = s1;
                 }
             }
             if (mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->op_params[1] == GGML_HINT_NONE) {
-                ggml_mul_mat_set_hint(mm, GGML_HINT_ARGMAX_ONLY);
+                ggml_mul_mat_set_hint(mm, hint_k == 1
+                        ? GGML_HINT_ARGMAX_ONLY
+                        : (enum ggml_op_hint) (GGML_HINT_TOPK_BASE + hint_k));
             }
         }
         ggml_build_forward_expand(gf, res->t_logits);

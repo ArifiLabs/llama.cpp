@@ -7875,6 +7875,121 @@ struct test_mul_mat_bitplane_argmax : public test_case {
     bool run_whole_graph() override { return true; }
 };
 
+// ArifiLabs v1.3.0: GGML_HINT_TOPK_BASE + k (exact 2-stage bit-plane LM head -> TOP_K + exact logits)
+struct test_mul_mat_bitplane_topk : public test_case {
+    const ggml_type type_a;
+    const int64_t V;
+    const int64_t T;
+    const int64_t K;
+    const int64_t top_k;
+    const bool adversarial;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, V, T, K, top_k, adversarial);
+    }
+
+    test_mul_mat_bitplane_topk(ggml_type type_a = GGML_TYPE_Q8_0,
+            int64_t V = 4096, int64_t T = 1, int64_t K = 256, int64_t top_k = 10, bool adversarial = false)
+        : type_a(type_a), V(V), T(T), K(K), top_k(top_k), adversarial(adversarial) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, K, V);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+        ggml_mul_mat_set_hint(mm, (enum ggml_op_hint) (GGML_HINT_TOPK_BASE + top_k));
+        ggml_set_name(mm, "mm");
+
+        ggml_tensor * idx  = ggml_top_k(ctx, mm, (int) top_k);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, mm, 1, V, T);
+        ggml_tensor * vals = ggml_reshape_2d(ctx, ggml_get_rows(ctx, rows, idx), top_k, T);
+        ggml_tensor * id_w = ggml_scale_bias(ctx, ggml_cast(ctx, idx, GGML_TYPE_F32), 1.0f / (float) V, 1.0f);
+        ggml_tensor * s0   = ggml_sum_rows(ctx, vals);
+        ggml_tensor * s1   = ggml_sum_rows(ctx, ggml_mul(ctx, vals, id_w));
+        ggml_tensor * out  = ggml_concat(ctx, s0, s1, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -0.20f, 0.20f);
+                const size_t row_bytes = ggml_row_size(type_a, K);
+                std::vector<float> f32_row(K);
+                std::vector<uint8_t> q_row(row_bytes);
+                if (adversarial) {
+                    // Plant (top_k - 1) strong rows + decoy contesting rank #k (Stage-1 hi4 prefers decoy, exact dot prefers true)
+                    for (int64_t r = 0; r < top_k - 1; ++r) {
+                        const int64_t row_id = ((r * 389 + 41) % (V - 64)) + 32;
+                        const float amp = 0.90f - 0.015f * (float) r;
+                        for (int64_t j = 0; j < K; ++j) {
+                            f32_row[j] = ((j & 31) == 0) ? (amp * 1.4f) : (amp * 0.72f);
+                        }
+                        ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                        ggml_backend_tensor_set(t, q_row.data(), row_id * t->nb[1], row_bytes);
+                    }
+                    const int64_t r_decoy = 17;
+                    const int64_t r_true  = V - 13;
+                    for (int64_t j = 0; j < K; ++j) {
+                        f32_row[j] = ((j & 31) == 0) ? 1.00f : 0.468f;
+                    }
+                    ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                    ggml_backend_tensor_set(t, q_row.data(), r_decoy * t->nb[1], row_bytes);
+
+                    for (int64_t j = 0; j < K; ++j) {
+                        f32_row[j] = ((j & 31) == 0) ? 1.15f : 0.520f;
+                    }
+                    ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                    ggml_backend_tensor_set(t, q_row.data(), r_true * t->nb[1], row_bytes);
+                } else {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        for (int64_t r = 0; r < top_k + 4; ++r) {
+                            const int64_t row_id = (tok * 1009 + r * 251 + 73) % V;
+                            const float amp = 0.85f - 0.025f * (float) r;
+                            for (int64_t j = 0; j < K; ++j) {
+                                f32_row[j] = (((j + tok) & 7) == 0) ? amp : (amp * 0.18f);
+                            }
+                            ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                            ggml_backend_tensor_set(t, q_row.data(), row_id * t->nb[1], row_bytes);
+                        }
+                    }
+                }
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> bdata((size_t) K * T);
+                if (adversarial) {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        for (int64_t j = 0; j < K; ++j) {
+                            bdata[tok * K + j] = 0.50f + 0.01f * (float) ((j + tok) & 7);
+                        }
+                    }
+                } else {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        for (int64_t j = 0; j < K; ++j) {
+                            bdata[tok * K + j] = (((j + tok) & 7) == 0) ? 1.0f : 0.05f;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, bdata.data(), 0, bdata.size() * sizeof(float));
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        return 1e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_BITPLANE_TOPK";
+    }
+
+    bool run_whole_graph() override { return true; }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_w4a8 : public test_mul_mat {
     test_mul_mat_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -15411,6 +15526,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta,  4096, 8, 2560, true));
         test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta, 65536, 1, 2048, true));
         test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta, 65536, 8, 2560, false));
+        test_cases.emplace_back(new test_mul_mat_bitplane_topk(ta,  4096, 1,  256, 10, false));
+        test_cases.emplace_back(new test_mul_mat_bitplane_topk(ta,  4096, 1,  256, 10, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_topk(ta,  4096, 5, 2048, 16, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_topk(ta, 65536, 1, 2560, 10, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_topk(ta, 65536, 8, 2560, 16, false));
     }
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches

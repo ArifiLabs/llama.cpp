@@ -1268,9 +1268,10 @@ void process_shaders() {
         string_to_spv("bitplane_repack_" + t, "bitplane_repack.comp", {{"DATA_A_" + to_uppercase(t), "1"}});
         string_to_spv("bitplane_exact_"  + t, "bitplane_exact.comp",  {{"DATA_A_" + to_uppercase(t), "1"}});
     }
-    string_to_spv("bitplane_xprep",  "bitplane_xprep.comp",  {});
-    string_to_spv("bitplane_stage1", "bitplane_stage1.comp", {});
-    string_to_spv("bitplane_filter", "bitplane_filter.comp", {});
+    string_to_spv("bitplane_xprep",     "bitplane_xprep.comp",     {});
+    string_to_spv("bitplane_stage1",    "bitplane_stage1.comp",    {});
+    string_to_spv("bitplane_topk_seed", "bitplane_topk_seed.comp", {});
+    string_to_spv("bitplane_filter",    "bitplane_filter.comp",    {});
 #endif
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});

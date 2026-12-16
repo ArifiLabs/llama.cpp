@@ -24,15 +24,22 @@ layout(push_constant) uniform Parameters {
     float margin;
     uint nb11;    // stride in floats for src1 rows
     uint nb_dst1; // stride in floats for dst rows
+    uint top_k;
 } p;
 
 layout(binding = 0) readonly  buffer Src0Buf   { A_TYPE data_a[];    };
 layout(binding = 1) readonly  buffer Src1Buf   { float  data_b[];    };
-layout(binding = 2) readonly  buffer MetaBuf   { uint   meta_buf[];  }; // SEED_MODE=1: best_bits[T], SEED_MODE=0: n_surv[T]
-layout(binding = 3)           buffer AuxBuf    { uint   aux_buf[];   }; // SEED_MODE=1: thresh[T] (as uint bits), SEED_MODE=0: surv_ids[T*V]
+layout(binding = 2) readonly  buffer MetaBuf   { uint   meta_buf[];  }; // SEED_MODE=1: best_bits[T] (top_k=1) or seed_ids[T*top_k]; SEED_MODE=0: n_surv[T]
+layout(binding = 3)           buffer AuxBuf    { uint   aux_buf[];   }; // SEED_MODE=1: thresh_u[T] (ordered-uint); SEED_MODE=0: surv_ids[T*V]
 layout(binding = 4) writeonly buffer DstBuf    { float  data_d[];    }; // [T, V]
 
 #include "bitplane_dequant.glsl"
+
+uint bp_float_to_ordered_uint(const float f) {
+    const uint u    = floatBitsToUint(f);
+    const uint mask = uint(-int(u >> 31u)) | 0x80000000u;
+    return u ^ mask;
+}
 
 float bp_exact_dot_row(const uint row, const uint tok) {
     const uint tid  = gl_LocalInvocationID.x;
@@ -53,14 +60,28 @@ float bp_exact_dot_row(const uint row, const uint tok) {
 
 void main() {
     if (SEED_MODE != 0u) {
-        const uint tok = gl_WorkGroupID.x;
-        if (tok >= p.T) { return; }
+        if (p.top_k <= 1u) {
+            const uint tok = gl_WorkGroupID.x;
+            if (tok >= p.T) { return; }
 
-        const uint row = meta_buf[tok] & 0x3FFFFu;
-        const float val = bp_exact_dot_row(row, tok);
-        if (gl_LocalInvocationID.x == 0u) {
-            data_d[tok * p.nb_dst1 + row] = val;
-            aux_buf[tok] = floatBitsToUint(val - p.margin);
+            const uint row = meta_buf[tok] & 0x3FFFFu;
+            const float val = bp_exact_dot_row(row, tok);
+            if (gl_LocalInvocationID.x == 0u) {
+                data_d[tok * p.nb_dst1 + row] = val;
+                aux_buf[tok] = bp_float_to_ordered_uint(val - p.margin);
+            }
+        } else {
+            const uint slot = gl_WorkGroupID.x;
+            const uint tok  = gl_WorkGroupID.y;
+            if (slot >= p.top_k || tok >= p.T) { return; }
+
+            const uint row = meta_buf[tok * p.top_k + slot];
+            if (row >= p.V) { return; }
+            const float val = bp_exact_dot_row(row, tok);
+            if (gl_LocalInvocationID.x == 0u) {
+                data_d[tok * p.nb_dst1 + row] = val;
+                atomicMin(aux_buf[tok], bp_float_to_ordered_uint(val - p.margin));
+            }
         }
     } else {
         const uint tok = gl_WorkGroupID.y;

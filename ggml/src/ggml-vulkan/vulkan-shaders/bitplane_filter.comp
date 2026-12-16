@@ -12,19 +12,26 @@ layout(push_constant) uniform Parameters {
     float margin;
     uint nb11;
     uint nb_dst1;
+    uint top_k;
 } p;
 
 layout(binding = 0) readonly  buffer HiBoundsBuf { float hi_bounds[]; }; // [T, V]
-layout(binding = 1) readonly  buffer ThreshBuf   { float thresh[];    }; // [T]
+layout(binding = 1) readonly  buffer ThreshBuf   { uint  thresh_u[];  }; // [T] (ordered-uint encoded float)
 layout(binding = 2)           buffer NSurvBuf    { uint  n_surv[];    }; // [T]
 layout(binding = 3) writeonly buffer SurvIdsBuf  { uint  surv_ids[];  }; // [T, V]
+
+float bp_ordered_uint_to_float(const uint o) {
+    const uint mask = ((o >> 31u) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+    return uintBitsToFloat(o ^ mask);
+}
 
 void main() {
     const uint tok = gl_WorkGroupID.y;
     if (tok >= p.T) { return; }
 
+    const float thr = bp_ordered_uint_to_float(thresh_u[tok]);
     const uint row  = gl_GlobalInvocationID.x;
-    const bool keep = (row < p.V) && (hi_bounds[tok * p.V + row] >= thresh[tok]);
+    const bool keep = (row < p.V) && (hi_bounds[tok * p.V + row] >= thr);
 
     const uvec4 ballot = subgroupBallot(keep);
     const uint  cnt    = subgroupBallotBitCount(ballot);

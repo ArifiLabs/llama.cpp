@@ -39,6 +39,7 @@ struct llama_cparams {
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool dspark_greedy = false;      // skip DSpark RNN probabilistic draw subgraph when all seqs are greedy
     bool logits_argmax_only = false; // ArifiLabs v1.3.0: caller only reads exact argmax per output row from logits
+    int32_t logits_top_k    = 0;     // ArifiLabs v1.3.0: >0 (1..32) caller only reads exact top-k ids & values per output row
     bool mtp_chain;               // chained MTP drafting (build_mtp_chain)
     int32_t     mtp_chain_top_k;
     int32_t     mtp_chain_sub;

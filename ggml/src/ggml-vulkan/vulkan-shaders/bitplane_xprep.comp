@@ -12,6 +12,7 @@ layout(push_constant) uniform Parameters {
     float margin;
     uint nb11;    // stride in floats for src1 rows
     uint nb_dst1; // stride in floats for dst rows
+    uint top_k;
 } p;
 
 layout(binding = 0) readonly  buffer Src1Buf     { vec4  data_b[];    }; // [T, K/4]

@@ -1714,6 +1714,10 @@ void llama_context::set_logits_argmax_only(bool value) {
     cparams.logits_argmax_only = value;
 }
 
+void llama_context::set_logits_top_k(int32_t top_k) {
+    cparams.logits_top_k = (top_k > 0 && top_k <= 32) ? top_k : 0;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -5644,6 +5648,12 @@ void llama_set_dspark_greedy(llama_context * ctx, bool value) {
 void llama_set_logits_argmax_only(llama_context * ctx, bool value) {
     if (ctx) {
         ctx->set_logits_argmax_only(value);
+    }
+}
+
+void llama_set_logits_top_k(llama_context * ctx, int32_t top_k) {
+    if (ctx) {
+        ctx->set_logits_top_k(top_k);
     }
 }
 

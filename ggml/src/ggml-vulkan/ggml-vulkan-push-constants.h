@@ -1444,6 +1444,7 @@ struct vk_bitplane_push_constants {
     float    margin;
     uint32_t nb11;
     uint32_t nb_dst1;
+    uint32_t top_k;
 };
 static_assert(sizeof(vk_bitplane_push_constants) <= 128, "bitplane pc > 128B");
 

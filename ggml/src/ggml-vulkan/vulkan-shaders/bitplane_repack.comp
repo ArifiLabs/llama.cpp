@@ -19,6 +19,7 @@ layout(push_constant) uniform Parameters {
     float margin;
     uint nb11;
     uint nb_dst1;
+    uint top_k;
 } p;
 
 layout(binding = 0) readonly  buffer Src0Buf { A_TYPE    data_a[];  };

@@ -1,0 +1,170 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint MERGE_MODE = 0;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;
+    uint nb_dst1;
+    uint top_k;
+} p;
+
+// MERGE_MODE = 0 (Pass 0, grid {64, T, 1}):
+//   binding 0: data_d[T, nb_dst1]  (readonly Stage-1 approximate logits)
+//   binding 1: part_vals[T, 64, top_k] (writeonly)
+//   binding 2: part_ids [T, 64, top_k] (writeonly)
+//   binding 3: unused (bound to thresh_u)
+// MERGE_MODE = 1 (Pass 1, grid {T, 1, 1}):
+//   binding 0: part_vals[T, 64, top_k] (readonly)
+//   binding 1: part_ids [T, 64, top_k] (readonly)
+//   binding 2: seed_ids [T, top_k]     (writeonly)
+//   binding 3: thresh_u [T]            (writeonly, reset to 0xFFFFFFFFu for atomicMin)
+layout(binding = 0) readonly  buffer Buf0 { float b0[]; };
+layout(binding = 1)           buffer Buf1 { uint  b1[]; };
+layout(binding = 2) writeonly buffer Buf2 { uint  b2[]; };
+layout(binding = 3) writeonly buffer Buf3 { uint  b3[]; };
+
+shared float s_val[256];
+shared uint  s_row[256];
+
+bool is_better(const float va, const uint ra, const float vb, const uint rb) {
+    if (ra == 0xFFFFFFFFu) { return false; }
+    if (rb == 0xFFFFFFFFu) { return true; }
+    return (va > vb) || (va == vb && ra < rb);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (MERGE_MODE == 0u) {
+        const uint part = gl_WorkGroupID.x;
+        const uint tok  = gl_WorkGroupID.y;
+        if (tok >= p.T || part >= 64u) { return; }
+
+        const uint beg  = (part * p.V) >> 6u;
+        const uint end  = ((part + 1u) * p.V) >> 6u;
+        const uint base = tok * p.nb_dst1;
+
+        float lv[16];
+        uint  lr[16];
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            const uint r = beg + tid + (j << 8u);
+            if (r < end) {
+                const float v = b0[base + r];
+                lv[j] = isnan(v) ? -3.402823466e38f : v;
+                lr[j] = r;
+            } else {
+                lv[j] = -3.402823466e38f;
+                lr[j] = 0xFFFFFFFFu;
+            }
+        }
+
+        const uint out_base = (tok * 64u + part) * p.top_k;
+        for (uint m = 0u; m < p.top_k; ++m) {
+            float bv = -3.402823466e38f;
+            uint  br = 0xFFFFFFFFu;
+            uint  bj = 16u;
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                if (is_better(lv[j], lr[j], bv, br)) {
+                    bv = lv[j];
+                    br = lr[j];
+                    bj = j;
+                }
+            }
+
+            s_val[tid] = bv;
+            s_row[tid] = br;
+            barrier();
+
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    if (is_better(s_val[tid + s], s_row[tid + s], s_val[tid], s_row[tid])) {
+                        s_val[tid] = s_val[tid + s];
+                        s_row[tid] = s_row[tid + s];
+                    }
+                }
+                barrier();
+            }
+
+            const uint win_r = s_row[0];
+            if (tid == 0u) {
+                b1[out_base + m] = floatBitsToUint(s_val[0]);
+                b2[out_base + m] = win_r;
+            }
+            if (bj < 16u && lr[bj] == win_r) {
+                lr[bj] = 0xFFFFFFFFu;
+                lv[bj] = -3.402823466e38f;
+            }
+            barrier();
+        }
+    } else {
+        const uint tok = gl_WorkGroupID.x;
+        if (tok >= p.T) { return; }
+
+        const uint total_in = 64u * p.top_k;
+        const uint in_base  = tok * total_in;
+
+        float lv[8];
+        uint  lr[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const uint idx = tid + (j << 8u);
+            if (idx < total_in) {
+                const uint r = b1[in_base + idx];
+                lv[j] = (r != 0xFFFFFFFFu) ? b0[in_base + idx] : -3.402823466e38f;
+                lr[j] = r;
+            } else {
+                lv[j] = -3.402823466e38f;
+                lr[j] = 0xFFFFFFFFu;
+            }
+        }
+
+        const uint out_base = tok * p.top_k;
+        for (uint m = 0u; m < p.top_k; ++m) {
+            float bv = -3.402823466e38f;
+            uint  br = 0xFFFFFFFFu;
+            uint  bj = 8u;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                if (is_better(lv[j], lr[j], bv, br)) {
+                    bv = lv[j];
+                    br = lr[j];
+                    bj = j;
+                }
+            }
+
+            s_val[tid] = bv;
+            s_row[tid] = br;
+            barrier();
+
+            for (uint s = 128u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    if (is_better(s_val[tid + s], s_row[tid + s], s_val[tid], s_row[tid])) {
+                        s_val[tid] = s_val[tid + s];
+                        s_row[tid] = s_row[tid + s];
+                    }
+                }
+                barrier();
+            }
+
+            const uint win_r = s_row[0];
+            if (tid == 0u) {
+                b2[out_base + m] = win_r;
+            }
+            if (bj < 8u && lr[bj] == win_r) {
+                lr[bj] = 0xFFFFFFFFu;
+                lv[bj] = -3.402823466e38f;
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            b3[tok] = 0xFFFFFFFFu;
+        }
+    }
+}

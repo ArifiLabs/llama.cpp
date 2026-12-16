@@ -23,6 +23,7 @@ layout(push_constant) uniform Parameters {
     float margin;
     uint nb11;    // stride in floats for src1 rows
     uint nb_dst1; // stride in floats for dst rows
+    uint top_k;
 } p;
 
 layout(binding = 0) readonly  buffer Hi4Buf      { uvec4     hi4_v4[];   }; // [V, K/32] (128-bit coalesced 32-weight blocks)
@@ -172,7 +173,7 @@ void main() {
                     best_k = max(best_k, k1);
                 }
             }
-            if (best_k > best_bits[t]) {
+            if (p.top_k == 1u && best_k > best_bits[t]) {
                 atomicMax(best_bits[t], best_k);
             }
         }
