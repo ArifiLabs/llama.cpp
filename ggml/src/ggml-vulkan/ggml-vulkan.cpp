@@ -5151,11 +5151,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, cols, hoist},
                                             1, true, use_subgroups, subgroup_size_int);
                 }
-                // PTQ1_0: dedicated DP4A ternary shader (4 rows/WG, 4th spec constant = CG=3 column group size)
+                // PTQ1_0: dedicated row-sequential DP4A ternary shader (4 rows/WG; CG=2 at n=2, CG=4 at n=4/7/8 to avoid extra weight re-read passes, CG=3 otherwise)
+                const uint32_t ptq1_cg = (i == 1u) ? 2u : ((i == 3u || i >= 6u) ? 4u : 3u);
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_PTQ1_0][i],
                                         "mul_mat_vec_ptq1_0_q8_1_f32", arr_dmmv_ptq1_0_q8_1_f32_len[reduc], arr_dmmv_ptq1_0_q8_1_f32_data[reduc],
                                         "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
-                                        {4*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 4*rm_kq_int, i+1, 3},
+                                        {4*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 4*rm_kq_int, i+1, ptq1_cg},
                                         1, true, use_subgroups, subgroup_size_int);
 
                 // arifi v1.2.1: fused FFN gate + up + SwiGLU dense/shared-expert q8_1 DP4A MMVQ pipelines (NUM_ROWS=1 -> 2 outputs/WG)
@@ -11949,13 +11950,8 @@ static bool ggml_vk_can_fuse_fwht_signed(const ggml_backend_vk_context * ctx, co
         signs->ne[0] == x->ne[0] && n > 0 && x->ne[0] % n == 0;
 }
 
-static void ggml_vk_fwht_signed(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    const ggml_tensor * mul = cgraph->nodes[node_idx];
-    const ggml_tensor * mm  = cgraph->nodes[node_idx + 2];
-
-    const ggml_tensor * x     = ggml_are_same_shape(mul, mul->src[0]) ? mul->src[0] : mul->src[1];
-    const ggml_tensor * signs = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
-
+static void ggml_vk_fwht_signed_tensors(ggml_backend_vk_context * ctx, vk_context& subctx,
+                                        const ggml_tensor * x, const ggml_tensor * signs, const ggml_tensor * mm) {
     const int64_t n = mm->src[0]->ne[0];
     const int idx = ggml_vk_fwht_pipeline_idx(n);
     vk_pipeline pipeline = ctx->device->pipeline_fwht_signed_f32[idx];
@@ -11981,6 +11977,21 @@ static void ggml_vk_fwht_signed(ggml_backend_vk_context * ctx, vk_context& subct
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, d_buf, s_buf }, pc, { workgroups_x, 1, 1 });
+}
+
+static void ggml_vk_fwht_signed(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * mm  = cgraph->nodes[node_idx + 2];
+
+    const ggml_tensor * x     = ggml_are_same_shape(mul, mul->src[0]) ? mul->src[0] : mul->src[1];
+    const ggml_tensor * signs = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
+
+    ggml_vk_fwht_signed_tensors(ctx, subctx, x, signs, mm);
+}
+
+static void ggml_vk_fwht_signed_prepass_dispatch(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * mm) {
+    const auto & f = ctx->fwht_signed.at(mm);
+    ggml_vk_fwht_signed_tensors(ctx, subctx, f.x, f.signs, mm);
 }
 
 static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
@@ -23204,6 +23215,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         const ggml_backend_vk_context::rms_norm_gated_fusion *  f_rms_g    = nullptr;
         const ggml_backend_vk_context::dflash2_conv_fusion *    f_df2_conv = nullptr;
         const ggml_backend_vk_context::moe_wsum_shexp_fusion *  f_moe_sh   = nullptr;
+        const ggml_backend_vk_context::fwht_signed_fusion *     f_fwht_s   = nullptr;
 
         if (pf != 0) {
             // GDN_BANK: the fused GDN reads and writes the state cache, which is not one of its srcs
@@ -23319,6 +23331,20 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 check_r(f.shexp);
                 check_r(f.gate);
                 check_r(f.res);
+            }
+
+            // FWHT_SIGNED: the fused MUL_MAT(hadamard) reads x and signs directly
+            if (pf & ggml_backend_vk_context::VK_PREPASS_FUSE_FWHT_SIGNED) {
+                f_fwht_s = &ctx->fwht_signed.at(node);
+                const auto & f = *f_fwht_s;
+                auto check_r = [&](const ggml_tensor * t) {
+                    while (t) {
+                        if (overlaps_unsynced(t, ctx->unsynced_nodes_written)) { need_sync = true; return; }
+                        t = t->view_src;
+                    }
+                };
+                check_r(f.x);
+                check_r(f.signs);
             }
         }
 
@@ -23438,6 +23464,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 push_r(f.shexp);
                 push_r(f.gate);
                 push_r(f.res);
+            }
+            if (f_fwht_s) {
+                const auto & f = *f_fwht_s;
+                auto push_r = [&](const ggml_tensor * t) { while (t) { ctx->unsynced_nodes_read.push_back(t); t = t->view_src; } };
+                push_r(f.x);
+                push_r(f.signs);
             }
         }
         // Add all fused nodes to the unsynchronized lists.
@@ -23892,7 +23924,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
-        ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+        if (pf & ggml_backend_vk_context::VK_PREPASS_FUSE_FWHT_SIGNED) {
+            ggml_vk_fwht_signed_prepass_dispatch(ctx, compute_ctx, node);
+        } else {
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
+        }
 
         break;
     case GGML_OP_MUL_MAT_ID:
@@ -29935,8 +29971,111 @@ static void ggml_vk_moe_wsum_shexp_prepass(ggml_backend_vk_context * ctx, ggml_c
     }
 }
 
+// Non-adjacent FWHT_SIGNED prepass: fuses MUL(x, signs) -> RESHAPE -> MUL_MAT(hadamard) into fwht_signed_f32
+// even when unrelated GDN/cache ops are topologically interleaved between MUL and MUL_MAT.
+static void ggml_vk_fwht_signed_prepass(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->fwht_signed.clear();
+    ctx->fwht_signed_skip.clear();
+    if (ctx->device->disable_fusion || cgraph->n_nodes < 3) {
+        return;
+    }
+
+    const int n_nodes = cgraph->n_nodes;
+    std::unordered_map<const ggml_tensor *, int> node_idx;
+    std::unordered_map<const ggml_tensor *, int> use_cnt;
+    node_idx.reserve(n_nodes);
+    use_cnt.reserve(n_nodes);
+
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * nd = cgraph->nodes[i];
+        node_idx[nd] = i;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (nd->src[s]) {
+                use_cnt[nd->src[s]]++;
+            }
+        }
+    }
+
+    for (int j = 0; j < n_nodes; ++j) {
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (mm->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+            continue;
+        }
+        const ggml_tensor * r = mm->src[1];
+        if (!r || r->op != GGML_OP_RESHAPE || (r->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        auto it_r = node_idx.find(r);
+        if (it_r == node_idx.end() || it_r->second >= j || use_cnt[r] != 1) {
+            continue;
+        }
+        const ggml_tensor * mul = r->src[0];
+        if (!mul || mul->op != GGML_OP_MUL || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        auto it_m = node_idx.find(mul);
+        if (it_m == node_idx.end() || it_m->second >= it_r->second || use_cnt[mul] != 1) {
+            continue;
+        }
+        const int mul_idx = it_m->second;
+        if (ctx->rms_norm_gated.count(mul) || ctx->rms_norm_gated_skip.count(mul) ||
+            ctx->dflash2_conv.count(mul) || ctx->dflash2_conv_skip.count(mul) ||
+            ctx->moe_wsum_shexp_skip.count(mul) || ctx->fwht_signed_skip.count(mul)) {
+            continue;
+        }
+
+        const ggml_tensor * x     = ggml_are_same_shape(mul, mul->src[0]) ? mul->src[0] : mul->src[1];
+        const ggml_tensor * signs = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
+        if (!x || !signs || !x->buffer || !signs->buffer || !mm->buffer) {
+            continue;
+        }
+        const int64_t n = mm->src[0]->ne[0];
+        const int idx = ggml_vk_fwht_pipeline_idx(n);
+        if (idx < 0 || ctx->device->pipeline_fwht_signed_f32[idx] == nullptr) {
+            continue;
+        }
+        if (!(signs->type == GGML_TYPE_F32 && signs->ne[1] == 1 && signs->ne[2] == 1 && signs->ne[3] == 1 &&
+              x->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+              ggml_is_contiguous(x) && ggml_is_contiguous(signs) && ggml_is_contiguous(mm) &&
+              ggml_are_same_shape(mm->src[1], mm) &&
+              signs->ne[0] == x->ne[0] && n > 0 && x->ne[0] % n == 0)) {
+            continue;
+        }
+        if (ggml_vk_tensors_overlap(x, mm, true) || ggml_vk_tensors_overlap(signs, mm, false)) {
+            continue;
+        }
+
+        // Verify no intervening non-view op between mul_idx and j overwrites x or signs.
+        bool hazard = false;
+        for (int k = mul_idx + 1; k < j; ++k) {
+            const ggml_tensor * nd = cgraph->nodes[k];
+            if (!nd || !nd->buffer || ggml_is_empty(nd) || ggml_op_is_empty(nd->op) ||
+                nd->op == GGML_OP_RESHAPE || nd->op == GGML_OP_VIEW ||
+                nd->op == GGML_OP_PERMUTE || nd->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            if (ctx->gdn_bank_skip.count(nd) || ctx->ssm_conv_concat_skip.count(nd) ||
+                ctx->rms_norm_gated_skip.count(nd) || ctx->gdn_prologue_skip.count(nd) ||
+                ctx->ssm_conv_hist_skip.count(nd) || ctx->dflash2_conv_skip.count(nd) ||
+                ctx->moe_wsum_shexp_skip.count(nd) || ctx->fwht_signed_skip.count(nd)) {
+                continue;
+            }
+            if (ggml_vk_tensors_overlap(x, nd, false) || ggml_vk_tensors_overlap(signs, nd, false)) {
+                hazard = true;
+                break;
+            }
+        }
+        if (hazard) {
+            continue;
+        }
+
+        ctx->fwht_signed[mm] = { x, signs };
+        ctx->fwht_signed_skip.insert(mul);
+    }
+}
+
 // Single-scan 8-slot LRU reused-graph prepass cache + op-presence bitmask + L1-resident O(1) prepass_node_flags[i].
-// Reused decode/verify/drafter graphs hit the cache with zero heap allocations and skip all 7 prepasses.
+// Reused decode/verify/drafter graphs hit the cache with zero heap allocations and skip all prepasses.
 static void ggml_vk_swap_prepass_slot(ggml_backend_vk_context * ctx, ggml_backend_vk_context::prepass_cache_slot & s) {
     ctx->gdn_bank.swap(s.gdn_bank);
     ctx->gdn_prologue.swap(s.gdn_prologue);
@@ -29947,6 +30086,7 @@ static void ggml_vk_swap_prepass_slot(ggml_backend_vk_context * ctx, ggml_backen
     ctx->norm_affine_q8.swap(s.norm_affine_q8);
     ctx->dflash2_conv.swap(s.dflash2_conv);
     ctx->moe_wsum_shexp.swap(s.moe_wsum_shexp);
+    ctx->fwht_signed.swap(s.fwht_signed);
     ctx->prepass_node_flags.swap(s.node_flags);
     ctx->prepass_cache_ptrs.swap(s.ptrs);
     std::swap(ctx->prepass_cache_h1, s.h1);
@@ -29977,6 +30117,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         clear_if(ctx->ssm_conv_hist,   ctx->ssm_conv_hist_skip);
         clear_if(ctx->dflash2_conv,    ctx->dflash2_conv_skip);
         clear_if(ctx->moe_wsum_shexp,  ctx->moe_wsum_shexp_skip);
+        clear_if(ctx->fwht_signed,     ctx->fwht_signed_skip);
         ctx->prepass_node_flags.clear();
         ctx->prepass_any_active = false;
         ctx->prepass_has_block_fused_tail = false;
@@ -30011,6 +30152,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     uint32_t op_mask = 0u;
     bool has_rms_gated_cand = false;
     bool has_moe_wsum_cand  = false;
+    bool has_fwht_cand      = false;
 
     // Ultra-light 1-pass op-presence scan (~8 us for 4,000 nodes).
     // Graphs with zero eligible prepass candidates (e.g., Flint/Nanbeige/Inkling decode) exit here with
@@ -30028,7 +30170,12 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
             case GGML_OP_CONT:            op_mask |= OP_BIT_CONT;     break;
             case GGML_OP_ADD:             op_mask |= OP_BIT_ADD;      break;
             case GGML_OP_VIEW:            op_mask |= OP_BIT_VIEW;     break;
-            case GGML_OP_MUL_MAT:         op_mask |= OP_BIT_MUL_MAT;  break;
+            case GGML_OP_MUL_MAT:
+                op_mask |= OP_BIT_MUL_MAT;
+                if (!has_fwht_cand && ggml_get_op_params_i32(n, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+                    has_fwht_cand = true;
+                }
+                break;
             case GGML_OP_NORM:            op_mask |= OP_BIT_NORM;     break;
             case GGML_OP_MUL:
                 op_mask |= OP_BIT_MUL;
@@ -30056,11 +30203,12 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     const bool want_df2      = (op_mask & (OP_BIT_REPEAT | OP_BIT_CONT | OP_BIT_MUL | OP_BIT_VIEW)) ==
                                (OP_BIT_REPEAT | OP_BIT_CONT | OP_BIT_MUL | OP_BIT_VIEW);
     const bool want_moe_sh     = has_moe_wsum_cand && (op_mask & (OP_BIT_VIEW | OP_BIT_ADD)) == (OP_BIT_VIEW | OP_BIT_ADD);
+    const bool want_fwht_s     = has_fwht_cand && (op_mask & OP_BIT_MUL) != 0;
     const bool want_rms_mul_q8 = ggml_vk_rms_mul_q8_mode() > 0 &&
                                  (((op_mask & (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) == (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) ||
                                   (arifi_norm_affine_opt_env() && (op_mask & (OP_BIT_NORM | OP_BIT_MUL_MAT)) == (OP_BIT_NORM | OP_BIT_MUL_MAT)));
 
-    if (prepass_cache_on && !(want_gdn_bank || want_ssm_cc || want_rms_g || want_gdn_pro || want_ssm_hist || want_df2 || want_moe_sh || want_rms_mul_q8)) {
+    if (prepass_cache_on && !(want_gdn_bank || want_ssm_cc || want_rms_g || want_gdn_pro || want_ssm_hist || want_df2 || want_moe_sh || want_fwht_s || want_rms_mul_q8)) {
         // Save live valid cache entry into standby if needed before clearing live, so e.g. tiny aux graphs don't clobber cached GDN/DFlash2 graphs
         if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty())) {
             if (!ctx->prepass_standby) {
@@ -30199,6 +30347,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         ggml_vk_ssm_conv_hist_prepass(ctx, cgraph);
         ggml_vk_dflash2_conv_prepass(ctx, cgraph);
         ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);
+        ggml_vk_fwht_signed_prepass(ctx, cgraph);
         ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph);
     } else {
         if (want_gdn_bank)   { ggml_vk_gdn_bank_prepass(ctx, cgraph);        } else { clear_if(ctx->gdn_bank, ctx->gdn_bank_skip); }
@@ -30208,6 +30357,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         if (want_ssm_hist)   { ggml_vk_ssm_conv_hist_prepass(ctx, cgraph);   } else { clear_if(ctx->ssm_conv_hist, ctx->ssm_conv_hist_skip); }
         if (want_df2)        { ggml_vk_dflash2_conv_prepass(ctx, cgraph);    } else { clear_if(ctx->dflash2_conv, ctx->dflash2_conv_skip); }
         if (want_moe_sh)     { ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);  } else { clear_if(ctx->moe_wsum_shexp, ctx->moe_wsum_shexp_skip); }
+        if (want_fwht_s)     { ggml_vk_fwht_signed_prepass(ctx, cgraph);     } else { clear_if(ctx->fwht_signed, ctx->fwht_signed_skip); }
         if (want_rms_mul_q8) { ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph); } else { if (!ctx->rms_norm_mul_q8.empty()) ctx->rms_norm_mul_q8.clear(); if (!ctx->norm_affine_q8.empty()) ctx->norm_affine_q8.clear(); }
     }
 
@@ -30218,7 +30368,8 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     const bool any_ssm_hist = !ctx->ssm_conv_hist.empty() || !ctx->ssm_conv_hist_skip.empty();
     const bool any_df2      = !ctx->dflash2_conv.empty() || !ctx->dflash2_conv_skip.empty();
     const bool any_moe_sh   = !ctx->moe_wsum_shexp.empty() || !ctx->moe_wsum_shexp_skip.empty();
-    ctx->prepass_any_active = any_gdn_bank || any_ssm_cc || any_rms_g || any_gdn_pro || any_ssm_hist || any_df2 || any_moe_sh;
+    const bool any_fwht_s   = !ctx->fwht_signed.empty() || !ctx->fwht_signed_skip.empty();
+    ctx->prepass_any_active = any_gdn_bank || any_ssm_cc || any_rms_g || any_gdn_pro || any_ssm_hist || any_df2 || any_moe_sh || any_fwht_s;
     if (ctx->prepass_any_active) {
         ctx->prepass_node_flags.assign(n_nodes, 0u);
         uint16_t * flags = ctx->prepass_node_flags.data();
@@ -30281,6 +30432,14 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
                     f |= ggml_backend_vk_context::VK_PREPASS_FUSE_MOE_WSUM_SHEXP;
                 }
             }
+            if (any_fwht_s) {
+                if (ctx->fwht_signed_skip.count(nd)) {
+                    f |= ggml_backend_vk_context::VK_PREPASS_SKIP_FWHT_SIGNED;
+                }
+                if (nd->op == GGML_OP_MUL_MAT && ctx->fwht_signed.count(nd)) {
+                    f |= ggml_backend_vk_context::VK_PREPASS_FUSE_FWHT_SIGNED;
+                }
+            }
             flags[i] = f;
         }
     } else {
@@ -30290,7 +30449,8 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     ctx->prepass_has_block_fused_tail =
         !ctx->gdn_prologue_skip.empty() || !ctx->ssm_conv_hist_skip.empty() ||
         !ctx->dflash2_conv_skip.empty() || !ctx->dflash2_conv.empty() ||
-        !ctx->moe_wsum_shexp_skip.empty() || !ctx->moe_wsum_shexp.empty();
+        !ctx->moe_wsum_shexp_skip.empty() || !ctx->moe_wsum_shexp.empty() ||
+        !ctx->fwht_signed_skip.empty() || !ctx->fwht_signed.empty();
 
     if (prepass_cache_on) {
         ctx->prepass_cache_ptrs.assign(nodes, nodes + n_nodes);
@@ -30521,6 +30681,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "DFLASH2_CONV";
             } else if (pf & ggml_backend_vk_context::VK_PREPASS_FUSE_MOE_WSUM_SHEXP) {
                 fusion_string = "MOE_WEIGHTED_SUM_SHEXP";
+            } else if (pf & ggml_backend_vk_context::VK_PREPASS_FUSE_FWHT_SIGNED) {
+                fusion_string = "FWHT_SIGNED";
             }
         }
         if (!ctx->device->disable_fusion && (pf & ggml_backend_vk_context::VK_PREPASS_BLOCK_INLINE_FUSE) == 0) {

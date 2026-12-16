@@ -74,17 +74,45 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #elif defined(DATA_A_PTQ1_0)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
 
-    const uint ib  = idx / 16;
+    const uint ib  = idx >> 4u;
     const uint grp = idx & 0xfu;
-    const uint e0  = grp * 8u;
 
-    const float d = float(data_a[ib].d);
+    const uint qh_d = data_a_packed32[ib].qh_d;
+    const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(qh_d).y);
 
     const uint k_pair = row * LOAD_VEC_A / 2;
-    [[unroll]] for (uint l = 0; l < 4; ++l) {
-        store_a(col, k_pair + l, FLOAT_TYPEV2(
-            ptq1_0_trit(ib, 0u, e0 + 2u*l)      * d,
-            ptq1_0_trit(ib, 0u, e0 + 2u*l + 1u) * d));
+    if (grp < 15u) {
+        // Groups 0..14 read 8 consecutive bytes sharing the same trit level n in 0..4.
+        // SWAR ring homomorphism mod 256 in 16-bit lanes: max(b * 3^n) = 255 * 81 = 20655 < 65536 (no carry).
+        const uint qbase = (grp < 10u) ? ((grp & 1u) << 1u) : 4u;
+        const uint n     = (grp < 10u) ? (grp >> 1u) : (grp - 10u);
+        const uint pow3  = (n == 0u) ? 1u : bitfieldExtract(0x511B0903u, int((n - 1u) << 3u), 8);
+
+        const uint w0 = data_a_packed32[ib].qs[qbase];
+        const uint w1 = data_a_packed32[ib].qs[qbase + 1u];
+
+        uint v0l = ((w0 & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+        uint v0h = (((w0 >> 8u) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+        v0l = (((v0l << 1u) + v0l) >> 8u) & 0x00FF00FFu;
+        v0h = (((v0h << 1u) + v0h) >> 8u) & 0x00FF00FFu;
+
+        uint v1l = ((w1 & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+        uint v1h = (((w1 >> 8u) & 0x00FF00FFu) * pow3) & 0x00FF00FFu;
+        v1l = (((v1l << 1u) + v1l) >> 8u) & 0x00FF00FFu;
+        v1h = (((v1h << 1u) + v1h) >> 8u) & 0x00FF00FFu;
+
+        store_a(col, k_pair,     d * (FLOAT_TYPEV2(v0l & 3u,  v0h & 3u)  - FLOAT_TYPEV2(1.0f)));
+        store_a(col, k_pair + 1, d * (FLOAT_TYPEV2(v0l >> 16u, v0h >> 16u) - FLOAT_TYPEV2(1.0f)));
+        store_a(col, k_pair + 2, d * (FLOAT_TYPEV2(v1l & 3u,  v1h & 3u)  - FLOAT_TYPEV2(1.0f)));
+        store_a(col, k_pair + 3, d * (FLOAT_TYPEV2(v1l >> 16u, v1h >> 16u) - FLOAT_TYPEV2(1.0f)));
+    } else {
+        // Group 15: elements 120..127 live across 4 trit levels of qh[0] and qh[1] (already in qh_d).
+        uint vq = (qh_d & 0xFFu) | ((qh_d & 0xFF00u) << 8u);
+        [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+            const uint wq = (vq << 1u) + vq;
+            vq = wq & 0x00FF00FFu;
+            store_a(col, k_pair + l, d * (FLOAT_TYPEV2((wq >> 8u) & 3u, (wq >> 24u) & 3u) - FLOAT_TYPEV2(1.0f)));
+        }
     }
 #elif defined(DATA_A_PQ2_0)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;

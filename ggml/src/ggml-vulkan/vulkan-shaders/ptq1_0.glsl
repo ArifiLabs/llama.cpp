@@ -28,10 +28,10 @@ float ptq1_0_trit(uint ib, uint a_offset, uint e) {
         n = t >> 1u;
     }
 
-    uint v = b;
-    for (uint i = 0u; i < n; ++i) {
-        v = (v * 3u) & 0xFFu;
-    }
+    // Ring homomorphism mod 256: v_n = (b * 3^n) & 0xFF, trit = (v_n * 3) >> 8.
+    // Eliminates the dynamic loop (0..4 iters) while remaining 100% bit-exact for all b in 0..255, n in 0..4.
+    const uint pow3 = (n == 0u) ? 1u : bitfieldExtract(0x511B0903u, int((n - 1u) << 3u), 8);
+    const uint v = (b * pow3) & 0xFFu;
     return float(int((v * 3u) >> 8u) - 1);
 }
 
