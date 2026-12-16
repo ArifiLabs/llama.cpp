@@ -278,6 +278,10 @@ extern "C" {
         // and 104's geometry is byte-identical to 105's - keep the split structural.
         GGML_TYPE_Q2_0_ROCMFPX      = 107, // ROCmFPX  2-bit S40 + dual UE4M3,       10 B / 32
 
+        // PrismML Ternary-Bonsai group-128 weight formats (MIT, PrismML-Eng/llama.cpp).
+        GGML_TYPE_PQ2_0             = 142, // PrismML 2-bit Q2_0, group 128 (2.125 bpw)
+        GGML_TYPE_PTQ1_0            = 143, // PrismML ternary base-3, group 128 (1.75 bpw)
+
         // The ceiling is 256, not 108: block R (ArifiLabs runtime-only types) is
         // reserved at 200..255 and would otherwise force COUNT to move twice.
         // 44..255 is a sparse range by design; every hole is fail-closed above.
@@ -351,6 +355,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_0_ROCMFPX      = 111, // ROCmFPX 8-bit reference layout
         GGML_FTYPE_MOSTLY_Q3_0_ROCMFPX      = 112, // ROCmFPX 3-bit reference layout
         GGML_FTYPE_MOSTLY_Q2_0_ROCMFPX      = 113, // ROCmFPX 2-bit S40 codebook layout
+        GGML_FTYPE_MOSTLY_PQ2_0             = 128, // except 1d tensors (PrismML group-128 Q2_0)
+        GGML_FTYPE_MOSTLY_PTQ1_0            = 129, // except 1d tensors (PrismML group-128 ternary)
     };
 
     // available tensor operations:

@@ -50,6 +50,8 @@ const std::vector<std::string> type_names = {
     "f32",
     "f16",
     "q1_0",
+    "ptq1_0",
+    "pq2_0",
     "q2_0",
     "q4_0",
     "q4_1",
@@ -272,8 +274,12 @@ bool is_lut_quant(const std::string& type_name) {
     return is_iq_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4";
 }
 
+bool is_prism_quant(const std::string& type_name) {
+    return type_name == "ptq1_0" || type_name == "pq2_0";
+}
+
 std::string lut_load_vec_a(const std::string& type_name) {
-    if (type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq4_xs" || type_name == "nvfp4") {
+    if (type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq4_xs" || type_name == "nvfp4" || type_name == "ptq1_0") {
         return "8";
     }
     return "4";
@@ -630,6 +636,10 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         if (tname == "bf16") {
             continue;
         }
+        // PTQ1_0 and PQ2_0 have no coopmat2 decoder in dequant_funcs_cm2.glsl; use scalar and coopmat1 paths.
+        if (coopmat2 && is_prism_quant(tname)) {
+            continue;
+        }
 
         // Float types keep per-type compilation (different accumulation loop structure)
         if (tname == "f32" || tname == "f16") {
@@ -682,7 +692,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             }
         }
 
-        if (is_lut_quant(tname)) {
+        if (is_lut_quant(tname) || is_prism_quant(tname)) {
             std::string lva = lut_load_vec_a(tname);
 
             string_to_spv(shader_name + "_" + tname + "_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
@@ -859,7 +869,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0" || tname == "ptq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -960,19 +970,20 @@ void process_shaders() {
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         // arifi lane-209 (row 19) + v1.1.4 + v1.2.1: q8_1 DP4A MMVQ (+ IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S with IQ_NO_SHMEM L1 SSBO grids)
-        if (is_legacy_quant(tname) || tname == "mxfp4" || tname == "nvfp4" || tname == "rocmfp4_fast" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq2_xxs" || tname == "iq2_xs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_xs" || tname == "iq4_nl") {
+        if (is_legacy_quant(tname) || tname == "mxfp4" || tname == "nvfp4" || tname == "rocmfp4_fast" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq2_xxs" || tname == "iq2_xs" || tname == "iq2_s" || tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_xs" || tname == "iq4_nl" || tname == "ptq1_0" || tname == "pq2_0") {
+            const std::string mmvq_shader = (tname == "ptq1_0") ? "mul_mat_vecq_ptq1_0.comp" : "mul_mat_vecq.comp";
             std::map<std::string, std::string> mmvq_base = merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}});
             if (tname == "iq2_xxs" || tname == "iq2_xs" || tname == "iq3_xxs" || tname == "iq3_s") {
                 mmvq_base["IQ_NO_SHMEM"] = "1";
             }
-            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_base);
-            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD", "1"}}));
-            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", mmvq_shader, mmvq_base);
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", mmvq_shader, merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", mmvq_shader, merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
             std::map<std::string, std::string> mmvq_id = merge_maps(mmvq_base, {{"MUL_MAT_ID", "1"}});
-            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_id);
-            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD", "1"}}));
-            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32", mmvq_shader, mmvq_id);
+            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup", mmvq_shader, merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_id_" + tname + "_q8_1_f32_subgroup_no_shmem", mmvq_shader, merge_maps(mmvq_id, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             if (is_moe_gather_q8_1_type(tname)) {
                 std::map<std::string, std::string> mmvq_idg = merge_maps(mmvq_id, {{"MUL_MAT_ID_GATHER", "1"}});
                 string_to_spv("mul_mat_vec_idg_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", mmvq_idg);
@@ -1394,6 +1405,7 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
+    string_to_spv("fwht_signed_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SIGNED", "1"}});
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
@@ -1730,7 +1742,7 @@ void write_output_files() {
 
     for (const std::string& btype : btypes) {
     for (const auto& tname : type_names) {
-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && tname != "nvfp4" && tname != "rocmfp4_fast" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq2_xxs" && tname != "iq2_xs" && tname != "iq2_s" && tname != "iq3_xxs" && tname != "iq3_s" && tname != "iq4_xs" && tname != "iq4_nl") {
+        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && tname != "nvfp4" && tname != "rocmfp4_fast" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq2_xxs" && tname != "iq2_xs" && tname != "iq2_s" && tname != "iq3_xxs" && tname != "iq3_s" && tname != "iq4_xs" && tname != "iq4_nl" && tname != "ptq1_0" && tname != "pq2_0") {
             continue;
         }
         hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";

@@ -559,7 +559,7 @@ static constexpr uint32_t num_topk_pipelines = 11;
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
 // workgroup instead.
 static constexpr uint32_t num_fwht_pipelines     = 8;
-static constexpr uint32_t fwht_max_subgroup_n    = 512;
+static constexpr uint32_t fwht_max_subgroup_n    = 2048;
 static constexpr uint32_t fwht_max_subgroup_el_w = 64;
 static constexpr uint32_t fwht_rows              = 4;
 
@@ -1272,6 +1272,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    vk_pipeline pipeline_fwht_signed_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
@@ -1820,6 +1821,8 @@ struct ggml_backend_vk_context {
     uint64_t fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
+    // MUL(signs) -> RESHAPE -> MUL_MAT(hadamard) fused into fwht_signed_f32
+    bool fused_fwht_signed {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};

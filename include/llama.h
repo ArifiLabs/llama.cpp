@@ -186,6 +186,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN          = 116, // ROCmFPX 6-bit size/speed-biased routing
         LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN    = 117, // ROCmFPX 6-bit agent routing, no Q8 boosts
 
+        // PrismML Ternary-Bonsai file types (MIT, PrismML-Eng/llama.cpp).
+        LLAMA_FTYPE_MOSTLY_PQ2_0        = 141, // except 1d tensors (Prism group-128 Q2_0, 2.13 bpw)
+        LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY = 142, // pre-rename PQ2_0 value in published GGUFs
+        LLAMA_FTYPE_MOSTLY_PTQ1_0       = 143, // except 1d tensors (Prism group-128 ternary, 1.75 bpw)
+
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
 

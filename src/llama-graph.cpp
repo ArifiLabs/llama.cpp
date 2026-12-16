@@ -1862,14 +1862,31 @@ ggml_tensor * llm_graph_context::build_ablate_write(
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (!hdmd) {
+    if (!w) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
+    const ggml_tensor * w_base = w;
+    while (w_base->view_src) {
+        w_base = w_base->view_src;
+    }
+    const llama_hadamard_transform * tp = nullptr;
+    if (hdmd) {
+        const auto it = hdmd->rot.find(w_base);
+        if (it != hdmd->rot.end()) {
+            tp = &it->second;
+        }
+    }
+    if (!tp && cparams.ctx_other) {
+        const auto & om = llama_get_model(cparams.ctx_other)->hdmd;
+        const auto it = om.rot.find(w_base);
+        if (it != om.rot.end()) {
+            tp = &it->second;
+        }
+    }
+    if (!tp) {
         return cur;
     }
-    const auto & t = it->second;
+    const auto & t = *tp;
     if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
         return x;
     }
@@ -3040,12 +3057,26 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
+        const ggml_tensor * embd_base = tok_embd;
+        while (embd_base && embd_base->view_src) {
+            embd_base = embd_base->view_src;
+        }
+        const llama_hadamard_transform * inv_t = nullptr;
         if (hdmd) {
-            if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
-                cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
-                if (it->second.signs) {
-                    cur = ggml_mul(ctx0, cur, it->second.signs);
-                }
+            if (const auto it = hdmd->inv.find(embd_base); it != hdmd->inv.end()) {
+                inv_t = &it->second;
+            }
+        }
+        if (!inv_t && cparams.ctx_other) {
+            const auto & om = llama_get_model(cparams.ctx_other)->hdmd;
+            if (const auto it = om.inv.find(embd_base); it != om.inv.end()) {
+                inv_t = &it->second;
+            }
+        }
+        if (inv_t) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inv_t->rot);
+            if (inv_t->signs) {
+                cur = ggml_mul(ctx0, cur, inv_t->signs);
             }
         }
 
@@ -4035,7 +4066,30 @@ void llm_graph_context::build_mtp_chain(
         carry_all = carry_all == nullptr ? carry : ggml_concat(ctx0, carry_all, carry, 1);
 
         if (j + 1 < n_chain) {
-            x = arch.proj(ggml_get_rows(ctx0, arch.tok_embd_w, id_i), carry);
+            ggml_tensor * next_embd = ggml_get_rows(ctx0, arch.tok_embd_w, id_i);
+            const ggml_tensor * embd_base = arch.tok_embd_w;
+            while (embd_base && embd_base->view_src) {
+                embd_base = embd_base->view_src;
+            }
+            const llama_hadamard_transform * inv_t = nullptr;
+            if (hdmd) {
+                if (const auto it = hdmd->inv.find(embd_base); it != hdmd->inv.end()) {
+                    inv_t = &it->second;
+                }
+            }
+            if (!inv_t && cparams.ctx_other) {
+                const auto & om = llama_get_model(cparams.ctx_other)->hdmd;
+                if (const auto it = om.inv.find(embd_base); it != om.inv.end()) {
+                    inv_t = &it->second;
+                }
+            }
+            if (inv_t) {
+                next_embd = llama_mul_mat_hadamard(ctx0, next_embd, inv_t->rot);
+                if (inv_t->signs) {
+                    next_embd = ggml_mul(ctx0, next_embd, inv_t->signs);
+                }
+            }
+            x = arch.proj(next_embd, carry);
         }
     }
 

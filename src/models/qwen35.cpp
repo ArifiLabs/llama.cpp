@@ -955,7 +955,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             if (eff_rows_max > 0 && eff_rows_max < head_w2->ne[1]) {
                 ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w2,
                         head_w2->ne[0], eff_rows_max, head_w2->nb[1], 0);
-                return ggml_mul_mat(ctx0, head_sub, h_next);
+                return build_lora_mm(head_sub, h_next);
             }
             return build_lora_mm(head_w2, h_next);
         };
