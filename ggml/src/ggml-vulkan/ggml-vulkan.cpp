@@ -6084,6 +6084,59 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    // ArifiLabs v1.3.0: portable Vulkan exact 2-stage Bit-Plane LM Head (Q8_0, Q6_K, Q5_K; DP4A Stage 1)
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    device->bitplane_supported = device->fp16 && device->integer_dot_product && device->integer_dot_signed &&
+                                 device->subgroup_basic && device->subgroup_arithmetic &&
+                                 device->subgroup_shuffle && device->subgroup_ballot &&
+                                 device->subgroup_require_full_support &&
+                                 (device->subgroup_size == 32u || device->subgroup_size == 64u);
+    if (device->bitplane_supported) {
+        const char *   bp_repack_name[VK_BITPLANE_NUM_TYPES] = { "bitplane_repack_q8_0", "bitplane_repack_q6_k", "bitplane_repack_q5_k" };
+        const char *   bp_seed_name[VK_BITPLANE_NUM_TYPES]   = { "bitplane_seed_q8_0",   "bitplane_seed_q6_k",   "bitplane_seed_q5_k"   };
+        const char *   bp_stage2_name[VK_BITPLANE_NUM_TYPES] = { "bitplane_stage2_q8_0", "bitplane_stage2_q6_k", "bitplane_stage2_q5_k" };
+        const char *   bp_stage1_name[VK_BITPLANE_MAX_T]     = {
+            "bitplane_stage1_t1", "bitplane_stage1_t2", "bitplane_stage1_t3", "bitplane_stage1_t4",
+            "bitplane_stage1_t5", "bitplane_stage1_t6", "bitplane_stage1_t7", "bitplane_stage1_t8",
+        };
+        const void *   bp_repack_data[VK_BITPLANE_NUM_TYPES] = { bitplane_repack_q8_0_data, bitplane_repack_q6_k_data, bitplane_repack_q5_k_data };
+        const uint64_t bp_repack_len[VK_BITPLANE_NUM_TYPES]  = { bitplane_repack_q8_0_len,  bitplane_repack_q6_k_len,  bitplane_repack_q5_k_len };
+        const void *   bp_exact_data[VK_BITPLANE_NUM_TYPES]  = { bitplane_exact_q8_0_data,  bitplane_exact_q6_k_data,  bitplane_exact_q5_k_data };
+        const uint64_t bp_exact_len[VK_BITPLANE_NUM_TYPES]   = { bitplane_exact_q8_0_len,   bitplane_exact_q6_k_len,   bitplane_exact_q5_k_len };
+        for (uint32_t ti = 0; ti < VK_BITPLANE_NUM_TYPES; ++ti) {
+            ggml_vk_create_pipeline(device, device->pipeline_bp_repack[ti],
+                                    bp_repack_name[ti],
+                                    bp_repack_len[ti], bp_repack_data[ti], "main", 4,
+                                    sizeof(vk_bitplane_push_constants), {1, 1, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_bp_seed[ti],
+                                    bp_seed_name[ti],
+                                    bp_exact_len[ti], bp_exact_data[ti], "main", 5,
+                                    sizeof(vk_bitplane_push_constants), {1, 1, 1},
+                                    {device->subgroup_size, 1u}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_bp_stage2[ti],
+                                    bp_stage2_name[ti],
+                                    bp_exact_len[ti], bp_exact_data[ti], "main", 5,
+                                    sizeof(vk_bitplane_push_constants), {1, 1, 1},
+                                    {device->subgroup_size, 0u}, 1, true, true, device->subgroup_size);
+        }
+        ggml_vk_create_pipeline(device, device->pipeline_bp_xprep, "bitplane_xprep",
+                                bitplane_xprep_len, bitplane_xprep_data, "main", 6,
+                                sizeof(vk_bitplane_push_constants), {1, 1, 1}, {}, 1, true);
+        for (uint32_t nt = 1; nt <= VK_BITPLANE_MAX_T; ++nt) {
+            ggml_vk_create_pipeline(device, device->pipeline_bp_stage1[nt - 1],
+                                    bp_stage1_name[nt - 1],
+                                    bitplane_stage1_len, bitplane_stage1_data, "main", 9,
+                                    sizeof(vk_bitplane_push_constants), {1, 1, 1},
+                                    {device->subgroup_size, nt}, 1, true, true, device->subgroup_size);
+        }
+        ggml_vk_create_pipeline(device, device->pipeline_bp_filter, "bitplane_filter",
+                                bitplane_filter_len, bitplane_filter_data, "main", 4,
+                                sizeof(vk_bitplane_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
+    }
+#else
+    device->bitplane_supported = false;
+#endif
+
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
@@ -12383,6 +12436,9 @@ static void ggml_vk_mul_mat_hc_pre_gated(
     ctx->prealloc_y_need_sync = true;
 }
 
+static bool ggml_vk_can_use_bitplane_lmhead(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+static bool ggml_vk_mul_mat_bitplane(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -12420,6 +12476,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         }
     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
         ggml_vk_fwht(ctx, subctx, src1, dst);
+    } else if (ggml_vk_can_use_bitplane_lmhead(ctx, src0, src1, dst) &&
+               ggml_vk_mul_mat_bitplane(ctx, subctx, src0, src1, dst)) {
+        // ArifiLabs v1.3.0: handled by exact 2-stage bit-plane LM head (Q8_0/Q6_K/Q5_K)
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
         // detect 0213 permutation, and batch size of 1
         src0->nb[0] <= src0->nb[2] &&
@@ -14011,6 +14070,410 @@ static void ggml_vk_photon_free_buffer(const vk_buffer & dev_buf) {
             ++it;
         }
     }
+}
+
+// ArifiLabs v1.3.0: Portable Vulkan Exact 2-Stage Bit-Plane LM Head (Q8_0, Q6_K, Q5_K)
+static int ggml_vk_bitplane_type_idx(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0: return 0;
+        case GGML_TYPE_Q6_K: return 1;
+        case GGML_TYPE_Q5_K: return 2;
+        default:             return -1;
+    }
+}
+
+static void ggml_vk_bitplane_free_buffer(const vk_buffer & dev_buf) {
+    if (!dev_buf || !dev_buf->device) {
+        return;
+    }
+    auto & cache = dev_buf->device->bp_cache;
+    if (cache.sidecar_count.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(cache.mtx);
+    const vk_buffer_struct * raw = dev_buf.get();
+    for (auto it = cache.sidecars.begin(); it != cache.sidecars.end(); ) {
+        if (it->src_buf == raw) {
+            if (it->hi4) ggml_vk_destroy_buffer(it->hi4);
+            if (it->d)   ggml_vk_destroy_buffer(it->d);
+            if (it->rho) ggml_vk_destroy_buffer(it->rho);
+            it = cache.sidecars.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    cache.sidecar_count.store((uint32_t) cache.sidecars.size(), std::memory_order_relaxed);
+}
+
+static void ggml_vk_bitplane_invalidate_buffer(const vk_buffer & dev_buf) {
+    if (!dev_buf || !dev_buf->device) {
+        return;
+    }
+    auto & cache = dev_buf->device->bp_cache;
+    if (cache.sidecar_count.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(cache.mtx);
+    const vk_buffer_struct * raw = dev_buf.get();
+    for (auto & sc : cache.sidecars) {
+        if (sc.src_buf == raw) {
+            sc.repacked_v = 0u;
+        }
+    }
+}
+
+static bool ggml_vk_can_use_bitplane_lmhead(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ctx->device->bitplane_supported || ctx->num_additional_fused_ops != 0 || ggml_vk_mmv_exact()) {
+        return false;
+    }
+    static const int env_mode = [] {
+        const char * e = getenv("GGML_ARIFI_BITPLANE_LMHEAD");
+        if (!e || e[0] == '\0') { return 1; }
+        if (e[0] == '0')        { return 0; }
+        return 1;
+    }();
+    if (env_mode == 0) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(dst, 1) != GGML_HINT_ARGMAX_ONLY) {
+        return false;
+    }
+    const int ti = ggml_vk_bitplane_type_idx(src0->type);
+    if (ti < 0) {
+        return false;
+    }
+    static const uint32_t env_type_mask = [] {
+        const char * e = getenv("GGML_ARIFI_BITPLANE_TYPES");
+        if (!e || e[0] == '\0') { return 0x7u; }
+        std::string s(e);
+        uint32_t m = 0u;
+        if (s.find("q8_0") != std::string::npos || s.find("Q8_0") != std::string::npos) { m |= 1u; }
+        if (s.find("q6_k") != std::string::npos || s.find("Q6_K") != std::string::npos) { m |= 2u; }
+        if (s.find("q5_k") != std::string::npos || s.find("Q5_K") != std::string::npos) { m |= 4u; }
+        return m;
+    }();
+    if ((env_type_mask & (1u << ti)) == 0u) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t V = src0->ne[1];
+    const int64_t T = src1->ne[1];
+    if (V < 4096 || V > 262144 || T < 1 || T > (int64_t) VK_BITPLANE_MAX_T) {
+        return false;
+    }
+    if (K < 256 || (K % 256) != 0 || K > (int64_t) ctx->device->subgroup_size * 256) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 ||
+        dst->nb[0] != sizeof(float) || (dst->nb[1] % sizeof(float)) != 0) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_vk_mul_mat_bitplane(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int ti = ggml_vk_bitplane_type_idx(src0->type);
+    GGML_ASSERT(ti >= 0 && ti < (int) VK_BITPLANE_NUM_TYPES);
+
+    const uint32_t K = (uint32_t) src0->ne[0];
+    const uint32_t V = (uint32_t) src0->ne[1];
+    const uint32_t T = (uint32_t) src1->ne[1];
+
+    const vk_subbuffer a_sub     = ggml_vk_tensor_subbuffer(ctx, src0);
+    const vk_subbuffer b_sub     = ggml_vk_tensor_subbuffer(ctx, src1);
+    const vk_subbuffer d_dst_sub = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    const vk_buffer_struct * raw_src = a_sub.buffer.get();
+    const uint64_t src_off = a_sub.offset;
+
+    auto & cache = ctx->device->bp_cache;
+    vk_buffer hi4_buf, d_buf, rho_buf;
+    vk_buffer hi_bounds_buf, surv_ids_buf, x_q8_buf, x_dx_buf, xnorm_buf, best_bits_buf, thresh_buf, n_surv_buf;
+    bool need_repack = false;
+
+    static const size_t min_free_bytes = [] {
+        const char * e = getenv("GGML_ARIFI_BITPLANE_MIN_FREE_MIB");
+        if (e && e[0] != '\0') {
+            const long mib = strtol(e, nullptr, 10);
+            if (mib >= 0) { return (size_t) mib << 20; }
+        }
+        return size_t(1024) << 20; // keep >= 1 GiB free VRAM headroom so tight-VRAM rigs never OOM
+    }();
+
+    {
+        std::unique_lock<std::mutex> lk(cache.mtx);
+
+        int idx = -1;
+        for (size_t i = 0; i < cache.sidecars.size(); ++i) {
+            const auto & sc = cache.sidecars[i];
+            if (sc.src_buf == raw_src && sc.src_offset == src_off && sc.K == K && sc.type == src0->type) {
+                idx = (int) i;
+                break;
+            }
+        }
+        if (idx >= 0 && cache.sidecars[idx].declined) {
+            return false;
+        }
+
+        const bool need_sidecar_alloc = (idx < 0) || (cache.sidecars[idx].V < V) || !cache.sidecars[idx].hi4;
+        const bool need_scratch_alloc = (cache.scratch_max_v < V) || (cache.scratch_max_k < K) || !cache.hi_bounds;
+
+        if (need_sidecar_alloc || need_scratch_alloc) {
+            const uint32_t new_v = need_sidecar_alloc ? V : cache.sidecars[idx].V;
+            const uint32_t new_sv = std::max(cache.scratch_max_v, V);
+            const uint32_t new_sk = std::max(cache.scratch_max_k, K);
+
+            const size_t hi4_bytes = (size_t) new_v * (K >> 3u) * sizeof(uint32_t);
+            const size_t d_bytes   = (size_t) new_v * (K >> 5u) * sizeof(uint16_t);
+            const size_t rho_bytes = (size_t) new_v * (K >> 8u) * 2u * sizeof(uint16_t); // f16vec2 (rho_r, rho_w)
+            const size_t sc_bytes  = need_sidecar_alloc ? (hi4_bytes + d_bytes + rho_bytes) : 0u;
+
+            const size_t hb_bytes  = (size_t) VK_BITPLANE_MAX_T * new_sv * sizeof(float);
+            const size_t sv_bytes  = (size_t) VK_BITPLANE_MAX_T * new_sv * sizeof(uint32_t);
+            const size_t xq8_bytes = (size_t) VK_BITPLANE_MAX_T * (new_sk >> 3u) * 2u * sizeof(int32_t); // ivec2
+            const size_t xdx_bytes = (size_t) VK_BITPLANE_MAX_T * (new_sk >> 5u) * sizeof(float);
+            const size_t xn_bytes  = (size_t) VK_BITPLANE_MAX_T * (new_sk >> 8u) * 2u * sizeof(float);   // vec2
+            const size_t tb_bytes  = 256u; // >= VK_BITPLANE_MAX_T * sizeof(uint32_t)
+            const size_t scr_bytes = need_scratch_alloc ? (hb_bytes + sv_bytes + xq8_bytes + xdx_bytes + xn_bytes + 3u * tb_bytes) : 0u;
+
+            size_t mem_free = 0, mem_total = 0;
+            ggml_backend_vk_get_device_memory((int) ctx->device->idx, &mem_free, &mem_total);
+            if (mem_free <= sc_bytes + scr_bytes + min_free_bytes) {
+                if (idx < 0) {
+                    vk_bitplane_sidecar decl;
+                    decl.src_buf    = raw_src;
+                    decl.src_offset = src_off;
+                    decl.V          = V;
+                    decl.K          = K;
+                    decl.type       = src0->type;
+                    decl.declined   = true;
+                    cache.sidecars.push_back(std::move(decl));
+                    cache.sidecar_count.store((uint32_t) cache.sidecars.size(), std::memory_order_relaxed);
+                } else {
+                    cache.sidecars[idx].declined = true;
+                }
+                return false;
+            }
+
+            const bool must_sync = (need_sidecar_alloc && idx >= 0 && cache.sidecars[idx].hi4) ||
+                                   (need_scratch_alloc && cache.hi_bounds);
+            lk.unlock();
+            if (must_sync) {
+                ggml_vk_photon_sync_if_rebind(ctx, subctx);
+            }
+
+            vk_buffer n_hi4, n_d, n_rho;
+            vk_buffer n_hb, n_sv, n_xq8, n_xdx, n_xn, n_bb, n_th, n_ns;
+            try {
+                if (need_sidecar_alloc) {
+                    n_hi4 = ggml_vk_create_buffer_device(ctx->device, hi4_bytes);
+                    n_d   = ggml_vk_create_buffer_device(ctx->device, d_bytes);
+                    n_rho = ggml_vk_create_buffer_device(ctx->device, rho_bytes);
+                }
+                if (need_scratch_alloc) {
+                    n_hb  = ggml_vk_create_buffer_device(ctx->device, hb_bytes);
+                    n_sv  = ggml_vk_create_buffer_device(ctx->device, sv_bytes);
+                    n_xq8 = ggml_vk_create_buffer_device(ctx->device, xq8_bytes);
+                    n_xdx = ggml_vk_create_buffer_device(ctx->device, xdx_bytes);
+                    n_xn  = ggml_vk_create_buffer_device(ctx->device, xn_bytes);
+                    n_bb  = ggml_vk_create_buffer_device(ctx->device, tb_bytes);
+                    n_th  = ggml_vk_create_buffer_device(ctx->device, tb_bytes);
+                    n_ns  = ggml_vk_create_buffer_device(ctx->device, tb_bytes);
+                }
+            } catch (...) {
+                if (n_hi4) ggml_vk_destroy_buffer(n_hi4);
+                if (n_d)   ggml_vk_destroy_buffer(n_d);
+                if (n_rho) ggml_vk_destroy_buffer(n_rho);
+                if (n_hb)  ggml_vk_destroy_buffer(n_hb);
+                if (n_sv)  ggml_vk_destroy_buffer(n_sv);
+                if (n_xq8) ggml_vk_destroy_buffer(n_xq8);
+                if (n_xdx) ggml_vk_destroy_buffer(n_xdx);
+                if (n_xn)  ggml_vk_destroy_buffer(n_xn);
+                if (n_bb)  ggml_vk_destroy_buffer(n_bb);
+                if (n_th)  ggml_vk_destroy_buffer(n_th);
+                if (n_ns)  ggml_vk_destroy_buffer(n_ns);
+                lk.lock();
+                vk_bitplane_sidecar decl;
+                decl.src_buf    = raw_src;
+                decl.src_offset = src_off;
+                decl.V          = V;
+                decl.K          = K;
+                decl.type       = src0->type;
+                decl.declined   = true;
+                cache.sidecars.push_back(std::move(decl));
+                cache.sidecar_count.store((uint32_t) cache.sidecars.size(), std::memory_order_relaxed);
+                return false;
+            }
+
+            lk.lock();
+            idx = -1;
+            for (size_t i = 0; i < cache.sidecars.size(); ++i) {
+                const auto & sc = cache.sidecars[i];
+                if (sc.src_buf == raw_src && sc.src_offset == src_off && sc.K == K && sc.type == src0->type) {
+                    idx = (int) i;
+                    break;
+                }
+            }
+            if (need_sidecar_alloc) {
+                if (idx < 0) {
+                    vk_bitplane_sidecar sc;
+                    sc.src_buf    = raw_src;
+                    sc.src_offset = src_off;
+                    sc.V          = new_v;
+                    sc.K          = K;
+                    sc.type       = src0->type;
+                    sc.hi4        = std::move(n_hi4);
+                    sc.d          = std::move(n_d);
+                    sc.rho        = std::move(n_rho);
+                    sc.repacked_v = 0u;
+                    cache.sidecars.push_back(std::move(sc));
+                    idx = (int) cache.sidecars.size() - 1;
+                    cache.sidecar_count.store((uint32_t) cache.sidecars.size(), std::memory_order_relaxed);
+                } else {
+                    auto & sc = cache.sidecars[idx];
+                    if (sc.hi4) ggml_vk_destroy_buffer(sc.hi4);
+                    if (sc.d)   ggml_vk_destroy_buffer(sc.d);
+                    if (sc.rho) ggml_vk_destroy_buffer(sc.rho);
+                    sc.V          = new_v;
+                    sc.hi4        = std::move(n_hi4);
+                    sc.d          = std::move(n_d);
+                    sc.rho        = std::move(n_rho);
+                    sc.repacked_v = 0u;
+                }
+            }
+            if (need_scratch_alloc) {
+                if (cache.hi_bounds) ggml_vk_destroy_buffer(cache.hi_bounds);
+                if (cache.surv_ids)  ggml_vk_destroy_buffer(cache.surv_ids);
+                if (cache.x_q8)      ggml_vk_destroy_buffer(cache.x_q8);
+                if (cache.x_dx)      ggml_vk_destroy_buffer(cache.x_dx);
+                if (cache.xnorm)     ggml_vk_destroy_buffer(cache.xnorm);
+                if (cache.best_bits) ggml_vk_destroy_buffer(cache.best_bits);
+                if (cache.thresh)    ggml_vk_destroy_buffer(cache.thresh);
+                if (cache.n_surv)    ggml_vk_destroy_buffer(cache.n_surv);
+                cache.hi_bounds     = std::move(n_hb);
+                cache.surv_ids      = std::move(n_sv);
+                cache.x_q8          = std::move(n_xq8);
+                cache.x_dx          = std::move(n_xdx);
+                cache.xnorm         = std::move(n_xn);
+                cache.best_bits     = std::move(n_bb);
+                cache.thresh        = std::move(n_th);
+                cache.n_surv        = std::move(n_ns);
+                cache.scratch_max_v = new_sv;
+                cache.scratch_max_k = new_sk;
+            }
+        }
+
+        auto & sc     = cache.sidecars[idx];
+        hi4_buf       = sc.hi4;
+        d_buf         = sc.d;
+        rho_buf       = sc.rho;
+        need_repack   = (sc.repacked_v < V);
+        if (need_repack) {
+            sc.repacked_v = V;
+        }
+        hi_bounds_buf = cache.hi_bounds;
+        surv_ids_buf  = cache.surv_ids;
+        x_q8_buf      = cache.x_q8;
+        x_dx_buf      = cache.x_dx;
+        xnorm_buf     = cache.xnorm;
+        best_bits_buf = cache.best_bits;
+        thresh_buf    = cache.thresh;
+        n_surv_buf    = cache.n_surv;
+    }
+
+    vk_pipeline & p_repack = ctx->device->pipeline_bp_repack[ti];
+    vk_pipeline & p_xprep  = ctx->device->pipeline_bp_xprep;
+    vk_pipeline & p_stage1 = ctx->device->pipeline_bp_stage1[T - 1];
+    vk_pipeline & p_seed   = ctx->device->pipeline_bp_seed[ti];
+    vk_pipeline & p_filter = ctx->device->pipeline_bp_filter;
+    vk_pipeline & p_stage2 = ctx->device->pipeline_bp_stage2[ti];
+
+    if (need_repack) {
+        ggml_pipeline_request_descriptor_sets(ctx, p_repack, 1);
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, p_xprep,  1);
+    ggml_pipeline_request_descriptor_sets(ctx, p_stage1, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, p_seed,   1);
+    ggml_pipeline_request_descriptor_sets(ctx, p_filter, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, p_stage2, 1);
+
+    const vk_subbuffer hi4_sub   = ggml_vk_subbuffer(ctx, hi4_buf,       0);
+    const vk_subbuffer d_sub     = ggml_vk_subbuffer(ctx, d_buf,         0);
+    const vk_subbuffer rho_sub   = ggml_vk_subbuffer(ctx, rho_buf,       0);
+    const vk_subbuffer hi_sub    = ggml_vk_subbuffer(ctx, hi_bounds_buf, 0);
+    const vk_subbuffer surv_sub  = ggml_vk_subbuffer(ctx, surv_ids_buf,  0);
+    const vk_subbuffer xq8_sub   = ggml_vk_subbuffer(ctx, x_q8_buf,      0);
+    const vk_subbuffer xdx_sub   = ggml_vk_subbuffer(ctx, x_dx_buf,      0);
+    const vk_subbuffer xnorm_sub = ggml_vk_subbuffer(ctx, xnorm_buf,     0);
+    const vk_subbuffer best_sub  = ggml_vk_subbuffer(ctx, best_bits_buf, 0);
+    const vk_subbuffer thr_sub   = ggml_vk_subbuffer(ctx, thresh_buf,    0);
+    const vk_subbuffer nsurv_sub = ggml_vk_subbuffer(ctx, n_surv_buf,    0);
+
+    const vk_bitplane_push_constants pc = {
+        V, K, T,
+        1e-3f, // conservative threshold margin guaranteeing exact argmax retention
+        (uint32_t) (src1->nb[1] / sizeof(float)),
+        (uint32_t) (dst->nb[1]  / sizeof(float)),
+    };
+
+    const uint32_t max_wg_x = std::min<uint32_t>(ctx->device->properties.limits.maxComputeWorkGroupCount[0], 65535u);
+
+    // One-time GPU repack of LM head weights into hi4 (0.50 B/w) + d_hi + (rho_r, rho_w) upper bounds
+    if (need_repack) {
+        const uint32_t total_pairs = V * (K >> 8u);
+        const uint32_t total_wg    = CEIL_DIV(total_pairs, 8u);
+        const uint32_t wg_x        = std::min(total_wg, max_wg_x);
+        const uint32_t wg_y        = CEIL_DIV(total_wg, wg_x);
+        ggml_vk_dispatch_pipeline(ctx, subctx, p_repack,
+                                  { a_sub, hi4_sub, d_sub, rho_sub },
+                                  pc, { wg_x, wg_y, 1u });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    // Stage 0: quantize src1 to L0-resident Q8_1 + compute (||x||_2, ||x-x_hat||_2) + reset best_bits/n_surv
+    ggml_vk_dispatch_pipeline(ctx, subctx, p_xprep,
+                              { b_sub, xq8_sub, xdx_sub, xnorm_sub, best_sub, nsurv_sub },
+                              pc, { T, 1u, 1u });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    // Stage 1: 128-bit uvec4/ivec4 K=32 2-row/strip DP4A scores + dual Cauchy-Schwarz upper bounds + lock-free seed
+    {
+        const uint32_t total_wg = CEIL_DIV(V, 8u); // 4 strips x 2 rows = 8 rows per 64-thread WG
+        const uint32_t wg_x     = std::min(total_wg, max_wg_x);
+        const uint32_t wg_y     = CEIL_DIV(total_wg, wg_x);
+        ggml_vk_dispatch_pipeline(ctx, subctx, p_stage1,
+                                  { hi4_sub, d_sub, rho_sub, xq8_sub, xdx_sub, xnorm_sub, d_dst_sub, hi_sub, best_sub },
+                                  pc, { wg_x, wg_y, 1u });
+    }
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    // Stage 2a: exact F32 dot on Stage-1 top-1 seed row -> lower bound thresh[T]
+    ggml_vk_dispatch_pipeline(ctx, subctx, p_seed,
+                              { a_sub, b_sub, best_sub, thr_sub, d_dst_sub },
+                              pc, { T, 1u, 1u });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    // Stage 3: compact all rows with hi_bounds >= thresh into surv_ids[T, V]
+    ggml_vk_dispatch_pipeline(ctx, subctx, p_filter,
+                              { hi_sub, thr_sub, nsurv_sub, surv_sub },
+                              pc, { CEIL_DIV(V, 256u), T, 1u });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    // Stage 4: exact F32 dot on surviving candidate rows only (0 CPU-GPU sync)
+    const uint32_t stage2_wg_x = std::min<uint32_t>(V, 512u);
+    ggml_vk_dispatch_pipeline(ctx, subctx, p_stage2,
+                              { a_sub, b_sub, nsurv_sub, surv_sub, d_dst_sub },
+                              pc, { stage2_wg_x, T, 1u });
+    return true;
 }
 
 static void ggml_backend_vk_photon_invalidate(ggml_backend_buffer_t buffer, int32_t min_cell, int32_t max_cell) {
@@ -23526,6 +23989,7 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     ggml_vk_photon_free_buffer(ctx->dev_buffer);
     ggml_vk_kv_tail_free_buffer(ctx->dev_buffer);
+    ggml_vk_bitplane_free_buffer(ctx->dev_buffer);
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
 }
@@ -23555,6 +24019,7 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
 
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
+    ggml_vk_bitplane_invalidate_buffer(buf);
 }
 
 void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -23567,6 +24032,7 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
     }
 
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+    ggml_vk_bitplane_invalidate_buffer(buf);
 }
 
 void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
@@ -24135,6 +24601,7 @@ bool ggml_backend_vk_buffer_sleep(ggml_backend_buffer_t buffer, size_t * freed_b
     const size_t sz = buf_ctx->dev_buffer->size;
     ggml_vk_photon_free_buffer(buf_ctx->dev_buffer);
     ggml_vk_kv_tail_free_buffer(buf_ctx->dev_buffer);
+    ggml_vk_bitplane_free_buffer(buf_ctx->dev_buffer);
     ggml_vk_destroy_buffer(buf_ctx->dev_buffer);
     if (freed_bytes) {
         *freed_bytes = sz;
@@ -33076,6 +33543,26 @@ vk_device_struct::~vk_device_struct() {
             if (kv.second.hull)    ggml_vk_destroy_buffer(kv.second.hull);
         }
         photon_banks.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(bp_cache.mtx);
+        for (auto & sc : bp_cache.sidecars) {
+            if (sc.hi4) ggml_vk_destroy_buffer(sc.hi4);
+            if (sc.d)   ggml_vk_destroy_buffer(sc.d);
+            if (sc.rho) ggml_vk_destroy_buffer(sc.rho);
+        }
+        bp_cache.sidecars.clear();
+        bp_cache.sidecar_count.store(0u, std::memory_order_relaxed);
+        if (bp_cache.hi_bounds) ggml_vk_destroy_buffer(bp_cache.hi_bounds);
+        if (bp_cache.surv_ids)  ggml_vk_destroy_buffer(bp_cache.surv_ids);
+        if (bp_cache.x_q8)      ggml_vk_destroy_buffer(bp_cache.x_q8);
+        if (bp_cache.x_dx)      ggml_vk_destroy_buffer(bp_cache.x_dx);
+        if (bp_cache.xnorm)     ggml_vk_destroy_buffer(bp_cache.xnorm);
+        if (bp_cache.best_bits) ggml_vk_destroy_buffer(bp_cache.best_bits);
+        if (bp_cache.thresh)    ggml_vk_destroy_buffer(bp_cache.thresh);
+        if (bp_cache.n_surv)    ggml_vk_destroy_buffer(bp_cache.n_surv);
+        bp_cache.scratch_max_v = 0;
+        bp_cache.scratch_max_k = 0;
     }
 
     if (compute_queue) compute_queue->cmd_pool.destroy(device);

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -21,6 +22,8 @@
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
 #endif
 #else
 #define ARIFI_DF11_X86_64 0
@@ -389,7 +392,42 @@ static ARIFI_DF11_TARGET_AVX512 void decode_row_f32_avx512(
     }
 }
 
-static inline simd_isa detect_x86_isa() {
+static inline bool is_amd_zen4() {
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+    int regs[4] = {};
+    __cpuid(regs, 0);
+    if (regs[0] < 1) { return false; }
+    ebx = (uint32_t) regs[1];
+    edx = (uint32_t) regs[3];
+    ecx = (uint32_t) regs[2];
+    if (ebx != 0x68747541u || edx != 0x69746e65u || ecx != 0x444d4163u) { // "AuthenticAMD"
+        return false;
+    }
+    __cpuid(regs, 1);
+    eax = (uint32_t) regs[0];
+#elif defined(__GNUC__) || defined(__clang__)
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 1u) {
+        return false;
+    }
+    if (ebx != 0x68747541u || edx != 0x69746e65u || ecx != 0x444d4163u) { // "AuthenticAMD"
+        return false;
+    }
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+#else
+    return false;
+#endif
+    const uint32_t base_fam = (eax >> 8) & 0xFu;
+    const uint32_t ext_fam  = (eax >> 20) & 0xFFu;
+    const uint32_t family   = (base_fam == 0xFu) ? (base_fam + ext_fam) : base_fam;
+    // AMD Family 0x19 = Zen 3 / Zen 4 (double-pumped 256-bit AVX-512 execution units: AVX2 edges AVX-512 by +4.5% on 7840HS).
+    // AMD Family 0x1A+ = Zen 5+ (full native 512-bit datapath: AVX-512 wins).
+    return family == 0x19u;
+}
+
+static inline simd_isa detect_x86_max_isa() {
 #if defined(_MSC_VER)
     int regs[4] = {};
     __cpuid(regs, 0);
@@ -431,13 +469,34 @@ static inline simd_isa detect_x86_isa() {
 #endif
 }
 
+static inline simd_isa select_x86_active_isa(simd_isa max_isa) {
+    if (const char * env = std::getenv("ARIFI_DF11_ISA"); env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "scalar") == 0) { return ISA_SCALAR; }
+        if (std::strcmp(env, "avx2")   == 0) { return (max_isa >= ISA_AVX2) ? ISA_AVX2 : max_isa; }
+        if (std::strcmp(env, "avx512") == 0) { return (max_isa >= ISA_AVX512) ? ISA_AVX512 : max_isa; }
+    }
+    if (max_isa == ISA_AVX512 && is_amd_zen4()) {
+        return ISA_AVX2;
+    }
+    return max_isa;
+}
+
 #endif // ARIFI_DF11_X86_64
 
 } // namespace detail
 
+inline simd_isa max_supported_isa() {
+#if ARIFI_DF11_X86_64
+    static const simd_isa cached = detail::detect_x86_max_isa();
+    return cached;
+#else
+    return ISA_SCALAR;
+#endif
+}
+
 inline simd_isa active_isa() {
 #if ARIFI_DF11_X86_64
-    static const simd_isa cached = detail::detect_x86_isa();
+    static const simd_isa cached = detail::select_x86_active_isa(max_supported_isa());
     return cached;
 #else
     return ISA_SCALAR;
@@ -445,7 +504,7 @@ inline simd_isa active_isa() {
 }
 
 inline bool isa_supported(simd_isa isa) {
-    return (int) isa <= (int) active_isa();
+    return (int) isa <= (int) max_supported_isa();
 }
 
 } // namespace arifi_df11

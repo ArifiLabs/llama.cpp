@@ -7782,6 +7782,99 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// ArifiLabs v1.3.0: GGML_HINT_ARGMAX_ONLY (exact 2-stage bit-plane LM head -> ARGMAX)
+struct test_mul_mat_bitplane_argmax : public test_case {
+    const ggml_type type_a;
+    const int64_t V;
+    const int64_t T;
+    const int64_t K;
+    const bool adversarial;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, V, T, K, adversarial);
+    }
+
+    test_mul_mat_bitplane_argmax(ggml_type type_a = GGML_TYPE_Q8_0,
+            int64_t V = 4096, int64_t T = 1, int64_t K = 256, bool adversarial = false)
+        : type_a(type_a), V(V), T(T), K(K), adversarial(adversarial) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, K, V);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+        ggml_mul_mat_set_hint(mm, GGML_HINT_ARGMAX_ONLY);
+        ggml_set_name(mm, "mm");
+
+        ggml_tensor * out = ggml_argmax(ctx, mm);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -0.25f, 0.25f);
+                // Plant distinct winners per token (and an adversarial decoy/true pair where Stage-1 hi4 picks decoy
+                // by +2.13/block while exact dot picks true by +1.76/block, proving Stage-2 recovery is 100% exact).
+                const size_t row_bytes = ggml_row_size(type_a, K);
+                std::vector<float> f32_row(K);
+                std::vector<uint8_t> q_row(row_bytes);
+                if (adversarial) {
+                    const int64_t r_decoy = 17;
+                    const int64_t r_true  = V - 13;
+                    for (int64_t j = 0; j < K; ++j) {
+                        f32_row[j] = ((j & 31) == 0) ? 1.00f : 0.468f;
+                    }
+                    ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                    ggml_backend_tensor_set(t, q_row.data(), r_decoy * t->nb[1], row_bytes);
+
+                    for (int64_t j = 0; j < K; ++j) {
+                        f32_row[j] = ((j & 31) == 0) ? 1.15f : 0.520f;
+                    }
+                    ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                    ggml_backend_tensor_set(t, q_row.data(), r_true * t->nb[1], row_bytes);
+                } else {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        const int64_t r_win = (tok * 997 + 123) % V;
+                        for (int64_t j = 0; j < K; ++j) {
+                            f32_row[j] = (((j + tok) & 7) == 0) ? 0.90f : 0.15f;
+                        }
+                        ggml_quantize_chunk(type_a, f32_row.data(), q_row.data(), 0, 1, K, nullptr);
+                        ggml_backend_tensor_set(t, q_row.data(), r_win * t->nb[1], row_bytes);
+                    }
+                }
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> bdata((size_t) K * T);
+                if (adversarial) {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        for (int64_t j = 0; j < K; ++j) {
+                            bdata[tok * K + j] = 0.50f + 0.01f * (float) ((j + tok) & 7);
+                        }
+                    }
+                } else {
+                    for (int64_t tok = 0; tok < T; ++tok) {
+                        for (int64_t j = 0; j < K; ++j) {
+                            bdata[tok * K + j] = (((j + tok) & 7) == 0) ? 1.0f : 0.05f;
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, bdata.data(), 0, bdata.size() * sizeof(float));
+            }
+        }
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_BITPLANE_ARGMAX";
+    }
+
+    bool run_whole_graph() override { return true; }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_w4a8 : public test_mul_mat {
     test_mul_mat_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -15309,6 +15402,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
+
+    // ArifiLabs v1.3.0: Exact 2-stage Bit-Plane LM Head (Q8_0, Q6_K, Q5_K) + adversarial Stage-2 recovery tests
+    for (ggml_type ta : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K}) {
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta,  4096, 1,  256, false));
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta,  4096, 1,  256, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta,  4096, 4, 2048, false));
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta,  4096, 8, 2560, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta, 65536, 1, 2048, true));
+        test_cases.emplace_back(new test_mul_mat_bitplane_argmax(ta, 65536, 8, 2560, false));
+    }
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {

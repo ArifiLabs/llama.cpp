@@ -1031,6 +1031,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.dspark_greedy           == other.cparams.dspark_greedy           &&
+            cparams.logits_argmax_only      == other.cparams.logits_argmax_only      &&
             cparams.mtp_chain               == other.cparams.mtp_chain               &&
             cparams.mtp_chain_top_k         == other.cparams.mtp_chain_top_k         &&
             cparams.mtp_chain_sub           == other.cparams.mtp_chain_sub           &&

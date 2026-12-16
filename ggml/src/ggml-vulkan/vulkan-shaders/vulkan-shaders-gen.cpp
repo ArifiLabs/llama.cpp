@@ -1262,6 +1262,17 @@ void process_shaders() {
         }
     }
 
+    // arifi v1.3.0: portable Vulkan exact 2-stage Bit-Plane LM Head (Q8_0, Q6_K, Q5_K; DP4A Stage 1)
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    for (const std::string t : {"q8_0", "q6_k", "q5_k"}) {
+        string_to_spv("bitplane_repack_" + t, "bitplane_repack.comp", {{"DATA_A_" + to_uppercase(t), "1"}});
+        string_to_spv("bitplane_exact_"  + t, "bitplane_exact.comp",  {{"DATA_A_" + to_uppercase(t), "1"}});
+    }
+    string_to_spv("bitplane_xprep",  "bitplane_xprep.comp",  {});
+    string_to_spv("bitplane_stage1", "bitplane_stage1.comp", {});
+    string_to_spv("bitplane_filter", "bitplane_filter.comp", {});
+#endif
+
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 

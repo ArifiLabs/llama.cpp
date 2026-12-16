@@ -5168,6 +5168,32 @@ void llm_graph_context::build_logits() const {
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
+        if (cparams.logits_argmax_only) {
+            // Unwrap strictly monotonic logit softcapping (Gemma 2/3/4: scale(cap) -> tanh -> scale(1/cap))
+            // so both direct LM heads (Qwen/Nemotron/Llama/DeepSeek/GLM/MiniMax) and softcapped LM heads qualify.
+            auto is_pos_scale = [](const ggml_tensor * t) -> bool {
+                if (t == nullptr || t->op != GGML_OP_SCALE || t->src[0] == nullptr) {
+                    return false;
+                }
+                float s = 0.0f, b = 0.0f;
+                memcpy(&s, t->op_params + 0, sizeof(float));
+                memcpy(&b, t->op_params + 1, sizeof(float));
+                return s > 0.0f && b == 0.0f;
+            };
+            ggml_tensor * mm = res->t_logits;
+            if (is_pos_scale(mm)) {
+                ggml_tensor * s1 = mm->src[0];
+                if (s1->op == GGML_OP_UNARY && ggml_get_unary_op(s1) == GGML_UNARY_OP_TANH && s1->src[0] != nullptr) {
+                    ggml_tensor * s2 = s1->src[0];
+                    if (is_pos_scale(s2)) {
+                        mm = s2->src[0];
+                    }
+                }
+            }
+            if (mm != nullptr && mm->op == GGML_OP_MUL_MAT && mm->op_params[1] == GGML_HINT_NONE) {
+                ggml_mul_mat_set_hint(mm, GGML_HINT_ARGMAX_ONLY);
+            }
+        }
         ggml_build_forward_expand(gf, res->t_logits);
     }
 }

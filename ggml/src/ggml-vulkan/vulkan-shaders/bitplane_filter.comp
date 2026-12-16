@@ -1,0 +1,43 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;
+    uint nb_dst1;
+} p;
+
+layout(binding = 0) readonly  buffer HiBoundsBuf { float hi_bounds[]; }; // [T, V]
+layout(binding = 1) readonly  buffer ThreshBuf   { float thresh[];    }; // [T]
+layout(binding = 2)           buffer NSurvBuf    { uint  n_surv[];    }; // [T]
+layout(binding = 3) writeonly buffer SurvIdsBuf  { uint  surv_ids[];  }; // [T, V]
+
+void main() {
+    const uint tok = gl_WorkGroupID.y;
+    if (tok >= p.T) { return; }
+
+    const uint row  = gl_GlobalInvocationID.x;
+    const bool keep = (row < p.V) && (hi_bounds[tok * p.V + row] >= thresh[tok]);
+
+    const uvec4 ballot = subgroupBallot(keep);
+    const uint  cnt    = subgroupBallotBitCount(ballot);
+    if (cnt == 0u) { return; }
+
+    uint base = 0u;
+    if (subgroupElect()) {
+        base = atomicAdd(n_surv[tok], cnt);
+    }
+    base = subgroupBroadcastFirst(base);
+
+    if (keep) {
+        const uint off = subgroupBallotExclusiveBitCount(ballot);
+        surv_ids[tok * p.V + base + off] = row;
+    }
+}

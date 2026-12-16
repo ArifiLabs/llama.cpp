@@ -5088,6 +5088,30 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // ArifiLabs v1.3.0: enable exact 2-stage bit-plane LM head when all active target slots only need pure greedy argmax.
+        bool all_pure_greedy = has_output;
+        if (all_pure_greedy) {
+            bool any_processing = false;
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                any_processing = true;
+                if (!slot.task || !slot.task->need_sampling() || slot.task->type == SERVER_TASK_TYPE_TTS ||
+                    slot.ra_state != server_slot::RA_NONE ||
+                    slot.task->params.sampling.n_probs > 0 ||
+                    !slot.spec_draft_q.empty() ||
+                    !common_sampler_is_pure_greedy(slot.smpl.get())) {
+                    all_pure_greedy = false;
+                    break;
+                }
+            }
+            if (!any_processing) {
+                all_pure_greedy = false;
+            }
+        }
+        llama_set_logits_argmax_only(ctx_tgt, all_pure_greedy);
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;

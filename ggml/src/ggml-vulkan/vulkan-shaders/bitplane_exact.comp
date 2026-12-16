@@ -1,0 +1,78 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint SUBGROUP_SIZE = 64;
+layout(constant_id = 1) const uint SEED_MODE     = 0;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;    // stride in floats for src1 rows
+    uint nb_dst1; // stride in floats for dst rows
+} p;
+
+layout(binding = 0) readonly  buffer Src0Buf   { A_TYPE data_a[];    };
+layout(binding = 1) readonly  buffer Src1Buf   { float  data_b[];    };
+layout(binding = 2) readonly  buffer MetaBuf   { uint   meta_buf[];  }; // SEED_MODE=1: best_bits[T], SEED_MODE=0: n_surv[T]
+layout(binding = 3)           buffer AuxBuf    { uint   aux_buf[];   }; // SEED_MODE=1: thresh[T] (as uint bits), SEED_MODE=0: surv_ids[T*V]
+layout(binding = 4) writeonly buffer DstBuf    { float  data_d[];    }; // [T, V]
+
+#include "bitplane_dequant.glsl"
+
+float bp_exact_dot_row(const uint row, const uint tok) {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint nblk = p.K >> 5u;
+    const uint x_base = tok * p.nb11;
+
+    float sum = 0.0f;
+    for (uint ib = tid; ib < nblk; ib += SUBGROUP_SIZE) {
+        float w[32];
+        bp_dequant_block32(row, p.K, ib >> 3u, ib & 7u, w);
+        const uint xoff = x_base + (ib << 5u);
+        [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+            sum = fma(w[j], data_b[xoff + j], sum);
+        }
+    }
+    return subgroupAdd(sum);
+}
+
+void main() {
+    if (SEED_MODE != 0u) {
+        const uint tok = gl_WorkGroupID.x;
+        if (tok >= p.T) { return; }
+
+        const uint row = meta_buf[tok] & 0x3FFFFu;
+        const float val = bp_exact_dot_row(row, tok);
+        if (gl_LocalInvocationID.x == 0u) {
+            data_d[tok * p.nb_dst1 + row] = val;
+            aux_buf[tok] = floatBitsToUint(val - p.margin);
+        }
+    } else {
+        const uint tok = gl_WorkGroupID.y;
+        if (tok >= p.T) { return; }
+
+        const uint ns = meta_buf[tok];
+        for (uint s = gl_WorkGroupID.x; s < ns; s += gl_NumWorkGroups.x) {
+            const uint row = aux_buf[tok * p.V + s];
+            const float val = bp_exact_dot_row(row, tok);
+            if (gl_LocalInvocationID.x == 0u) {
+                data_d[tok * p.nb_dst1 + row] = val;
+            }
+        }
+    }
+}

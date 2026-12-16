@@ -1,0 +1,95 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;    // stride in floats for src1 rows
+    uint nb_dst1; // stride in floats for dst rows
+} p;
+
+layout(binding = 0) readonly  buffer Src1Buf     { vec4  data_b[];    }; // [T, K/4]
+layout(binding = 1) writeonly buffer XQ8Buf      { ivec2 x_q8[];      }; // [T, K/8] (2x packed int8x4 per 8 elems)
+layout(binding = 2) writeonly buffer XDxBuf      { float x_dx[];      }; // [T, K/32]
+layout(binding = 3) writeonly buffer XNormBuf    { vec2  xnorm[];     }; // [T, K/256] (.x = ||x||_2, .y = ||x - x_hat||_2)
+layout(binding = 4) writeonly buffer BestBitsBuf { uint  best_bits[]; }; // [T]
+layout(binding = 5) writeonly buffer NSurvBuf    { uint  n_surv[];    }; // [T]
+
+shared float s_ss_x [512];
+shared float s_ss_dx[512];
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    if (tok >= p.T) { return; }
+
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint nblk   = p.K >> 5u;
+    const uint ngrp   = p.K >> 8u;
+    const uint nwords = p.K >> 3u;
+    const uint x_v4_base = tok * (p.nb11 >> 2u);
+
+    // Quantize src1 to symmetric Q8_1 (int8 in [-127, 127], fits 100% inside 32 KB L0 cache even at T=8)
+    // and compute exact block L2 norms of x and quantization residual dx = x - x_hat in one pass.
+    for (uint ib = tid; ib < nblk; ib += 64u) {
+        vec4 xv[8];
+        float amax = 0.0f;
+        float ss_x = 0.0f;
+        const uint b4 = x_v4_base + (ib << 3u);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            const vec4 v = data_b[b4 + i];
+            xv[i] = v;
+            ss_x += dot(v, v);
+            const vec4 av = abs(v);
+            amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+
+        const float d_x   = amax * (1.0f / 127.0f);
+        const float inv_d = (d_x > 0.0f) ? (1.0f / d_x) : 0.0f;
+        x_dx[tok * nblk + ib] = d_x;
+
+        float ss_dx = 0.0f;
+        const uint w_base = tok * nwords + (ib << 2u);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const vec4 v0 = xv[c * 2u + 0u];
+            const vec4 v1 = xv[c * 2u + 1u];
+
+            const ivec4 q0 = clamp(ivec4(roundEven(v0 * inv_d)), ivec4(-127), ivec4(127));
+            const ivec4 q1 = clamp(ivec4(roundEven(v1 * inv_d)), ivec4(-127), ivec4(127));
+
+            const vec4 dx0 = v0 - d_x * vec4(q0);
+            const vec4 dx1 = v1 - d_x * vec4(q1);
+            ss_dx += dot(dx0, dx0) + dot(dx1, dx1);
+
+            const int p0 = (q0.x & 0xFF) | ((q0.y & 0xFF) << 8) | ((q0.z & 0xFF) << 16) | ((q0.w & 0xFF) << 24);
+            const int p1 = (q1.x & 0xFF) | ((q1.y & 0xFF) << 8) | ((q1.z & 0xFF) << 16) | ((q1.w & 0xFF) << 24);
+            x_q8[w_base + c] = ivec2(p0, p1);
+        }
+
+        s_ss_x [ib] = ss_x;
+        s_ss_dx[ib] = ss_dx;
+    }
+
+    barrier();
+
+    for (uint g = tid; g < ngrp; g += 64u) {
+        const uint base = g << 3u;
+        const float sum_x =
+            (s_ss_x[base + 0u] + s_ss_x[base + 1u]) + (s_ss_x[base + 2u] + s_ss_x[base + 3u]) +
+            (s_ss_x[base + 4u] + s_ss_x[base + 5u]) + (s_ss_x[base + 6u] + s_ss_x[base + 7u]);
+        const float sum_dx =
+            (s_ss_dx[base + 0u] + s_ss_dx[base + 1u]) + (s_ss_dx[base + 2u] + s_ss_dx[base + 3u]) +
+            (s_ss_dx[base + 4u] + s_ss_dx[base + 5u]) + (s_ss_dx[base + 6u] + s_ss_dx[base + 7u]);
+        xnorm[tok * ngrp + g] = vec2(sqrt(sum_x), sqrt(sum_dx));
+    }
+
+    if (tid == 0u) {
+        best_bits[tok] = 0u;
+        n_surv[tok]    = 0u;
+    }
+}

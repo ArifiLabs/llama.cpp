@@ -305,6 +305,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_ARGMAX_ONLY      = 2, // ArifiLabs v1.3.0: caller only reads argmax per output row (enables exact 2-stage bit-plane LM head)
     };
 
     // model file types

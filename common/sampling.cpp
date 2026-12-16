@@ -1032,6 +1032,48 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     return common_reasoning_budget_force(gsmpl->rbudget);
 }
 
+bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
+    if (!gsmpl || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr || gsmpl->chain == nullptr) {
+        return false;
+    }
+    const auto & p = gsmpl->params;
+    if (p.n_probs > 0 || p.mirostat != 0 || p.temp_think > 0.0f || p.dynatemp_range != 0.0f) {
+        return false;
+    }
+    if (p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+        return false;
+    }
+    if (p.dry_multiplier != 0.0f || p.xtc_probability != 0.0f || p.typ_p < 1.0f) {
+        return false;
+    }
+    if (!p.logit_bias.empty() || p.ignore_eos) {
+        return false;
+    }
+    const int n_smpl = llama_sampler_chain_n(gsmpl->chain);
+    if (n_smpl <= 0) {
+        return false;
+    }
+    const llama_sampler * last = llama_sampler_chain_get(gsmpl->chain, n_smpl - 1);
+    if (!last || strcmp(llama_sampler_name(last), "greedy") != 0) {
+        return false;
+    }
+    for (int i = 0; i < n_smpl - 1; ++i) {
+        const llama_sampler * s = llama_sampler_chain_get(gsmpl->chain, i);
+        if (!s) {
+            return false;
+        }
+        const char * name = llama_sampler_name(s);
+        // Reject any sampler that can reorder/suppress the argmax or inspect non-argmax logits.
+        if (strcmp(name, "logit-bias") == 0 || strcmp(name, "infill") == 0 ||
+            strcmp(name, "adaptive-p") == 0 || strcmp(name, "dist") == 0 ||
+            strcmp(name, "mirostat") == 0 || strcmp(name, "mirostat-v2") == 0 ||
+            strcmp(name, "temp-think") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // helpers
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {

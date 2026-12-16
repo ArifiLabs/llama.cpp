@@ -1,0 +1,113 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "types.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;
+    uint nb_dst1;
+} p;
+
+layout(binding = 0) readonly  buffer Src0Buf { A_TYPE    data_a[];  };
+layout(binding = 1) writeonly buffer Hi4Buf  { uvec4     hi4_buf[]; };
+layout(binding = 2) writeonly buffer DBuf    { float16_t d_buf[];   };
+layout(binding = 3) writeonly buffer RhoBuf  { f16vec2   rho_buf[]; }; // .x = ||r||_2 (rounded up), .y = ||w_hi||_2 (rounded up)
+
+#include "bitplane_dequant.glsl"
+
+shared float s_res_sq[64];
+shared float s_whi_sq[64];
+
+void main() {
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint g_local = tid >> 3u; // 0..7 groups per workgroup
+    const uint b       = tid & 7u;  // 0..7 32-elem blocks per 256-elem group
+    const uint ngrp    = p.K >> 8u;
+    const uint nblk    = p.K >> 5u;
+
+    const uint pair_id = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8u + g_local;
+    const uint total_pairs = p.V * ngrp;
+
+    float res_sq = 0.0f;
+    float whi_sq = 0.0f;
+    if (pair_id < total_pairs) {
+        const uint row = pair_id / ngrp;
+        const uint g   = pair_id - row * ngrp;
+        const uint ib  = (g << 3u) + b;
+
+        float w[32];
+        bp_dequant_block32(row, p.K, g, b, w);
+
+        float amax = 0.0f;
+        [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+            amax = max(amax, abs(w[j]));
+        }
+
+        const float     raw_step = min(amax * (1.0f / 7.5f), 65504.0f);
+        const float16_t d_hi     = float16_t(raw_step > 0.0f ? raw_step : 0.0f);
+        const float     step     = float(d_hi);
+        const float     inv_step = step > 0.0f ? (1.0f / step) : 0.0f;
+
+        // Pack 8 signed 4-bit two's-complement nibbles [-8, +7] per uint32 in DP4A-ready byte-interleaved layout:
+        //   low  nibbles of bytes 0..3 -> elems 0..3
+        //   high nibbles of bytes 0..3 -> elems 4..7
+        // Stage 1 unpacks all 8 nibbles into two signed int8x4 words in 6 integer instructions (zero borrow, zero bias).
+        uvec4 packed = uvec4(0u);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            uint word = 0u;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                const float w0 = w[(c << 3u) + k];
+                const int   h0 = clamp(int(roundEven(w0 * inv_step)), -8, 7);
+                const float wh0 = step * float(h0);
+                const float r0  = w0 - wh0;
+                res_sq = fma(r0,  r0,  res_sq);
+                whi_sq = fma(wh0, wh0, whi_sq);
+
+                const float w4 = w[(c << 3u) + k + 4u];
+                const int   h4 = clamp(int(roundEven(w4 * inv_step)), -8, 7);
+                const float wh4 = step * float(h4);
+                const float r4  = w4 - wh4;
+                res_sq = fma(r4,  r4,  res_sq);
+                whi_sq = fma(wh4, wh4, whi_sq);
+
+                const uint byte_v = uint(h0 & 0xF) | (uint(h4 & 0xF) << 4u);
+                word |= byte_v << (k << 3u);
+            }
+            packed[c] = word;
+        }
+
+        hi4_buf[row * nblk + ib] = packed;
+        d_buf  [row * nblk + ib] = d_hi;
+    }
+
+    s_res_sq[tid] = res_sq;
+    s_whi_sq[tid] = whi_sq;
+    barrier();
+
+    if (b == 0u && pair_id < total_pairs) {
+        const uint base = g_local << 3u;
+        const float sum_r =
+            (s_res_sq[base + 0u] + s_res_sq[base + 1u]) + (s_res_sq[base + 2u] + s_res_sq[base + 3u]) +
+            (s_res_sq[base + 4u] + s_res_sq[base + 5u]) + (s_res_sq[base + 6u] + s_res_sq[base + 7u]);
+        const float sum_w =
+            (s_whi_sq[base + 0u] + s_whi_sq[base + 1u]) + (s_whi_sq[base + 2u] + s_whi_sq[base + 3u]) +
+            (s_whi_sq[base + 4u] + s_whi_sq[base + 5u]) + (s_whi_sq[base + 6u] + s_whi_sq[base + 7u]);
+        rho_buf[pair_id] = f16vec2(
+            bp_f32_to_f16_round_up(sqrt(sum_r)),
+            bp_f32_to_f16_round_up(sqrt(sum_w))
+        );
+    }
+}

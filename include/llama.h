@@ -1314,6 +1314,10 @@ extern "C" {
     // when all active draft sequences are greedy (bit-exact argmax chain only).
     LLAMA_API void llama_set_dspark_greedy(struct llama_context * ctx, bool value);
 
+    // ArifiLabs v1.3.0: hint that the caller only reads exact argmax per output row from logits
+    // (enables exact 2-stage bit-plane LM head on Vulkan for Q8_0/Q6_K/Q5_K). Default false.
+    LLAMA_API void llama_set_logits_argmax_only(struct llama_context * ctx, bool value);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

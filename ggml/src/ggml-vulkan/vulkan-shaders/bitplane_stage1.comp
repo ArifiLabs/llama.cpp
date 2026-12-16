@@ -1,0 +1,180 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(constant_id = 0) const uint SUBGROUP_SIZE = 64;
+layout(constant_id = 1) const uint NTOK          = 1;
+
+// 16 lanes per row-strip (K_PER_ITER = 32 via 128-bit uvec4/ivec4 loads -> 100% lane utilization for K % 512 == 0).
+// 4 strips per workgroup x 2 rows per strip = 8 rows per 64-thread workgroup (shares L0 Q8_1 x across 2 rows!).
+// Since local_size_x = 16 divides both wave32 and wave64, subgroupShuffleXor(..., 8/4/2/1) stays strictly within each strip.
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint V;
+    uint K;
+    uint T;
+    float margin;
+    uint nb11;    // stride in floats for src1 rows
+    uint nb_dst1; // stride in floats for dst rows
+} p;
+
+layout(binding = 0) readonly  buffer Hi4Buf      { uvec4     hi4_v4[];   }; // [V, K/32] (128-bit coalesced 32-weight blocks)
+layout(binding = 1) readonly  buffer DBuf        { float16_t d_buf[];    }; // [V, K/32]
+layout(binding = 2) readonly  buffer RhoBuf      { f16vec2   rho_buf[];  }; // [V, K/256] (.x = rho_r, .y = rho_w)
+layout(binding = 3) readonly  buffer XQ8Buf      { ivec4     x_q8_v4[];  }; // [T, K/16] (2x ivec4 = 32 int8s per block)
+layout(binding = 4) readonly  buffer XDxBuf      { float     x_dx[];     }; // [T, K/32]
+layout(binding = 5) readonly  buffer XNormBuf    { vec2      xnorm[];    }; // [T, K/256] (.x = ||x||_2, .y = ||dx||_2)
+layout(binding = 6) writeonly buffer DstBuf      { float     data_d[];   }; // [T, V]
+layout(binding = 7) writeonly buffer HiBoundsBuf { float     hi_bounds[];}; // [T, V]
+layout(binding = 8)           buffer BestBitsBuf { uint      best_bits[];}; // [T]
+
+uint bp_float_to_ordered_uint(const float f) {
+    const uint u    = floatBitsToUint(f);
+    const uint mask = uint(-int(u >> 31u)) | 0x80000000u;
+    return u ^ mask;
+}
+
+float strip16_sum(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void unpack_u32_to_i8x4(const uint word, out int32_t p0, out int32_t p1) {
+    const uint u0 = word & 0x0F0F0F0Fu;
+    const uint u1 = (word >> 4u) & 0x0F0F0F0Fu;
+    p0 = int32_t((u0 & 0x07070707u) | ((u0 & 0x08080808u) * 0x1Fu));
+    p1 = int32_t((u1 & 0x07070707u) | ((u1 & 0x08080808u) * 0x1Fu));
+}
+
+void main() {
+    const uint wg_id   = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint lx      = gl_LocalInvocationID.x; // 0..15 within strip
+    const uint ly      = gl_LocalInvocationID.y; // 0..3 strips per WG
+    const uint row0    = (wg_id * 4u + ly) * 2u;
+    if (row0 >= p.V) { return; }
+    const uint row1    = row0 + 1u;
+    const bool has_r1  = (row1 < p.V);
+
+    const uint nblk    = p.K >> 5u; // 32 weights per block (1x uvec4)
+    const uint ngrp    = p.K >> 8u; // 256 weights per group
+    const uint x_v4_stride = nblk << 1u; // 2x ivec4 per 32-elem block
+
+    const uint base0   = row0 * nblk;
+    const uint base1   = has_r1 ? (row1 * nblk) : base0;
+
+    float acc0[NTOK];
+    float acc1[NTOK];
+    [[unroll]] for (uint t = 0u; t < NTOK; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    // Each lane processes a full 32-element block per iteration (128-bit uvec4 weight + 2x 128-bit ivec4 Q8_1 x).
+    // Only 1 d_hi*dx scale multiply per 32 weights, and Q8_1 x is loaded ONCE and reused across both row0 and row1!
+    for (uint ib = lx; ib < nblk; ib += 16u) {
+        const uvec4 h0   = hi4_v4[base0 + ib];
+        const float d0   = float(d_buf[base0 + ib]);
+        const uvec4 h1   = hi4_v4[base1 + ib];
+        const float d1   = float(d_buf[base1 + ib]);
+
+        int32_t a0[8];
+        int32_t a1[8];
+        unpack_u32_to_i8x4(h0.x, a0[0], a0[1]);
+        unpack_u32_to_i8x4(h0.y, a0[2], a0[3]);
+        unpack_u32_to_i8x4(h0.z, a0[4], a0[5]);
+        unpack_u32_to_i8x4(h0.w, a0[6], a0[7]);
+
+        unpack_u32_to_i8x4(h1.x, a1[0], a1[1]);
+        unpack_u32_to_i8x4(h1.y, a1[2], a1[3]);
+        unpack_u32_to_i8x4(h1.z, a1[4], a1[5]);
+        unpack_u32_to_i8x4(h1.w, a1[6], a1[7]);
+
+        const uint xb = ib << 1u;
+        [[unroll]] for (uint t = 0u; t < NTOK; ++t) {
+            const uint xoff  = t * x_v4_stride + xb;
+            const ivec4 qx0  = x_q8_v4[xoff];
+            const ivec4 qx1  = x_q8_v4[xoff + 1u];
+            const float dx   = x_dx[t * nblk + ib];
+
+            int32_t dp0 = dotPacked4x8EXT(a0[0], qx0.x)
+                        + dotPacked4x8EXT(a0[1], qx0.y)
+                        + dotPacked4x8EXT(a0[2], qx0.z)
+                        + dotPacked4x8EXT(a0[3], qx0.w)
+                        + dotPacked4x8EXT(a0[4], qx1.x)
+                        + dotPacked4x8EXT(a0[5], qx1.y)
+                        + dotPacked4x8EXT(a0[6], qx1.z)
+                        + dotPacked4x8EXT(a0[7], qx1.w);
+            acc0[t] = fma(d0 * dx, float(dp0), acc0[t]);
+
+            int32_t dp1 = dotPacked4x8EXT(a1[0], qx0.x)
+                        + dotPacked4x8EXT(a1[1], qx0.y)
+                        + dotPacked4x8EXT(a1[2], qx0.z)
+                        + dotPacked4x8EXT(a1[3], qx0.w)
+                        + dotPacked4x8EXT(a1[4], qx1.x)
+                        + dotPacked4x8EXT(a1[5], qx1.y)
+                        + dotPacked4x8EXT(a1[6], qx1.z)
+                        + dotPacked4x8EXT(a1[7], qx1.w);
+            acc1[t] = fma(d1 * dx, float(dp1), acc1[t]);
+        }
+    }
+
+    // Rigorous dual Cauchy-Schwarz upper bound across arbitrary ngrp (single cached rho read for K <= 4096).
+    const uint rbase0 = row0 * ngrp;
+    const uint rbase1 = has_r1 ? (row1 * ngrp) : rbase0;
+    const vec2 r0_fast = (lx < ngrp) ? vec2(rho_buf[rbase0 + lx]) : vec2(0.0f);
+    const vec2 r1_fast = (has_r1 && lx < ngrp) ? vec2(rho_buf[rbase1 + lx]) : vec2(0.0f);
+
+    [[unroll]] for (uint t = 0u; t < NTOK; ++t) {
+        const float y0 = strip16_sum(acc0[t]);
+        const float y1 = has_r1 ? strip16_sum(acc1[t]) : 0.0f;
+
+        const uint xn_base = t * ngrp;
+        const vec2 xn0 = (lx < ngrp) ? xnorm[xn_base + lx] : vec2(0.0f);
+        float e0 = fma(r0_fast.x, xn0.x, r0_fast.y * xn0.y);
+        float e1 = has_r1 ? fma(r1_fast.x, xn0.x, r1_fast.y * xn0.y) : 0.0f;
+        for (uint g = lx + 16u; g < ngrp; g += 16u) {
+            const vec2 xn = xnorm[xn_base + g];
+            const vec2 r0 = vec2(rho_buf[rbase0 + g]);
+            e0 = fma(r0.x, xn.x, fma(r0.y, xn.y, e0));
+            if (has_r1) {
+                const vec2 r1 = vec2(rho_buf[rbase1 + g]);
+                e1 = fma(r1.x, xn.x, fma(r1.y, xn.y, e1));
+            }
+        }
+        e0 = strip16_sum(e0);
+        e1 = has_r1 ? strip16_sum(e1) : 0.0f;
+
+        if (lx == 0u) {
+            const float eps0 = max(1e-3f, 1e-4f * abs(y0));
+            data_d   [t * p.nb_dst1 + row0] = y0;
+            hi_bounds[t * p.V       + row0] = y0 + e0 + eps0;
+
+            uint best_k = 0u;
+            if (!isnan(y0)) {
+                best_k = ((bp_float_to_ordered_uint(y0) >> 18u) << 18u) | (row0 & 0x3FFFFu);
+            }
+            if (has_r1) {
+                const float eps1 = max(1e-3f, 1e-4f * abs(y1));
+                data_d   [t * p.nb_dst1 + row1] = y1;
+                hi_bounds[t * p.V       + row1] = y1 + e1 + eps1;
+                if (!isnan(y1)) {
+                    const uint k1 = ((bp_float_to_ordered_uint(y1) >> 18u) << 18u) | (row1 & 0x3FFFFu);
+                    best_k = max(best_k, k1);
+                }
+            }
+            if (best_k > best_bits[t]) {
+                atomicMax(best_bits[t], best_k);
+            }
+        }
+    }
+}

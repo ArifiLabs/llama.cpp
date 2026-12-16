@@ -1710,6 +1710,10 @@ void llama_context::set_dspark_greedy(bool value) {
     cparams.dspark_greedy = value;
 }
 
+void llama_context::set_logits_argmax_only(bool value) {
+    cparams.logits_argmax_only = value;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -5634,6 +5638,12 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 void llama_set_dspark_greedy(llama_context * ctx, bool value) {
     if (ctx) {
         ctx->set_dspark_greedy(value);
+    }
+}
+
+void llama_set_logits_argmax_only(llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_logits_argmax_only(value);
     }
 }
 

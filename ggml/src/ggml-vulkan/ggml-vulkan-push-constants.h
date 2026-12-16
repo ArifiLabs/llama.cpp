@@ -1437,6 +1437,16 @@ struct vk_op_photon_merge_reduce_push_constants {
 };
 static_assert(sizeof(vk_op_photon_merge_reduce_push_constants) <= 128, "photon_merge_reduce pc > 128B");
 
+struct vk_bitplane_push_constants {
+    uint32_t V;
+    uint32_t K;
+    uint32_t T;
+    float    margin;
+    uint32_t nb11;
+    uint32_t nb_dst1;
+};
+static_assert(sizeof(vk_bitplane_push_constants) <= 128, "bitplane pc > 128B");
+
 struct vk_op_inkling2_situ_push_constants {
     uint32_t ne0, ne1, ne2, nrows;
     uint32_t g_s1, g_s2, g_s3;

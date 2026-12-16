@@ -872,6 +872,39 @@ struct vk_kv_tail_bank {
     std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
 };
 
+// ArifiLabs v1.3.0: Exact 2-stage Bit-Plane LM Head sidecar cache (Q8_0, Q6_K, Q5_K)
+static constexpr uint32_t VK_BITPLANE_MAX_T = 8;
+static constexpr uint32_t VK_BITPLANE_NUM_TYPES = 3; // 0=Q8_0, 1=Q6_K, 2=Q5_K
+
+struct vk_bitplane_sidecar {
+    const vk_buffer_struct * src_buf = nullptr;
+    uint64_t src_offset = 0;
+    uint32_t V          = 0;
+    uint32_t K          = 0;
+    ggml_type type      = GGML_TYPE_COUNT;
+    vk_buffer hi4;
+    vk_buffer d;
+    vk_buffer rho;
+    uint32_t repacked_v = 0;
+    bool declined       = false; // true when skipped due to tight VRAM headroom
+};
+
+struct vk_bitplane_cache {
+    std::mutex mtx;
+    std::atomic<uint32_t> sidecar_count { 0 };
+    std::vector<vk_bitplane_sidecar> sidecars;
+    vk_buffer hi_bounds;
+    vk_buffer surv_ids;
+    vk_buffer x_q8;
+    vk_buffer x_dx;
+    vk_buffer xnorm;
+    vk_buffer best_bits;
+    vk_buffer thresh;
+    vk_buffer n_surv;
+    uint32_t scratch_max_v = 0;
+    uint32_t scratch_max_k = 0;
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -1399,6 +1432,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_kv_tail_attn_q4_hd128;
     vk_pipeline pipeline_kv_tail_attn_q4_hd256;
     bool photon_supported = false;
+    bool bitplane_supported = false;
+    vk_pipeline pipeline_bp_repack[VK_BITPLANE_NUM_TYPES];
+    vk_pipeline pipeline_bp_xprep;
+    vk_pipeline pipeline_bp_stage1[VK_BITPLANE_MAX_T];
+    vk_pipeline pipeline_bp_filter;
+    vk_pipeline pipeline_bp_seed[VK_BITPLANE_NUM_TYPES];
+    vk_pipeline pipeline_bp_stage2[VK_BITPLANE_NUM_TYPES];
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
@@ -1419,6 +1459,8 @@ struct vk_device_struct {
     std::mutex kv_tail_mutex;
     std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_kv_tail_bank> kv_tail_banks;
     std::atomic<uint32_t> kv_tail_count { 0 };
+
+    vk_bitplane_cache bp_cache;
 
     ggml_backend_buffer_type buffer_type;
 
