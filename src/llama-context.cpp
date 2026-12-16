@@ -434,6 +434,7 @@ llama_context::llama_context(
     cparams.kv_size_init      = params.kv_size_init;
     cparams.kv_tail           = params.kv_tail;
     cparams.moe_k             = params.moe_k;
+    cparams.moe_coprune       = params.moe_coprune;
     if (!cparams.loop_prompt_split) {
         if (const char * ps_env = std::getenv("LOOP4HC_PROMPT_SPLIT"); ps_env && ps_env[0] != '\0') {
             if (std::strcmp(ps_env, "1") == 0 || std::strcmp(ps_env, "true") == 0 || std::strcmp(ps_env, "yes") == 0) {
@@ -576,6 +577,12 @@ llama_context::llama_context(
     if (cparams.moe_k > 0 && hparams.n_expert > 0) {
         LLAMA_LOG_INFO("%s: moe_k                 = %u (train=%u, n_expert=%u, token_alpha=auto)\n",
                 __func__, cparams.moe_k, hparams.n_expert_used_max(), hparams.n_expert);
+    }
+    if (cparams.moe_coprune > 0 && hparams.n_expert > 0) {
+        static const char * k_cp_names[] = { "off", "safe", "balanced", "fast" };
+        const char * cp_name = cparams.moe_coprune <= 3 ? k_cp_names[cparams.moe_coprune] : "custom";
+        LLAMA_LOG_INFO("%s: moe_coprune           = %s (mode=%u, interior layers 2..%u, speculative verify 2<=T<=16)\n",
+                __func__, cp_name, cparams.moe_coprune, hparams.n_layer() > 2 ? hparams.n_layer() - 3 : 0);
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -5309,6 +5316,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_size_init                =*/ 0,
         /*.kv_tail                     =*/ 0,
         /*.moe_k                       =*/ 0,
+        /*.moe_coprune                 =*/ 0,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

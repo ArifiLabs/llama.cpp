@@ -1640,6 +1640,7 @@ void process_shaders() {
     string_to_spv("rms_norm_mul_partials_q8_f32", "rms_norm_mul_partials_q8.comp", {});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
+    string_to_spv("coprune_moe_f32", "coprune_moe.comp", {});
 
     for (auto &c : compiles) {
         c.wait();

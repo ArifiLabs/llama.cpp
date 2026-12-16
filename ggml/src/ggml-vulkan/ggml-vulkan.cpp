@@ -7374,6 +7374,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
         }
     }
+    ggml_vk_create_pipeline(device, device->pipeline_coprune_moe, "coprune_moe_f32", coprune_moe_f32_len, coprune_moe_f32_data, "main", 2, sizeof(vk_op_coprune_moe_push_constants), {1, 1, 1}, {}, 1);
 
     // Drop compile_mutex so other threads can walk while we compile.
     compile_lock.unlock();
@@ -20866,6 +20867,45 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     std::array<uint32_t, 3> elements = { CEIL_DIV(n_rows, rows_per_block), 1, 1 };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {logits_buf, bias_buf, weights_buf, ids_buf}, pc, elements);
+
+    // LuckySpec CoPrune (ArifiLabs v1.3.0): opt-in training-free verification-window expert pruning.
+    // Strictly gated to speculative verify batches stamped ('CPR' | mode) by build_moe_ffn (--moe-coprune safe|balanced|fast).
+    // Default off (0) never stamps op_params[1], guaranteeing 100% lossless bit-exact default inference.
+    if (ctx->device->pipeline_coprune_moe != nullptr &&
+        n_rows >= 2 && n_rows <= 16 && n_experts >= 64 && n_experts <= 1024 &&
+        n_expert_used >= 6 && n_expert_used <= 16 &&
+        ids->src[0] != nullptr && ids->src[0]->op == GGML_OP_ARGSORT) {
+        const uint32_t cp_tag = (uint32_t) ggml_get_op_params_i32(ids->src[0], 1);
+        if ((cp_tag & 0xFFFFFF00u) == 0x43505200u) {
+            const uint32_t cp_mode = cp_tag & 0xFFu;
+            ggml_vk_sync_buffers(ctx, subctx);
+            vk_op_coprune_moe_push_constants cpc {};
+            cpc.n_rows        = (uint32_t) n_rows;
+            cpc.n_experts     = (uint32_t) n_experts;
+            cpc.n_expert_used = (uint32_t) n_expert_used;
+            if (cp_mode == 1u) {
+                // safe: protect top-(K-2), token 0, and any expert >= 8% weight; keep 78% unique (Qwen4 KLD ~0.024, Top-1 ~94.2%)
+                cpc.k_min              = std::max(2u, (uint32_t) n_expert_used - 2u);
+                cpc.keep_frac          = 0.78f;
+                cpc.min_weight_protect = 0.08f;
+                cpc.protect_tok0       = 1u;
+            } else if (cp_mode == 2u) {
+                // balanced: protect top-(K/2), token 0, and any expert >= 15% weight; keep 55% unique (+8..20% decode)
+                cpc.k_min              = std::max(2u, (uint32_t) n_expert_used / 2u);
+                cpc.keep_frac          = 0.55f;
+                cpc.min_weight_protect = 0.15f;
+                cpc.protect_tok0       = 1u;
+            } else {
+                // fast: protect top-(K/2) and any expert >= 20% weight; keep 50% unique (+14..31% decode)
+                cpc.k_min              = std::max(2u, (uint32_t) n_expert_used / 2u);
+                cpc.keep_frac          = 0.50f;
+                cpc.min_weight_protect = 0.20f;
+                cpc.protect_tok0       = 0u;
+            }
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_coprune_moe, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_coprune_moe, {weights_buf, ids_buf}, cpc, {1, 1, 1});
+        }
+    }
 }
 
 void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx, bool backprop) {

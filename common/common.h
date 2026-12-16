@@ -671,6 +671,7 @@ struct common_params {
     uint32_t kv_size_init  = 0;     // initial KV cells per sequence for dynamic growth (--kv-init / --kv-grow, 0 = disabled)
     uint32_t kv_tail       = 0;     // opt-in native Vulkan FP16 KV precision tail size (--kv-tail N, 0 = disabled)
     uint32_t moe_k         = 0;     // runtime MoE active-expert count override (--moe-k N, 0 = model default)
+    uint32_t moe_coprune   = 0;     // opt-in LuckySpec CoPrune mode (--moe-coprune off|safe|balanced|fast, 0 = off)
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation

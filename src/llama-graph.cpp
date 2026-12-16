@@ -2655,6 +2655,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (selected_experts == nullptr) {
             selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
             cb(selected_experts->src[0], "ffn_moe_argsort", il);
+            // Stamp speculative verification batches (2 <= T <= 16, every token outputs logits, interior MoE layers)
+            // when opt-in --moe-coprune (safe|balanced|fast) is enabled. Default off (0) never stamps and stays 100% lossless.
+            if (cparams.moe_coprune > 0 && cparams.moe_coprune <= 3 &&
+                ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16 && n_outputs == ubatch.n_tokens &&
+                il >= 2 && il + 2 < (int) hparams.n_layer() &&
+                n_expert >= 64 && n_expert <= 1024 && n_expert_used >= 6 && n_expert_used <= 16 &&
+                selected_experts->src[0] != nullptr && selected_experts->src[0]->op == GGML_OP_ARGSORT) {
+                selected_experts->src[0]->op_params[1] = (int32_t) (0x43505200u | cparams.moe_coprune); // 'CPR' + mode
+            }
         }
         cb(selected_experts, "ffn_moe_topk", il);
 

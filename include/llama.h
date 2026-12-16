@@ -476,6 +476,7 @@ extern "C" {
         uint32_t kv_size_init;    // initial KV cache allocation per sequence when growing dynamically (0 = disabled, allocate full n_ctx)
         uint32_t kv_tail;         // opt-in native Vulkan FP16 KV precision tail size (tokens, power-of-2 in [64, 2048], 0 = disabled)
         uint32_t moe_k;           // runtime MoE active-expert count override (0 = model default; L1-normalized MoEs auto-apply token_alpha Eq. 4 norm correction)
+        uint32_t moe_coprune;     // opt-in LuckySpec CoPrune verification-window MoE pruning (0=off [default, 100% lossless], 1=safe, 2=balanced, 3=fast)
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

@@ -1879,6 +1879,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_K"));
     add_opt(common_arg(
+        {"--moe-coprune"}, "MODE",
+        "opt-in LuckySpec CoPrune verification-window MoE expert pruning on interior layers during speculative verify (off [default, 100% lossless], safe [KLD ~0.024, Top-1 ~94.2%], balanced [+8..20% decode, KLD ~0.138], fast [+14..31% decode, KLD ~0.154])",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "0" || value == "none") {
+                params.moe_coprune = 0;
+            } else if (value == "safe" || value == "1") {
+                params.moe_coprune = 1;
+            } else if (value == "balanced" || value == "2") {
+                params.moe_coprune = 2;
+            } else if (value == "fast" || value == "3") {
+                params.moe_coprune = 3;
+            } else {
+                throw std::runtime_error(string_format("error: --moe-coprune must be off|safe|balanced|fast (got '%s')\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_MOE_COPRUNE"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

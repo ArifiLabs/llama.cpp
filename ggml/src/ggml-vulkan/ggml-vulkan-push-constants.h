@@ -607,6 +607,17 @@ struct vk_op_topk_moe_push_constants {
     float output_bias;
 };
 
+struct vk_op_coprune_moe_push_constants {
+    uint32_t n_rows;
+    uint32_t n_experts;
+    uint32_t n_expert_used;
+    uint32_t k_min;
+    float keep_frac;
+    float min_weight_protect;
+    uint32_t protect_tok0;
+    uint32_t _pad;
+};
+
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;

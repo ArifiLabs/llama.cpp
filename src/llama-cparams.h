@@ -81,6 +81,7 @@ struct llama_cparams {
     uint32_t kv_size_init    = 0;     // initial KV cells per sequence for dynamic KV growth (0 = disabled)
     uint32_t kv_tail         = 0;     // opt-in native Vulkan FP16 KV precision tail size (0 = disabled)
     uint32_t moe_k           = 0;     // runtime MoE active-expert count override (0 = model default)
+    uint32_t moe_coprune     = 0;     // opt-in LuckySpec CoPrune mode (0=off, 1=safe, 2=balanced, 3=fast)
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

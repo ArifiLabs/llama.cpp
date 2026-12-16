@@ -1,0 +1,160 @@
+#version 450
+
+// LuckySpec CoPrune (training-free verification-window MoE expert pruning).
+// Runs strictly after topk_moe on speculative verification batches (2 <= T <= 16, K >= 6, E <= 1024).
+// 1. Anchors every token's top-k_min core experts (plus token 0 if protect_tok0 != 0, and any slot >= min_weight_protect).
+// 2. Reuses all window core experts across all tokens in the window at zero marginal weight-fetch cost.
+// 3. Ranks non-core candidate experts by aggregate normalized routing utility across the window,
+//    keeping top-R to hit target unique-expert budget ceil(keep_frac * n_orig_unique).
+// 4. Marks pruned slots ids[t, r] = -1, weights[t, r] = 0.0f and renormalizes surviving slots per token
+//    to preserve the exact original per-token routing weight sum.
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rows;
+    uint n_experts;
+    uint n_expert_used;
+    uint k_min;
+    float keep_frac;
+    float min_weight_protect;
+    uint protect_tok0;
+    uint _pad;
+};
+
+layout(binding = 0, std430) buffer Weights { float weights[]; };
+layout(binding = 1, std430) buffer Ids     { int   ids[];     };
+
+#define MAX_EXPERTS 1024u
+#define MAX_CAND    256u
+#define MAX_ROWS    16u
+
+// s_flags bit 0 = present in window, bit 1 = core anchor, bit 2 = kept
+shared uint  s_flags[MAX_EXPERTS];
+shared uint  s_util_u[MAX_EXPERTS];
+shared float s_wsum[MAX_ROWS];
+shared uint  s_cand_e[MAX_CAND];
+shared uint  s_cand_u[MAX_CAND];
+shared uint  s_n_orig;
+shared uint  s_n_core;
+shared uint  s_cand_cnt;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    // 1. Clear shared tables
+    for (uint e = tid; e < n_experts; e += 256u) {
+        s_flags[e]  = 0u;
+        s_util_u[e] = 0u;
+    }
+    if (tid == 0u) {
+        s_n_orig   = 0u;
+        s_n_core   = 0u;
+        s_cand_cnt = 0u;
+    }
+    barrier();
+
+    // 2. Original per-token routing weight sums
+    if (tid < n_rows) {
+        const uint wbase = tid * n_expert_used;
+        float sum = 0.0f;
+        for (uint r = 0u; r < n_expert_used; ++r) {
+            sum += weights[wbase + r];
+        }
+        s_wsum[tid] = sum;
+    }
+    barrier();
+
+    // 3. Mark present + core anchors and accumulate normalized utility for non-core slots
+    const uint total_slots = n_rows * n_expert_used;
+    if (tid < total_slots) {
+        const uint t = tid / n_expert_used;
+        const uint r = tid - t * n_expert_used;
+        const int  e_raw = ids[t * n_experts + r];
+        if (e_raw >= 0 && uint(e_raw) < n_experts) {
+            const uint  e   = uint(e_raw);
+            const float w   = weights[t * n_expert_used + r];
+            const float ws  = max(abs(s_wsum[t]), 1e-8f);
+            const float wn  = max(w, 0.0f) / ws;
+            atomicOr(s_flags[e], 1u);
+            if (r < k_min || (protect_tok0 != 0u && t == 0u) || wn >= min_weight_protect) {
+                atomicOr(s_flags[e], 2u | 4u);
+            } else {
+                const uint u_fixed = uint(clamp(wn, 0.0f, 1.0f) * 1048576.0f + 0.5f);
+                atomicAdd(s_util_u[e], u_fixed);
+            }
+        }
+    }
+    barrier();
+
+    // 4. Count original unique experts, core experts, and gather non-core candidates
+    for (uint e = tid; e < n_experts; e += 256u) {
+        const uint f = s_flags[e];
+        if ((f & 1u) != 0u) {
+            atomicAdd(s_n_orig, 1u);
+            if ((f & 2u) != 0u) {
+                atomicAdd(s_n_core, 1u);
+            } else {
+                const uint pos = atomicAdd(s_cand_cnt, 1u);
+                if (pos < MAX_CAND) {
+                    s_cand_e[pos] = e;
+                    s_cand_u[pos] = s_util_u[e];
+                }
+            }
+        }
+    }
+    barrier();
+
+    // 5. Select top-R non-core experts by aggregate utility (parallel rank count; deterministic tie-break by lower expert id)
+    const uint n_orig = s_n_orig;
+    const uint n_core = s_n_core;
+    const uint n_cand = min(s_cand_cnt, MAX_CAND);
+    const uint budget = max(n_core, uint(ceil(keep_frac * float(n_orig))));
+    const uint R      = (budget > n_core) ? (budget - n_core) : 0u;
+
+    if (tid < n_cand) {
+        if (R >= n_cand) {
+            atomicOr(s_flags[s_cand_e[tid]], 4u);
+        } else if (R > 0u) {
+            const uint my_u = s_cand_u[tid];
+            const uint my_e = s_cand_e[tid];
+            uint rank = 0u;
+            for (uint j = 0u; j < n_cand; ++j) {
+                const uint ju = s_cand_u[j];
+                if (ju > my_u || (ju == my_u && s_cand_e[j] < my_e)) {
+                    rank++;
+                }
+            }
+            if (rank < R) {
+                atomicOr(s_flags[my_e], 4u);
+            }
+        }
+    }
+    barrier();
+
+    // 6. Mask pruned slots to id = -1 / weight = 0 and renormalize surviving weights to preserve s_wsum[t]
+    if (tid < n_rows) {
+        const uint wbase = tid * n_expert_used;
+        const uint ibase = tid * n_experts;
+        float w_keep = 0.0f;
+        for (uint r = 0u; r < n_expert_used; ++r) {
+            const int e_raw = ids[ibase + r];
+            if (e_raw >= 0 && uint(e_raw) < n_experts && (s_flags[uint(e_raw)] & 4u) != 0u) {
+                w_keep += weights[wbase + r];
+            }
+        }
+        const float scale = (abs(w_keep) > 1e-8f) ? (s_wsum[tid] / w_keep) : 1.0f;
+        for (uint r = 0u; r < n_expert_used; ++r) {
+            const int e_raw = ids[ibase + r];
+            if (e_raw >= 0 && uint(e_raw) < n_experts && (s_flags[uint(e_raw)] & 4u) != 0u) {
+                weights[wbase + r] *= scale;
+            } else {
+                ids[ibase + r]     = -1;
+                weights[wbase + r] = 0.0f;
+            }
+        }
+    }
+}
