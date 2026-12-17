@@ -6374,15 +6374,16 @@ static bool arifi_spec_suffix_config(const common_params_speculative * spec, int
                 break;
         }
     }
-    // Giant MoEs (>= 150B params, typically NVMe-streamed via arifi_auto_moe_pool) pay high
-    // per-token cold-expert NVMe latency on oversized mispredicted drafts (48 tokens can trigger
-    // 10+ cold experts/layer). Keep suffix-cascade active with a tighter match/cap (8 / 10)
-    // so verbatim code edits still accelerate while avoiding NVMe miss storms on 32K+ haystacks.
+    // Giant MoEs (>= 150B params, e.g. Hy4-220B, GLM-5.3-460B, DeepSeek-V4.1-763B) pay steep
+    // per-token expert bandwidth/NVMe costs on mispredicted drafts (match=8/cap=10 dropped Hy4 32K
+    // from 10.92 -> 9.16 and 64K from 10.35 -> 8.00 via false boilerplate triggers). Require a
+    // strict 16-token verbatim match and cap at 6 tokens so real code-edit/RAG copies still hit
+    // while 32K-1M haystacks & prose run 0-KV DFly2 at full speed with zero expert miss storms.
     if (spec->draft.ctx_tgt != nullptr) {
         const llama_model * mtgt = llama_get_model(spec->draft.ctx_tgt);
         if (mtgt != nullptr && llama_model_n_params(mtgt) >= 150000000000ULL) {
-            match_n = 8;
-            cap_max = 10;
+            match_n = 16;
+            cap_max = 6;
         }
     }
     // Under dense PHOTON (--photon-open >= 0), keep speculative verify batch neq1 <= 16 (cap_max <= 15)

@@ -30806,6 +30806,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint64_t flops_per_submit = ctx->last_total_flops < small_graph_thresh ? (tdr_clamp_enabled ? flops_cap : 0ULL) :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
+#ifdef _WIN32
+    // ArifiLabs v1.3.0: Windows AMDVLK WDDM TDR queue pacing for long giant-MoE prefills (128K-1M).
+    // Without periodic fence draining, 100+ back-to-back mid-graph submits on 8-30 s prefill ubatches
+    // starve Windows WDDM preemption past the 2.0 s TDR threshold -> AMD Driver Timeout.
+    // Zero overhead on decode (small graphs never reach wddm_pace_flops). Override: GGML_ARIFI_VK_WDDM_PACE_GFLOP=0|<N>.
+    static const int64_t wddm_pace_env_gflop = [] {
+        const char * e = getenv("GGML_ARIFI_VK_WDDM_PACE_GFLOP");
+        return (e != nullptr && *e != '\0') ? std::strtoll(e, nullptr, 10) : -1LL;
+    }();
+    const uint64_t wddm_pace_flops =
+        (!ctx->device->serialize_submissions && tdr_clamp_enabled &&
+         ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+         ctx->device->shader_core_count > 0 && ctx->device->shader_core_count < 24)
+        ? (wddm_pace_env_gflop >= 0 ? (uint64_t) wddm_pace_env_gflop * 1'000'000'000ULL : 4ULL * flops_cap)
+        : 0ULL;
+    uint64_t win_inflight_flops = 0;
+#endif
+
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions) {
             try {
@@ -30819,6 +30837,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
                         ctx->device->name.c_str(), start, end);
                 ggml_vk_print_node_list(cgraph, start, end);
+                fflush(stderr);
                 throw;
             }
             ctx->device->device.resetFences({ ctx->fence });
@@ -30827,6 +30846,31 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->device->diag_prev_start = start;
             ctx->device->diag_prev_end = end;
         }
+#ifdef _WIN32
+        else if (wddm_pace_flops > 0 && !ctx->almost_ready_fence_pending) {
+            win_inflight_flops += batch_flops;
+            if (win_inflight_flops >= wddm_pace_flops) {
+                try {
+                    ctx->device->compute_queue->handle->submit({}, ctx->fence);
+                    auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
+                    if (res != vk::Result::eSuccess) {
+                        GGML_LOG_ERROR("ggml_vulkan: waitForFences error during WDDM TDR pace drain\n");
+                        throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during WDDM TDR pace drain");
+                    }
+                } catch (vk::DeviceLostError &) {
+                    ggml_vk_print_device_fault_info(ctx->device);
+                    GGML_LOG_ERROR("ggml_vulkan: device lost on %s during WDDM TDR pace drain (nodes %d to %d):\n",
+                            ctx->device->name.c_str(), start, end);
+                    ggml_vk_print_node_list(cgraph, start, end);
+                    fflush(stderr);
+                    throw;
+                }
+                ctx->device->device.resetFences({ ctx->fence });
+                ctx->submit_pending = false;
+                win_inflight_flops = 0;
+            }
+        }
+#endif
         first_node_in_batch = true;
         submitted_nodes = 0;
         batch_flops = 0;
@@ -30846,10 +30890,33 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
             uint64_t sched_flops = node_flops;
-            if (tdr_clamp_enabled && cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
-                const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
-                if (ne >= 16'000'000ULL) {
-                    sched_flops += ne * 128ULL;
+            if (tdr_clamp_enabled) {
+                if (cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
+                    const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
+                    if (ne >= 16'000'000ULL) {
+                        sched_flops += ne * 128ULL;
+                    }
+                } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr) {
+                    // Sub-4-bit MoE dequant + scattered expert loads run ~4-8x slower per FLOP than dense F16/Q8_0.
+                    switch (cur_node->src[0]->type) {
+                        case GGML_TYPE_IQ1_S:
+                        case GGML_TYPE_IQ1_M:
+                        case GGML_TYPE_IQ2_XXS:
+                        case GGML_TYPE_IQ2_XS:
+                        case GGML_TYPE_IQ2_S:
+                        case GGML_TYPE_IQ3_XXS:
+                        case GGML_TYPE_IQ3_S:
+                        case GGML_TYPE_Q2_K:
+                        case GGML_TYPE_Q3_K:
+                        case GGML_TYPE_PTQ1_0:
+                        case GGML_TYPE_PQ2_0:
+                            sched_flops = node_flops * 4ULL;
+                            break;
+                        default:
+                            break;
+                    }
+                } else if (cur_node->op == GGML_OP_LIGHTNING_INDEXER && cur_node->src[1] != nullptr && cur_node->src[1]->ne[2] >= 32768) {
+                    sched_flops = node_flops * 2ULL;
                 }
             }
 
