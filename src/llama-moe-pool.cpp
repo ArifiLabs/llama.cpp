@@ -2314,11 +2314,11 @@ static void pool_form() {
     if (buf && cpu_dev_guard && host_free_before > 0 && host_total_sys > 0) {
         const char * hr_env = getenv("GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB");
         // Universal host-RAM reserve formula across 16-128 GiB Windows UMA hosts:
-        // clamp(20% of host RAM, 3.5 GiB, 4.5 GiB) + 1.0 GiB staging margin on first form.
-        // Leaves >= 3.0-3.5 GiB Available MBytes during 64K-1M runs (nearly 2x above safety floors)
-        // while keeping +2.0 GiB more resident experts in the pool vs a fixed 6.5 GiB floor.
-        const size_t default_floor = std::clamp<size_t>(host_total_sys / 5, size_t(3584) << 20, size_t(4608) << 20);
-        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(1024) << 20) : 0;
+        // clamp(12.5% of host RAM, 2.5 GiB, 3.0 GiB) + 0.5 GiB staging margin on first form (+ 256 MiB trim pad).
+        // Leaves >= 3.2-3.7 GiB Available MBytes (~2x above 1.72 GiB RAM-guard floor) while keeping +2.1 GiB more
+        // resident experts in the pool for DeepSeek-V4.1 & GLM-5.3 prefill/decode throughput.
+        const size_t default_floor = std::clamp<size_t>(host_total_sys / 8, size_t(2560) << 20, size_t(3072) << 20);
+        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(512) << 20) : 0;
         const size_t want_floor    = hr_env
             ? (size_t) std::max(0, atoi(hr_env)) << 20
             : std::min<size_t>(host_free_before > (size_t(512) << 20) ? host_free_before - (size_t(512) << 20) : host_free_before,
@@ -2332,7 +2332,7 @@ static void pool_form() {
                     break;
                 }
                 const size_t deficit = want_floor - host_free_after;
-                const size_t pad     = size_t(384) << 20;
+                const size_t pad     = size_t(256) << 20;
                 const size_t prev_spent = spent;
                 const size_t prev_total = spent + scratch_bytes;
                 if (prev_total <= deficit + pad) {

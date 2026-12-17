@@ -383,7 +383,7 @@ llama_context::llama_context(
         const char * e_suf = getenv("LLAMA_ARIFI_SPEC_SUFFIX");
         const bool suf_on = !(e_suf != nullptr && e_suf[0] == '0' && e_suf[1] == '\0');
         if (suf_on) {
-            uint32_t suf_max = (model.n_elements() >= 150'000'000'000ULL) ? 6u : 48u;
+            uint32_t suf_max = (model.n_elements() >= 100'000'000'000ULL) ? 6u : 48u;
             if (params.photon_open >= 0.0f) {
                 suf_max = std::min(suf_max, 15u);
             }

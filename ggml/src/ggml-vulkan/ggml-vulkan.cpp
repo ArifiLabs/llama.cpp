@@ -30849,7 +30849,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         (!ctx->device->serialize_submissions && tdr_clamp_enabled &&
          ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
          ctx->device->shader_core_count > 0 && ctx->device->shader_core_count < 24)
-        ? (wddm_pace_env_gflop >= 0 ? (uint64_t) wddm_pace_env_gflop * 1'000'000'000ULL : 6ULL * flops_cap)
+        ? (wddm_pace_env_gflop >= 0 ? (uint64_t) wddm_pace_env_gflop * 1'000'000'000ULL : 12ULL * flops_cap)
         : 0ULL;
     uint64_t win_inflight_flops = 0;
     bool     batch_has_heavy_prefill = false;
@@ -30947,7 +30947,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         case GGML_TYPE_Q3_K:
                         case GGML_TYPE_PTQ1_0:
                         case GGML_TYPE_PQ2_0:
-                            sched_flops = node_flops * (cur_node->ne[2] >= 1024 ? 4ULL : 2ULL);
+                            sched_flops = node_flops * (cur_node->ne[2] >= 1024 ? 2ULL : 1ULL);
                             node_is_heavy_prefill = true;
                             break;
                         default:

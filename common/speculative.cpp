@@ -1189,15 +1189,16 @@ struct arifi_draft_vocab_ctrl {
 
         const uint64_t n_params_tgt = llama_model_n_params(model_tgt);
         const bool is_moe_tgt = arifi_model_is_moe(model_tgt);
-        // On verify-heavy targets (>=100B total or >=20B dense, 140-500 ms/step), draft LM-head slicing saves
-        // only ~0.5-2 ms (<1%) while a single out-of-cap token miss (e.g. </think>, <|im_end|>, code/ID token)
-        // costs an entire 140-500 ms target verify step (measured +11.8% acc / +8.0% speed full-vocab on Qwen3.8-125B).
-        if (n_params_tgt >= 100ULL * 1000ULL * 1000ULL * 1000ULL ||
-            (!is_moe_tgt && n_params_tgt >= 20ULL * 1000ULL * 1000ULL * 1000ULL)) {
+        // On giant >=100B MoE targets (130-500 ms/step: Qwen3.8-125B, Hy4-220B, GLM-5.3-460B, DeepSeek-V4.1-763B),
+        // full draft vocab avoids top-k competitor distortion & out-of-cap stop-token misses (+11.8% acc Q125, +26.5% GLM 64K).
+        if (n_params_tgt >= 100ULL * 1000ULL * 1000ULL * 1000ULL) {
             return;
         }
         const bool small_tgt = (n_params_tgt > 0 && n_params_tgt <= 10ULL * 1000ULL * 1000ULL * 1000ULL);
-        int32_t chosen_cap = (small_tgt && is_small_ar_mtp)
+        const bool dense_20b = (!is_moe_tgt && n_params_tgt >= 20ULL * 1000ULL * 1000ULL * 1000ULL);
+        // Dense >=20B targets (e.g. Qwen3.8-27B DSpine n_max=15, p_min=0.50) keep 65536 single-slice (fastest LM head
+        // across 15 draft tokens & matches calibrated p_min=0.50 softmax mass: +4.2% @ 2K, +25% @ 128K vs full vocab).
+        int32_t chosen_cap = ((small_tgt && is_small_ar_mtp) || dense_20b)
                 ? 65536
                 : std::max<int32_t>(65536, std::min<int32_t>(98304, cliff_cap));
 
