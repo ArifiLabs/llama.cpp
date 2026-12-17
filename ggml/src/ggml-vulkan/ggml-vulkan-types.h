@@ -1114,6 +1114,9 @@ struct vk_device_struct {
     // hq145: Q8_0 ultra-short-K (k <= 256) 16-lane sub-warp rows (100% lane util on k=128).
     vk_pipeline pipeline_mul_mat_vec_q8_0_sub16_f32[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q8_0_sub16_f16[mul_mat_vec_max_cols];
+    // ArifiLabs v1.3.0: BF16 short-K (k <= 512) 16-lane sub-warp rows (100% lane util on PLE k=320 m=10240).
+    vk_pipeline pipeline_mul_mat_vec_bf16_sub16_f32[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_bf16_sub16_f16[mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     // arifi lane-302: MUL_MAT_ID expert-gather twins of the id pipelines above (one dispatch for every token)
     vk_pipeline pipeline_dequant_mul_mat_vec_idg_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];

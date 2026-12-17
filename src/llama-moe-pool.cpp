@@ -2334,15 +2334,18 @@ static void pool_form() {
                 const size_t deficit = want_floor - host_free_after;
                 const size_t pad     = size_t(384) << 20;
                 const size_t prev_spent = spent;
-                if (prev_spent <= deficit + pad) {
+                const size_t prev_total = spent + scratch_bytes;
+                if (prev_total <= deficit + pad) {
                     break;
                 }
-                const size_t trimmed_budget = prev_spent - deficit - pad;
+                const size_t target_total   = prev_total - deficit - pad;
+                const size_t full_scratch   = scratch_total_bytes_for(prompt_scratch ? n_expert : 0, 0);
+                const size_t trimmed_budget = target_total > full_scratch ? target_total - full_scratch : 0;
                 ggml_backend_buffer_free(buf);
                 buf = nullptr;
                 cur_scratch_slots = prompt_scratch ? n_expert : 0;
                 cur_scratch_half  = 0;
-                scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
+                scratch_bytes = full_scratch;
                 size_slots(trimmed_budget);
                 apply_compact_scratch(trimmed_budget);
                 buf = build();

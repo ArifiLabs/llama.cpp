@@ -4961,6 +4961,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
+        // ArifiLabs v1.3.0: BF16 short-K (k <= 512, e.g. PLE k=320 m=10240) 16-lane sub-warp rows (ARIFI_SUBROW, capability-gated).
+        if (f32_mv_opt && 16u < subgroup_size && (subgroup_size % 16u) == 0u &&
+            device->subgroup_shuffle && w == DMMV_WG_SIZE_SUBGROUP && reduc == SHADER_REDUCTION_MODE_SUBGROUP) {
+            const uint32_t bf16_sr16 = subgroup_size / 16u;
+            const uint32_t bf16_rows = 2u;
+            for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_bf16_sub16_f32[i], "mul_mat_vec_bf16_f32_f32_sub16", mul_mat_vec_bf16_f32_f32_sub_len, mul_mat_vec_bf16_f32_f32_sub_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {bf16_rows * bf16_sr16, 1, 1}, {wg_size_subgroup, bf16_rows, i + 1, f32_mv_opt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, bf16_sr16}, 1, false, use_subgroups, force_subgroup_size);
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_bf16_sub16_f16[i], "mul_mat_vec_bf16_f16_f32_sub16", mul_mat_vec_bf16_f16_f32_sub_len, mul_mat_vec_bf16_f16_f32_sub_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {bf16_rows * bf16_sr16, 1, 1}, {wg_size_subgroup, bf16_rows, i + 1, f32_mv_opt, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 16u, bf16_sr16}, 1, false, use_subgroups, force_subgroup_size);
+            }
+        }
+
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {f32_rows, 1, 1}, {wg_size_subgroup, f32_rows, i+1, f32_mv_opt}, 1, false, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i], "mul_mat_vec_f16_f32_f32",  arr_dmmv_f16_f32_f32_len[reduc],  arr_dmmv_f16_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1, f32_mv_opt}, 1, false, use_subgroups, force_subgroup_size);
@@ -9349,7 +9360,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
     // hq145: F32 mat-vec small-M large-K (m<=64, k>=4096) -> DMMV_WG_SIZE_LARGE (4x waves/CU).
-    if (arifi_f32_mv_opt_env() && a_type == GGML_TYPE_F32 && m <= 64 && k >= 4096) {
+    // ArifiLabs v1.3.0: BF16 small-M large-K (e.g. PLE gate m=320, k=10240) -> DMMV_WG_SIZE_LARGE (4x waves/CU).
+    if (arifi_f32_mv_opt_env() &&
+        ((a_type == GGML_TYPE_F32 && m <= 64 && k >= 4096) ||
+         (a_type == GGML_TYPE_BF16 && m <= 512 && k >= 4096))) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
     if (arifi_q80_large_wg_env() && a_type == GGML_TYPE_Q8_0 && m <= 128 && k >= 4096) {
@@ -9443,6 +9457,16 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         vk_pipeline sub16 = (b_type == GGML_TYPE_F32)
             ? ctx->device->pipeline_mul_mat_vec_q8_0_sub16_f32[num_cols - 1]
             : ctx->device->pipeline_mul_mat_vec_q8_0_sub16_f16[num_cols - 1];
+        if (sub16) {
+            return sub16;
+        }
+    }
+
+    // ArifiLabs v1.3.0: BF16 short-K (k <= 512, e.g. PLE proj m=10240 k=320) 16-lane sub-warp rows (100% lane util, 4x fewer WGs).
+    if (a_type == GGML_TYPE_BF16 && k <= 512u && arifi_f32_mv_opt_env()) {
+        vk_pipeline sub16 = (b_type == GGML_TYPE_F32)
+            ? ctx->device->pipeline_mul_mat_vec_bf16_sub16_f32[num_cols - 1]
+            : ctx->device->pipeline_mul_mat_vec_bf16_sub16_f16[num_cols - 1];
         if (sub16) {
             return sub16;
         }
@@ -30898,7 +30922,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
             uint64_t sched_flops = node_flops;
-            bool node_is_heavy_prefill = (node_flops >= 64'000'000'000ULL);
+            bool node_is_heavy_prefill = (node_flops >= 32'000'000'000ULL);
             if (tdr_clamp_enabled) {
                 if (cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
                     const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
@@ -30907,9 +30931,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         node_is_heavy_prefill = true;
                     }
                 } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr &&
-                           cur_node->src[1] != nullptr && cur_node->src[1]->ne[1] >= 1024) {
-                    // Wide prefill (ne1 >= 1024) sub-4-bit MoE dequant + scattered expert loads can exceed WDDM 2s TDR
-                    // when stacked without fence drains; keep <= 512 ubatch and decode/verify unweighted for zero stalls.
+                           cur_node->ne[2] >= 512) {
+                    // Prefill sub-4-bit MoE dequant + scattered expert loads (n_tokens = cur_node->ne[2] >= 512;
+                    // NOTE: src[1]->ne[1] is 1 or n_expert_used, NOT n_tokens!) can exceed WDDM 2s TDR when
+                    // stacked without fence drains. Decode/verify (ne[2] <= 16) stays 100% unweighted / zero stalls.
                     switch (cur_node->src[0]->type) {
                         case GGML_TYPE_IQ1_S:
                         case GGML_TYPE_IQ1_M:
@@ -30922,7 +30947,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         case GGML_TYPE_Q3_K:
                         case GGML_TYPE_PTQ1_0:
                         case GGML_TYPE_PQ2_0:
-                            sched_flops = node_flops * 4ULL;
+                            sched_flops = node_flops * (cur_node->ne[2] >= 1024 ? 4ULL : 2ULL);
                             node_is_heavy_prefill = true;
                             break;
                         default:

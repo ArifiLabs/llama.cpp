@@ -966,6 +966,16 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_q8_0_" + bt + "_f32_sub", shader, d);
             }
         }
+        // ArifiLabs v1.3.0: BF16 short-K (k <= 512, e.g. PLE k=320 m=10240) 16-lane sub-warp rows (ARIFI_SUBROW, 100% wave64 util).
+        if (tname == "bf16") {
+            for (const std::string bt : {"f32", "f16"}) {
+                std::map<std::string, std::string> d = merge_maps(base_dict, {{"ARIFI_SUBROW", "1"}, {data_a_key, "1"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+                d["B_TYPE"]   = bt == "f32" ? "float" : "float16_t";
+                d["B_TYPEV2"] = bt == "f32" ? "vec2"  : "f16vec2";
+                d["B_TYPEV4"] = bt == "f32" ? "vec4"  : "f16vec4";
+                string_to_spv("mul_mat_vec_bf16_" + bt + "_f32_sub", shader, d);
+            }
+        }
 
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)

@@ -468,7 +468,7 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
         });
 
-        return needs_rs_seq ? std::max<uint32_t>(draft.n_max + 1, 16u) : 0u;
+        return needs_rs_seq ? (is_solospec() ? std::max<uint32_t>(draft.n_max + 1, 16u) : (uint32_t) (draft.n_max + 1)) : 0u;
     }
 };
 
