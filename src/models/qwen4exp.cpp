@@ -2794,7 +2794,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const arifi_df11::mmap_reader * df11_trim = qwen4exp_df11_ple(tab, hparams.ple_head_dim);
     if (release && mapped && n_faulted > 0) {
         if (df11_trim != nullptr && df11_trim->raw_base() != nullptr) {
-            since += n_faulted * 8192; // upper bound: 1 offset page + 1 payload page per novel row
+            // Each DF11 row is ~350 B payload + 5 B metadata; 1024 B/row is still ~2.8x conservative
+            // while avoiding 230 ms Windows VirtualUnlock stalls every ~8 s during long-context prefill.
+            since += n_faulted * 1024;
             if (since >= budget) {
                 const int64_t t0 = ggml_time_us();
                 if (!llama_release_mapped_pages(const_cast<void *>(static_cast<const void *>(df11_trim->raw_base())), df11_trim->bytes())) {

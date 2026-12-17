@@ -12652,9 +12652,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     } else if (ctx->fused_gate_up_swiglu) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = true;
-    // ArifiLabs v1.3.0: short-K wide-M Q8_0 matmul at speculative verify widths n=5..8 (e.g. Qwen4 68x PLE [8192,256])
-    // underutilizes Wave64 in mmvq (k=256 is only 8 Q8_0 blocks). Coopmat1 mul_mm tiles BM=64 rows across all lanes
-    // without touching prealloc buffers (n < cm1_int_min_n -> direct Q8_0 x F32). Kill-switch: GGML_ARIFI_SHORTK_Q8_MM=0.
+    // ArifiLabs v1.3.0: opt-in short-K wide-M Q8_0 coopmat1 dispatch at n=5..8 (GGML_ARIFI_SHORTK_Q8_MM=1).
+    // Default OFF: switching n=5..8 to FP16-input coopmat1 while n=1..4 stays on Q8_1 DP4A mmvq creates
+    // a tiny verify/draft numeric mismatch that cuts DFlash2 acceptance on Qwen4 2K chat/long (-4.4%/-7.0%).
     } else if (ctx->num_additional_fused_ops == 0 && dst->src[2] == nullptr && !ggml_vk_mmv_exact() &&
                ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
@@ -12663,7 +12663,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                (uint32_t) dst->ne[1] < ctx->device->cm1_int_min_n &&
                src1->ne[2] * src1->ne[3] == 1 &&
                ggml_vk_dim01_contiguous(src0) && ggml_vk_dim01_contiguous(src1) &&
-               [] { static const bool on = [] { const char * e = getenv("GGML_ARIFI_SHORTK_Q8_MM"); return !e || e[0] != '0'; }(); return on; }()) {
+               [] { static const bool on = [] { const char * e = getenv("GGML_ARIFI_SHORTK_Q8_MM"); return e && e[0] == '1' && e[1] == '\0'; }(); return on; }()) {
         folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, true);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
