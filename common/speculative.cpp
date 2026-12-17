@@ -1188,6 +1188,14 @@ struct arifi_draft_vocab_ctrl {
         }
 
         const uint64_t n_params_tgt = llama_model_n_params(model_tgt);
+        const bool is_moe_tgt = arifi_model_is_moe(model_tgt);
+        // On verify-heavy targets (>=100B total or >=20B dense, 140-500 ms/step), draft LM-head slicing saves
+        // only ~0.5-2 ms (<1%) while a single out-of-cap token miss (e.g. </think>, <|im_end|>, code/ID token)
+        // costs an entire 140-500 ms target verify step (measured +11.8% acc / +8.0% speed full-vocab on Qwen3.8-125B).
+        if (n_params_tgt >= 100ULL * 1000ULL * 1000ULL * 1000ULL ||
+            (!is_moe_tgt && n_params_tgt >= 20ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            return;
+        }
         const bool small_tgt = (n_params_tgt > 0 && n_params_tgt <= 10ULL * 1000ULL * 1000ULL * 1000ULL);
         int32_t chosen_cap = (small_tgt && is_small_ar_mtp)
                 ? 65536
@@ -1340,12 +1348,18 @@ struct arifi_auto_conf_state {
         last_len[seq_id] = dlen;
         last_cap[seq_id] = std::max(0, dcap);
         if (dlen == 0) {
-            // server-context does not call accept() when n_draft == 0; relax quickly so a drafter
-            // never starves at zero (especially on giant MoEs where unaccelerated N=1 steps cost 150-200ms).
-            const int32_t relax_streak = is_moe_tgt ? 1 : 3;
-            if (++zero_streak[seq_id] >= relax_streak && dyn_conf[seq_id] > 0.0) {
-                dyn_conf[seq_id] = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
-                zero_streak[seq_id] = 0;
+            // server-context does not call accept() when n_draft == 0; relax after 3 consecutive empty drafts
+            // so a flat/uncalibrated drafter can never starve at zero, without letting a single uncertain token
+            // collapse floor_conf on NVMe-streamed giant MoEs (only drop below floor_conf after 6 empty steps).
+            const int32_t z = ++zero_streak[seq_id];
+            if (z >= 3 && dyn_conf[seq_id] > 0.0) {
+                const double halved = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
+                if (z >= 6 || dyn_conf[seq_id] <= floor_conf + 1e-6) {
+                    dyn_conf[seq_id] = halved;
+                    zero_streak[seq_id] = 0;
+                } else {
+                    dyn_conf[seq_id] = std::max(floor_conf, halved);
+                }
             }
         } else {
             zero_streak[seq_id] = 0;
@@ -1367,12 +1381,12 @@ struct arifi_auto_conf_state {
             ema_acc[seq_id] = 0.70 * ema_acc[seq_id] + 0.30 * step_acc;
             const bool   nvme_active  = llama_moe_pool_is_active();
             const double nvme_miss_ms = nvme_active ? llama_moe_pool_ema_miss_ms() : 0.0;
-            // Live NVMe-latency-aware AutoConf: on slower SSDs (high miss ms/tok) tighten earlier to stop
-            // NVMe miss storms; on VRAM-resident MoEs (0 ms) or fast Gen4/Gen5 drives stay aggressive.
+            // Live NVMe-latency-aware AutoConf: on NVMe-streamed MoEs every wasted tail token triggers
+            // costly expert faults so keep lo_acc >= 0.56 (0.62 on slower drives); VRAM-resident MoEs stay aggressive.
             const double lo_acc = nvme_active
-                ? (nvme_miss_ms >= 25.0 ? 0.58 : (nvme_miss_ms <= 8.0 ? 0.50 : 0.52))
+                ? (nvme_miss_ms >= 25.0 ? 0.62 : 0.56)
                 : (is_moe_tgt ? 0.45 : ((dcap >= 12) ? 0.45 : 0.38));
-            const double hi_acc = nvme_active ? 0.75 : ((dcap >= 12) ? 0.72 : 0.62);
+            const double hi_acc = nvme_active ? 0.80 : ((dcap >= 12) ? 0.72 : 0.62);
             const double tighten_step = (nvme_active && nvme_miss_ms >= 25.0) ? 0.10 : 0.08;
             if (step_acc >= 0.999 && dlen >= 3 && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
                 const double next = (dyn_conf[seq_id] <= 0.12) ? 0.0 : dyn_conf[seq_id] * 0.5;
@@ -3717,9 +3731,10 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
             } else if (const char * s = std::getenv("LLAMA_DFLY_AUTOCONF")) {
                 enable_auto = enable_auto && (std::atoi(s) != 0);
             }
-            const double floor_c = moe_tgt ? (has_conf_head ? 0.25 : 0.20) : 0.0;
-            const double prior_c = moe_tgt ? (has_conf_head ? 0.35 : 0.35) : 0.0;
-            const double max_c   = moe_tgt ? (has_conf_head ? 0.50 : 0.48) : 0.45;
+            const bool nvme_moe = moe_tgt && llama_moe_pool_is_active();
+            const double floor_c = moe_tgt ? (has_conf_head ? 0.25 : (nvme_moe ? 0.28 : 0.20)) : 0.0;
+            const double prior_c = moe_tgt ? (has_conf_head ? 0.35 : (nvme_moe ? 0.44 : 0.35)) : 0.0;
+            const double max_c   = moe_tgt ? (has_conf_head ? 0.50 : (nvme_moe ? 0.60 : 0.48)) : 0.45;
             dfly_ac.init(n_seq, moe_tgt, fixed_c, explicit_c, enable_auto,
                     /*floor_c=*/ floor_c,
                     /*init_c=*/ prior_c,

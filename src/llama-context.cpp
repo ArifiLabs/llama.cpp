@@ -376,13 +376,17 @@ llama_context::llama_context(
     }
 
     // ArifiLabs T1-36: rs_replay keeps a single recurrent state plane per seq, so widening n_rs_seq
-    // up to the suffix-cascade cap (default 48, clamped to n_ubatch - 1) costs ~10 MiB pending-token
-    // scratch and lets lossless 16..48-token suffix drafts verify with zero full-state checkpoints.
+    // lets lossless suffix drafts verify with zero full-state checkpoints. Match arifi_spec_suffix_config's
+    // caps so giant >=150B MoEs (cap=6) and dense-PHOTON runs (cap=15) never allocate 110-320 MiB of dead
+    // pending-slot VRAM or widen GDN_BANK pending replay buffers unnecessarily.
     if (cparams.rs_replay && cparams.n_rs_seq > 0 && cparams.n_ubatch > 1) {
         const char * e_suf = getenv("LLAMA_ARIFI_SPEC_SUFFIX");
         const bool suf_on = !(e_suf != nullptr && e_suf[0] == '0' && e_suf[1] == '\0');
         if (suf_on) {
-            uint32_t suf_max = 48u;
+            uint32_t suf_max = (model.n_elements() >= 150'000'000'000ULL) ? 6u : 48u;
+            if (params.photon_open >= 0.0f) {
+                suf_max = std::min(suf_max, 15u);
+            }
             if (const char * e_max = getenv("LLAMA_ARIFI_SPEC_SUFFIX_MAX"); e_max != nullptr && *e_max) {
                 suf_max = (uint32_t) std::clamp(atoi(e_max), 4, 64);
             }

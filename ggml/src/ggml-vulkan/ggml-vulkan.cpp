@@ -5382,8 +5382,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         {GGML_TYPE_Q4_1, "mul_mat_vec_q4_1_q8_1_f32_sub32", "mul_mat_vec_q4_1_q8_1_f32_sub16", mul_mat_vec_q4_1_q8_1_f32_sub_len, mul_mat_vec_q4_1_q8_1_f32_sub_data},
                         {GGML_TYPE_Q5_0, "mul_mat_vec_q5_0_q8_1_f32_sub32", "mul_mat_vec_q5_0_q8_1_f32_sub16", mul_mat_vec_q5_0_q8_1_f32_sub_len, mul_mat_vec_q5_0_q8_1_f32_sub_data},
                         {GGML_TYPE_Q5_1, "mul_mat_vec_q5_1_q8_1_f32_sub32", "mul_mat_vec_q5_1_q8_1_f32_sub16", mul_mat_vec_q5_1_q8_1_f32_sub_len, mul_mat_vec_q5_1_q8_1_f32_sub_data},
-                        {GGML_TYPE_Q4_K, "mul_mat_vec_q4_k_q8_1_f32_sub32", "mul_mat_vec_q4_k_q8_1_f32_sub16", mul_mat_vec_q4_k_q8_1_f32_sub_len, mul_mat_vec_q4_k_q8_1_f32_sub_data},
-                        {GGML_TYPE_Q5_K, "mul_mat_vec_q5_k_q8_1_f32_sub32", "mul_mat_vec_q5_k_q8_1_f32_sub16", mul_mat_vec_q5_k_q8_1_f32_sub_len, mul_mat_vec_q5_k_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q4_K,   "mul_mat_vec_q4_k_q8_1_f32_sub32",   "mul_mat_vec_q4_k_q8_1_f32_sub16",   mul_mat_vec_q4_k_q8_1_f32_sub_len,   mul_mat_vec_q4_k_q8_1_f32_sub_data},
+                        {GGML_TYPE_Q5_K,   "mul_mat_vec_q5_k_q8_1_f32_sub32",   "mul_mat_vec_q5_k_q8_1_f32_sub16",   mul_mat_vec_q5_k_q8_1_f32_sub_len,   mul_mat_vec_q5_k_q8_1_f32_sub_data},
+                        {GGML_TYPE_IQ4_NL, "mul_mat_vec_iq4_nl_q8_1_f32_sub32", "mul_mat_vec_iq4_nl_q8_1_f32_sub16", mul_mat_vec_iq4_nl_q8_1_f32_sub_len, mul_mat_vec_iq4_nl_q8_1_f32_sub_data},
                     };
                     for (const auto & ds : dsub_shaders) {
                         if (has32) {
@@ -5712,6 +5713,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     }
                 };
                 create_mmvq_sub(GGML_TYPE_IQ4_XS,  "mul_mat_vec_id_iq4_xs_q8_1_f32_sub",  "mul_mat_vec_idg_iq4_xs_q8_1_f32_sub",  "mul_mat_vec_idp_iq4_xs_q8_1_f32_sub",  mul_mat_vec_id_iq4_xs_q8_1_f32_sub_len,  mul_mat_vec_id_iq4_xs_q8_1_f32_sub_data,  mul_mat_vec_idg_iq4_xs_q8_1_f32_sub_len,  mul_mat_vec_idg_iq4_xs_q8_1_f32_sub_data,  mul_mat_vec_idp_iq4_xs_q8_1_f32_sub_len,  mul_mat_vec_idp_iq4_xs_q8_1_f32_sub_data,  rm_id(1*rm_stdq_int), 16u);
+                create_mmvq_sub(GGML_TYPE_IQ4_NL,  "mul_mat_vec_id_iq4_nl_q8_1_f32_sub",  "mul_mat_vec_idg_iq4_nl_q8_1_f32_sub",  "mul_mat_vec_idp_iq4_nl_q8_1_f32_sub",  mul_mat_vec_id_iq4_nl_q8_1_f32_sub_len,  mul_mat_vec_id_iq4_nl_q8_1_f32_sub_data,  mul_mat_vec_idg_iq4_nl_q8_1_f32_sub_len,  mul_mat_vec_idg_iq4_nl_q8_1_f32_sub_data,  mul_mat_vec_idp_iq4_nl_q8_1_f32_sub_len,  mul_mat_vec_idp_iq4_nl_q8_1_f32_sub_data,  1u, 16u);
                 create_mmvq_sub(GGML_TYPE_IQ3_S,   "mul_mat_vec_id_iq3_s_q8_1_f32_sub",   "mul_mat_vec_idg_iq3_s_q8_1_f32_sub",   "mul_mat_vec_idp_iq3_s_q8_1_f32_sub",   mul_mat_vec_id_iq3_s_q8_1_f32_sub_len,   mul_mat_vec_id_iq3_s_q8_1_f32_sub_data,   mul_mat_vec_idg_iq3_s_q8_1_f32_sub_len,   mul_mat_vec_idg_iq3_s_q8_1_f32_sub_data,   mul_mat_vec_idp_iq3_s_q8_1_f32_sub_len,   mul_mat_vec_idp_iq3_s_q8_1_f32_sub_data,   1u, 16u);
                 create_mmvq_sub(GGML_TYPE_IQ3_XXS, "mul_mat_vec_id_iq3_xxs_q8_1_f32_sub", "mul_mat_vec_idg_iq3_xxs_q8_1_f32_sub", "mul_mat_vec_idp_iq3_xxs_q8_1_f32_sub", mul_mat_vec_id_iq3_xxs_q8_1_f32_sub_len, mul_mat_vec_id_iq3_xxs_q8_1_f32_sub_data, mul_mat_vec_idg_iq3_xxs_q8_1_f32_sub_len, mul_mat_vec_idg_iq3_xxs_q8_1_f32_sub_data, mul_mat_vec_idp_iq3_xxs_q8_1_f32_sub_len, mul_mat_vec_idp_iq3_xxs_q8_1_f32_sub_data, 1u, 16u);
                 create_mmvq_sub(GGML_TYPE_IQ2_S,   "mul_mat_vec_id_iq2_s_q8_1_f32_sub",   "mul_mat_vec_idg_iq2_s_q8_1_f32_sub",   "mul_mat_vec_idp_iq2_s_q8_1_f32_sub",   mul_mat_vec_id_iq2_s_q8_1_f32_sub_len,   mul_mat_vec_id_iq2_s_q8_1_f32_sub_data,   mul_mat_vec_idg_iq2_s_q8_1_f32_sub_len,   mul_mat_vec_idg_iq2_s_q8_1_f32_sub_data,   mul_mat_vec_idp_iq2_s_q8_1_f32_sub_len,   mul_mat_vec_idp_iq2_s_q8_1_f32_sub_data,   1u, 16u);
@@ -9561,7 +9563,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         }();
         if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP && mmvq_subrow_mode > 0 && ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32_sub[a_type]) {
             const uint32_t max_k = (a_type == GGML_TYPE_NVFP4) ? 2304u
-                                 : ((a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ3_XXS ||
+                                 : ((a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ3_XXS ||
                                      a_type == GGML_TYPE_IQ2_S || a_type == GGML_TYPE_IQ2_XS || a_type == GGML_TYPE_IQ2_XXS ||
                                      a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q4_0 ||
                                      mmvq_subrow_mode >= 2) ? 1024u : 512u);
@@ -30896,7 +30898,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
             uint64_t sched_flops = node_flops;
-            bool node_is_heavy_prefill = (node_flops >= 16'000'000'000ULL);
+            bool node_is_heavy_prefill = (node_flops >= 64'000'000'000ULL);
             if (tdr_clamp_enabled) {
                 if (cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
                     const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
@@ -30905,9 +30907,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         node_is_heavy_prefill = true;
                     }
                 } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr &&
-                           cur_node->src[1] != nullptr && cur_node->src[1]->ne[1] >= 32) {
-                    // Prefill-width (ne1 >= 32) sub-4-bit MoE dequant + scattered expert loads run ~4-8x slower
-                    // per FLOP than dense F16/Q8_0. Keep decode/verify (ne1 < 32) unweighted for zero decode stalls.
+                           cur_node->src[1] != nullptr && cur_node->src[1]->ne[1] >= 1024) {
+                    // Wide prefill (ne1 >= 1024) sub-4-bit MoE dequant + scattered expert loads can exceed WDDM 2s TDR
+                    // when stacked without fence drains; keep <= 512 ubatch and decode/verify unweighted for zero stalls.
                     switch (cur_node->src[0]->type) {
                         case GGML_TYPE_IQ1_S:
                         case GGML_TYPE_IQ1_M:
@@ -30920,8 +30922,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         case GGML_TYPE_Q3_K:
                         case GGML_TYPE_PTQ1_0:
                         case GGML_TYPE_PQ2_0:
-                            sched_flops = node_flops * (cur_node->src[1]->ne[1] >= 1024 ? 4ULL : 2ULL);
-                            node_is_heavy_prefill = (cur_node->src[1]->ne[1] >= 1024) || (node_flops >= 16'000'000'000ULL);
+                            sched_flops = node_flops * 4ULL;
+                            node_is_heavy_prefill = true;
                             break;
                         default:
                             break;
