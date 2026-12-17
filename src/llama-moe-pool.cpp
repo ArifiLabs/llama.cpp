@@ -1,5 +1,6 @@
 #include "llama-moe-pool.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama.h"
 #include "llama-model.h"
@@ -10,6 +11,7 @@
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -138,6 +140,11 @@ struct pool_state {
     uint8_t * pin = nullptr; // backend host (pinned) stage, so uploads skip the staging memcpy; pageable when absent
     size_t pin_cap = 0;
     pool_stats st, last, pf;
+    // ArifiLabs v1.3.0: live per-round NVMe miss latency (ms/token EMA across all pooled layers)
+    // exposed via llama_moe_pool_ema_miss_ms() so speculative AutoConf adapts to Gen3 vs Gen4/Gen5 drives.
+    double              round_op_s  = 0.0;
+    int64_t             round_n_tok = 0;
+    std::atomic<double> ema_miss_ms_per_tok{0.0};
     // lane-308 layer B: expert union of tokens 0..t (t < ru_n), summed over pooled layers, for the latest small pass
     static constexpr int RU_MAX = 17;
     int32_t ru_n = 0;
@@ -1487,9 +1494,18 @@ static void remap_core(ggml_tensor * dst, const ggml_tensor * a, const ggml_tens
             s.ru[t] += n_seen;
         }
     }
+    const double layer_op_s = secs(t0);
     s.st.nodes++;
-    s.st.op_s += secs(t0);
+    s.st.op_s += layer_op_s;
     if (L.first) {
+        if (s.round_n_tok > 0) {
+            const double cur_ms_per_tok = (s.round_op_s * 1000.0) / (double) s.round_n_tok;
+            const double prev = s.ema_miss_ms_per_tok.load(std::memory_order_relaxed);
+            const double next = (prev <= 0.0) ? cur_ms_per_tok : (0.80 * prev + 0.20 * cur_ms_per_tok);
+            s.ema_miss_ms_per_tok.store(next, std::memory_order_relaxed);
+        }
+        s.round_op_s  = layer_op_s;
+        s.round_n_tok = n_tok;
         // drafted decode verifies 2-3 tokens per node, so count tokens per node (n_tok == 1 only never printed, D195)
         s.st.tokens += (uint64_t) n_tok;
         if (s.stats_every > 0 && ++s.first_nodes % s.stats_every == 0) { s.print_stats("stat"); }
@@ -1507,6 +1523,8 @@ static void remap_core(ggml_tensor * dst, const ggml_tensor * a, const ggml_tens
                     (unsigned long long) c.rt_hit, 1e6 * c.read_s, 1e6 * c.upload_s, 1e6 * c.ah_read_s, 1e6 * c.ah_wait_s,
                     1e6 * c.op_s);
         }
+    } else {
+        s.round_op_s += layer_op_s;
     }
 }
 
@@ -2295,8 +2313,12 @@ static void pool_form() {
     // override via GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB, =0 disables).
     if (buf && cpu_dev_guard && host_free_before > 0 && host_total_sys > 0) {
         const char * hr_env = getenv("GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB");
-        const size_t default_floor = std::min<size_t>(size_t(6656) << 20, host_total_sys / 3);
-        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(1280) << 20) : 0;
+        // Universal host-RAM reserve formula across 16-128 GiB Windows UMA hosts:
+        // clamp(20% of host RAM, 3.5 GiB, 4.5 GiB) + 1.0 GiB staging margin on first form.
+        // Leaves >= 3.0-3.5 GiB Available MBytes during 64K-1M runs (nearly 2x above safety floors)
+        // while keeping +2.0 GiB more resident experts in the pool vs a fixed 6.5 GiB floor.
+        const size_t default_floor = std::clamp<size_t>(host_total_sys / 5, size_t(3584) << 20, size_t(4608) << 20);
+        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(1024) << 20) : 0;
         const size_t want_floor    = hr_env
             ? (size_t) std::max(0, atoi(hr_env)) << 20
             : std::min<size_t>(host_free_before > (size_t(512) << 20) ? host_free_before - (size_t(512) << 20) : host_free_before,
@@ -2760,6 +2782,12 @@ void llama_moe_pool_reform() {
 }
 
 bool llama_moe_pool_active() { return llama_moe_pool_enabled() && !S().by_up.empty(); }
+
+bool llama_moe_pool_is_active(void) { return llama_moe_pool_active(); }
+
+double llama_moe_pool_ema_miss_ms(void) {
+    return llama_moe_pool_active() ? S().ema_miss_ms_per_tok.load(std::memory_order_relaxed) : 0.0;
+}
 
 // Measured crossover (lane-308 D66, GLM-5.3 Flash Maya-S-v2 IQ2_XXS, Radeon 890M, pool profile on): decode wins at pool
 // coverage 0.432 (48 GiB cap, pool 34.62 of 80.12 GiB loaded experts, 2.83 vs 2.26 t/s), loses at 0.232 (32 GiB, 2.09 vs

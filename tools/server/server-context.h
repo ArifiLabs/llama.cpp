@@ -58,6 +58,10 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // ArifiLabs v1.3.0: read-only startup platform & performance advisor report (surfaced via GET /props)
+    json arifi_platform;
+    json arifi_advisories;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

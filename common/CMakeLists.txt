@@ -59,6 +59,8 @@ add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
     arg.cpp
     arg.h
+    arifi-advisor.cpp
+    arifi-advisor.h
     arifi-profile.cpp
     arifi-profile.h
     base64.hpp

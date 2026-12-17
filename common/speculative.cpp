@@ -1365,13 +1365,20 @@ struct arifi_auto_conf_state {
         } else {
             const double step_acc = std::min(1.0, (double) n_accepted / (double) dlen);
             ema_acc[seq_id] = 0.70 * ema_acc[seq_id] + 0.30 * step_acc;
-            const double lo_acc = is_moe_tgt ? 0.52 : ((dcap >= 12) ? 0.45 : 0.38);
-            const double hi_acc = is_moe_tgt ? 0.75 : ((dcap >= 12) ? 0.72 : 0.62);
+            const bool   nvme_active  = llama_moe_pool_is_active();
+            const double nvme_miss_ms = nvme_active ? llama_moe_pool_ema_miss_ms() : 0.0;
+            // Live NVMe-latency-aware AutoConf: on slower SSDs (high miss ms/tok) tighten earlier to stop
+            // NVMe miss storms; on VRAM-resident MoEs (0 ms) or fast Gen4/Gen5 drives stay aggressive.
+            const double lo_acc = nvme_active
+                ? (nvme_miss_ms >= 25.0 ? 0.58 : (nvme_miss_ms <= 8.0 ? 0.50 : 0.52))
+                : (is_moe_tgt ? 0.45 : ((dcap >= 12) ? 0.45 : 0.38));
+            const double hi_acc = nvme_active ? 0.75 : ((dcap >= 12) ? 0.72 : 0.62);
+            const double tighten_step = (nvme_active && nvme_miss_ms >= 25.0) ? 0.10 : 0.08;
             if (step_acc >= 0.999 && dlen >= 3 && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
                 const double next = (dyn_conf[seq_id] <= 0.12) ? 0.0 : dyn_conf[seq_id] * 0.5;
                 dyn_conf[seq_id] = std::max(floor_conf, next);
             } else if (ema_acc[seq_id] < lo_acc && dlen >= 2) {
-                dyn_conf[seq_id] = std::min(max_conf, std::max(dyn_conf[seq_id] + 0.08, std::max(0.15, floor_conf)));
+                dyn_conf[seq_id] = std::min(max_conf, std::max(dyn_conf[seq_id] + tighten_step, std::max(0.15, floor_conf)));
             } else if (ema_acc[seq_id] > hi_acc && dlen < dcap && dyn_conf[seq_id] > floor_conf) {
                 dyn_conf[seq_id] = std::max(floor_conf, dyn_conf[seq_id] - 0.06);
             } else if (dlen <= 1 && dyn_conf[seq_id] > std::max(0.08, floor_conf) && ema_acc[seq_id] >= 0.65) {
@@ -2343,9 +2350,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 floor_c    = 0.35;
                 init_c     = 0.35;
                 max_c      = 0.45;
-            } else if (moe_tgt) {
-                // ArifiLabs Bonus L2: MoE DFlash2 targets (e.g. GLM-5.3-460B NVMe MoE) avoid verifying doomed
-                // low-confidence tail tokens that trigger ~20 NVMe expert faults per wasted token.
+            } else if (moe_tgt && llama_moe_pool_is_active()) {
+                // ArifiLabs Bonus L2 (v1.3.0 hardware-adaptive): apply the 0.30/0.42 floor strictly to
+                // NVMe-streamed MoE targets (where wasted tail tokens cause ~20 NVMe faults), NOT VRAM-resident MoEs.
                 floor_c    = 0.30;
                 init_c     = 0.42;
                 max_c      = 0.55;

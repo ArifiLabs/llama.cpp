@@ -13,10 +13,12 @@
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
+#include "arifi-advisor.h"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1204,6 +1206,8 @@ private:
     uint64_t n_prompt_queued = 0;
 
     json json_ui_settings = json::object();
+    json arifi_platform   = json::object();
+    json arifi_advisories = json::array();
 
     server_slot_sched slot_sched;
 
@@ -1969,6 +1973,33 @@ private:
                 if (!supported && specified && enabled) {
                     SRV_WRN("%s", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect\n");
                 }
+            }
+        }
+
+        // ArifiLabs v1.3.0: read-only platform & performance advisor (NVMe vs SATA/HDD RED warning,
+        // Windows stornvme vs native SCSI-less NVMe, APST/LSPM/power plan, SMBIOS RAM channel/speed).
+        {
+            const bool disk_streaming =
+                llama_moe_pool_is_active() ||
+                llama_has_ple_df11_path() ||
+                params_base.lazy_mode == LLAMA_LAZY_MODE_ON;
+            const auto rep = arifi_advisor_run(params_base.model.path, disk_streaming, /*print_log=*/ true);
+            arifi_platform = json {
+                { "storage_bus",    rep.storage_bus },
+                { "storage_driver", rep.storage_driver },
+                { "power_profile",  rep.power_profile },
+                { "ram_summary",    rep.ram_summary },
+                { "disk_streaming", rep.disk_streaming },
+            };
+            arifi_advisories = json::array();
+            for (const auto & it : rep.items) {
+                arifi_advisories.push_back(json {
+                    { "severity", it.severity },
+                    { "category", it.category },
+                    { "title",    it.title },
+                    { "detail",   it.detail },
+                    { "action",   it.action },
+                });
             }
         }
 
@@ -6054,6 +6085,8 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* arifi_platform          */ impl->arifi_platform,
+        /* arifi_advisories        */ impl->arifi_advisories,
     };
 }
 
@@ -6635,6 +6668,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "ui_agent",                    params.ui_agent },
+        { "arifi_platform",              meta.arifi_platform },
+        { "arifi_advisories",            meta.arifi_advisories },
     };
 
     if (!params.server_connect_code.empty()) {

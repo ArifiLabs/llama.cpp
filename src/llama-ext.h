@@ -159,6 +159,10 @@ LLAMA_API void llama_set_mtp_chain_pick(
 LLAMA_API void llama_set_draft_vocab_cap(struct llama_context * ctx, int32_t cap);
 LLAMA_API void llama_set_draft_vocab_slice(struct llama_context * ctx, int32_t cap, int32_t extra_beg, int32_t extra_len);
 
+// ArifiLabs v1.3.0: live NVMe MoE expert pool telemetry for hardware-adaptive speculative AutoConf and [arifi-advisor].
+LLAMA_API bool   llama_moe_pool_is_active(void);
+LLAMA_API double llama_moe_pool_ema_miss_ms(void);
+
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0
