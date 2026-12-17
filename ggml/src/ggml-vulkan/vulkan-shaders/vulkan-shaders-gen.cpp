@@ -1220,9 +1220,10 @@ void process_shaders() {
     string_to_spv("fa_sparse_union", "fa_sparse_union.comp", {});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
-    // arifi v1.2.2-rc4 + v1.2.5: native Vulkan PHOTON-Hopfield (QSA Zero-Drop Residual #8511 + Dense Hierarchical KV #8510)
-    string_to_spv("photon_build_atoms",  "photon_build_atoms.comp",  {});
-    string_to_spv("photon_qsa_cover",    "photon_qsa_cover.comp",    {});
+    // arifi v1.2.2-rc4 + v1.2.5 + v1.3.0: native Vulkan PHOTON-Hopfield (QSA Zero-Drop Residual #8511 + Dense Hierarchical KV #8510 + L2 Super-Hull)
+    string_to_spv("photon_build_atoms",      "photon_build_atoms.comp",      {});
+    string_to_spv("photon_build_super_hull", "photon_build_super_hull.comp", {});
+    string_to_spv("photon_qsa_cover",        "photon_qsa_cover.comp",        {});
     string_to_spv("photon_merge_reduce", "photon_merge_reduce.comp", {});
     for (const std::string sg : {"16", "32", "64"}) {
         const std::string wg = (sg == "64") ? "512" : "256";

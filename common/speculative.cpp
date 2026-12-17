@@ -5142,6 +5142,8 @@ struct common_speculative_impl_prompt_copy final : public common_speculative_imp
         } else if (n_accepted <= 1) {
             s.streak = 0;
             if (has_neural) {
+                s.cooldown = 6;
+            } else if (s.indexed_len >= 16384 && n_accepted == 0) {
                 s.cooldown = 2;
             }
         } else {
@@ -5180,15 +5182,23 @@ struct common_speculative_impl_prompt_copy final : public common_speculative_imp
             // Effective minimum match length:
             // - In a locked copy streak: drop to max(4, match_n - 2) so single-token edits re-lock instantly.
             // - In post-miss cooldown with a neural drafter behind us: require an unmistakable long match (+4).
+            // - At long context (>=16K) with a neural drafter behind us (cold streak=0): raise initial lock by +2
+            //   to avoid birthday-paradox collisions on repeated boilerplate / haystacks.
             int32_t eff_min = match_n;
             if (s.streak >= 1) {
                 eff_min = std::max(4, match_n - 2);
             } else if (has_neural && s.cooldown > 0) {
                 eff_min = match_n + 4;
+            } else if (has_neural && L >= 16384) {
+                eff_min = match_n + 2;
+            } else if (!has_neural && s.cooldown > 0) {
+                eff_min = match_n + 2;
             }
 
             int32_t best_pos = -1;
             int32_t best_len = 0;
+            llama_token best_next = LLAMA_TOKEN_NULL;
+            int32_t second_conflict_len = 0;
             int32_t hops = 0;
             for (int32_t pos = ent.pos; pos >= s.win_base && hops < MAX_CHAIN; pos = s.prev_occ[(size_t) (pos - s.win_base)], ++hops) {
                 // Need at least 1 continuation token after pos+3 (and don't overlap the trailing key itself)
@@ -5204,16 +5214,30 @@ struct common_speculative_impl_prompt_copy final : public common_speculative_imp
                     ++ext;
                 }
                 const int32_t mlen = 4 + ext;
+                const llama_token next_tok = hist[pos + 4];
                 if (mlen > best_len) {
-                    best_len = mlen;
-                    best_pos = pos;
-                    if (best_len >= 16) {
-                        break; // already unmistakable verbatim span; prefer most recent
+                    if (best_pos >= 0 && best_next != next_tok && best_len > second_conflict_len) {
+                        second_conflict_len = best_len;
                     }
+                    best_len  = mlen;
+                    best_pos  = pos;
+                    best_next = next_tok;
+                    if (best_len >= 24 && hops >= 4) {
+                        break; // unmistakable long verbatim span; prefer most recent
+                    }
+                } else if (best_pos >= 0 && next_tok != best_next && mlen > second_conflict_len) {
+                    second_conflict_len = mlen;
                 }
             }
 
             if (best_pos < 0 || best_len < eff_min) {
+                continue;
+            }
+            // Ambiguity guard (ArifiLabs v1.3.0): if a long-context prompt has multiple occurrences of the
+            // same suffix predicting DIFFERENT next tokens (e.g. repeated haystack / boilerplate phrases),
+            // avoid gambling an expensive verify burst on the wrong branch.
+            if (second_conflict_len >= eff_min && second_conflict_len + 2 >= best_len &&
+                ((has_neural && L >= 4096 && best_len < 16) || (!has_neural && L >= 16384 && best_len < 12))) {
                 continue;
             }
 
@@ -6360,6 +6384,12 @@ static bool arifi_spec_suffix_config(const common_params_speculative * spec, int
             match_n = 8;
             cap_max = 10;
         }
+    }
+    // Under dense PHOTON (--photon-open >= 0), keep speculative verify batch neq1 <= 16 (cap_max <= 15)
+    // so every suffix-cascade burst stays inside photon_dense (+ photon_dense_union + Hopfield residual)
+    // instead of hitting the neq1=17..31 full-dense cliff or neq1>=32 zero-residual prefill pruning!
+    if (spec->draft.tgt_photon_open >= 0.0f) {
+        cap_max = std::min(cap_max, 15);
     }
     if (const char * e_max = std::getenv("LLAMA_ARIFI_SPEC_SUFFIX_MAX"); e_max != nullptr && *e_max) {
         cap_max = std::clamp(std::atoi(e_max), 4, 64);

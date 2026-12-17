@@ -1342,6 +1342,15 @@ struct vk_op_photon_qsa_cover_push_constants {
 };
 static_assert(sizeof(vk_op_photon_qsa_cover_push_constants) <= 128, "photon_qsa_cover pc > 128B");
 
+struct vk_op_photon_build_super_push_constants {
+    uint32_t HD;
+    uint32_t n_blks;
+    uint32_t cap_blks;
+    uint32_t cap_sblks;
+    uint32_t nek2;
+};
+static_assert(sizeof(vk_op_photon_build_super_push_constants) <= 128, "photon_build_super pc > 128B");
+
 struct vk_op_photon_atom_attn_push_constants {
     uint32_t HD;
     uint32_t n_blks;
@@ -1365,6 +1374,8 @@ struct vk_op_photon_atom_attn_push_constants {
     uint32_t out_splits;
     float    scale;
     float    log_alpha;
+    uint32_t cap_sblks;
+    uint32_t use_shull;
 };
 static_assert(sizeof(vk_op_photon_atom_attn_push_constants) <= 128, "photon_atom_attn pc > 128B");
 

@@ -48,6 +48,8 @@ shared float s_red_f[32];
 shared uint  s_red_u[32];
 shared float s_head_max[128];
 shared float s_head_hull_max[128];
+shared uint  s_head_top_blk[128];
+shared uint  s_head_top_ublk[128];
 shared uint  s_hist[256];
 shared uint  s_open_list[WG_SIZE];
 shared uint  s_mid_bits[512]; // 16,384 blocks (1M tokens) cached in 2 KiB LDS
@@ -278,9 +280,14 @@ void main() {
         barrier();
     } else if (k_req > 0u) {
         // Step A & B: Equal-weight max-pool of per-block normalized attention mass across all t_cnt tokens
-        // in this group. Max-pooling prevents generic filler blocks from inflating across tokens while
-        // guaranteeing that a sharp needle block required by ANY token g=0..t_cnt-1 (including non-causal
-        // DFlash2 mask tokens or late verify tokens) keeps 100% of its peak retrieval mass.
+        // in this group, PLUS per-head #1 needle peak preservation (ArifiLabs v1.3.0) so aggressive
+        // --photon-open ratios (e.g. 0.08) can never prune any individual retrieval head's top block.
+        if (tid < 128u) {
+            s_head_top_blk[tid]  = 0xFFFFFFFFu;
+            s_head_top_ublk[tid] = 0xFFFFFFFFu;
+        }
+        barrier();
+
         float lmin = 1.0e30;
         float lmax = -1.0e30;
         for (uint g = 0u; g < t_cnt; ++g) {
@@ -289,18 +296,24 @@ void main() {
                 const uint hb = hscore_row_base + h * p.n_blks;
                 float hm = -1.0e20;
                 float um = -1.0e20;
+                uint  hb_best = 0xFFFFFFFFu;
+                uint  ub_best = 0xFFFFFFFFu;
                 for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
                     const bool is_mid = use_mid_cache
                         ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
                         : (data_opened[om_base + blk] == 0u);
                     if (is_mid) {
                         const vec2 hs = data_hscore[hb + blk];
-                        hm = max(hm, hs.x);
-                        um = max(um, hs.y);
+                        if (hs.x > hm) { hm = hs.x; hb_best = blk; }
+                        if (hs.y > um) { um = hs.y; ub_best = blk; }
                     }
                 }
-                hm = subgroupMax(hm);
-                um = subgroupMax(um);
+                const float hm_all = subgroupMax(hm);
+                const float um_all = subgroupMax(um);
+                const uint  hb_win = subgroupMin((hm == hm_all && hb_best != 0xFFFFFFFFu) ? hb_best : 0xFFFFFFFFu);
+                const uint  ub_win = subgroupMin((um == um_all && ub_best != 0xFFFFFFFFu) ? ub_best : 0xFFFFFFFFu);
+                hm = hm_all;
+                um = um_all;
                 float hsum = 0.0;
                 float usum = 0.0;
                 for (uint blk = lane; blk < p.n_blks; blk += SG_SIZE) {
@@ -318,6 +331,10 @@ void main() {
                 if (lane == 0u) {
                     s_head_max[h]      = hm + log(max(hsum, 1.0e-20));
                     s_head_hull_max[h] = um + log(max(usum, 1.0e-20));
+                    if (g == 0u && h < 128u) {
+                        s_head_top_blk[h]  = hb_win;
+                        s_head_top_ublk[h] = ub_win;
+                    }
                 }
             }
             barrier();
@@ -352,6 +369,36 @@ void main() {
                 barrier();
             }
         }
+
+        // Pin each head's #1 peak block (both mean and convex-hull argmax) into opened_mask up to k_req
+        // so needle-retrieval heads can NEVER lose their top match under tight open_ratio (e.g. 0.08).
+        if (tid == 0u) {
+            uint pinned = 0u;
+            const uint h_lim = min(p.neq2, 128u);
+            for (uint h = 0u; h < h_lim && pinned < k_req; ++h) {
+                const uint b1 = s_head_top_blk[h];
+                if (b1 < p.n_blks && data_opened[om_base + b1] == 0u) {
+                    data_opened[om_base + b1] = 1u;
+                    if (use_mid_cache) {
+                        s_mid_bits[b1 >> 5u] &= ~(1u << (b1 & 31u));
+                    }
+                    ++pinned;
+                }
+                const uint b2 = s_head_top_ublk[h];
+                if (pinned < k_req && b2 < p.n_blks && data_opened[om_base + b2] == 0u) {
+                    data_opened[om_base + b2] = 1u;
+                    if (use_mid_cache) {
+                        s_mid_bits[b2 >> 5u] &= ~(1u << (b2 & 31u));
+                    }
+                    ++pinned;
+                }
+            }
+            s_k_req = (k_req > pinned) ? (k_req - pinned) : 0u;
+        }
+        barrier();
+
+        const uint k_rem = s_k_req;
+        if (k_rem > 0u) {
         const float mn = wg_min_f32(lmin);
         const float mx = wg_max_f32(lmax);
 
@@ -365,7 +412,7 @@ void main() {
         }
         barrier();
 
-        // Step C: O(N) 256-bin histogram top-K
+        // Step C: O(N) 256-bin histogram top-K for remaining k_rem budget
         const float lo = s_lo;
         const float ispan = s_inv_span;
         for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
@@ -386,7 +433,7 @@ void main() {
             uint above = 0u;
             for (int i = 255; i >= 0; --i) {
                 uint h = s_hist[i];
-                if (acc + h >= k_req) {
+                if (acc + h >= k_rem) {
                     cut = uint(i);
                     above = acc;
                     break;
@@ -399,7 +446,7 @@ void main() {
         barrier();
 
         const uint cut = s_cut;
-        // Pass 3a: strictly above cut (above < k_req guaranteed by cut definition; zero atomics)
+        // Pass 3a: strictly above cut (above < k_rem guaranteed by cut definition; zero atomics)
         for (uint blk = tid; blk < p.n_blks; blk += WG_U) {
             const bool is_mid = use_mid_cache
                 ? ((s_mid_bits[blk >> 5u] & (1u << (blk & 31u))) != 0u)
@@ -415,7 +462,7 @@ void main() {
         barrier();
 
         // Pass 3b: deterministic ascending tie-break on cut via 2-barrier subgroup scan (zero atomics)
-        for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_req; b0 += WG_U) {
+        for (uint b0 = 0u; b0 < p.n_blks && s_cnt < k_rem; b0 += WG_U) {
             const uint blk = b0 + tid;
             uint is_tie = 0u;
             if (blk < p.n_blks && data_opened[om_base + blk] == 0u) {
@@ -440,7 +487,7 @@ void main() {
                 chunk_cnt += sv;
             }
             const uint base_cnt = s_cnt;
-            if (is_tie != 0u && base_cnt + sg_off + sg_inc - 1u < k_req) {
+            if (is_tie != 0u && base_cnt + sg_off + sg_inc - 1u < k_rem) {
                 data_opened[om_base + blk] = 1u;
             }
             barrier();
@@ -448,6 +495,7 @@ void main() {
                 s_cnt = base_cnt + chunk_cnt;
             }
             barrier();
+        }
         }
     }
 

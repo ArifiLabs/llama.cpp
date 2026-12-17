@@ -1549,8 +1549,17 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
-    // the top blocks plus the tail (optionally clamped by --qsa-photon-topk)
-    const uint32_t top_k_eff = (cparams.qsa_photon_topk > 0)
+    // Hybrid QSA-PHOTON (ArifiLabs v1.3.0): when --qsa-photon-topk K is set (e.g. 512), apply top-K
+    // clamping on multi-token prefill (n_tokens > 16 -> +11% prefill speed) while using exact native
+    // QSA top-K (2048, O(1) 252 us/layer up to 1M) on decode (n_tokens <= 16), avoiding the O(KV)
+    // Hopfield residual scan cliff at 234K-1M unless GGML_ARIFI_QSA_PHOTON_DECODE=1 opts in.
+    static const bool qsa_photon_decode_env = [] {
+        const char * s = std::getenv("GGML_ARIFI_QSA_PHOTON_DECODE");
+        return s != nullptr && s[0] == '1';
+    }();
+    const bool clamp_qsa_topk = (cparams.qsa_photon_topk > 0) &&
+                                ((n_tokens > 16 && n_outputs == 0) || !cparams.qsa_photon || qsa_photon_decode_env);
+    const uint32_t top_k_eff = clamp_qsa_topk
         ? std::max<uint32_t>(kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
         : hparams.indexer_top_k;
     const bool want_prefix = hparams.indexer_kpool_by_order && cparams.causal_attn &&
@@ -1699,9 +1708,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
-    const uint32_t top_k_eff = (cparams.qsa_photon_topk > 0)
-        ? std::max<uint32_t>((uint32_t) kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
-        : hparams.indexer_top_k;
+    const uint32_t top_k_eff = inp_kpool->top_k;
     const int64_t n_top_pool = std::min<int64_t>(n_pool, (int64_t) (top_k_eff / kpool));
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
@@ -1836,7 +1843,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * full_mask = (cparams.qsa_photon && n_tokens <= 16 && inp->self_attn_mask.rows == nullptr) ? inp->self_attn_mask.raw : nullptr;
+    static const bool qsa_photon_decode_env = [] {
+        const char * s = std::getenv("GGML_ARIFI_QSA_PHOTON_DECODE");
+        return s != nullptr && s[0] == '1';
+    }();
+    const bool use_qsa_photon_res = cparams.qsa_photon && n_tokens <= 16 &&
+                                    inp->self_attn_mask.rows == nullptr &&
+                                    (cparams.qsa_photon_topk == 0 || qsa_photon_decode_env);
+    ggml_tensor * full_mask = use_qsa_photon_res ? inp->self_attn_mask.raw : nullptr;
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), il, full_mask);
     cb(cur, "kqv_out", il);

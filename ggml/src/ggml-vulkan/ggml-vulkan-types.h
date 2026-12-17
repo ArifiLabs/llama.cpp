@@ -847,10 +847,13 @@ struct vk_photon_bank {
     vk_buffer alw;
     vk_buffer d_built;
     vk_buffer hull;
-    uint32_t cap_blks = 0;
-    uint32_t HD       = 0;
-    uint32_t nek2     = 0;
-    uint32_t nek3     = 0;
+    vk_buffer s_hull;
+    vk_buffer s_meta;
+    uint32_t cap_blks  = 0;
+    uint32_t cap_sblks = 0;
+    uint32_t HD        = 0;
+    uint32_t nek2      = 0;
+    uint32_t nek3      = 0;
     bool     need_full_clear = true;
     std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
 };
@@ -887,8 +890,14 @@ struct vk_bitplane_sidecar {
     vk_buffer hi4;
     vk_buffer d;
     vk_buffer rho;
-    uint32_t repacked_v = 0;
-    bool declined       = false; // true when skipped due to tight VRAM headroom
+    vk_buffer calib_host;
+    uint32_t repacked_v     = 0;
+    uint64_t calib_surv_sum = 0;
+    uint32_t calib_tok_sum  = 0;
+    uint32_t calib_samples  = 0;
+    uint32_t calib_last_t   = 0;
+    bool     calib_done     = false;
+    bool     declined       = false; // true when skipped due to tight VRAM headroom or high Stage-2 survivor rate
 };
 
 struct vk_bitplane_cache {
@@ -1409,6 +1418,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     vk_pipeline pipeline_photon_build_atoms;
+    vk_pipeline pipeline_photon_build_super;
     vk_pipeline pipeline_photon_qsa_cover;
     vk_pipeline pipeline_photon_score_dense;
     vk_pipeline pipeline_photon_score_dense_hd128;
