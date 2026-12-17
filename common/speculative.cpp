@@ -1340,9 +1340,10 @@ struct arifi_auto_conf_state {
         last_len[seq_id] = dlen;
         last_cap[seq_id] = std::max(0, dcap);
         if (dlen == 0) {
-            // server-context does not call accept() when n_draft == 0; relax after 3 consecutive empty drafts
-            // so a flat/uncalibrated drafter can never starve at zero.
-            if (++zero_streak[seq_id] >= 3 && dyn_conf[seq_id] > 0.0) {
+            // server-context does not call accept() when n_draft == 0; relax quickly so a drafter
+            // never starves at zero (especially on giant MoEs where unaccelerated N=1 steps cost 150-200ms).
+            const int32_t relax_streak = is_moe_tgt ? 1 : 3;
+            if (++zero_streak[seq_id] >= relax_streak && dyn_conf[seq_id] > 0.0) {
                 dyn_conf[seq_id] = (dyn_conf[seq_id] <= 0.08) ? 0.0 : dyn_conf[seq_id] * 0.5;
                 zero_streak[seq_id] = 0;
             }
@@ -3709,9 +3710,9 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
             } else if (const char * s = std::getenv("LLAMA_DFLY_AUTOCONF")) {
                 enable_auto = enable_auto && (std::atoi(s) != 0);
             }
-            const double floor_c = moe_tgt ? (has_conf_head ? 0.35 : 0.20) : 0.0;
-            const double prior_c = moe_tgt ? (has_conf_head ? 0.45 : 0.35) : 0.0;
-            const double max_c   = moe_tgt ? (has_conf_head ? 0.65 : 0.48) : 0.45;
+            const double floor_c = moe_tgt ? (has_conf_head ? 0.25 : 0.20) : 0.0;
+            const double prior_c = moe_tgt ? (has_conf_head ? 0.35 : 0.35) : 0.0;
+            const double max_c   = moe_tgt ? (has_conf_head ? 0.50 : 0.48) : 0.45;
             dfly_ac.init(n_seq, moe_tgt, fixed_c, explicit_c, enable_auto,
                     /*floor_c=*/ floor_c,
                     /*init_c=*/ prior_c,
@@ -3870,7 +3871,9 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
                 }
                 if (cur_conf > 0.0) {
                     if (has_conf_head) {
-                        if (p_i < cur_conf) {
+                        // Never starve pos[0] (80%+ hit rate on Hy4 DFly2) unless confidence is truly flat (<0.20)
+                        const double pos_thresh = (i == 0) ? std::min(cur_conf, 0.20) : cur_conf;
+                        if (p_i < pos_thresh) {
                             break;
                         }
                     } else if ((chain *= p_i) < cur_conf) {
@@ -5185,7 +5188,11 @@ struct common_speculative_impl_prompt_copy final : public common_speculative_imp
             // - At long context (>=16K) with a neural drafter behind us (cold streak=0): raise initial lock by +2
             //   to avoid birthday-paradox collisions on repeated boilerplate / haystacks.
             int32_t eff_min = match_n;
-            if (s.streak >= 1) {
+            if (has_neural && match_n >= 16 && L >= 8192) {
+                // Giant-MoE long-context guard: require a 32-token verbatim span so repeated boilerplate /
+                // archive notes at 32K-1M never steal steps from 0-KV DFly2, while 2K code-edit keeps match=16.
+                eff_min = 32;
+            } else if (s.streak >= 1) {
                 eff_min = std::max(4, match_n - 2);
             } else if (has_neural && s.cooldown > 0) {
                 eff_min = match_n + 4;

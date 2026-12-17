@@ -14083,9 +14083,11 @@ static uint32_t ggml_vk_photon_kv_unit_bytes(ggml_type t) {
 
 static void ggml_vk_photon_sync_if_rebind(ggml_backend_vk_context * ctx, vk_context & subctx) {
     if (subctx) {
-        ggml_vk_ctx_end(subctx);
-        ggml_vk_submit(subctx, {});
-        ctx->submit_pending = true;
+        // Let ggml_vk_synchronize handle end + in_memcpys/memsets flush BEFORE submit + fence wait +
+        // cmd_buf->in_use release + out_memcpys flush & vector clear (never submit before in_memcpys!).
+        if (ctx->compute_ctx.expired()) {
+            ctx->compute_ctx = subctx;
+        }
         ggml_vk_synchronize(ctx);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
@@ -14445,22 +14447,28 @@ static bool ggml_vk_mul_mat_bitplane(ggml_backend_vk_context * ctx, vk_context &
                 if ((sc.calib_samples >= 3u || fast_blowup) && sc.calib_tok_sum > 0u) {
                     const double avg_frac = (double) sc.calib_surv_sum / ((double) sc.calib_tok_sum * (double) V);
                     sc.calib_done = true;
-                    free_ch = std::move(sc.calib_host);
                     if (avg_frac > max_frac) {
                         sc.declined        = true;
                         free_hi4           = std::move(sc.hi4);
                         free_d             = std::move(sc.d);
                         free_rho           = std::move(sc.rho);
+                        free_ch            = std::move(sc.calib_host);
                         calib_decline_now  = true;
                         calib_decline_frac = avg_frac;
                         calib_max_frac     = max_frac;
                     }
+                    // On calibration pass, keep the 64-byte calib_host buffer until device teardown:
+                    // avoids a mid-graph GPU sync and any cross-context (ctx_dft vs ctx_tgt) lifetime race.
                 }
             }
         }
         if (calib_decline_now) {
             lk.unlock();
             ggml_vk_photon_sync_if_rebind(ctx, subctx);
+            {
+                std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+                ctx->device->device.waitIdle();
+            }
             const size_t freed_bytes = (free_hi4 ? free_hi4->size : 0u) + (free_d ? free_d->size : 0u) + (free_rho ? free_rho->size : 0u);
             if (free_hi4) ggml_vk_destroy_buffer(free_hi4);
             if (free_d)   ggml_vk_destroy_buffer(free_d);
@@ -14469,20 +14477,6 @@ static bool ggml_vk_mul_mat_bitplane(ggml_backend_vk_context * ctx, vk_context &
             fprintf(stderr, "ggml_vulkan: bitplane LM head auto-declined (type=%s V=%u K=%u avg_surv=%.2f%% > %.2f%%) -> freed %.1f MiB, falling back to MMVQ\n",
                     ggml_type_name(src0->type), V, K, calib_decline_frac * 100.0, calib_max_frac * 100.0, (double) freed_bytes / (1024.0 * 1024.0));
             return false;
-        }
-        if (free_ch) {
-            lk.unlock();
-            ggml_vk_photon_sync_if_rebind(ctx, subctx);
-            ggml_vk_destroy_buffer(free_ch);
-            lk.lock();
-            idx = -1;
-            for (size_t i = 0; i < cache.sidecars.size(); ++i) {
-                const auto & sc = cache.sidecars[i];
-                if (sc.src_buf == raw_src && sc.src_offset == src_off && sc.K == K && sc.type == src0->type) {
-                    idx = (int) i;
-                    break;
-                }
-            }
         }
 
         const bool need_sidecar_alloc = (idx < 0) || (cache.sidecars[idx].V < V) || !cache.sidecars[idx].hi4;
@@ -14532,6 +14526,8 @@ static bool ggml_vk_mul_mat_bitplane(ggml_backend_vk_context * ctx, vk_context &
             lk.unlock();
             if (must_sync) {
                 ggml_vk_photon_sync_if_rebind(ctx, subctx);
+                std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+                ctx->device->device.waitIdle();
             }
 
             vk_buffer n_hi4, n_d, n_rho;
@@ -23268,10 +23264,12 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 #endif
 
     if (subctx) {
-        // Submit and wait for any pending work before reallocating the buffers
-        ggml_vk_ctx_end(subctx);
-        ggml_vk_submit(subctx, {});
-        ctx->submit_pending = true;
+        // Submit and wait for any pending work before reallocating the buffers.
+        // Delegate end + in_memcpys/memsets flush + submit + wait + cmd_buf release to ggml_vk_synchronize
+        // so deferred small_upload/staging copies are always materialized BEFORE GPU execution.
+        if (ctx->compute_ctx.expired()) {
+            ctx->compute_ctx = subctx;
+        }
         ggml_vk_synchronize(ctx);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
@@ -25665,6 +25663,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
+        for (auto& mset : compute_ctx->memsets) {
+            memset(mset.dst, mset.val, mset.n);
+        }
 
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(compute_ctx, ctx->fence);
@@ -25715,6 +25716,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         for (auto& cpy : compute_ctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
+        compute_ctx->in_memcpys.clear();
+        compute_ctx->out_memcpys.clear();
+        compute_ctx->memsets.clear();
         ctx->compute_ctx.reset();
     }
     ctx->small_upload_off = 0;
@@ -30822,6 +30826,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ? (wddm_pace_env_gflop >= 0 ? (uint64_t) wddm_pace_env_gflop * 1'000'000'000ULL : 4ULL * flops_cap)
         : 0ULL;
     uint64_t win_inflight_flops = 0;
+    bool     batch_has_heavy_prefill = false;
 #endif
 
     auto const submit_after = [&](int start, int end) {
@@ -30847,7 +30852,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->device->diag_prev_end = end;
         }
 #ifdef _WIN32
-        else if (wddm_pace_flops > 0 && !ctx->almost_ready_fence_pending) {
+        else if (wddm_pace_flops > 0 && batch_has_heavy_prefill && !ctx->almost_ready_fence_pending) {
             win_inflight_flops += batch_flops;
             if (win_inflight_flops >= wddm_pace_flops) {
                 try {
@@ -30870,6 +30875,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 win_inflight_flops = 0;
             }
         }
+        batch_has_heavy_prefill = false;
 #endif
         first_node_in_batch = true;
         submitted_nodes = 0;
@@ -30890,14 +30896,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
             uint64_t sched_flops = node_flops;
+            bool node_is_heavy_prefill = (node_flops >= 16'000'000'000ULL);
             if (tdr_clamp_enabled) {
                 if (cur_node->op == GGML_OP_TOP_K && cur_node->src[0] != nullptr) {
                     const uint64_t ne = (uint64_t) ggml_nelements(cur_node->src[0]);
                     if (ne >= 16'000'000ULL) {
                         sched_flops += ne * 128ULL;
+                        node_is_heavy_prefill = true;
                     }
-                } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr) {
-                    // Sub-4-bit MoE dequant + scattered expert loads run ~4-8x slower per FLOP than dense F16/Q8_0.
+                } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr &&
+                           cur_node->src[1] != nullptr && cur_node->src[1]->ne[1] >= 32) {
+                    // Prefill-width (ne1 >= 32) sub-4-bit MoE dequant + scattered expert loads run ~4-8x slower
+                    // per FLOP than dense F16/Q8_0. Keep decode/verify (ne1 < 32) unweighted for zero decode stalls.
                     switch (cur_node->src[0]->type) {
                         case GGML_TYPE_IQ1_S:
                         case GGML_TYPE_IQ1_M:
@@ -30911,12 +30921,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         case GGML_TYPE_PTQ1_0:
                         case GGML_TYPE_PQ2_0:
                             sched_flops = node_flops * 4ULL;
+                            node_is_heavy_prefill = true;
                             break;
                         default:
                             break;
                     }
-                } else if (cur_node->op == GGML_OP_LIGHTNING_INDEXER && cur_node->src[1] != nullptr && cur_node->src[1]->ne[2] >= 32768) {
+                } else if (cur_node->op == GGML_OP_LIGHTNING_INDEXER &&
+                           cur_node->src[0] != nullptr && cur_node->src[0]->ne[2] >= 16 &&
+                           cur_node->src[1] != nullptr && cur_node->src[1]->ne[2] >= 32768) {
                     sched_flops = node_flops * 2ULL;
+                    node_is_heavy_prefill = true;
                 }
             }
 
@@ -30932,6 +30946,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
 
             batch_flops += sched_flops;
+#ifdef _WIN32
+            if (node_is_heavy_prefill) {
+                batch_has_heavy_prefill = true;
+            }
+#endif
         }
 
         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to

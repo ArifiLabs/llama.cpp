@@ -2992,6 +2992,10 @@ private:
                     const size_t ram_budget = ((size_t) params_base.cache_ram_mib * (1024ULL * 1024ULL)) / 2ULL;
                     const size_t ram_fit = std::max<size_t>(2, ram_budget / single_ckpt_bytes);
                     max_ckpts = std::min<size_t>(max_ckpts, ram_fit);
+                } else if (params_base.cache_ram_mib == 0 && single_ckpt_bytes >= (64u << 20)) {
+                    // When prompt cache is disabled (e.g. auto moe-pool sets --cache-ram 0), avoid hoarding
+                    // 4x multi-hundred-MiB checkpoints (e.g. 4 x 510 MiB = 2.04 GiB on GLM-5.3) in host RAM.
+                    max_ckpts = 1;
                 }
             }
         }

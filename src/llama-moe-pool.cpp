@@ -2229,6 +2229,15 @@ static void pool_form() {
         }
         return ggml_backend_alloc_ctx_tensors_from_buft(s.ctx, buft);
     };
+    size_t host_free_before = 0, host_total_sys = 0;
+#ifdef _WIN32
+    ggml_backend_dev_t cpu_dev_guard = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)
+        ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
+        : nullptr;
+    if (cpu_dev_guard) {
+        ggml_backend_dev_memory(cpu_dev_guard, &host_free_before, &host_total_sys);
+    }
+#endif
     size_slots(budget0);
     apply_compact_scratch(budget0);
     ggml_backend_buffer_t buf = build();
@@ -2277,6 +2286,62 @@ static void pool_form() {
                     budget0 / 1073741824.0, fit / 1073741824.0, refused / 1073741824.0, spent / 1073741824.0, reserve / 1073741824.0);
         }
     }
+#ifdef _WIN32
+    // Windows UMA WDDM host-RAM spill guard (zero device-ID gating):
+    // On integrated GPUs where Vulkan sums Device-Local carved VRAM + WDDM Shared Host RAM into `free`,
+    // allocating the pool past carved VRAM spills into Windows host RAM (WorkingSet64) and drains
+    // Available MBytes down to OOM / RAM-guard breach during 64K-1M runs. Keep a healthy host-RAM floor
+    // (default min(8.5 GiB, 40% of physical host RAM), plus 1.25 GiB staging margin on first form;
+    // override via GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB, =0 disables).
+    if (buf && cpu_dev_guard && host_free_before > 0 && host_total_sys > 0) {
+        const char * hr_env = getenv("GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB");
+        const size_t default_floor = std::min<size_t>(size_t(6656) << 20, host_total_sys / 3);
+        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(1280) << 20) : 0;
+        const size_t want_floor    = hr_env
+            ? (size_t) std::max(0, atoi(hr_env)) << 20
+            : std::min<size_t>(host_free_before > (size_t(512) << 20) ? host_free_before - (size_t(512) << 20) : host_free_before,
+                               default_floor + stage_margin);
+        if (want_floor > 0) {
+            for (int iter = 0; iter < 3 && buf; ++iter) {
+                size_t host_free_after = 0, host_total_tmp = 0;
+                ggml_backend_dev_memory(cpu_dev_guard, &host_free_after, &host_total_tmp);
+                // Only trim when s.buf actually spilled into Windows host RAM (host_free dropped > 256 MiB)
+                if (host_free_after + (size_t(192) << 20) >= want_floor || host_free_before <= host_free_after + (size_t(256) << 20)) {
+                    break;
+                }
+                const size_t deficit = want_floor - host_free_after;
+                const size_t pad     = size_t(384) << 20;
+                const size_t prev_spent = spent;
+                if (prev_spent <= deficit + pad) {
+                    break;
+                }
+                const size_t trimmed_budget = prev_spent - deficit - pad;
+                ggml_backend_buffer_free(buf);
+                buf = nullptr;
+                cur_scratch_slots = prompt_scratch ? n_expert : 0;
+                cur_scratch_half  = 0;
+                scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
+                size_slots(trimmed_budget);
+                apply_compact_scratch(trimmed_budget);
+                buf = build();
+                if (!buf && cur_scratch_slots < n_expert) {
+                    cur_scratch_slots = prompt_scratch ? n_expert : 0;
+                    cur_scratch_half  = 0;
+                    scratch_bytes = scratch_total_bytes_for(cur_scratch_slots, cur_scratch_half);
+                    size_slots(trimmed_budget);
+                    buf = build();
+                }
+                size_t host_free_now = 0;
+                ggml_backend_dev_memory(cpu_dev_guard, &host_free_now, &host_total_tmp);
+                LLAMA_LOG_WARN("[moe-pool] WDDM host-RAM spill guard (iter %d): host free %.2f -> %.2f GiB (< %.2f GiB floor); "
+                        "trimmed pool %.2f -> %.2f GiB (host free now %.2f GiB)\n",
+                        iter + 1, host_free_before / 1073741824.0, host_free_after / 1073741824.0,
+                        want_floor / 1073741824.0, prev_spent / 1073741824.0, spent / 1073741824.0,
+                        host_free_now / 1073741824.0);
+            }
+        }
+    }
+#endif
     if (!buf) { GGML_ABORT("[moe-pool] device allocation of %.2f GiB failed", spent / 1073741824.0); }
     s.scratch_slots = cur_scratch_slots;
     s.scratch_half = cur_scratch_half;

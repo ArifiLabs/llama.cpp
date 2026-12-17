@@ -900,8 +900,12 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        // Windows cannot partially unmap a MapViewOfFile view, but VirtualUnlock releases clean
+        // file-backed pages from the process working set to Standby so offloaded/reclaimed ranges
+        // immediately restore Windows Available MBytes instead of pinning multi-GiB dead pages.
+        if (addr && last > first && last <= size) {
+            llama_mmap::release_mapped_pages(static_cast<const char *>(addr) + first, last - first);
+        }
     }
 
     ~impl() {
