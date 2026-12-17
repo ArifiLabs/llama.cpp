@@ -1457,6 +1457,11 @@ private:
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
+        // Always propagate target context & PHOTON state into speculative params so prompt-copy
+        // / suffix-cascade works accurately even when no neural drafter is loaded (has_spec == false).
+        params_base.speculative.draft.ctx_tgt         = ctx_tgt;
+        params_base.speculative.draft.tgt_photon_open = params_base.photon_open;
+
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
             load_progress_callback(0.0f, &load_progress_spec);
@@ -5370,6 +5375,66 @@ private:
                             sum_ed += e * d;
                         }
                     }
+                    // ArifiLabs (SER7 voice-llm-arifi): exempt leading bracketed voice control/directive
+                    // tags like [mood:dry], [mood:manic], [expr:smirk] from token-1 entropy escalation.
+                    // Returns: 0 = not a leading control tag, 1 = inside open leading `[...`,
+                    //          2 = closed leading `[...]` tag(s) with no reply body text yet,
+                    //          3 = reply body text started after closed leading `[...]` tag(s).
+                    auto arifi_ra_leading_tag_state = [](const std::string & s, bool & has_directive_colon) -> int {
+                        has_directive_colon = false;
+                        size_t i = 0;
+                        const size_t n = s.size();
+                        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                            ++i;
+                        }
+                        if (i >= n || s[i] != '[') {
+                            return 0;
+                        }
+                        int closed_tags = 0;
+                        while (i < n && s[i] == '[') {
+                            ++i;
+                            const size_t start = i;
+                            bool tag_colon = false;
+                            bool closed    = false;
+                            while (i < n && (i - start) <= 48) {
+                                const unsigned char c = (unsigned char) s[i];
+                                if (c == ']') {
+                                    closed = (i > start);
+                                    ++i;
+                                    break;
+                                }
+                                if (c == ':') {
+                                    tag_colon = true;
+                                } else if (!(std::isalnum(c) || c == '_' || c == '-' || c == ' ' || c == '.' || c == ',' || c == '/')) {
+                                    return 0;
+                                }
+                                ++i;
+                            }
+                            if (!closed) {
+                                return (i == n && (i - start) <= 48) ? 1 : 0;
+                            }
+                            ++closed_tags;
+                            if (tag_colon) {
+                                has_directive_colon = true;
+                            }
+                            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                                ++i;
+                            }
+                        }
+                        if (closed_tags == 0) {
+                            return 0;
+                        }
+                        return (i >= n) ? 2 : 3;
+                    };
+
+                    const std::string next_probe_text = slot.ra_probe_text + result.text_to_send;
+                    bool ra_tag_has_colon = false;
+                    const int ra_tag_state = arifi_ra_leading_tag_state(next_probe_text, ra_tag_has_colon);
+                    const bool ra_in_control_tag =
+                        !slot.ra_seen_tool_trigger &&
+                        (ra_tag_state == 1 || ra_tag_state == 2) &&
+                        (int32_t) slot.ra_probe_buf.size() < plan.max_probe_tokens + 12;
+
                     const bool piece_has_non_ws = result.text_to_send.find_first_not_of(" \t\r\n") != std::string::npos;
                     if (sum_e > 0.0) {
                         const double log_sum_e = std::log(sum_e);
@@ -5378,7 +5443,7 @@ private:
                             sampled_lp = (float) ((double) logits[id] - lse);
                         }
                         entropy = (float) std::max(0.0, log_sum_e - sum_ed / sum_e);
-                        if (!slot.ra_seen_non_ws && !plan.trigger_first_tokens.empty()) {
+                        if (!slot.ra_seen_non_ws && !ra_in_control_tag && !plan.trigger_first_tokens.empty()) {
                             float best_trig_lp = -100.0f;
                             for (llama_token tt : plan.trigger_first_tokens) {
                                 if (tt >= 0 && tt < n_vocab && std::isfinite(logits[tt])) {
@@ -5388,17 +5453,78 @@ private:
                             slot.ra_tok1_trig_lp = best_trig_lp;
                         }
                     }
-                    if (piece_has_non_ws) {
+                    if (piece_has_non_ws && !ra_in_control_tag) {
                         slot.ra_seen_non_ws = true;
                     }
                 }
 
-                if (slot.ra_probe_buf.empty()) {
-                    slot.ra_min_lp  = sampled_lp;
-                    slot.ra_max_ent = entropy;
-                } else {
-                    slot.ra_min_lp  = std::min(slot.ra_min_lp, sampled_lp);
-                    slot.ra_max_ent = std::max(slot.ra_max_ent, entropy);
+                // Recompute leading control-tag state in outer scope (needed even when logits == nullptr)
+                bool ra_tag_colon_outer = false;
+                int ra_tag_state_outer = 0;
+                {
+                    const std::string next_probe_text = slot.ra_probe_text + result.text_to_send;
+                    size_t i = 0;
+                    const size_t n = next_probe_text.size();
+                    while (i < n && (next_probe_text[i] == ' ' || next_probe_text[i] == '\t' || next_probe_text[i] == '\r' || next_probe_text[i] == '\n')) {
+                        ++i;
+                    }
+                    if (i < n && next_probe_text[i] == '[') {
+                        int closed_tags = 0;
+                        bool valid = true;
+                        while (i < n && next_probe_text[i] == '[') {
+                            ++i;
+                            const size_t start = i;
+                            bool tag_colon = false;
+                            bool closed    = false;
+                            while (i < n && (i - start) <= 48) {
+                                const unsigned char c = (unsigned char) next_probe_text[i];
+                                if (c == ']') {
+                                    closed = (i > start);
+                                    ++i;
+                                    break;
+                                }
+                                if (c == ':') {
+                                    tag_colon = true;
+                                } else if (!(std::isalnum(c) || c == '_' || c == '-' || c == ' ' || c == '.' || c == ',' || c == '/')) {
+                                    valid = false;
+                                    break;
+                                }
+                                ++i;
+                            }
+                            if (!valid) {
+                                break;
+                            }
+                            if (!closed) {
+                                ra_tag_state_outer = (i == n && (i - start) <= 48) ? 1 : 0;
+                                valid = false;
+                                break;
+                            }
+                            ++closed_tags;
+                            if (tag_colon) {
+                                ra_tag_colon_outer = true;
+                            }
+                            while (i < n && (next_probe_text[i] == ' ' || next_probe_text[i] == '\t' || next_probe_text[i] == '\r' || next_probe_text[i] == '\n')) {
+                                ++i;
+                            }
+                        }
+                        if (valid && closed_tags > 0) {
+                            ra_tag_state_outer = (i >= n) ? 2 : 3;
+                        }
+                    }
+                }
+                const bool ra_exempt_control_tag =
+                    !slot.ra_seen_tool_trigger &&
+                    (ra_tag_state_outer == 1 || ra_tag_state_outer == 2) &&
+                    (int32_t) slot.ra_probe_buf.size() < plan.max_probe_tokens + 12;
+
+                if (!ra_exempt_control_tag) {
+                    if (slot.ra_probe_buf.empty() || !slot.ra_seen_non_ws) {
+                        slot.ra_min_lp  = sampled_lp;
+                        slot.ra_max_ent = entropy;
+                    } else {
+                        slot.ra_min_lp  = std::min(slot.ra_min_lp, sampled_lp);
+                        slot.ra_max_ent = std::max(slot.ra_max_ent, entropy);
+                    }
                 }
 
                 slot.ra_probe_text += result.text_to_send;
@@ -5431,11 +5557,17 @@ private:
 
                 // In --reasoning-auto tools mode (SER7 Item A), distinguish tool calls (trig=1) and
                 // hesitant tool/prose splits (trig=0, tok1_trig_lp >= -5.0, P(tool) >= ~0.67%) from
-                // decisive non-tool conversational prose (trig=0, tok1_trig_lp < -5.0). When the model
-                // decisively chose prose over calling any tool, do not escalate on normal lexical/style
-                // entropy (e.g. conversational openers or [mood:...] directives) and commit FAST
-                // immediately so speculative decoding engages on token 1. --reasoning-auto all keeps
-                // the full strict gate on prose so math/logic riddles still escalate.
+                // decisive non-tool conversational prose (trig=0, tok1_trig_lp < -5.0). Also exempt
+                // leading bracketed voice control/directive tags ([mood:...], [expr:...]): defer
+                // entropy escalation while the tag is open, and commit FAST in tools mode once a
+                // leading [key:val] voice directive closes without any tool trigger.
+                const bool tools_voice_directive_fast =
+                    plan.mode == COMMON_REASONING_AUTO_TOOLS &&
+                    plan.has_tools &&
+                    !slot.ra_seen_tool_trigger &&
+                    ra_tag_colon_outer &&
+                    (ra_tag_state_outer == 2 || ra_tag_state_outer == 3);
+
                 const bool tools_decisive_prose =
                     plan.mode == COMMON_REASONING_AUTO_TOOLS &&
                     plan.has_tools &&
@@ -5444,15 +5576,19 @@ private:
                     !plan.trigger_first_tokens.empty() &&
                     slot.ra_tok1_trig_lp < -5.0f;
 
-                const bool confident = tools_decisive_prose ||
+                const bool defer_control_tag = ra_exempt_control_tag && !tools_voice_directive_fast;
+
+                const bool confident = defer_control_tag || tools_voice_directive_fast || tools_decisive_prose ||
                     ((sampled_lp >= plan.logprob_thresh) && (entropy <= plan.entropy_thresh));
                 const bool is_eog    = llama_vocab_is_eog(vocab, id);
                 const int32_t n_probed = (int32_t) slot.ra_probe_buf.size();
-                const int32_t target_probe = tools_decisive_prose
+                const int32_t target_probe = (tools_decisive_prose || tools_voice_directive_fast)
                     ? n_probed
-                    : ((plan.has_tools && slot.ra_seen_tool_trigger)
-                        ? std::min<int32_t>(2, plan.max_probe_tokens)
-                        : plan.max_probe_tokens);
+                    : (defer_control_tag
+                        ? (n_probed + 1)
+                        : ((plan.has_tools && slot.ra_seen_tool_trigger)
+                            ? std::min<int32_t>(2, plan.max_probe_tokens)
+                            : plan.max_probe_tokens));
 
                 if (!confident) {
                     SLT_INF(slot, "[reasoning-auto] ESCALATE at tok=%d (mode=%d tools=%d trig=%d trig_lp=%.2f) lp=%.3f (thr=%.2f) H=%.3f (thr=%.2f) piece='%s'\n",
