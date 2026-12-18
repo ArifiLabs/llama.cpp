@@ -2001,6 +2001,28 @@ private:
                     { "action",   it.action },
                 });
             }
+            // Read-only MLA KV advisory: MLA architectures (1 KV head, >=16 Q heads, e.g. DeepSeek/GLM/Hy4)
+            // already compress KV 10-20x in-architecture; quantizing KV below F16 at <=256K saves minimal RAM
+            // while adding FlashAttention dequant overhead (-2.5% prefill, -4.8% decode on DeepSeek-V4.1 32K).
+            const bool is_mla_arch = model_tgt != nullptr &&
+                llama_model_n_head_kv(model_tgt) == 1 && llama_model_n_head(model_tgt) >= 16;
+            const bool kv_quantized = ggml_is_quantized(params_base.cache_type_k) || ggml_is_quantized(params_base.cache_type_v);
+            if (is_mla_arch && kv_quantized && n_ctx <= 262144) {
+                const char * e_adv = std::getenv("LLAMA_ARIFI_ADVISOR");
+                if (!(e_adv && e_adv[0] == '0' && e_adv[1] == '\0')) {
+                    const std::string title  = "Quantized KV cache on MLA architecture";
+                    const std::string detail = "MLA models already compress KV 10-20x in-architecture (~130 MiB F16 @ 32K); quantized KV saves minimal RAM while adding FlashAttention dequant overhead.";
+                    const std::string action = "If VRAM headroom allows, drop -ctk/-ctv (or use -ctk f16 -ctv f16) for lossless KV and +3-5% higher decode/prefill throughput.";
+                    LOG_INF("[arifi-advisor] INFO [kv]: %s -- %s | Tip: %s\n", title.c_str(), detail.c_str(), action.c_str());
+                    arifi_advisories.push_back(json {
+                        { "severity", "info" },
+                        { "category", "kv" },
+                        { "title",    title },
+                        { "detail",   detail },
+                        { "action",   action },
+                    });
+                }
+            }
         }
 
         return true;

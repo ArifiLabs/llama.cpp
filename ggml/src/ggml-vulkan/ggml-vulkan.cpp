@@ -22411,7 +22411,10 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             }
         }
         // ArifiLabs v1.2.5: fused INT8-CM1 MUL_MAT_ID_GATE_UP_SWIGLU for prefill widths (nei1 > wide_maxn).
-        if (arifi_mmid_cm1_gu_env() &&
+        // Skip for SWIGLU_CLAMP (e.g. DeepSeek-V4.1 IQ2_XXS/IQ2_XS -ub 512): dual-accumulator CM1-GU shrinks tiles
+        // and costs -1.35 tok/s on prefill, while decode idp_gu (above) keeps the full +4.1-5.5% decode win.
+        const bool is_clamped = (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP);
+        if (!is_clamped && arifi_mmid_cm1_gu_env() &&
             nei1 > gu_id_max_t && nei1 > 8 && nei1 > wide_maxn &&
             nei0 <= 0xffff && nei1 <= 0xffff &&
             gate_node->src[3] == nullptr && up_node->src[3] == nullptr &&
@@ -22426,7 +22429,7 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             }
         }
         // ArifiLabs v1.2.5: fused FP16-WMMA MUL_MAT_ID_GATE_UP_SWIGLU (with dual weight_scale folding) for NVFP4 prefill.
-        if (wmma_gu_enabled && arifi_mmid_cm1_gu_env() &&
+        if (!is_clamped && wmma_gu_enabled && arifi_mmid_cm1_gu_env() &&
             nei1 > gu_id_max_t && nei1 > 8 && nei1 > wide_maxn &&
             nei0 <= 0xffff && nei1 <= 0xffff &&
             ctx->device->coopmat_support && !ctx->device->coopmat2 && ctx->device->coopmat_acc_f32_support &&
@@ -22493,7 +22496,8 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             return 1;
         }
         // ArifiLabs v1.2.5: fused dense INT8-CM1 MUL_MAT_GATE_UP_SWIGLU for prefill widths (ne11 > max_cols).
-        if (arifi_mm_cm1_gu_env() &&
+        const bool is_clamped = (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP);
+        if (!is_clamped && arifi_mm_cm1_gu_env() &&
             gate_node->src[2] == nullptr && up_node->src[2] == nullptr &&
             gate_w->ne[2] == 1 && gate_w->ne[3] == 1 &&
             src1->ne[2] == 1 && src1->ne[3] == 1 &&
