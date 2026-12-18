@@ -217,6 +217,7 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_k_raw(int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -267,8 +268,43 @@ public:
     //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
     //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    struct kpool_cache_state {
+        struct entry {
+            std::vector<int32_t> members;
+            llama_pos pos0  = -1;
+            int32_t   ext_y = 0;
+            int32_t   ext_x = 0;
+            bool      valid = false;
+        };
+        std::vector<entry> slots;
+
+        void invalidate_all() {
+            for (auto & e : slots) {
+                e.valid = false;
+            }
+        }
+        void invalidate_from_pos(llama_pos p0, uint32_t kpool) {
+            if (p0 < 0) {
+                invalidate_all();
+                return;
+            }
+            const llama_pos cut = p0 - (llama_pos) kpool;
+            for (auto & e : slots) {
+                if (e.valid && e.pos0 >= cut) {
+                    e.valid = false;
+                }
+            }
+        }
+    };
+
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+    uint32_t count_kpool_dirty(const llama_ubatch * ubatch, uint32_t kpool, uint32_t n_kv,
+            const kpool_cache_state & cache) const;
+    void set_input_kpool_incr(ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_slots,
+            uint32_t dummy_slot, const llama_ubatch * ubatch, const slot_info & sinfo,
+            uint32_t kpool, uint32_t n_kv, kpool_cache_state & cache) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t n_kv_ctx = 0) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
@@ -466,6 +502,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool     is_full() const { return sinfos.empty(); }
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -503,6 +540,12 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
+    uint32_t count_kpool_dirty(const llama_ubatch * ubatch, uint32_t kpool,
+            const llama_kv_cache::kpool_cache_state & cache) const;
+    void set_input_kpool_incr(ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_slots,
+            uint32_t dummy_slot, const llama_ubatch * ubatch, uint32_t kpool,
+            llama_kv_cache::kpool_cache_state & cache) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // see llama_kv_cache::get_prev_tokens()

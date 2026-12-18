@@ -2082,6 +2082,19 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         result.block_rows = coopmat_block_rows;
     }
 
+    // ArifiLabs v1.3.0: HSK=576, HSV=512 (Hy4-Flash / DeepSeek MLA) exceeds 32 KiB AMDVLK LDS by ~916 B at
+    // num_subgroups=4 (Bc=64). Halving to num_subgroups=2 (Bc=32, row_split=2) requires subgroup_size<=32 so
+    // cols_per_iter = WorkGroupSize/row_split <= Bc (cols_per_thread >= 1), fitting in 24.2 KiB LDS and
+    // upgrading all 42 Hy4 layers from FA_SCALAR to FA_COOPMAT1 WMMA.
+    if (hsk > 512 && !ggml_vk_flash_attn_coopmat_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type) &&
+        (device->subgroup_size <= 32u || (device->subgroup_size_control && device->subgroup_min_size <= 32u))) {
+        result.block_rows = coopmat_block_rows;
+        result.block_cols = coopmat_block_cols * 2;
+        result.row_split = 2;
+        result.subgroup_size = std::min(device->subgroup_size, 32u);
+        result.workgroup_size = 2 * result.subgroup_size;
+    }
+
     // Br=32 spills registers, only prefill benefits
     // AMD proprietary driver crashes compiling the loop-indexed Qreg array
     result.q_in_regs = result.block_rows == coopmat_block_rows && device->vendor_id == VK_VENDOR_ID_AMD && n_rows >= 64 &&
@@ -15483,9 +15496,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const char * s = getenv("GGML_ARIFI_FA_MLA_GROUP");
         return !(s != nullptr && atoi(s) == 0);
     }();
+    const bool fa_cm1_mla_compact = N <= 8 &&
+        ((HSK == 512 && HSV == 512 && KV >= 64 && KV <= 2048) ||
+         (HSK == 576 && HSV == 512 && KV >= 64 && KV <= 4096));
+    const bool fa_cm1_mla_i32_sparse = mask_is_i32_idx && (HSK == 512 || HSK == 576) && HSV == 512 &&
+        fa_n_kv_max_hint > 0 && fa_n_kv_max_hint <= 4096;
     const bool fa_cm1_mla_group = fa_cm1_mla_group_env && tuning_params.path == FA_COOPMAT1 &&
-        N <= 8 && HSK == 512 && HSV == 512 && qk_ratio > max_gqa &&
-        max_gqa >= 16 && (qk_ratio % max_gqa) == 0 && KV >= 64 && KV <= 2048;
+        qk_ratio > max_gqa && max_gqa >= 16 && (qk_ratio % max_gqa) == 0 &&
+        (fa_cm1_mla_compact || fa_cm1_mla_i32_sparse);
     uint32_t gqa_group = qk_ratio <= max_gqa ? qk_ratio : 1;
     if (qk_ratio > max_gqa && (tuning_params.path == FA_COOPMAT2 || fa_cm1_mla_group)) {
         gqa_group = max_gqa;
@@ -33316,8 +33334,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     const uint32_t KV = (uint32_t) op->src[1]->ne[1];
                     const vk_fa_tuning_params tp = get_fa_tuning_params(device, HSK, HSV, 32, KV, nek2, op->src[1]->type, op->src[2]->type, f32acc, qk_ratio, false);
                     const uint32_t max_gqa = std::min(tp.block_rows, 32u);
+                    static const bool fa_cm1_mla_group_sup = [] {
+                        const char * s = getenv("GGML_ARIFI_FA_MLA_GROUP");
+                        return !(s != nullptr && atoi(s) == 0);
+                    }();
+                    const bool cm1_mla_ok = fa_cm1_mla_group_sup && tp.path == FA_COOPMAT1 &&
+                                            max_gqa >= 16 && (qk_ratio % max_gqa) == 0 &&
+                                            (HSK == 512 || HSK == 576) && HSV == 512 &&
+                                            op->src[3]->ne[0] <= 4096;
                     uint32_t gqa_group = qk_ratio <= max_gqa ? qk_ratio : 1;
-                    if (qk_ratio > max_gqa && tp.path == FA_COOPMAT2) {
+                    if (qk_ratio > max_gqa && (tp.path == FA_COOPMAT2 || cm1_mla_ok)) {
                         gqa_group = max_gqa;
                         while (qk_ratio % gqa_group != 0) {
                             --gqa_group;
@@ -33327,7 +33353,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                     const vk_fa_tuning_params gqa_tp = get_fa_tuning_params(device, HSK, HSV, gqa_group, KV, nek2, op->src[1]->type, op->src[2]->type, f32acc, qk_ratio, false);
-                    if (gqa_group > gqa_tp.block_rows) {
+                    if (gqa_group > gqa_tp.block_rows || (cm1_mla_ok && gqa_tp.path != FA_COOPMAT1)) {
                         return false;
                     }
                 }

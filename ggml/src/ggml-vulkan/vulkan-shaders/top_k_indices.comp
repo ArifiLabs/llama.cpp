@@ -135,7 +135,7 @@ void main() {
         out_base += chunk_tot;
     }
 
-    // 2. Compact live extra/tail cells right after pool picks
+    // 2. Compact live extra/tail cells right after pool picks (deduplicating padded repeats like Hy4 tail_idxs)
     for (uint i0 = 0u; i0 < n_extra; i0 += BLOCK_SIZE) {
         const uint i = i0 + tid;
         int  c   = -1;
@@ -143,7 +143,16 @@ void main() {
         if (i < n_extra) {
             c = data_e[e_offset + row * n_extra + i];
             if (c >= 0 && uint(c) < n_kv) {
-                cnt = 1u;
+                bool dup = false;
+                for (uint prev = 0u; prev < i; ++prev) {
+                    if (data_e[e_offset + row * n_extra + prev] == c) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    cnt = 1u;
+                }
             }
         }
 

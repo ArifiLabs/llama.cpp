@@ -71,14 +71,23 @@ public:
 
     llama_kv_cache * get_mla() const;
     llama_kv_cache * get_lid() const;
+    llama_kv_cache * get_pool() const;
+
+    bool has_kpool_cache() const { return kv_pool != nullptr; }
+    llama_kv_cache::kpool_cache_state & kpool_cache_mut() const { return kpool_cache; }
 
 private:
     // we keep indexer KV cache hparams instance here as llama_kv_cache stores only reference to it
     llama_hparams hparams_lid;
+    llama_hparams hparams_pool;
     const uint32_t n_stream  = 1;
+    uint32_t kpool_size = 0;
 
     std::unique_ptr<llama_kv_cache> kv_mla;
     std::unique_ptr<llama_kv_cache> kv_lid;
+    std::unique_ptr<llama_kv_cache> kv_pool;
+
+    mutable llama_kv_cache::kpool_cache_state kpool_cache;
 };
 
 class llama_kv_cache_dsa_context : public llama_memory_context_i {
@@ -124,8 +133,16 @@ public:
     const llama_kv_cache_context * get_mla() const;
     const llama_kv_cache_context * get_lid()  const;
 
+    bool          has_kpool_cache() const;
+    ggml_tensor * get_k_pool_raw(int32_t il) const;
+    uint32_t      get_kpool_dummy_slot() const;
+    uint32_t      count_kpool_dirty(const llama_ubatch & ubatch, uint32_t kpool) const;
+    void          set_input_kpool_incr(ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                          ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_slots,
+                          const llama_ubatch * ubatch, uint32_t kpool) const;
+
 private:
-    //llama_kv_cache_dsa * kv;
+    llama_kv_cache_dsa * kv_owner = nullptr;
 
     // the index of the next ubatch to process
     size_t i_next = 0;

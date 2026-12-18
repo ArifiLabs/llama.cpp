@@ -659,22 +659,33 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_hc_head(
     return build_hc_reduce(x, pre, -1);
 }
 
-// the pools of the indexer, rebuilt from the cells of the indexer cache for every ubatch
+// the pools of the indexer, incrementally cached in kv_pool when available (fallback: full rebuild)
 class llama_model_hy_v4_flash::llm_graph_input_pool : public llm_graph_input_i {
 public:
-    llm_graph_input_pool(const llama_kv_cache_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+    llm_graph_input_pool(const llama_kv_cache_dsa_context * mctx_dsa, uint32_t kpool) :
+        mctx_dsa(mctx_dsa), mctx(mctx_dsa->get_lid()), kpool(kpool) {}
     virtual ~llm_graph_input_pool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, kpool);
+        if (new_pool_slots != nullptr) {
+            mctx_dsa->set_input_kpool_incr(pool_idxs, pool_mask, tail_idxs,
+                    new_pool_idxs, new_pool_pos, new_pool_slots, ubatch, kpool);
+        } else {
+            mctx->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, kpool);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        mctx = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_lid();
+        mctx_dsa = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa();
+        mctx     = mctx_dsa->get_lid();
 
         bool res = true;
         res &= pool_idxs->ne[1] == n_pool(mctx, params.cparams.n_seq_max, kpool);
         res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
+        if (new_pool_slots != nullptr) {
+            const uint32_t n_dirty = mctx_dsa->count_kpool_dirty(params.ubatch, kpool);
+            res &= (int64_t) n_dirty <= new_pool_slots->ne[0];
+        }
         return res;
     }
 
@@ -683,33 +694,57 @@ public:
         return mctx->get_n_kv()/kpool + n_seq_max;
     }
 
-    ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]
-    ggml_tensor * pool_pos  = nullptr; // I32 [n_pool*n_pos_per_embd]
-    ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
-    ggml_tensor * tail_idxs = nullptr; // I32 [kpool, n_tokens]
+    static int64_t n_new_bucket(uint32_t n_dirty) {
+        if (n_dirty <= 4)   { return 4; }
+        if (n_dirty <= 16)  { return 16; }
+        if (n_dirty <= 136) { return 136; }
+        return (int64_t) n_dirty;
+    }
 
-    const llama_kv_cache_context * mctx;
+    ggml_tensor * pool_idxs      = nullptr; // I32 [kpool, n_pool]
+    ggml_tensor * pool_pos       = nullptr; // I32 [n_pool*n_pos_per_embd] (legacy fallback)
+    ggml_tensor * pool_mask      = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * tail_idxs      = nullptr; // I32 [kpool, n_tokens]
+    ggml_tensor * new_pool_idxs  = nullptr; // I32 [kpool*n_new_cap] (incremental cache)
+    ggml_tensor * new_pool_pos   = nullptr; // I32 [n_new_cap*n_pos_per_embd]
+    ggml_tensor * new_pool_slots = nullptr; // I64 [n_new_cap]
+
+    const llama_kv_cache_dsa_context * mctx_dsa;
+    const llama_kv_cache_context     * mctx;
     const uint32_t kpool;
 };
 
 llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::build_inp_pool(
         llm_graph_input_attn_k_dsa_iswa * inp_attn) {
-    const auto * mctx_lid = inp_attn->get_dsa()->mctx->get_lid();
+    const auto * mctx_dsa = inp_attn->get_dsa()->mctx;
+    const auto * mctx_lid = mctx_dsa->get_lid();
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const int64_t  n_pool = llm_graph_input_pool::n_pool(mctx_lid, cparams.n_seq_max, kpool);
 
-    auto inp = std::make_unique<llm_graph_input_pool>(mctx_lid, kpool);
+    auto inp = std::make_unique<llm_graph_input_pool>(mctx_dsa, kpool);
 
     inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool*hparams.n_pos_per_embd());
     inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_tokens);
 
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_pos);
     ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
+
+    if (mctx_dsa->has_kpool_cache()) {
+        const uint32_t n_dirty   = mctx_dsa->count_kpool_dirty(ubatch, kpool);
+        const int64_t  n_new_cap = llm_graph_input_pool::n_new_bucket(n_dirty);
+        inp->new_pool_idxs  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool * n_new_cap);
+        inp->new_pool_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_new_cap * hparams.n_pos_per_embd());
+        inp->new_pool_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new_cap);
+        ggml_set_input(inp->new_pool_idxs);
+        ggml_set_input(inp->new_pool_pos);
+        ggml_set_input(inp->new_pool_slots);
+    } else {
+        inp->pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool*hparams.n_pos_per_embd());
+        ggml_set_input(inp->pool_pos);
+    }
 
     return (llm_graph_input_pool *) res->add_input(std::move(inp));
 }
@@ -775,32 +810,46 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, iv, ig, 0), 2*n_idx, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_dsa->get_k_idxs_lid(), il));
 
-    // the members of every pool, from the cache this ubatch just wrote to
+    // the members of every pool (or only newly completed/dirty pools when incremental k-pool cache is enabled)
     ggml_tensor * k_lid = mctx_lid->get_k(ctx0, il);
     GGML_ASSERT(k_lid->ne[0] == 2*n_idx && k_lid->ne[1] == 1 && k_lid->ne[2] == n_kv && k_lid->ne[3] == 1);
     k_lid = ggml_view_2d(ctx0, k_lid, 2*n_idx, n_kv, k_lid->nb[2], 0);
 
-    ggml_tensor * rows = ggml_get_rows(ctx0, k_lid, ggml_reshape_1d(ctx0, inp_pool->pool_idxs, kpool*n_pool));
-    rows = ggml_reshape_3d(ctx0, rows, 2*n_idx, kpool, n_pool);
+    const bool use_kpool_cache = inp_pool->new_pool_slots != nullptr;
+    const int64_t n_work_pool  = use_kpool_cache ? inp_pool->new_pool_slots->ne[0] : n_pool;
+    ggml_tensor * work_idxs    = use_kpool_cache ? inp_pool->new_pool_idxs : ggml_reshape_1d(ctx0, inp_pool->pool_idxs, kpool*n_pool);
+    ggml_tensor * work_pos     = use_kpool_cache ? inp_pool->new_pool_pos  : inp_pool->pool_pos;
 
-    ggml_tensor * pv = ggml_view_3d(ctx0, rows, n_idx, kpool, n_pool, rows->nb[1], rows->nb[2], 0);
-    ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_idx, kpool, n_pool, rows->nb[1], rows->nb[2],
+    ggml_tensor * rows = ggml_get_rows(ctx0, k_lid, work_idxs);
+    rows = ggml_reshape_3d(ctx0, rows, 2*n_idx, kpool, n_work_pool);
+
+    ggml_tensor * pv = ggml_view_3d(ctx0, rows, n_idx, kpool, n_work_pool, rows->nb[1], rows->nb[2], 0);
+    ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_idx, kpool, n_work_pool, rows->nb[1], rows->nb[2],
             ggml_row_size(rows->type, n_idx));
 
     // per channel softmax over the members of the gate plus the member's position bias, then the weighted sum of the values
     ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
-    logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, n_idx, n_pool]
+    logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, n_idx, n_work_pool]
     // fold the pool axis into rows: soft_max maps ne[2] to a CUDA gridDim.y that caps at 65535
-    ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_idx*n_pool));
-    probs = ggml_reshape_3d(ctx0, probs, kpool, n_idx, n_pool);
+    ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_idx*n_work_pool));
+    probs = ggml_reshape_3d(ctx0, probs, kpool, n_idx, n_work_pool);
 
     pv = ggml_cont(ctx0, ggml_permute(ctx0, pv, 1, 0, 2, 3));
-    ggml_tensor * pooled = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pv)); // [1, n_idx, n_pool]
-    pooled = ggml_reshape_2d(ctx0, pooled, n_idx, n_pool);
+    ggml_tensor * pooled_work = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pv)); // [1, n_idx, n_work_pool]
+    pooled_work = ggml_reshape_2d(ctx0, pooled_work, n_idx, n_work_pool);
 
     // the pooled key is normed, then rotated at the position of its first member
-    pooled = build_norm(pooled, layer.indexer_comp_norm, nullptr, LLM_NORM_RMS, il);
-    pooled = build_indexer_rope(ggml_reshape_3d(ctx0, pooled, n_idx, 1, n_pool), inp_pool->pool_pos, n_idx, freq_base, il);
+    pooled_work = build_norm(pooled_work, layer.indexer_comp_norm, nullptr, LLM_NORM_RMS, il);
+    pooled_work = build_indexer_rope(ggml_reshape_3d(ctx0, pooled_work, n_idx, 1, n_work_pool), work_pos, n_idx, freq_base, il);
+
+    ggml_tensor * pooled = pooled_work;
+    if (use_kpool_cache) {
+        ggml_tensor * k_pool_raw = inp_dsa->mctx->get_k_pool_raw(il);
+        ggml_tensor * k_pool_2d  = ggml_view_2d(ctx0, k_pool_raw, n_idx, k_pool_raw->ne[1]*k_pool_raw->ne[2], k_pool_raw->nb[1], 0);
+        ggml_tensor * work_2d    = ggml_reshape_2d(ctx0, pooled_work, n_idx, n_work_pool);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, k_pool_2d, work_2d, inp_pool->new_pool_slots));
+        pooled = ggml_view_3d(ctx0, k_pool_raw, n_idx, 1, n_pool, k_pool_raw->nb[1], k_pool_raw->nb[1], 0);
+    }
     cb(pooled, "indexer_pool_k", il);
 
     ggml_tensor * weights = build_lora_mm(layer.indexer_proj, cur);
@@ -830,6 +879,13 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     }
 
     if (cparams.fused_top_k_mask) {
+        if (cparams.fused_top_k_indices && cparams.flash_attn) {
+            ggml_tensor * sel = ggml_top_k_indices(ctx0, n_kv, top_k, score, inp_pool->pool_idxs, tail);
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
+            cb(sel, "indexer_sel", il);
+
+            return sel;
+        }
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
@@ -937,6 +993,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
 
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+
+        if (sel->type == GGML_TYPE_I32) {
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1] / k->ne[3], 1, k->ne[3]);
+        }
 
         attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale,
                 nullptr, nullptr, il);

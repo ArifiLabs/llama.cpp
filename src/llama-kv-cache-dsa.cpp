@@ -27,7 +27,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const layer_filter_cb & filter_mla,
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse) :
-    hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
+    hparams_lid(model.hparams), hparams_pool(model.hparams), n_stream(unified ? 1 : n_seq_max),
+    kpool_size(model.hparams.indexer_kpool) {
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
 
@@ -61,11 +62,32 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
+
+    static const bool hy4_kpool_cache_on = [] {
+        const char * s = getenv("GGML_ARIFI_HY4_KPOOL_CACHE");
+        return !(s != nullptr && atoi(s) == 0);
+    }();
+    if (hy4_kpool_cache_on && model.hparams.indexer_kpool > 0) {
+        std::fill(hparams_pool.n_head_kv_arr.begin(), hparams_pool.n_head_kv_arr.end(), 1);
+        hparams_pool.n_embd_head_k_full = model.hparams.indexer_head_size;
+        std::fill(hparams_pool.rope_pattern.begin(), hparams_pool.rope_pattern.end(), 0);
+        std::iota(hparams_pool.kv_source_impl.begin(), hparams_pool.kv_source_impl.end(), 0);
+
+        const uint32_t pool_cap = GGML_PAD(kv_size / model.hparams.indexer_kpool + n_seq_max + 4, 256);
+        LLAMA_LOG_INFO("%s: creating incremental k-pool cache (F16), size = %u pools (kill-switch: GGML_ARIFI_HY4_KPOOL_CACHE=0)\n",
+                __func__, pool_cap);
+
+        kv_pool = std::make_unique<llama_kv_cache>(
+                model, no_alloc, hparams_pool, GGML_TYPE_F16, type_v,
+                v_trans, offload, unified, pool_cap, n_seq_max,
+                0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr, "", true);
+    }
 }
 
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);
+    kpool_cache.invalidate_all();
 }
 
 bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -73,6 +95,11 @@ bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 
     res = res & kv_mla->seq_rm(seq_id, p0, p1);
     res = res & kv_lid->seq_rm(seq_id, p0, p1);
+    if (p1 >= 0) {
+        kpool_cache.invalidate_all();
+    } else {
+        kpool_cache.invalidate_from_pos(p0, kpool_size);
+    }
 
     return res;
 }
@@ -80,21 +107,25 @@ bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
 void llama_kv_cache_dsa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_mla->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_lid->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    kpool_cache.invalidate_all();
 }
 
 void llama_kv_cache_dsa::seq_keep(llama_seq_id seq_id) {
     kv_mla->seq_keep(seq_id);
     kv_lid->seq_keep(seq_id);
+    kpool_cache.invalidate_all();
 }
 
 void llama_kv_cache_dsa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     kv_mla->seq_add(seq_id, p0, p1, shift);
     kv_lid->seq_add(seq_id, p0, p1, shift);
+    kpool_cache.invalidate_all();
 }
 
 void llama_kv_cache_dsa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_mla->seq_div(seq_id, p0, p1, d);
     kv_lid->seq_div(seq_id, p0, p1, d);
+    kpool_cache.invalidate_all();
 }
 
 llama_pos llama_kv_cache_dsa::seq_pos_min(llama_seq_id seq_id) const {
@@ -109,6 +140,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_mla->memory_breakdown();
     for (const auto & buft_size : kv_lid->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
+    }
+    if (kv_pool) {
+        for (const auto & buft_size : kv_pool->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
     }
     return mb;
 }
@@ -181,9 +217,11 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
 
     try {
         kv_lid->state_read(io, seq_id, flags);
+        kpool_cache.invalidate_all();
     } catch (...) {
         // the MLA part is already restored - undo it, so that a failed restore leaves nothing behind
         kv_mla->state_clear(seq_id);
+        kpool_cache.invalidate_all();
 
         throw;
     }
@@ -197,6 +235,10 @@ llama_kv_cache * llama_kv_cache_dsa::get_lid() const {
     return kv_lid.get();
 }
 
+llama_kv_cache * llama_kv_cache_dsa::get_pool() const {
+    return kv_pool.get();
+}
+
 //
 // llama_kv_cache_dsa_context
 //
@@ -205,6 +247,7 @@ llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(llama_memory_status statu
 
 llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(
         llama_kv_cache_dsa * kv) :
+    kv_owner(kv),
     ctx_mla(kv->get_mla()->init_full()),
     ctx_lid(kv->get_lid()->init_full()),
     status(llama_memory_status_combine(ctx_mla->get_status(), ctx_lid->get_status())) {
@@ -214,6 +257,7 @@ llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(
         llama_kv_cache_dsa * kv,
         llama_context * lctx,
         bool optimize) :
+    kv_owner(kv),
     ctx_mla(kv->get_mla()->init_update(lctx, optimize)),
     ctx_lid(kv->get_lid()->init_update(lctx, optimize)),
     status(llama_memory_status_combine(ctx_mla->get_status(), ctx_lid->get_status())) {
@@ -224,6 +268,7 @@ llama_kv_cache_dsa_context::llama_kv_cache_dsa_context(
         slot_info_vec_t sinfos_mla,
         slot_info_vec_t sinfos_lid,
         std::vector<llama_ubatch> ubatches) :
+    kv_owner(kv),
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_mla(new llama_kv_cache_context(kv->get_mla(), std::move(sinfos_mla), this->ubatches)),
@@ -277,4 +322,38 @@ const llama_kv_cache_context * llama_kv_cache_dsa_context::get_lid()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_lid.get());
+}
+
+bool llama_kv_cache_dsa_context::has_kpool_cache() const {
+    return kv_owner != nullptr && kv_owner->has_kpool_cache();
+}
+
+ggml_tensor * llama_kv_cache_dsa_context::get_k_pool_raw(int32_t il) const {
+    assert(has_kpool_cache());
+    return kv_owner->get_pool()->get_k_raw(il);
+}
+
+uint32_t llama_kv_cache_dsa_context::get_kpool_dummy_slot() const {
+    assert(has_kpool_cache());
+    return kv_owner->get_pool()->get_size() - 1;
+}
+
+uint32_t llama_kv_cache_dsa_context::count_kpool_dirty(const llama_ubatch & ubatch, uint32_t kpool) const {
+    assert(has_kpool_cache());
+    const auto * lid = get_lid();
+    if (lid->is_full()) {
+        // sched_reserve dummy ubatch: bound compute buffer to one ubatch's worth of new pools
+        return std::max<uint32_t>(16u, (ubatch.n_tokens + kpool - 1) / kpool + 4u);
+    }
+    return lid->count_kpool_dirty(&ubatch, kpool, kv_owner->kpool_cache_mut());
+}
+
+void llama_kv_cache_dsa_context::set_input_kpool_incr(
+        ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_slots,
+        const llama_ubatch * ubatch, uint32_t kpool) const {
+    assert(has_kpool_cache());
+    get_lid()->set_input_kpool_incr(pool_idxs, pool_mask, tail_idxs,
+            new_pool_idxs, new_pool_pos, new_pool_slots,
+            get_kpool_dummy_slot(), ubatch, kpool, kv_owner->kpool_cache_mut());
 }
