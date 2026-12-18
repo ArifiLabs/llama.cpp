@@ -2319,10 +2319,16 @@ static void pool_form() {
         // resident experts in the pool for DeepSeek-V4.1 & GLM-5.3 prefill/decode throughput.
         const size_t default_floor = std::clamp<size_t>(host_total_sys / 8, size_t(2560) << 20, size_t(3072) << 20);
         const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(512) << 20) : 0;
+        // When llama_moe_pool_fit() re-forms the pool before sched_reserve() allocates a large (>1.5 GiB)
+        // long-context compute buffer (256K-1M), include that upcoming allocation in the WDDM host-RAM floor
+        // so sched_reserve() spilling past carved UMA VRAM cannot drain host Available MBytes to OOM.
+        const size_t compute_margin = (s.defer_fill && s.min_reserve > (size_t(1536) << 20))
+            ? (s.min_reserve - (size_t(512) << 20))
+            : 0;
         const size_t want_floor    = hr_env
             ? (size_t) std::max(0, atoi(hr_env)) << 20
             : std::min<size_t>(host_free_before > (size_t(512) << 20) ? host_free_before - (size_t(512) << 20) : host_free_before,
-                               default_floor + stage_margin);
+                               default_floor + stage_margin + compute_margin);
         if (want_floor > 0) {
             for (int iter = 0; iter < 3 && buf; ++iter) {
                 size_t host_free_after = 0, host_total_tmp = 0;
