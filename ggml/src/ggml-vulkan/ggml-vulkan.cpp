@@ -15473,11 +15473,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
     // Upstream #33267: group Q heads per workgroup when GQA/MLA ratio exceeds tile rows (e.g. MLA 64/128 heads).
-    // Verified on RDNA3.5 890M (FA_COOPMAT1, 16 CUs): collapsing 64/128 MLA heads into workgroups_y=4..8 forces
-    // split_k=8 on N=1 vs split_k=1 on speculative N=6, regressing GLM-5.3 (-8%..-22%) & DSv4.1 (-10%..-16%)
-    // and breaking TOKENS_EXACT parity. Gate qk_ratio > max_gqa grouping to FA_COOPMAT2 where it wins 3.3x.
+    // On RDNA3.5 890M (FA_COOPMAT1, 16 CUs), unguarded split_k=8 on N=1 vs split_k=1 on N=6 broke TOKENS_EXACT
+    // parity and regressed dense MLA. However, when HSK==512, HSV==512 (e.g. DeepSeek-V4.1 absorbed/sparse MLA
+    // q(512,1,64,ne3), k(512,768,1,ne3)) fits Br=16 FA_COOPMAT1 LDS (31.6 KiB <= 32 KiB) and split_k is locked
+    // to 1 at KV <= 2048, grouping 16 Q heads per WMMA tile eliminates 16x redundant K/V dequantization and upgrades
+    // FA_SCALAR (Br=1) -> FA_COOPMAT1 (Br=16 WMMA) with 100% N=1/N=6/prefill parity.
+    // Kill-switch: GGML_ARIFI_FA_MLA_GROUP=0.
+    static const bool fa_cm1_mla_group_env = [] {
+        const char * s = getenv("GGML_ARIFI_FA_MLA_GROUP");
+        return !(s != nullptr && atoi(s) == 0);
+    }();
+    const bool fa_cm1_mla_group = fa_cm1_mla_group_env && tuning_params.path == FA_COOPMAT1 &&
+        N <= 8 && HSK == 512 && HSV == 512 && qk_ratio > max_gqa &&
+        max_gqa >= 16 && (qk_ratio % max_gqa) == 0 && KV >= 64 && KV <= 2048;
     uint32_t gqa_group = qk_ratio <= max_gqa ? qk_ratio : 1;
-    if (qk_ratio > max_gqa && tuning_params.path == FA_COOPMAT2) {
+    if (qk_ratio > max_gqa && (tuning_params.path == FA_COOPMAT2 || fa_cm1_mla_group)) {
         gqa_group = max_gqa;
         while (qk_ratio % gqa_group != 0) {
             --gqa_group;
@@ -15486,13 +15496,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     bool sparse_prefill_gqa = false;
     bool prefill_gqa = false;
+    bool cm1_mla_grouped = false;
     if ((N <= 8 || photon_dense_pre || (!kv_rows && (sparse_prefill_gqa = ggml_vk_fa_sparse_prefill_gqa(dst, mask, k, v, k_type_eff, v_type_eff, KV, nem0, ctx->device->coopmat2)))) &&
         gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         vk_fa_tuning_params gqa_tp = fa_tune(gqa_group);
         // Retuning can shrink the tile to fit in shared memory.
-        if (gqa_group <= gqa_tp.block_rows) {
+        if (gqa_group <= gqa_tp.block_rows && (!fa_cm1_mla_group || gqa_tp.path == FA_COOPMAT1)) {
             prefill_gqa = sparse_prefill_gqa;
+            cm1_mla_grouped = fa_cm1_mla_group;
             tuning_params = gqa_tp;
             gqa_ratio = gqa_group;
             N = gqa_ratio;
@@ -15735,13 +15747,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
     }
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
-        // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
-        const bool cm2_decode_k = tp.path == FA_COOPMAT2 &&
+        // CM1 (non-flip) and CM2 decoded K/V strides count whole blocks (staged via dequantize4) and do not need to be multiples of eight blocks.
+        const bool decoded_kv_path = (tp.path == FA_COOPMAT2 || (tp.path == FA_COOPMAT1 && !tp.flip));
+        const bool decode_k_ok = decoded_kv_path &&
                                  k_type_eff != GGML_TYPE_F16 && k_type_eff != GGML_TYPE_BF16;
-        const bool cm2_decode_v = tp.path == FA_COOPMAT2 &&
+        const bool decode_v_ok = decoded_kv_path &&
                                  v_type_eff != GGML_TYPE_F16 && v_type_eff != GGML_TYPE_BF16;
         return (KV % tp.block_cols) == 0 && (q_stride_eff & 7) == 0 &&
-               (cm2_decode_k || (k_stride & 7) == 0) && (cm2_decode_v || (v_stride & 7) == 0);
+               (decode_k_ok || (k_stride & 7) == 0) && (decode_v_ok || (v_stride & 7) == 0);
     };
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
@@ -15950,8 +15963,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1) {
-        const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * 2;
-        split_k = std::max(1u, target_wgs / ((fa_split_n1 ? 1u : workgroups_x) * workgroups_y * workgroups_z));
+        if (cm1_mla_grouped) {
+            // Keep split_k=1 across N=1, N=6 verify, and N=512 compact sparse MLA prefill for exact parity & zero reduce overhead.
+            split_k = 1u;
+        } else {
+            const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * 2;
+            split_k = std::max(1u, target_wgs / ((fa_split_n1 ? 1u : workgroups_x) * workgroups_y * workgroups_z));
+        }
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = (fa_split_n1 ? 1u : Tr) * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
@@ -22511,7 +22529,7 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             }
         }
         // ArifiLabs v1.2.5: fused dense/shared-expert FP16-WMMA MUL_MAT_GATE_UP_SWIGLU (with scalar weight_scale folding) for NVFP4 prefill.
-        if (wmma_gu_enabled && arifi_mm_cm1_gu_env() &&
+        if (!is_clamped && wmma_gu_enabled && arifi_mm_cm1_gu_env() &&
             gate_w->ne[2] == 1 && gate_w->ne[3] == 1 &&
             src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ctx->device->coopmat_support && !ctx->device->coopmat2 && ctx->device->coopmat_acc_f32_support &&

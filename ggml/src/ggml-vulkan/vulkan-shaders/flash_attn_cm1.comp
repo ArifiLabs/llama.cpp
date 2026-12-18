@@ -70,10 +70,17 @@ shared ACC_TYPE slope[Br];
 // lane-301 lever 1: sparse gather column of each tile slot, resolved once per tile (-1 = inactive slot)
 shared int sparseColSh[USE_SPARSE ? Bc : 1];
 
-// lane-301 lever 1: sparse K 16-dim slices double-buffered in kvsh; the next slice is loaded into registers during this slice's coopmat
+// lane-301 lever 1 + ArifiLabs v1.3.0: double-buffer K 16-dim slices in kvsh for both sparse and quantized K
+// (USE_DECODE_K) so the next slice's VMEM load + dequant overlaps this slice's coopMatMulAdd and barriers drop 2x.
 const uint32_t K_PRE_N = Bc * MatBr / 4 / WorkGroupSize;
+#if !defined(BFLOAT16)
+const uint32_t K_DBUF_DECODE_K = USE_DECODE_K ? 1u : 0u;
+#else
+const uint32_t K_DBUF_DECODE_K = 0u;
+#endif
 // no && here: glslang lowers a spec-constant && chain to an OpPhi outside any function (invalid SPIR-V)
-const uint32_t K_DBUF_U = (USE_SPARSE ? 1u : 0u) * (SHMEM_STAGING == 0 ? 1u : 0u) * ((Bc * MatBr / 4) % WorkGroupSize == 0 ? 1u : 0u) *
+const uint32_t K_DBUF_NEED = (USE_SPARSE ? 1u : 0u) + K_DBUF_DECODE_K;
+const uint32_t K_DBUF_U = (K_DBUF_NEED > 0u ? 1u : 0u) * (SHMEM_STAGING == 0 ? 1u : 0u) * ((Bc * MatBr / 4) % WorkGroupSize == 0 ? 1u : 0u) *
                           (K_PRE_N > 0 ? 1u : 0u) * (vsh_stride >= 2 * kvsh_stride ? 1u : 0u);
 const bool K_DBUF = K_DBUF_U != 0;
 
@@ -91,9 +98,9 @@ FLOAT_TYPEV4 k_slice_load(const bool kv_active, const uint32_t kcol, const uint3
     if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
         if (USE_DECODE_K) {
-            uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
-            uint ib = coord / BLOCK_SIZE_K;
-            uint iqs = (coord % BLOCK_SIZE_K);
+            const uint elem = d * 16 + col_vec * 4;
+            const uint ib = kcol * k_stride + elem / BLOCK_SIZE_K;
+            const uint iqs = elem % BLOCK_SIZE_K;
             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
         } else
 #endif
@@ -487,9 +494,9 @@ void fa_main() {
                     if (kv_active && (HSK == HSK_pad || d < HSK / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_K) {
-                            uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
-                            uint ib = coord / BLOCK_SIZE_K;
-                            uint iqs = (coord % BLOCK_SIZE_K);
+                            const uint elem = 4 * d;
+                            const uint ib = kcol * k_stride + elem / BLOCK_SIZE_K;
+                            const uint iqs = elem % BLOCK_SIZE_K;
                             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                         } else
 #endif
@@ -526,7 +533,7 @@ void fa_main() {
         }
         uint32_t k_rows[(Bc * MatBr / 4 + WorkGroupSize - 1) / WorkGroupSize];
         bool k_act[k_rows.length()];
-        if (USE_KV_ROWS && SHMEM_STAGING == 0) {
+        if (!K_DBUF && USE_KV_ROWS && SHMEM_STAGING == 0) {
             [[unroll]] for (uint32_t i = 0; i < k_rows.length(); ++i) {
                 const uint32_t row = (i * WorkGroupSize + tid) / (MatBr / 4);
                 k_act[i] = row < Bc && fa_kv_index(j * Bc + row, k_rows[i]);
@@ -574,9 +581,9 @@ void fa_main() {
                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
                             if (USE_DECODE_K) {
-                                uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
-                                uint ib = coord / BLOCK_SIZE_K;
-                                uint iqs = (coord % BLOCK_SIZE_K);
+                                const uint elem = d * 16 + col_vec * 4;
+                                const uint ib = kcol * k_stride + elem / BLOCK_SIZE_K;
+                                const uint iqs = elem % BLOCK_SIZE_K;
                                 K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                             } else
 #endif
@@ -802,9 +809,9 @@ void fa_main() {
                     if (kv_active && !v_dead && (HSV == HSV_pad || d < HSV / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
-                            uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
-                            uint ib = coord / BLOCK_SIZE_V;
-                            uint iqs = (coord % BLOCK_SIZE_V);
+                            const uint elem = 4 * d;
+                            const uint ib = v_row * v_stride + elem / BLOCK_SIZE_V;
+                            const uint iqs = elem % BLOCK_SIZE_V;
                             V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
                         } else
 #endif
@@ -867,11 +874,10 @@ void fa_main() {
                     }
                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
 
-                    const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
-                    const uint ib = coord / BLOCK_SIZE_V;
-                    const uint iqs = coord % BLOCK_SIZE_V;
+                    const uint ib = v_row * v_stride + v_col / BLOCK_SIZE_V;
+                    const uint iqs = v_col % BLOCK_SIZE_V;
 
-                    if ((GATHER_KV ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) &&
+                    if (v_col < HSV && (GATHER_KV ? kv_active : (!KV_bounds_check || v_row < KV)) &&
                         (!zero_dead_v || colLiveSh[row] == j + 1)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
