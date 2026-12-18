@@ -10650,19 +10650,26 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
         return 1;
     }();
     const bool rdna3_cm1_int_allowed = !(ctx->device->architecture == AMD_RDNA3 && !arifi_rdna3_cm1_int_env(ctx->device));
-    const bool iq4xs_verify_cm1 = src0_type == GGML_TYPE_IQ4_XS && ctx->device->architecture == AMD_RDNA3 &&
+    const bool iq4xs_verify_cm1 = !for_fused_gu && src0_type == GGML_TYPE_IQ4_XS && ctx->device->architecture == AMD_RDNA3 &&
                                   iq4xs_cm1_hybrid > 0 && ne10 < 2 * ne01 &&
                                   (iq4xs_cm1_hybrid >= 2 ? (ne11 >= 9) : (ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n));
-    const bool q4k_verify_cm1   = src0_type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
+    const bool q4k_verify_cm1   = !for_fused_gu && src0_type == GGML_TYPE_Q4_K && ctx->device->architecture == AMD_RDNA3 &&
                                   iq4xs_cm1_hybrid > 0 && ne10 >= 2 * ne01 &&
                                   ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
     static const int iq3s_cm1_mode = [] {
         const char * e = getenv("GGML_ARIFI_IQ3S_CM1");
         if (e != nullptr && *e) { return atoi(e); }
-        return 1; // default ON (1 = n >= cm1_int_min_n; 2 = all n >= 9; 0 = off)
+        return 2; // ArifiLabs v1.3.0: default 2 (all n >= 9 unfused: +35% on IQ3_S n=16 DSpine verify, -35ms/step Q27B)
+    }();
+    static const bool iq_verify_cm1_en = [] {
+        const char * e = getenv("GGML_ARIFI_IQ_VERIFY_CM1");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
     }();
     const bool iq3s_cm1_skip = src0_type == GGML_TYPE_IQ3_S && iq3s_cm1_mode == 0;
-    const bool iq3s_verify_cm1 = src0_type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2 && ne11 >= 9;
+    const bool is_sub4_iq_cm1 = (src0_type == GGML_TYPE_IQ3_XXS || src0_type == GGML_TYPE_IQ2_S);
+    const bool iq3s_verify_cm1 = !for_fused_gu && ne11 >= 9 &&
+        ((src0_type == GGML_TYPE_IQ3_S && iq3s_cm1_mode >= 2) ||
+         (is_sub4_iq_cm1 && iq_verify_cm1_en && ctx->device->architecture == AMD_RDNA3));
     static const int q5k_cm1_env = [] {
         const char * e = getenv("GGML_ARIFI_Q5K_CM1");
         return (e != nullptr && *e) ? atoi(e) : -1;
@@ -13515,8 +13522,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                     }();
                     const bool is_k16 = (src0->type == GGML_TYPE_Q2_K || src0->type == GGML_TYPE_Q3_K);
                     const uint64_t full_stride = is_k16 ? 1024ULL : 2048ULL;
+                    const uint64_t max_sub_k   = is_k16 ? 1792ULL : 3584ULL;
                     const bool want_gu_sub = pw == DMMV_WG_SIZE_SUBGROUP && moe_gu_sub_mode > 0 &&
-                        (moe_gu_sub_mode >= 2 || ne00 <= full_stride / 2 || (ne00 % full_stride) != 0);
+                        (moe_gu_sub_mode >= 2 || (ne00 <= max_sub_k && (ne00 <= full_stride / 2 || (ne00 % full_stride) != 0)));
                     vk_pipeline sub_cand = want_gu_sub
                         ? (packed_bn == 8 ? ctx->device->pipeline_dequant_mul_mat_vec_idp8_gu_q8_1_f32_sub[src0->type]
                                           : ctx->device->pipeline_dequant_mul_mat_vec_idp_gu_q8_1_f32_sub[src0->type])
@@ -14397,7 +14405,9 @@ static bool ggml_vk_can_use_bitplane_lmhead(const ggml_backend_vk_context * ctx,
     }
     static const uint32_t env_type_mask = [] {
         const char * e = getenv("GGML_ARIFI_BITPLANE_TYPES");
-        if (!e || e[0] == '\0') { return 0x7u; }
+        // Default Q8_0 + Q6_K only: Q5_K (5.5 bpw vs 4.5 bpw sidecar) needs <=0.20% survivors to break even,
+        // causing wasted 365+ MiB VRAM repack + step-1 auto-decline stalls on Q5_K LM heads (e.g. DeepSeek-V4.1).
+        if (!e || e[0] == '\0') { return 0x3u; }
         std::string s(e);
         uint32_t m = 0u;
         if (s.find("q8_0") != std::string::npos || s.find("Q8_0") != std::string::npos) { m |= 1u; }
@@ -16800,7 +16810,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     scale,
                     photon_qsa ? logf(photon_param) : 0.0f,
                     photon_bank->cap_sblks,
-                    (photon_n_blks >= 64u && ([] { const char * s = getenv("GGML_ARIFI_PHOTON_SUPER_HULL"); return !(s && s[0] == '0'); }())) ? 1u : 0u,
+                    (photon_n_blks >= 256u && ([] { const char * s = getenv("GGML_ARIFI_PHOTON_SUPER_HULL"); return !(s && s[0] == '0'); }())) ? 1u : 0u,
                 };
                 const uint32_t atom_wg_z = use_photon_q2
                                          ? (CEIL_DIV((uint32_t)neq1, 2u) * (uint32_t)neq3)
@@ -30988,10 +30998,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         node_is_heavy_prefill = true;
                     }
                 } else if (cur_node->op == GGML_OP_MUL_MAT_ID && cur_node->src[0] != nullptr &&
-                           cur_node->ne[2] >= 512) {
-                    // Prefill sub-4-bit MoE dequant + scattered expert loads (n_tokens = cur_node->ne[2] >= 512;
+                           cur_node->ne[2] >= 1024) {
+                    // Prefill sub-4-bit MoE dequant + scattered expert loads at -ub >= 1024 (n_tokens = cur_node->ne[2];
                     // NOTE: src[1]->ne[1] is 1 or n_expert_used, NOT n_tokens!) can exceed WDDM 2s TDR when
-                    // stacked without fence drains. Decode/verify (ne[2] <= 16) stays 100% unweighted / zero stalls.
+                    // stacked without fence drains. Smaller -ub 512 (already half FLOPs & NVMe-paced on giant MoEs)
+                    // and decode/verify (ne[2] <= 16) stay unweighted with zero fence-drain stalls.
                     switch (cur_node->src[0]->type) {
                         case GGML_TYPE_IQ1_S:
                         case GGML_TYPE_IQ1_M:
