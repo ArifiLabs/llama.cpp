@@ -186,6 +186,7 @@ layout (push_constant) uniform parameter
     uint n_experts;
     uint row_ids_offset;
     uint weight_scale_mode;
+    float glu_limit;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -207,6 +208,7 @@ layout (push_constant) uniform parameter
     uint div_Ls0;
     uint div_Ls1;
     uint weight_scale_mode;
+    float glu_limit;
 #endif
 } p;
 
@@ -632,8 +634,12 @@ void main() {
 #endif
         [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; ++j) {
             [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
-                const float g = float(sums[j][i])    * ws_g;
-                const float u = float(sums_up[j][i]) * ws_u;
+                float g = float(sums[j][i])    * ws_g;
+                float u = float(sums_up[j][i]) * ws_u;
+                if (p.glu_limit > 0.0f) {
+                    g = min(g, p.glu_limit);
+                    u = clamp(u, -p.glu_limit, p.glu_limit);
+                }
                 sums[j][i] = ACC_TYPE(g / (1.0f + exp(-g)) * u);
             }
         }

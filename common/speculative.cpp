@@ -1079,7 +1079,7 @@ struct arifi_draft_vocab_ctrl {
         return extra_len > 0 && t >= extra_beg && t < extra_beg + extra_len;
     }
 
-    void init(const llama_model * model_tgt, uint32_t n_seq, bool allow_dual_slice = false, bool is_small_ar_mtp = false) {
+    void init(const llama_model * model_tgt, uint32_t n_seq, bool allow_dual_slice = false, bool is_small_ar_mtp = false, bool is_dfly2 = false) {
         seq_full.assign(n_seq, 0);
         high_hits.assign(n_seq, 0);
         base_cap        = 0;
@@ -1189,18 +1189,23 @@ struct arifi_draft_vocab_ctrl {
 
         const uint64_t n_params_tgt = llama_model_n_params(model_tgt);
         const bool is_moe_tgt = arifi_model_is_moe(model_tgt);
-        // On giant >=100B MoE targets (130-500 ms/step: Qwen3.8-125B, Hy4-220B, GLM-5.3-460B, DeepSeek-V4.1-763B),
+        // On giant >=100B MoE targets (130-500 ms/step: Qwen3.8-125B, Hy4-220B, GLM-5.3-460B),
         // full draft vocab avoids top-k competitor distortion & out-of-cap stop-token misses (+11.8% acc Q125, +26.5% GLM 64K).
-        if (n_params_tgt >= 100ULL * 1000ULL * 1000ULL * 1000ULL) {
+        // Exception: >=500B DFly2 targets with <=128K-class vocabs (e.g. DeepSeek-V4.1-763B: shared Q5_K 129280x5120 LM head =
+        // 28.5 ms/step across 5 draft tokens) keep 98304 ASCII-cliff cap (+0.27 tok/s @ 32K, 100% acc, bit-exact SHA).
+        const bool giant_dfly2_128k = (is_dfly2 && n_params_tgt >= 500ULL * 1000ULL * 1000ULL * 1000ULL && n_vocab <= 131072);
+        if (n_params_tgt >= 100ULL * 1000ULL * 1000ULL * 1000ULL && !giant_dfly2_128k) {
             return;
         }
         const bool small_tgt = (n_params_tgt > 0 && n_params_tgt <= 10ULL * 1000ULL * 1000ULL * 1000ULL);
         const bool dense_20b = (!is_moe_tgt && n_params_tgt >= 20ULL * 1000ULL * 1000ULL * 1000ULL);
         // Dense >=20B targets (e.g. Qwen3.8-27B DSpine n_max=15, p_min=0.50) keep 65536 single-slice (fastest LM head
         // across 15 draft tokens & matches calibrated p_min=0.50 softmax mass: +4.2% @ 2K, +25% @ 128K vs full vocab).
-        int32_t chosen_cap = ((small_tgt && is_small_ar_mtp) || dense_20b)
-                ? 65536
-                : std::max<int32_t>(65536, std::min<int32_t>(98304, cliff_cap));
+        int32_t chosen_cap = giant_dfly2_128k
+                ? 98304
+                : (((small_tgt && is_small_ar_mtp) || dense_20b)
+                        ? 65536
+                        : std::max<int32_t>(65536, std::min<int32_t>(98304, cliff_cap)));
 
         if (!enable_island_if_valid(chosen_cap)) {
             return;
@@ -3756,7 +3761,7 @@ struct common_speculative_impl_draft_dfly2 : public common_speculative_impl {
         // Enable target post-norm hidden state export (for MTPFusion slot0) and sparse indexer selection capture
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
         llama_set_dfly_capture_model(ctx_tgt, model_dft);
-        vocab_ctrl.init(model_tgt, n_seq);
+        vocab_ctrl.init(model_tgt, n_seq, /*allow_dual_slice=*/ false, /*is_small_ar_mtp=*/ false, /*is_dfly2=*/ true);
 
         verify_h       .resize(n_seq);
         verify_h_rows  .assign(n_seq, 0);

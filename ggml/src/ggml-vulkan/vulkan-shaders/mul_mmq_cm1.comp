@@ -94,6 +94,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint weight_scale_mode;
+    float glu_limit;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -102,6 +104,20 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint padded_N;
+    uint k_units_per_tile;
+    uint work_units_per_group;
+    uint groups_with_extra_unit;
+    uint k_units_mp;
+    uint blocks_m_mp;
+    uint blocks_n_mp;
+    uint ne12_mp;
+    uint broadcast2_mp;
+    uint broadcast3_mp;
+    uint div_Ls0;
+    uint div_Ls1;
+    uint weight_scale_mode;
+    float glu_limit;
 #endif
 } p;
 
@@ -818,8 +834,12 @@ void main() {
 #ifdef ARIFI_GATE_UP_SWIGLU
     if (active_col_tile) {
         [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
-            const float g = float(sums[i]);
-            const float u = float(sums_up[i]);
+            float g = float(sums[i]);
+            float u = float(sums_up[i]);
+            if (p.glu_limit > 0.0f) {
+                g = min(g, p.glu_limit);
+                u = clamp(u, -p.glu_limit, p.glu_limit);
+            }
             sums[i] = ACC_TYPE((g / (1.0f + exp(-g))) * u);
         }
     }

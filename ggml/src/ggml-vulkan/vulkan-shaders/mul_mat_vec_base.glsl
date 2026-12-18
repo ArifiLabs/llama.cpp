@@ -41,6 +41,7 @@ layout (push_constant) uniform parameter
     uint broadcast2;
     uint broadcast3;
 #endif
+    float glu_limit;
 } p;
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
@@ -290,8 +291,12 @@ void reduce_result_gate_up(inout FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], inout FL
             GATHER_WRITE(j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 APPLY_WEIGHT_SCALE_GU(temp_g[j][n], temp_u[j][n], first_row + n);
-                const float g = float(temp_g[j][n]);
-                const float u = float(temp_u[j][n]);
+                float g = float(temp_g[j][n]);
+                float u = float(temp_u[j][n]);
+                if (p.glu_limit > 0.0f) {
+                    g = min(g, p.glu_limit);
+                    u = clamp(u, -p.glu_limit, p.glu_limit);
+                }
                 float res = (g / (1.0f + exp(-g))) * u;
 #ifdef MUL_MAT_ID
                 if (expert_skip) {
@@ -465,8 +470,12 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
                     sum_u += tmpsh[j][n][s];
                 }
                 APPLY_WEIGHT_SCALE_GU(sum_g[j][n], sum_u, first_row + n);
-                const float g = float(sum_g[j][n]);
-                const float u = float(sum_u);
+                float g = float(sum_g[j][n]);
+                float u = float(sum_u);
+                if (p.glu_limit > 0.0f) {
+                    g = min(g, p.glu_limit);
+                    u = clamp(u, -p.glu_limit, p.glu_limit);
+                }
                 float res = (g / (1.0f + exp(-g))) * u;
 #ifdef MUL_MAT_ID
                 if (expert_skip) {
@@ -527,8 +536,12 @@ void reduce_result_gate_up(FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS], FLOAT_TYPE tem
                 FLOAT_TYPE sg = sum_g[j][n];
                 FLOAT_TYPE su = tmpsh[j][n][0];
                 APPLY_WEIGHT_SCALE_GU(sg, su, first_row + n);
-                const float g = float(sg);
-                const float u = float(su);
+                float g = float(sg);
+                float u = float(su);
+                if (p.glu_limit > 0.0f) {
+                    g = min(g, p.glu_limit);
+                    u = clamp(u, -p.glu_limit, p.glu_limit);
+                }
                 float res = (g / (1.0f + exp(-g))) * u;
 #ifdef MUL_MAT_ID
                 if (expert_skip) {

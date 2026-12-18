@@ -25,6 +25,7 @@ struct vk_mat_mat_push_constants {
     uint32_t div_Ls0;
     uint32_t div_Ls1;
     uint32_t weight_scale_mode;
+    float    glu_limit = 0.0f;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -72,6 +73,7 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float    glu_limit = 0.0f;
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -108,6 +110,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t n_experts;
     uint32_t row_ids_offset;
     uint32_t weight_scale_mode;
+    float    glu_limit = 0.0f;
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -123,6 +126,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t nbi1;
+    float    glu_limit = 0.0f;
 };
 
 struct vk_flash_attn_push_constants {
