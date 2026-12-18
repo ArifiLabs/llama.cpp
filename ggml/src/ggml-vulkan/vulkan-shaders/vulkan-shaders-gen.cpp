@@ -1043,6 +1043,7 @@ void process_shaders() {
                 }
                 if (is_moe_packed_q8_1_type(tname)) {
                     string_to_spv("mul_mat_vec_idp_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_id_sub, {{"MUL_MAT_ID_PACKED", "1"}}));
+                    string_to_spv("mul_mat_vec_idp_gu_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_id_sub, {{"MUL_MAT_ID_PACKED", "1"}, {"ARIFI_GATE_UP_SWIGLU", "1"}}));
                 }
             }
             // arifi lane-304 / lane-310 + v1.2.5: cross-subgroup column-split MMVQ variants (eliminates RDNA3/3.5 n=5..8 VGPR spill).
@@ -1053,11 +1054,16 @@ void process_shaders() {
                 tname == "iq3_xxs" || tname == "iq3_s" || tname == "iq4_nl" || tname == "iq4_xs") {
                 string_to_spv("mul_mat_vec_" + tname + "_cs_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_CSPLIT", "1"}}));
             }
-            // arifi v1.2.5 + v1.2.7 (Bonus I) + v1.3.0: short-K q8_1 DP4A sub-warp rows (Q8_0 k<=256; K_PER_ITER=32 Q4_K/Q5_K/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL k<=1024 for 100% wave64 util).
-            if (tname == "q8_0" || tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q4_k" || tname == "q5_k" || tname == "iq4_nl") {
+            // arifi v1.2.5 + v1.2.7 (Bonus I) + v1.3.0: short/non-2048-aligned-K q8_1 DP4A sub-warp rows (Q8_0 k<=256; K_PER_ITER=32 quants for 100% wave64 util).
+            if (tname == "q8_0" || tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" ||
+                tname == "q4_k" || tname == "q5_k" ||
+                tname == "iq4_nl" || tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" ||
+                tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs") {
                 string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
             }
-            if (tname == "q4_k" || tname == "q5_0") {
+            if (tname == "q4_k" || tname == "q5_k" || tname == "q5_0" ||
+                tname == "iq4_nl" || tname == "iq4_xs" || tname == "iq3_s" || tname == "iq3_xxs" ||
+                tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs") {
                 string_to_spv("mul_mat_vec_gu_" + tname + "_q8_1_f32_sub", "mul_mat_vecq.comp", merge_maps(mmvq_base, {{"ARIFI_GATE_UP_SWIGLU", "1"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}, {"ARIFI_SUBROW", "1"}}));
             }
         }

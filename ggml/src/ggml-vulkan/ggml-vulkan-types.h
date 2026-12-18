@@ -1157,6 +1157,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_idp8_gu_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_idp_q8_1_f32_sub[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_idp8_q8_1_f32_sub[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_idp_gu_q8_1_f32_sub[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_idp8_gu_q8_1_f32_sub[GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
