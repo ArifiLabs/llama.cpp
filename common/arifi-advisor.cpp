@@ -449,34 +449,109 @@ static void audit_windows_platform(const std::string & model_path, bool disk_str
 
 #elif defined(__linux__)
 
+static std::string strip_linux_part_suffix(std::string dev) {
+    if (dev.rfind("nvme", 0) == 0 || dev.rfind("mmcblk", 0) == 0) {
+        const size_t p = dev.rfind('p');
+        if (p != std::string::npos && p + 1 < dev.size() && std::isdigit((unsigned char) dev[p + 1])) {
+            return dev.substr(0, p);
+        }
+        return dev;
+    }
+    while (!dev.empty() && std::isdigit((unsigned char) dev.back())) {
+        dev.pop_back();
+    }
+    return dev;
+}
+
+static std::string resolve_linux_dev_from_mountinfo(dev_t dev, const std::string & model_path) {
+    char target_majmin[32];
+    std::snprintf(target_majmin, sizeof(target_majmin), "%u:%u", major(dev), minor(dev));
+
+    char real_buf[4096] = {};
+    const std::string abs_path = (!model_path.empty() && realpath(model_path.c_str(), real_buf))
+        ? std::string(real_buf)
+        : model_path;
+
+    std::ifstream mi("/proc/self/mountinfo");
+    if (!mi) {
+        return {};
+    }
+    std::string line;
+    std::string best_source;
+    size_t best_mp_len = 0;
+    while (std::getline(mi, line)) {
+        const size_t sep = line.find(" - ");
+        if (sep == std::string::npos) {
+            continue;
+        }
+        std::istringstream pre(line.substr(0, sep));
+        std::string id, pid, majmin, root, mp;
+        if (!(pre >> id >> pid >> majmin >> root >> mp)) {
+            continue;
+        }
+        std::istringstream post(line.substr(sep + 3));
+        std::string fstype, source;
+        if (!(post >> fstype >> source)) {
+            continue;
+        }
+        if (source.rfind("/dev/", 0) != 0) {
+            continue;
+        }
+        const bool dev_match = (majmin == target_majmin);
+        const bool path_match = !abs_path.empty() &&
+            (mp == "/" || (abs_path.rfind(mp, 0) == 0 && (abs_path.size() == mp.size() || abs_path[mp.size()] == '/')));
+        if ((dev_match || (major(dev) == 0 && path_match)) && mp.size() >= best_mp_len) {
+            best_mp_len = mp.size();
+            best_source = source;
+        }
+    }
+    if (best_source.empty()) {
+        return {};
+    }
+    char dev_real[4096] = {};
+    const std::string dev_path = realpath(best_source.c_str(), dev_real) ? std::string(dev_real) : best_source;
+    const size_t slash = dev_path.rfind('/');
+    const std::string leaf = (slash != std::string::npos) ? dev_path.substr(slash + 1) : dev_path;
+    return strip_linux_part_suffix(leaf);
+}
+
+static bool linux_has_any_nvme_block() {
+    DIR * d = opendir("/sys/block");
+    if (!d) {
+        return false;
+    }
+    bool found = false;
+    while (struct dirent * ent = readdir(d)) {
+        if (std::strncmp(ent->d_name, "nvme", 4) == 0) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static void audit_linux_platform(const std::string & model_path, bool disk_streaming, arifi_advisor_report & rep) {
-    // 1. Resolve block device for model_path via /sys/dev/block/<maj>:<min>
+    // 1. Resolve block device for model_path via /sys/dev/block/<maj>:<min>, falling back to
+    //    /proc/self/mountinfo for filesystems with anonymous major=0 (btrfs, ZFS, overlayfs).
     struct stat st = {};
     std::string base_dev;
     if (!model_path.empty() && stat(model_path.c_str(), &st) == 0) {
-        char link_path[64];
-        std::snprintf(link_path, sizeof(link_path), "/sys/dev/block/%u:%u", major(st.st_dev), minor(st.st_dev));
-        char resolved[512] = {};
-        const ssize_t n = readlink(link_path, resolved, sizeof(resolved) - 1);
-        if (n > 0) {
-            resolved[n] = '\0';
-            std::string s(resolved);
-            const size_t slash = s.rfind('/');
-            std::string dev = (slash != std::string::npos) ? s.substr(slash + 1) : s;
-            // Strip partition suffix: nvme0n1p2 -> nvme0n1, sda2 -> sda
-            if (dev.rfind("nvme", 0) == 0 || dev.rfind("mmcblk", 0) == 0) {
-                const size_t p = dev.rfind('p');
-                if (p != std::string::npos && p + 1 < dev.size() && std::isdigit((unsigned char) dev[p + 1])) {
-                    base_dev = dev.substr(0, p);
-                } else {
-                    base_dev = dev;
-                }
-            } else {
-                while (!dev.empty() && std::isdigit((unsigned char) dev.back())) {
-                    dev.pop_back();
-                }
-                base_dev = dev;
+        if (major(st.st_dev) != 0) {
+            char link_path[64];
+            std::snprintf(link_path, sizeof(link_path), "/sys/dev/block/%u:%u", major(st.st_dev), minor(st.st_dev));
+            char resolved[512] = {};
+            const ssize_t n = readlink(link_path, resolved, sizeof(resolved) - 1);
+            if (n > 0) {
+                resolved[n] = '\0';
+                std::string s(resolved);
+                const size_t slash = s.rfind('/');
+                std::string dev = (slash != std::string::npos) ? s.substr(slash + 1) : s;
+                base_dev = strip_linux_part_suffix(dev);
             }
+        }
+        if (base_dev.empty()) {
+            base_dev = resolve_linux_dev_from_mountinfo(st.st_dev, model_path);
         }
     }
 
@@ -517,15 +592,15 @@ static void audit_linux_platform(const std::string & model_path, bool disk_strea
     }
 
     // 2. Linux NVMe APST sleep state (nvme_core.default_ps_max_latency_us)
-    if (disk_streaming) {
+    if (disk_streaming || rep.storage_bus == "NVMe" || linux_has_any_nvme_block()) {
         const std::string apst = read_small_file("/sys/module/nvme_core/parameters/default_ps_max_latency_us");
         if (!apst.empty()) {
             const long long us = std::atoll(apst.c_str());
             if (us > 0) {
                 rep.items.push_back({
-                    "warn", "power",
+                    disk_streaming ? "warn" : "info", "power",
                     "Linux NVMe APST sleep states active (default_ps_max_latency_us=" + apst + " us)",
-                    "Autonomous Power State Transitions put the NVMe drive into sleep states (PS3/PS4) between expert bursts, adding millisecond wake penalties.",
+                    "Autonomous Power State Transitions put the NVMe drive into sleep states (PS3/PS4) between bursts, adding millisecond wake penalties on model load and disk-streamed expert misses.",
                     "Add nvme_core.default_ps_max_latency_us=0 to kernel boot parameters (GRUB_CMDLINE_LINUX_DEFAULT)."
                 });
             }
@@ -569,7 +644,8 @@ static void audit_linux_platform(const std::string & model_path, bool disk_strea
         }
     }
 
-    // 5. SMBIOS Type 17 RAM topology (best-effort when /sys/firmware/dmi/tables/DMI is readable)
+    // 5. SMBIOS Type 17 RAM topology (best-effort when /sys/firmware/dmi/tables/DMI is readable;
+    //    fallback to /proc/meminfo MemTotal non-power-of-two check when DMI is root-only 0400).
     std::ifstream dmi("/sys/firmware/dmi/tables/DMI", std::ios::binary);
     if (dmi) {
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(dmi)), std::istreambuf_iterator<char>());
@@ -577,6 +653,38 @@ static void audit_linux_platform(const std::string & model_path, bool disk_strea
             std::vector<smbios_dimm> dimms;
             parse_smbios_type17(raw.data(), raw.size(), dimms);
             audit_ram_dimms(dimms, rep);
+        }
+    }
+    if (rep.ram_summary == "Unknown") {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        uint64_t total_kib = 0;
+        while (std::getline(meminfo, line)) {
+            if (line.rfind("MemTotal:", 0) == 0) {
+                std::istringstream iss(line.substr(9));
+                iss >> total_kib;
+                break;
+            }
+        }
+        if (total_kib > 0) {
+            const uint64_t gib = (total_kib + (512ULL << 10)) >> 20;
+            // Detect likely asymmetric Flex-Mode totals (e.g. 24 = 16+8, 40 = 32+8, 48 = 32+16),
+            // accounting for typical 0.5-6 GiB BIOS UMA reservations on iGPUs.
+            const bool likely_flex =
+                (gib >= 20 && gib <= 24) ||
+                (gib >= 36 && gib <= 40) ||
+                (gib >= 42 && gib <= 48);
+            if (likely_flex) {
+                rep.ram_summary = std::to_string(gib) + " GiB OS-visible (non-power-of-two; possible asymmetric Flex Mode, DMI unreadable)";
+                rep.items.push_back({
+                    "info", "ram",
+                    "Non-power-of-two OS RAM (" + std::to_string(gib) + " GiB; DMI unreadable without root)",
+                    "OS-visible RAM is non-power-of-two, which often indicates asymmetric Flex-Mode DIMMs (e.g. 32+16 GiB where upper capacity runs single-channel) or a fixed BIOS UMA carve-out.",
+                    "If using mismatched DIMMs, pairing matched capacities restores full dual-channel bandwidth across all memory."
+                });
+            } else {
+                rep.ram_summary = std::to_string(gib) + " GiB OS-visible (DMI unreadable)";
+            }
         }
     }
 }
@@ -621,6 +729,9 @@ arifi_advisor_report arifi_advisor_run(
             } else if (it.severity == "warn") {
                 LOG_WRN("%s[arifi-advisor] WARN [%s]: %s -- %s | Tip: %s%s\n",
                         C_YEL, it.category.c_str(), it.title.c_str(), it.detail.c_str(), it.action.c_str(), C_RST);
+            } else if (!it.action.empty()) {
+                LOG_INF("[arifi-advisor] INFO [%s]: %s -- %s | Tip: %s\n",
+                        it.category.c_str(), it.title.c_str(), it.detail.c_str(), it.action.c_str());
             } else {
                 LOG_INF("[arifi-advisor] INFO [%s]: %s -- %s\n",
                         it.category.c_str(), it.title.c_str(), it.detail.c_str());

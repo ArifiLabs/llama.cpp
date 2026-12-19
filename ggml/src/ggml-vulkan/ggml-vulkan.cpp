@@ -31131,6 +31131,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             if (node_is_heavy_prefill) {
                 batch_has_heavy_prefill = true;
             }
+#else
+            (void) node_is_heavy_prefill;
 #endif
         }
 

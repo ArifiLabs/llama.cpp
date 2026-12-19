@@ -5523,7 +5523,7 @@ static const ggml::cpu::tensor_traits * ggml_arifi_dual_shadow_ensure(const stru
         rec.ne[i] = src0->ne[i];
     }
     const auto & stored = g_arifi_dual_shadows.emplace(src0, rec).first->second;
-    const_cast<ggml_tensor *>(src0)->extra = (void *) &stored;
+    const_cast<ggml_tensor *>(src0)->extra = const_cast<ggml_arifi_dual_shadow *>(&stored);
 
     const size_t before = g_arifi_dual_bytes;
     g_arifi_dual_bytes += size;

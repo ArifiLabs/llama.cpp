@@ -2247,8 +2247,8 @@ static void pool_form() {
         }
         return ggml_backend_alloc_ctx_tensors_from_buft(s.ctx, buft);
     };
-    size_t host_free_before = 0, host_total_sys = 0;
 #ifdef _WIN32
+    size_t host_free_before = 0, host_total_sys = 0;
     ggml_backend_dev_t cpu_dev_guard = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)
         ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)
         : nullptr;
