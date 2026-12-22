@@ -1363,6 +1363,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_dec_vec_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_cm1_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_lightning_indexer_cm1_sg32_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_cm1_dec_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_lightning_indexer_cm1_dec_flat_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128

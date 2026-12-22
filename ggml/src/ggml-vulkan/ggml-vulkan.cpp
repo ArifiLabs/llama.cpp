@@ -6900,23 +6900,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         4u * device->subgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
         4u * device->subgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
         device->properties.limits.maxComputeSharedMemorySize >= 32768u) {
-        // ArifiLabs v1.2.5: Keep native wave64 on RDNA3/3.5 (halves per-thread coopmat VGPRs for
-        // matK0..7 + acc0..3) and enable direct register-column weight scaling (FastWCol) on AMD RDNA3/RDNA4.
+        // ArifiLabs v1.3.1: Per-shape optimal RDNA3/RDNA4 subgroup size on healthy wave64 drivers:
+        // - cm1 prefill nh<32 (e.g. Qwen4 nh=4) & cm1_dec decode stay native wave64 (+5..6% on f16).
+        // - cm1 prefill nh>=32 (Hydra/GLM-5.3/DeepSeek-V4.1) dispatches wave32 (+10.2%..+20.6% WMMA throughput).
+        // - cm1_dec_flat (Qwen4 64K-1M verify nb=2..15) dispatches wave32 (+10.3%..+26.8% on q8_0/iq4_nl).
         const bool is_sg64 = device->subgroup_size == 64u;
+        const bool rdna_sg32_opt = is_sg64 && device->subgroup_size_control && device->subgroup_min_size <= 32u &&
+                                   (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
         const uint32_t li_fast_w = (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) ? 1u : 0u;
         const size_t cm1_len = is_sg64 ? lightning_indexer_sg64_f32_cm1_len : lightning_indexer_sg32_f32_cm1_len;
         const unsigned char * cm1_data = is_sg64 ? lightning_indexer_sg64_f32_cm1_data : lightning_indexer_sg32_f32_cm1_data;
         const size_t cm1_dec_len = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_len : lightning_indexer_dec_sg32_f32_cm1_len;
         const unsigned char * cm1_dec_data = is_sg64 ? lightning_indexer_dec_sg64_f32_cm1_data : lightning_indexer_dec_sg32_f32_cm1_data;
-        const size_t cm1_dec_flat_len = is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_len : lightning_indexer_dec_flat_sg32_f32_cm1_len;
-        const unsigned char * cm1_dec_flat_data = is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_data : lightning_indexer_dec_flat_sg32_f32_cm1_data;
+        const uint32_t flat_sg = rdna_sg32_opt ? 32u : device->subgroup_size;
+        const bool flat_is_sg64 = flat_sg == 64u;
+        const size_t cm1_dec_flat_len = flat_is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_len : lightning_indexer_dec_flat_sg32_f32_cm1_len;
+        const unsigned char * cm1_dec_flat_data = flat_is_sg64 ? lightning_indexer_dec_flat_sg64_f32_cm1_data : lightning_indexer_dec_flat_sg32_f32_cm1_data;
         for (ggml_type k_type : lightning_indexer_k_types) {
             const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), cm1_len, cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
+            if (rdna_sg32_opt) {
+                const std::string name32 = "lightning_indexer_cm1_sg32_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_sg32_f32[k_type], name32.c_str(), lightning_indexer_sg32_f32_cm1_len, lightning_indexer_sg32_f32_cm1_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, 32u);
+            }
             const std::string dec_name = "lightning_indexer_cm1_dec_" + std::string(ggml_type_name(k_type)) + "_k_f32";
             ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_f32[k_type], dec_name.c_str(), cm1_dec_len, cm1_dec_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
             const std::string dec_flat_name = "lightning_indexer_cm1_dec_flat_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_flat_f32[k_type], dec_flat_name.c_str(), cm1_dec_flat_len, cm1_dec_flat_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, device->subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_dec_flat_f32[k_type], dec_flat_name.c_str(), cm1_dec_flat_len, cm1_dec_flat_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), li_fast_w}, 1, true, true, flat_sg);
         }
     }
 #endif
@@ -17871,8 +17881,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             const uint32_t n_heads  = (uint32_t)src0->ne[1];
             const uint32_t n_tokens = (uint32_t)src0->ne[2];
             if (li_cm1_mode != 0) {
-                if (n_tokens >= 16u && ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type] != nullptr) {
-                    return ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type];
+                if (n_tokens >= 16u) {
+                    if (n_heads >= 32u && ctx->device->pipeline_lightning_indexer_cm1_sg32_f32[src1->type] != nullptr) {
+                        return ctx->device->pipeline_lightning_indexer_cm1_sg32_f32[src1->type];
+                    }
+                    if (ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type] != nullptr) {
+                        return ctx->device->pipeline_lightning_indexer_cm1_f32[src1->type];
+                    }
                 }
                 if (n_tokens < 16u && n_heads >= 16u &&
                     ctx->device->pipeline_lightning_indexer_cm1_dec_f32[src1->type] != nullptr) {
@@ -19106,7 +19121,8 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_masks   = m->ne[3];
 
     // one workgroup per tile of 64 keys and 8 (scalar / cm1_dec), 16 (cm1_dec flat), or 64 (cm1 prefill) tokens
-    const bool use_cm1      = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type]);
+    const bool use_cm1      = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_f32[k->type] ||
+                               pipeline == ctx->device->pipeline_lightning_indexer_cm1_sg32_f32[k->type]);
     const bool use_cm1_flat = (pipeline == ctx->device->pipeline_lightning_indexer_cm1_dec_flat_f32[k->type]);
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
     const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64u : (use_cm1_flat ? 16u : 8u));
