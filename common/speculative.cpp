@@ -2783,9 +2783,16 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     int32_t n_embd_mtp       = 0;
     int32_t selector_top_k   = 16;
     bool    consecutive_mask = false;
+    bool    use_dp           = false; // ArifiLabs v1.3.1: UBTree exact Expected-Accepted-Length Bellman DP for T2..T7
+    double  t1_skip_ratio    = 0.75;  // ArifiLabs v1.3.1: skip Phase-2 ctx_dft when t1_prob < tail_conf / t1_skip_ratio (dead-zone guard)
+    double  t1_skip_override = -1.0;
     double  draft_conf       = 0.0;
     bool    draft_conf_explicit = false;
     arifi_auto_conf_state dmtp_ac;
+    std::vector<float>    dp_val_next;
+    std::vector<float>    dp_val_cur;
+    std::vector<int32_t>  dp_best_k;
+    std::vector<float>    dp_best_p;
 
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -2888,10 +2895,24 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             mask_token_id = meta_mask;
         }
 
+        const bool has_depth_scales = llama_model_dflash_selector_has_depth_scales(model_dft);
+        if (const char * s = std::getenv("LLAMA_DMTP_DP")) {
+            use_dp = std::atoi(s) != 0;
+        } else {
+            use_dp = has_depth_scales;
+        }
+        if (const char * s = std::getenv("LLAMA_DMTP_T1_SKIP")) {
+            t1_skip_override = std::atof(s);
+        }
+
         bool dmtp_auto_conf = (this->params.p_min <= 0.0f);
         if (const char * s = std::getenv("LLAMA_DMTP_AUTOCONF")) {
             dmtp_auto_conf = dmtp_auto_conf && (std::atoi(s) != 0);
         }
+        const bool dmtp_moe_tgt = arifi_model_is_moe(model_tgt);
+        double dmtp_floor = dmtp_moe_tgt ? 0.20 : 0.0;
+        double dmtp_init  = dmtp_moe_tgt ? 0.30 : 0.0;
+        double dmtp_max   = dmtp_moe_tgt ? 0.55 : 0.45;
         if (const char * s = std::getenv("LLAMA_SPEC_DRAFT_CONF")) {
             draft_conf = std::atof(s);
             draft_conf_explicit = true;
@@ -2901,14 +2922,11 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             if (model_tgt && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
                 std::strcmp(arch, "qwen4exp") == 0) {
                 draft_conf = 0.35;
-                dmtp_auto_conf = false; // qwen4exp D-MTP already calibrated at 0.35
+                dmtp_auto_conf = false; // tail_conf calibrated at 0.35; dead-zone Phase-2 calls pruned by t1_skip_conf
             }
         }
-        const bool dmtp_moe_tgt = arifi_model_is_moe(model_tgt);
         dmtp_ac.init(n_seq, dmtp_moe_tgt, draft_conf, draft_conf_explicit, dmtp_auto_conf,
-                /*floor_c=*/ dmtp_moe_tgt ? 0.20 : 0.0,
-                /*init_c=*/ dmtp_moe_tgt ? 0.30 : 0.0,
-                /*max_c=*/ dmtp_moe_tgt ? 0.55 : 0.45);
+                dmtp_floor, dmtp_init, dmtp_max);
         if (const char * s = std::getenv("LLAMA_DMTP_DEBUG")) {
             dbg_level = std::atoi(s);
         }
@@ -2994,8 +3012,10 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         verify_pos.resize(n_seq);
         mtp_catchup.resize(n_seq);
 
-        LOG_INF("%s: D-MTP active: block_size=%d, mask_token_id=%d, consecutive_mask=%d, selector_top_k=%d, n_embd_mtp=%d, draft_conf=%.3f\n",
-                __func__, block_size, mask_token_id, (int) consecutive_mask, selector_top_k, n_embd_mtp, draft_conf);
+        LOG_INF("%s: D-MTP active: block_size=%d, mask_token_id=%d, consecutive_mask=%d, selector_top_k=%d, n_embd_mtp=%d, dp=%d, draft_conf=%.3f, t1_skip=%.3f\n",
+                __func__, block_size, mask_token_id, (int) consecutive_mask, selector_top_k, n_embd_mtp,
+                (int) use_dp, draft_conf,
+                t1_skip_override >= 0.0 ? t1_skip_override : (draft_conf > 0.0 ? std::min(0.85, draft_conf / t1_skip_ratio) : 0.0));
 
         init({
             /* .n_draft_max      = */ block_size - 1,
@@ -3407,9 +3427,12 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             if (n_draft <= 1 || (uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(ctx_dft)) {
                 continue;
             }
-            // D-MTP T1 early-exit: when MTP's own T1 confidence is already below draft_conf,
-            // skip Phase 2 (5-layer DFlash2) completely and emit [T1] only (saves both draft & target MoE verify!)
-            if (eff_draft_conf > 0.0 && t1_prob[seq_id] < eff_draft_conf) {
+            // ArifiLabs v1.3.1: D-MTP Phase-2 dead-zone guard — skip 5-layer ctx_dft when t1_prob is so close to
+            // tail_conf that T2 would almost always be pruned by t1_prob * p(T2|T1) < tail_conf anyway.
+            const double t1_skip_conf = (t1_skip_override >= 0.0)
+                ? t1_skip_override
+                : (eff_draft_conf > 0.0 ? std::min(0.85, eff_draft_conf / t1_skip_ratio) : 0.0);
+            if (t1_skip_conf > 0.0 && t1_prob[seq_id] < t1_skip_conf) {
                 if (dbg_level > 0) {
                     dbg_dft_skipped++;
                 }
@@ -3487,8 +3510,70 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 }
 
                 double  chain       = (eff_draft_conf > 0.0) ? t1_prob[seq_id] : 1.0;
-                int32_t predecessor = 0;
                 const int32_t top_k = selector_top_k;
+                if (use_dp && !sample && n_tail > 1) {
+                    // ArifiLabs v1.3.1: Exact Expected-Accepted-Length Bellman DP over the D x K x K transition matrix for T2..T7.
+                    const int32_t D = n_tail;
+                    const int32_t K = top_k;
+                    dp_val_next.assign((size_t) K, 0.0f);
+                    dp_val_cur .resize((size_t) K);
+                    dp_best_k  .resize((size_t) D * (size_t) K);
+                    dp_best_p  .resize((size_t) D * (size_t) K);
+                    probs      .resize((size_t) K);
+
+                    for (int32_t t = D - 1; t >= 0; --t) {
+                        const float * row = lattice + (size_t) (beg + t + 1) * n_embd_dec;
+                        const int32_t n_pred = (t == 0) ? 1 : K;
+                        for (int32_t p = 0; p < n_pred; ++p) {
+                            const float * scores = row + K + (size_t) p * K;
+                            float max_s = scores[0];
+                            for (int32_t k = 1; k < K; ++k) {
+                                if (scores[k] > max_s) {
+                                    max_s = scores[k];
+                                }
+                            }
+                            float sum = 0.0f;
+                            for (int32_t k = 0; k < K; ++k) {
+                                const float e = std::exp(scores[k] - max_s);
+                                probs[k] = e;
+                                sum += e;
+                            }
+                            const float inv_sum = 1.0f / sum;
+                            int32_t best_k = 0;
+                            float   best_v = -1.0f;
+                            float   best_p = 0.0f;
+                            for (int32_t k = 0; k < K; ++k) {
+                                const float pk = probs[k] * inv_sum;
+                                const float v  = pk * (1.0f + dp_val_next[k]);
+                                if (v > best_v) {
+                                    best_v = v;
+                                    best_k = k;
+                                    best_p = pk;
+                                }
+                            }
+                            dp_val_cur[p] = best_v;
+                            dp_best_k[(size_t) t * K + p] = best_k;
+                            dp_best_p[(size_t) t * K + p] = best_p;
+                        }
+                        std::swap(dp_val_next, dp_val_cur);
+                    }
+
+                    int32_t p = 0;
+                    for (int32_t t = 0; t < D; ++t) {
+                        const int32_t k      = dp_best_k[(size_t) t * K + p];
+                        const float   step_p = dp_best_p[(size_t) t * K + p];
+                        if (params.p_min > 0.0f && step_p < params.p_min) {
+                            break;
+                        }
+                        if (eff_draft_conf > 0.0 && (chain *= (double) step_p) < eff_draft_conf) {
+                            break;
+                        }
+                        const float * row = lattice + (size_t) (beg + t + 1) * n_embd_dec;
+                        result.push_back((llama_token) row[k]);
+                        p = k;
+                    }
+                } else {
+                int32_t predecessor = 0;
                 for (int32_t i = 1; i <= n_tail; ++i) {
                     const float * row    = lattice + (size_t) (beg + i) * n_embd_dec;
                     const float * scores = row + top_k + (size_t) predecessor * top_k;
@@ -3513,7 +3598,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                                     p_sum += std::exp(scores[k] - scores[predecessor]);
                                 }
                             }
-                            if ((chain *= 1.0 / p_sum) < eff_draft_conf) {
+                            if ((chain *= 1.0 / (double) p_sum) < eff_draft_conf) {
                                 break;
                             }
                         }
@@ -3544,6 +3629,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                         }
                     }
                     result.push_back((llama_token) row[predecessor]);
+                }
                 }
             }
 
