@@ -236,14 +236,14 @@ void llama_model_dflash::build_dflash2_selector(
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
-        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
+        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, gate_bcast);
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
         if (model.dflash_selector_corr_scale) {
             ggml_tensor * c_scale = ggml_reshape_4d(ctx0,
                     ggml_view_1d(ctx0, model.dflash_selector_corr_scale, n_pos,
                             (beg_pos - 1) * model.dflash_selector_corr_scale->nb[0]),
                     1, 1, n_pos, 1);
-            score = ggml_mul(ctx0, score, ggml_repeat(ctx0, c_scale, score));
+            score = ggml_mul(ctx0, score, c_scale);
         }
         if (n_pred == 1) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
@@ -254,9 +254,9 @@ void llama_model_dflash::build_dflash2_selector(
                     ggml_view_1d(ctx0, model.dflash_selector_unary_scale, n_pos,
                             (beg_pos - 1) * model.dflash_selector_unary_scale->nb[0]),
                     1, 1, n_pos, 1);
-            unary_bcast = ggml_mul(ctx0, unary_bcast, ggml_repeat(ctx0, u_scale, unary_bcast));
+            unary_bcast = ggml_mul(ctx0, unary_bcast, u_scale);
         }
-        score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        score = ggml_add(ctx0, score, unary_bcast);
         if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);

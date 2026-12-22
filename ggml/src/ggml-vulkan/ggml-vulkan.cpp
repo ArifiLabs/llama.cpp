@@ -1144,10 +1144,11 @@ static uint32_t moe_packed_bn_env() {
     return v;
 }
 
-static bool moe_packed_allow_type(ggml_type t, uint64_t n_experts) {
+static bool moe_packed_allow_type(ggml_type t, uint64_t n_experts, uint64_t n_tokens = 0) {
     // Q4_K has ultra-cheap integer dequant and uses NUM_ROWS=4 in idg/idg_sub; on sparse 256+ expert MoEs
-    // (Ornith-1.5 Q4_K_M, Qwen4 Q4_K down_exps), idg NUM_ROWS=4 edges out count_experts + indirect dispatch.
-    if (t == GGML_TYPE_Q4_K && n_experts >= 256) {
+    // (Ornith-1.5 Q4_K_M, Qwen4 Q4_K down_exps), idg NUM_ROWS=4 edges out count_experts + indirect dispatch
+    // while avg tokens/expert <= 1.0 (<=32 tok at 256e/8a), while denser batches (>32 tok, -np 8) win packed.
+    if (t == GGML_TYPE_Q4_K && n_experts >= 256 && n_tokens <= 32) {
         static const bool force_q4k = [] {
             const char * e = getenv("GGML_ARIFI_MOE_PACKED_Q4K");
             return e != nullptr && e[0] == '1';
@@ -1167,6 +1168,25 @@ static uint32_t moe_packed_maxn_env() {
         return 16u;
     }();
     return v;
+}
+
+// ArifiLabs v1.3.1 (density gate, cf. upstream #27332): on non-coopmat2 devices (AMD RDNA 3/3.5, Intel),
+// keep expert-grouped BN=8 DP4A MUL_MAT_ID_PACKED active while avg tokens/expert <= 2.0 (capped at 64 tokens,
+// 32 on NVIDIA), eliminating the BN=32 tiled matrix cliff on -np 4/-np 8 concurrent batches (+14% Qwen4 -np 4).
+static uint32_t moe_packed_effective_maxn(const vk_device & device, uint64_t n_per_tok, uint64_t n_experts) {
+    static const bool env_explicit = [] {
+        const char * e = getenv("GGML_ARIFI_MOE_PACKED_MAXN");
+        return e != nullptr && *e;
+    }();
+    uint32_t maxn = moe_packed_maxn_env();
+    if (!env_explicit && !device->coopmat2 && n_per_tok > 0 && n_experts > 0) {
+        const uint64_t cap = (device->vendor_id == VK_VENDOR_ID_NVIDIA) ? 32u : 64u;
+        const uint32_t density_cap = (uint32_t) std::min<uint64_t>(cap, (2u * n_experts) / n_per_tok);
+        if (density_cap > maxn) {
+            maxn = density_cap;
+        }
+    }
+    return maxn;
 }
 
 static uint32_t moe_packed_rows_env(const char * var, uint32_t def_val) {
@@ -13499,7 +13519,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         const bool gu_id_q8 = gu_q8_prec &&
             ctx->device->pipeline_dequant_mul_mat_vec_id_gu_q8_1_f32[gu_wg][src0->type] != nullptr;
         const bool gu_packed_only_q8 = gu_q8_prec && !gu_id_q8 &&
-            nei1 >= 2 && moe_packed_bn_env() > 0 && moe_packed_allow_type(src0->type, n_as) &&
+            nei1 >= 2 && moe_packed_bn_env() > 0 && moe_packed_allow_type(src0->type, n_as, nei1) &&
             ctx->device->pipeline_count_experts != nullptr && arifi_mmid_indirect_env() &&
             ctx->device->pipeline_dequant_mul_mat_vec_idp_gu_q8_1_f32[gu_wg][src0->type] != nullptr;
         if (gu_id_q8) {
@@ -13542,7 +13562,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     uint64_t packed_indirect_offset = 0;
     size_t   packed_expert_data_size = 0;
     if (packed_bn > 0 && nei1 >= 2 && quantize_y && !qx_needs_dequant && !y_non_contig &&
-        moe_packed_allow_type(src0->type, n_as) &&
+        moe_packed_allow_type(src0->type, n_as, nei1) &&
         ctx->device->pipeline_count_experts != nullptr && arifi_mmid_indirect_env() &&
         (!fused_gu ? (ctx->num_additional_fused_ops == 0) : true) &&
         ne01 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
@@ -13999,7 +14019,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
          src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M ||
          src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS ||
          src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL) &&
-        (uint32_t) src2->ne[1] <= std::max(moe_gather_q8_1_maxn_env(), moe_packed_maxn_env());
+        (uint32_t) src2->ne[1] <= std::max(moe_gather_q8_1_maxn_env(), moe_packed_effective_maxn(ctx->device, src2->ne[0], src0->ne[2]));
     const bool gather_wide = !is_dual_src_pass2 &&
         (weight_scale == nullptr || (arifi_mm_fold_scale_env() && ggml_vk_mat_vec_folds_weight_scale(weight_scale) && weight_scale->type == GGML_TYPE_F32 && get_misalign_bytes(ctx, weight_scale) == 0)) &&
         src2->ne[1] > 8 &&
@@ -22421,15 +22441,16 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
         }();
         const bool use_q8 = allows_q8 && ggml_vk_should_use_mmvq(ctx->device, ne01, src1->ne[2], ne10, gate_w->type, true);
         const bool packed_gu_ok = use_q8 && moe_packed_bn_env() > 0 &&
-            moe_packed_allow_type(gate_w->type, gate_w->ne[2]) &&
+            moe_packed_allow_type(gate_w->type, gate_w->ne[2], nei1) &&
             ctx->device->pipeline_count_experts != nullptr && arifi_mmid_indirect_env() &&
             ctx->device->pipeline_dequant_mul_mat_vec_idp_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type] != nullptr;
         const bool f32_gather_gu_ok = !use_q8 && moe_gather_enabled() &&
             ctx->device->pipeline_dequant_mul_mat_vec_idg_gu_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type] != nullptr;
+        const uint32_t eff_packed_maxn = moe_packed_effective_maxn(ctx->device, nei0, gate_w->ne[2]);
         const uint32_t gu_id_max_t = (gu_id_max_t_env >= 1)
             ? (uint32_t) gu_id_max_t_env
-            : (packed_gu_ok ? moe_packed_maxn_env() : (f32_gather_gu_ok ? 8u : 1u));
-        const uint32_t wide_maxn = std::max(moe_gather_q8_1_maxn_env(), moe_packed_maxn_env());
+            : (packed_gu_ok ? eff_packed_maxn : (f32_gather_gu_ok ? 8u : 1u));
+        const uint32_t wide_maxn = std::max(moe_gather_q8_1_maxn_env(), eff_packed_maxn);
         if (nei1 <= gu_id_max_t && nei1 <= wide_maxn && nei0 * nei1 <= 0xffff) {
             if (use_q8) {
                 const bool id_gu_ok = ctx->device->pipeline_dequant_mul_mat_vec_id_gu_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][gate_w->type] != nullptr;
