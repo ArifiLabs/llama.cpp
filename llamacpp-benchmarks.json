@@ -2,8 +2,10 @@
   "schema_version": 2,
   "channel": "prod",
   "contract_version": "1.1.0",
+  "validator_version": "2.0.0",
+  "ui_contract_version": "2.0.0",
   "schema_hash": "bdc90ecd94da9ab4",
-  "generated_utc": "2026-12-22T17:42:22Z",
+  "generated_utc": "2026-12-22T17:53:42Z",
   "source_build": "6ca84b2d40 (v1.3.0-b13203)",
   "policy": {
     "numbers_never_blended": true,
@@ -20890,7 +20892,7 @@
         "tab_takeaways_by_rig": {
           "linux_780m": {
             "code": "Linux 780M (SER7): UD-Q4_K_XL + DFlash2 + PHOTON v2 holds 7.2 -> 5.9 code and 9.8 long through 234K in 19.7 GiB GPU (5/5 + 7747).",
-            "chat": "Linux 780M (ℹ at 64K 7.0 vs 2K 5.2): reproduces the same conditioned-context DFlash2 acceptance lift seen on Windows 890M."
+            "chat": "Linux 780M (ℹ at 64K 7.0 vs 2K 5.2): reproduces the same conditioned-context DFlash2 acceptance lift verified across both RDNA rigs."
           },
           "win_890m": {
             "code": "Dense 30B with DFlash2 (n=7, optimal on iGPU DDR5) + PHOTON v2 holds 10-14 tok/s through 234K (5/5 + 7747). Note (ℹ on NVFP4 @ 64K 17.8): DFlash2 acceptance climbs from ~52% at 2K to ~70% on conditioned 32K-64K context on both rigs.",
@@ -24012,7 +24014,7 @@
     "history": {
       "schema_version": 1,
       "channel": "prod",
-      "built_utc": "2026-12-22T17:42:08Z",
+      "built_utc": "2026-12-22T17:53:38Z",
       "releases": [
         {
           "version": "v1.0.0",
@@ -84837,7 +84839,7 @@
         "ram_gb": 16,
         "model_id": "nemotron-4b",
         "rig": "win_890m",
-        "headline": "66.2 -> 43.8 tok/s @ 128K (284 edit)",
+        "headline": "66.2 -> 43.8 tok/s @ 128K · 91 edit · 4.4 GiB VRAM",
         "why": "Fastest 16 GB laptop hybrid (or Ternary-Bonsai-2.5 27B in 6.2 GiB VRAM, LFM3 in 2.2 GiB)."
       },
       {
@@ -84846,8 +84848,8 @@
         "ram_gb": 32,
         "model_id": "qwen4-35b",
         "rig": "win_890m",
-        "headline": "58.4 -> 46.3 tok/s @ 944K (~1M, 149 edit)",
-        "why": "Best overall balance: KLD 0.0170, lossless DF11 PLE, verified ~1M context in 22.6 GiB VRAM."
+        "headline": "58.4 -> 46.3 tok/s @ 944K · 149 edit · 22.5 GiB VRAM",
+        "why": "Best overall balance: KLD 0.0170, lossless DF11 PLE, verified ~1M context on consumer unified memory."
       },
       {
         "tier_id": "48gb_linux",
@@ -84855,8 +84857,8 @@
         "ram_gb": 48,
         "model_id": "qwen4-35b",
         "rig": "linux_780m",
-        "headline": "30.2 -> 74.2 edit / 26.1 long @ 944K (~1M)",
-        "why": "Full ~1M context on a 12-CU Radeon 780M under Mesa RADV + APST=0 with 0 resets and 9.7 GiB RAM free."
+        "headline": "30.1 -> 14.2 tok/s @ 944K · 74 edit · 29.3 GiB VRAM",
+        "why": "Full ~1M context on a 12-CU Radeon 780M under Mesa RADV + APST=0 with 0 resets and RAM headroom to spare."
       },
       {
         "tier_id": "64gb_giant",
@@ -84864,7 +84866,7 @@
         "ram_gb": 64,
         "model_id": "hydra-1-flash-321b",
         "rig": "win_890m",
-        "headline": "9.74 -> 8.98 tok/s @ 128K in 9.7 GiB VRAM",
+        "headline": "9.7 -> 9.0 tok/s @ 128K · 10 edit · 9.7 GiB VRAM",
         "why": "321B Perplexity Hydra + GLM-5.3 DFlash2 via Auto NVMe MoE Pool (plus 460B GLM-5.3 & 220B Hy4 at ~1M, 763B DeepSeek at 128K)."
       }
     ],
@@ -84987,19 +84989,19 @@
       "latest_x1": {
         "release": "v1.3.0-b13203",
         "commit": "6ca84b2d40",
-        "badge": "17/17 CANONICAL · 0 VIOLATIONS",
-        "sweep": "17/17 model families verified on arifi-bench-v2.0-canonical (Triple-1M Crown 35B/220B/460B + Hydra-1-Flash 321B DFlash2 9.74->8.98 @ 128K & built-in MTP + Muse-Glimmer-1.5-30B 234K + Inkling 472K + 125B 256K + 27B/9B/4B 256K + LFM3 HA-v0.1 128K, 0 integrity violations)",
-        "canary": "9/9 isolated Tier-1 Commit Canary on 6ca84b2d40 (58/58 features, Context Swap 5/5 A + 5/5 B, 0/5 leak)",
         "tbo": "6,316/6,316 FLASH_ATTN_EXT + 161/161 PTQ1_0 + 694/694 TOPK_MOE + 33/33 Bit-Plane + test-df11 3/3 + test-chat PASS",
-        "resets": 0
+        "canary": "9/9 isolated Tier-1 Commit Canary on 6ca84b2d40 (58/58 features, Context Swap 5/5 A + 5/5 B, 0/5 leak)",
+        "resets": 0,
+        "sweep": "17/17 model families verified on arifi-bench-v2.0-canonical (Triple-1M Crown 35B/220B/460B + Hydra-1-Flash 321B DFlash2 9.74->8.98 @ 128K & built-in MTP + Muse-Glimmer-1.5-30B 234K + Inkling 472K + 125B 256K + 27B/9B/4B 256K + LFM3 HA-v0.1 128K, 0 integrity violations)",
+        "badge": "17/17 CANONICAL · 0 VIOLATIONS"
       },
       "latest_ser7": {
         "release": "v1.3.0",
         "commit": "6ca84b2d40",
-        "badge": "15 CURVES · 1M ON 780M",
         "tbo": "6,316/6,316 FLASH_ATTN_EXT + 161/161 PTQ1_0 + 394/394 FWHT + 694/694 TOPK_MOE + 418/418 LIGHTNING_INDEXER PASS (0 resets)",
-        "live_8080": "15 canonical Linux 780M curves (70/70 full 6-workload PASS, 0 env vars, APST=0): Qwen4-35B D-MTP 2K-944K (~1M, 29.25 GiB GPU, 5/5+7747), Inkling NVFP4 472K, Muse/Ornith/27B/Bonsai/9B/4B 234K, Flint/Nemotron/LFM3 128K, live :8080 D-MTP short chat 23.1 / HA tool 38.2 tok/s",
-        "e2e": "11/11 Jarvis E2E PASS + 4/4 Linux [arifi-advisor] PASS (APST=0, 0 power warnings, 0.0 MiB evicted VRAM, 0 resets)"
+        "live_8080": "15 canonical Linux 780M curves (70/70 full 6-workload PASS, 0 env vars, APST=0): Qwen4-35B D-MTP 2K-944K (~1M, 29.25 GiB GPU, 5/5+7747), Inkling NVFP4 472K, Muse/Ornith/27B/Bonsai/9B/4B 234K, Flint/Nemotron/LFM3 128K, live:8080 D-MTP short chat 23.1 / HA tool 38.2 tok/s",
+        "e2e": "11/11 Jarvis E2E PASS + 4/4 Linux [arifi-advisor] PASS (APST=0, 0 power warnings, 0.0 MiB evicted VRAM, 0 resets)",
+        "badge": "21 CURVES · 1M ON 780M"
       },
       "latest_voice": {
         "release": "v1.2.8",

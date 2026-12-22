@@ -1,0 +1,55 @@
+{
+  "contract_name": "arifi-model-lab-ui",
+  "contract_version": "2.0.0",
+  "updated_utc": "2026-12-22T18:00:00Z",
+  "consumers": [
+    "arifilabs.com/llama-cpp/",
+    "hq-live MCP dashboard (ui/dashboard.html)"
+  ],
+  "core_invariants": {
+    "zero_hand_typed_hero_numbers": "Hero, WHAT'S NEW, and RAM-tier cards MUST bind directly to model_lab.hero_facts and model_lab.ram_tier_picks. Never hardcode family counts, active series counts, or flagship tok/s in page HTML/TS.",
+    "single_unified_view_switcher": "Render ONE 3-way VIEW bar: ['Compare Setups (2K-1M)', 'One Setup (All Metrics)', 'Over Time']. NEVER render competing AXIS and Compare/Single controls.",
+    "metric_bar_above_chart": "Metric bar (Code, Edit, Chat, Long, Peak, Prefill, KV MiB, VRAM GiB, and future Parallel) sits directly ABOVE the chart with dynamic model_lab.metric_meta[metric].caption and rig-scoped tab_takeaways_by_rig[rig][metric].",
+    "compact_one_line_star_banner": "Above the chart, render a crisp 1-line Star Pick strip from star_picks_by_rig[rig].summary_short (<=160 chars, auto-derived from live measurements). Full editorial why_recommended + setting_note + Audit Receipt live inside the expanded setup drawer below.",
+    "five_surface_rig_sync": "Switching rig (win_890m <-> linux_780m) MUST update ALL 5 surfaces together: (1) model header headline_win_by_rig[rig], (2) Star Pick banner star_picks_by_rig[rig], (3) metric takeaway tab_takeaways_by_rig[rig][metric], (4) Star badge on the rig's own Star Pick row, and (5) chart + table series. Zero '890M' or 'Windows' strings may appear when linux_780m is active.",
+    "monotonic_non_inverting_svg_labels": "At every context column, sort pinned dots strictly top-to-bottom by SVG y (smallest y = highest value first). The topmost dot's label MUST stay above its dot; the bottommost dot's label MUST stay below its dot. NEVER place a lower dot's label vertically above a higher dot's label or curve. Place tight middle labels to the side or hide non-selected overlapping middle labels (full value always visible on hover + table). No right-edge truncation outside viewBox.",
+    "archived_hidden_by_default": "Hide archived/superseded prior-release series by default behind a 'Show Archived & Prior Releases (N)' toggle. Over Time view always retains full historical version progression.",
+    "zero_fabricated_fallbacks": "Never backfill missing metrics (e.g. code=long or chat=code). Render '-' for unmeasured cells.",
+    "point_callouts_wired": "Any point.callout ({badge, short, detail, metric}) MUST render its badge (e.g. lightning or info icon) on the matching chart dot, table cell, hover tooltip, and expanded setup drawer.",
+    "future_parallel_metric_slot": "Reserve optional point.parallel_tps and point.parallel_slots (-np 4 / -np 8) for v1.3.1+ so Parallel tok/s appears automatically once measured without UI redesign."
+  },
+  "table_columns": [
+    "Plot",
+    "Quant + Source + ★",
+    "PPL ↓",
+    "KLD ↓",
+    "Top-1% ↑",
+    "Drafter",
+    "Option",
+    "Edit (2K)",
+    "Context Ladder (2K..944K)",
+    "Version · Coverage"
+  ],
+  "post_deploy_smoke_assertions": [
+    {
+      "id": "SMOKE-01",
+      "check": "HTTP 200 on llamacpp-benchmarks.json and 0 browser console/page errors"
+    },
+    {
+      "id": "SMOKE-02",
+      "check": "Hero counts and flagship tok/s match model_lab.hero_facts verbatim (0 contradictions)"
+    },
+    {
+      "id": "SMOKE-03",
+      "check": "Switching to 780M (SER7) updates header, Star Pick strip, Star badge, and takeaways with 0 '890M' text leaks inside the model panel"
+    },
+    {
+      "id": "SMOKE-04",
+      "check": "SVG chart labels on Qwen4 Code & Muse Code have 0 vertical inversions (higher value dot never has lower label y than lower value dot) and 0 overlapping text bounding boxes"
+    },
+    {
+      "id": "SMOKE-05",
+      "check": "Single unified VIEW bar visible, Star Pick banner <= 2 rendered lines, Archived rows collapsed by default, and Qwen4 944K Chat lightning callout visible"
+    }
+  ]
+}
