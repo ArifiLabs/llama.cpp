@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07080C"/><stop offset="60%" stop-color="#0E111B"/><stop offset="100%" stop-color="#141825"/>
+    </linearGradient>
+    <radialGradient id="go" cx="25%" cy="18%" r="48%"><stop offset="0%" stop-color="#FF7A00" stop-opacity="0.16"/><stop offset="100%" stop-color="#FF7A00" stop-opacity="0"/></radialGradient>
+    <radialGradient id="gg" cx="80%" cy="80%" r="48%"><stop offset="0%" stop-color="#4ADE80" stop-opacity="0.14"/><stop offset="100%" stop-color="#4ADE80" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bg)"/>
+  <rect width="1600" height="900" fill="url(#go)"/>
+  <rect width="1600" height="900" fill="url(#gg)"/>
+  <rect x="28" y="28" width="1544" height="844" rx="22" fill="none" stroke="#242A3B" stroke-width="2"/>
+
+  <rect x="64" y="64" width="365" height="36" rx="18" fill="rgba(255,122,0,0.14)" stroke="rgba(255,122,0,0.46)"/>
+  <text x="246" y="88" text-anchor="middle" fill="#FFB36B" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">DUAL-RIG SCORECARD · v1.3.0-b13203</text>
+  <rect x="1080" y="64" width="456" height="36" rx="18" fill="rgba(74,222,128,0.12)" stroke="rgba(74,222,128,0.42)"/>
+  <text x="1308" y="88" text-anchor="middle" fill="#86EFAC" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">0 REGRESSIONS · 5/5+7747 · 15/15 FAMILIES READY</text>
+
+  <text x="64" y="156" fill="#FAF8F5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="44" font-weight="900">Windows 890M &amp; Linux Mesa RADV 780M Parity</text>
+  <text x="64" y="196" fill="#9BA0AE" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="21" font-weight="500">Every &gt;=32K sweep passes exact 5/5 + 7747 needle recall with zero manual flags and zero GPU resets.</text>
+
+  <rect x="64" y="236" width="722" height="552" rx="20" fill="#10131C" stroke="#2F3850" stroke-width="1.5"/>
+  <text x="96" y="278" fill="#FF8C24" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="800">RIG 01 · WINDOWS 11 · RADEON 890M (AI X1, 96 GB)</text>
+  <text x="96" y="314" fill="#FAF8F5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="26" font-weight="800">Triple-1M Crown &amp; 15/15 Fleet Sweeps</text>
+
+  <rect x="96" y="342" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="116" y="379" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Qwen4-35B-A3B @ 944K (PHOTON)</text>
+  <text x="734" y="379" text-anchor="end" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">32.47 tok/s · 562.9 prefill</text>
+
+  <rect x="96" y="416" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="116" y="453" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Tencent Hy4-Flash-220B @ 944K</text>
+  <text x="734" y="453" text-anchor="end" fill="#38BDF8" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">13.80 tok/s · 85.9 prefill</text>
+
+  <rect x="96" y="490" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="116" y="527" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">GLM-5.3-460B @ 944K (22.74 GiB)</text>
+  <text x="734" y="527" text-anchor="end" fill="#FF8C24" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">9.56 tok/s · 63.3 prefill</text>
+
+  <rect x="96" y="564" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="116" y="601" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">DeepSeek-763B @ 128K (430 MiB KV)</text>
+  <text x="734" y="601" text-anchor="end" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">8.29 tok/s · 96.2% acc</text>
+
+  <rect x="96" y="638" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="116" y="675" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Qwen3.8-125B @ 256K / Bonsai-27B</text>
+  <text x="734" y="675" text-anchor="end" fill="#C084FC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">30.31 tok/s / 6.16 GiB</text>
+
+  <text x="96" y="750" fill="#86EFAC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">9/9 Canary PASS · 0 Leaks</text>
+
+  <rect x="814" y="236" width="722" height="552" rx="20" fill="#10131C" stroke="#2F3850" stroke-width="1.5"/>
+  <text x="846" y="278" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="800">RIG 02 · LINUX MESA RADV · RADEON 780M (SER7, 48 GB)</text>
+  <text x="846" y="314" fill="#FAF8F5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="26" font-weight="800">Unconditional Go &amp; Zero Regressions</text>
+
+  <rect x="846" y="342" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="866" y="379" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">FLASH_ATTN_EXT + PTQ1_0 + FWHT</text>
+  <text x="1484" y="379" text-anchor="end" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">6,316/6,316 PASS</text>
+
+  <rect x="846" y="416" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="866" y="453" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Qwen3.5-9B Chat / 4B Code (v1.3.0)</text>
+  <text x="1484" y="453" text-anchor="end" fill="#38BDF8" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">+33.5% / +27.3%</text>
+
+  <rect x="846" y="490" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="866" y="527" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Nanbeige 2K Edit / Bonsai 32K</text>
+  <text x="1484" y="527" text-anchor="end" fill="#FF8C24" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">119.48 / 15.72 tok/s</text>
+
+  <rect x="846" y="564" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="866" y="601" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">Linux [arifi-advisor] (Btrfs + Flex)</text>
+  <text x="1484" y="601" text-anchor="end" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">4/4 Checks PASS</text>
+
+  <rect x="846" y="638" width="658" height="62" rx="12" fill="#161A26" stroke="#252C40"/>
+  <text x="866" y="675" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">GCC 16.2.1 Release + test-chat</text>
+  <text x="1484" y="675" text-anchor="end" fill="#C084FC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="900">0 Warnings · 0 Resets</text>
+
+  <text x="846" y="750" fill="#86EFAC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">23 Verified SER7 Receipts · Native Linux x64 Vulkan Tarball</text>
+
+  <text x="64" y="838" fill="#7D8292" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="700">arifilabs.com/llama-cpp/benchmarks/ · 100% End-to-End llama-server Receipts</text>
+  <text x="1536" y="838" text-anchor="end" fill="#7D8292" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="700">Commit 6ca84b2d40 · Release v1.3.0-b13203</text>
+</svg>

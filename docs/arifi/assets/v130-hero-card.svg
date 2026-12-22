@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07080C"/><stop offset="55%" stop-color="#10131D"/><stop offset="100%" stop-color="#181214"/>
+    </linearGradient>
+    <radialGradient id="go" cx="80%" cy="18%" r="55%"><stop offset="0%" stop-color="#FF7A00" stop-opacity="0.26"/><stop offset="100%" stop-color="#FF7A00" stop-opacity="0"/></radialGradient>
+    <radialGradient id="gc" cx="18%" cy="82%" r="52%"><stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/><stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bg)"/>
+  <rect width="1600" height="900" fill="url(#go)"/>
+  <rect width="1600" height="900" fill="url(#gc)"/>
+  <rect x="28" y="28" width="1544" height="844" rx="24" fill="none" stroke="#283044" stroke-width="2"/>
+
+  <rect x="68" y="68" width="350" height="38" rx="19" fill="rgba(255,122,0,0.16)" stroke="rgba(255,122,0,0.52)"/>
+  <text x="243" y="93" text-anchor="middle" fill="#FFB36B" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">ARIFILABS · llama.cpp v1.3.0-b13203</text>
+  <rect x="436" y="68" width="368" height="38" rx="19" fill="rgba(74,222,128,0.14)" stroke="rgba(74,222,128,0.45)"/>
+  <text x="620" y="93" text-anchor="middle" fill="#86EFAC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">15/15 FAMILIES READY · 5/5+7747</text>
+  <rect x="822" y="68" width="300" height="38" rx="19" fill="rgba(56,189,248,0.14)" stroke="rgba(56,189,248,0.42)"/>
+  <text x="972" y="93" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">0 REGRESSIONS · 0 GPU RESETS</text>
+
+  <text x="68" y="182" fill="#FAF8F5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="58" font-weight="900">Triple-1M Crown on Built-In iGPU.</text>
+  <text x="68" y="246" fill="#FF8C24" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="52" font-weight="900">35B, 220B &amp; 460B at ~1M Context.</text>
+  <text x="68" y="294" fill="#A6ADBD" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="24" font-weight="500">Portable Vulkan from 1.7B to 763B on Windows Radeon 890M &amp; Linux Mesa RADV 780M. Zero manual flags.</text>
+
+  <rect x="68" y="344" width="350" height="236" rx="20" fill="#10141F" stroke="#303952" stroke-width="1.5"/>
+  <text x="96" y="388" fill="#FF8C24" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">TRIPLE-1M CROWN (944K)</text>
+  <text x="96" y="454" fill="#FAF8F5" font-family="ui-monospace,Consolas,monospace" font-size="44" font-weight="900">35B·220B</text>
+  <text x="96" y="504" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="38" font-weight="900">&amp; 460B</text>
+  <text x="96" y="550" fill="#A6ADBD" font-family="ui-monospace,Consolas,monospace" font-size="13.5">32.5 / 13.8 / 9.56 tok/s · 5/5+7747</text>
+
+  <rect x="440" y="344" width="350" height="236" rx="20" fill="#10141F" stroke="#303952" stroke-width="1.5"/>
+  <text x="468" y="388" fill="#38BDF8" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">I32 SPARSE MLA WMMA</text>
+  <text x="468" y="468" fill="#FAF8F5" font-family="ui-monospace,Consolas,monospace" font-size="50" font-weight="900">2.75x</text>
+  <text x="468" y="514" fill="#38BDF8" font-family="ui-monospace,Consolas,monospace" font-size="24" font-weight="800">Hy4 256K · 2.25x GLM</text>
+  <text x="468" y="550" fill="#A6ADBD" font-family="ui-monospace,Consolas,monospace" font-size="13.5">763B 128K: 8.29 tok/s (430 MiB KV)</text>
+
+  <rect x="812" y="344" width="350" height="236" rx="20" fill="#10141F" stroke="#303952" stroke-width="1.5"/>
+  <text x="840" y="388" fill="#C084FC" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">1.75-BIT DENSE 27B</text>
+  <text x="840" y="468" fill="#FAF8F5" font-family="ui-monospace,Consolas,monospace" font-size="48" font-weight="900">6.16 GiB</text>
+  <text x="840" y="514" fill="#C084FC" font-family="ui-monospace,Consolas,monospace" font-size="23" font-weight="800">Ternary-Bonsai-2.5</text>
+  <text x="840" y="550" fill="#A6ADBD" font-family="ui-monospace,Consolas,monospace" font-size="13.5">66.9 edit · 14.5 tok/s @ 128K</text>
+
+  <rect x="1184" y="344" width="348" height="236" rx="20" fill="#10141F" stroke="#303952" stroke-width="1.5"/>
+  <text x="1212" y="388" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="14" font-weight="800">LINUX MESA RADV 780M</text>
+  <text x="1212" y="468" fill="#4ADE80" font-family="ui-monospace,Consolas,monospace" font-size="44" font-weight="900">+23..33.5%</text>
+  <text x="1212" y="514" fill="#FAF8F5" font-family="ui-monospace,Consolas,monospace" font-size="21" font-weight="800">Dual-Rig [arifi-advisor]</text>
+  <text x="1212" y="550" fill="#A6ADBD" font-family="ui-monospace,Consolas,monospace" font-size="13.5">6,316/6,316 FLASH_ATTN · 0 resets</text>
+
+  <rect x="68" y="616" width="1464" height="172" rx="20" fill="#0D111B" stroke="#252D42" stroke-width="1.5"/>
+  <text x="100" y="658" fill="#FF8C24" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="800">15 VERIFIED MODEL FAMILIES · 8 GB LAPTOPS TO 96 GB MINI-PCS</text>
+  <text x="100" y="704" fill="#FAF8F5" font-family="ui-monospace,Consolas,monospace" font-size="15.5" font-weight="700">8-16 GB:  LFM3-1.7B (64K 39.9) · Nanbeige-3B · Qwen3.5-4B/9B · Nemotron-E4B · Bonsai-2.5 27B (6.16 GiB)</text>
+  <text x="100" y="736" fill="#CBD5E1" font-family="ui-monospace,Consolas,monospace" font-size="15.5" font-weight="700">24-32 GB: Qwen3.8-27B Dense · Inkling-2-Mini · Qwen4-35B (944K 32.5) · Flint-v1.1 NVFP4 · Ornith-1.5-35B</text>
+  <text x="100" y="768" fill="#86EFAC" font-family="ui-monospace,Consolas,monospace" font-size="15.5" font-weight="700">64-96 GB: Qwen3.8-125B (256K 30.3) · Hy4-220B (944K 13.8) · GLM-5.3-460B (944K 9.56) · DeepSeek-763B (128K 8.29)</text>
+
+  <text x="68" y="838" fill="#7D8292" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">arifilabs.com/llama-cpp · arifilabs.com/news/llamacpp-v1-3-0/</text>
+  <text x="1532" y="838" text-anchor="end" fill="#7D8292" font-family="ui-monospace,Consolas,monospace" font-size="14.5" font-weight="700">MITNC-1.0 License · Windows x64 + Linux x64 Portable Vulkan</text>
+</svg>
