@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Arifi Labs
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND MIT
+
 cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit target directories.
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)

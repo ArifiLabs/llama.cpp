@@ -5,7 +5,8 @@ keywords = ["ggml", "gguf", "llama.cpp"]
 version = "0.0.0"
 dynamic = ["classifiers"]
 readme = "README.md"
-authors = [{name = "GGML", email = "ggml@ggml.ai"}]
+license = { text = "LicenseRef-MITNC-1.0 AND MIT" }
+authors = [{name = "Arifi Labs"}, {name = "GGML", email = "ggml@ggml.ai"}]
 requires-python = '>=3.10,<3.16'
 dependencies = [
     'numpy (>=2.2.6,<3.0.0); python_version < "3.14"',
@@ -18,13 +19,12 @@ dependencies = [
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 
 [project.urls]
-homepage = "https://ggml.ai"
-repository = "https://github.com/ggml-org/llama.cpp"
+homepage = "https://arifilabs.com/llama-cpp/"
+repository = "https://github.com/ArifiLabs/llama.cpp"
 
 [project.scripts]
 llama-convert-hf-to-gguf = "convert_hf_to_gguf:main"

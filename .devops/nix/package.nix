@@ -333,8 +333,17 @@ effectiveStdenv.mkDerivation (finalAttrs: {
     broken = (useMetalKit && !effectiveStdenv.hostPlatform.isDarwin);
 
     description = "Inference of LLaMA model in pure C/C++${descriptionSuffix}";
-    homepage = "https://github.com/ggml-org/llama.cpp/";
-    license = lib.licenses.mit;
+    homepage = "https://github.com/ArifiLabs/llama.cpp";
+    license = [
+      {
+        fullName = "MIT + NO CLAUDE License (MITNC-1.0)";
+        shortName = "LicenseRef-MITNC-1.0";
+        spdxId = "LicenseRef-MITNC-1.0";
+        url = "https://github.com/ArifiLabs/llama.cpp/blob/main/LICENSE-MITNC";
+        free = false;
+      }
+      lib.licenses.mit
+    ];
 
     # Accommodates `nix run` and `lib.getExe`
     mainProgram = "llama-cli";
