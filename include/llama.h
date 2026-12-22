@@ -1254,6 +1254,9 @@ extern "C" {
     // Pass nullptr or empty string to clear; zero overhead when unset.
     LLAMA_API void    llama_set_ple_df11_path(const char * path);
     LLAMA_API bool    llama_has_ple_df11_path(void);
+    // Asynchronously prefetch and pre-decode upcoming PLE/DF11 rows for tokens[offset .. offset + count)
+    // into the thread-safe RAM hot-row cache while the GPU computes the current prompt chunk (no-op on non-PLE models).
+    LLAMA_API void    llama_prefetch_ple_tokens(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t offset, int32_t count);
 
     // Read and dequantize a single token embedding row [n_embd] from model->tok_embd into `out`
     LLAMA_API bool    llama_model_get_token_embd(const struct llama_model * model, llama_token token, float * out, int32_t n_embd);

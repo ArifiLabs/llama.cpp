@@ -5174,6 +5174,19 @@ private:
         }
         llama_set_logits_argmax_only(ctx_tgt, all_pure_greedy);
 
+        // ArifiLabs v1.3.1: overlap the NEXT prompt chunk's PLE/DF11 NVMe prefetch + Huffman decode with THIS chunk's GPU compute.
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
+                slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                const auto & toks = slot.task->tokens.get_tokens();
+                const int32_t n_tot = (int32_t) toks.size();
+                const int32_t n_off = (int32_t) slot.prompt.n_tokens();
+                llama_prefetch_ple_tokens(model_tgt, toks.data(), n_tot, n_off,
+                        std::max<int32_t>(n_batch, 2048));
+                break;
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;

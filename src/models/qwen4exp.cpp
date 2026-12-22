@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2313,11 +2315,171 @@ struct llama_model_qwen4exp::ple_row_cache {
     std::vector<uint8_t>  data;
     std::mutex            mtx;
 
+    // ArifiLabs v1.3.1: persistent background async lookahead pre-decoder (overlaps chunk k+1 NVMe + DF11 Huffman with chunk k GPU prefill)
+    struct bg_job {
+        std::vector<int32_t>            rows;
+        const arifi_df11::mmap_reader * df11 = nullptr;
+        const uint8_t *                 ple_base = nullptr;
+    };
+    std::mutex              bg_mtx;
+    std::condition_variable bg_cv;
+    bool                    bg_stop = false;
+    std::deque<bg_job>      bg_queue;
+    std::thread             bg_worker;
+
     explicit ple_row_cache(size_t row_bytes) :
         row_bytes(row_bytes),
         sets(N_SETS),
         data((size_t) N_SETS * WAYS * row_bytes) {
         GGML_ASSERT(row_bytes > 0);
+    }
+
+    ~ple_row_cache() {
+        {
+            std::lock_guard<std::mutex> lock(bg_mtx);
+            bg_stop = true;
+            bg_queue.clear();
+        }
+        bg_cv.notify_all();
+        if (bg_worker.joinable()) {
+            bg_worker.join();
+        }
+    }
+
+    void run_bg_worker() {
+        std::vector<int32_t>  rows;
+        std::vector<int32_t>  miss;
+        std::vector<uint16_t> dec_buf;
+        for (;;) {
+            const arifi_df11::mmap_reader * df11 = nullptr;
+            const uint8_t * ple_base = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(bg_mtx);
+                bg_cv.wait(lk, [&]() { return bg_stop || !bg_queue.empty(); });
+                if (bg_stop) {
+                    return;
+                }
+                bg_job job = std::move(bg_queue.front());
+                bg_queue.pop_front();
+                rows     = std::move(job.rows);
+                df11     = job.df11;
+                ple_base = job.ple_base;
+            }
+            if (rows.empty()) {
+                continue;
+            }
+            std::sort(rows.begin(), rows.end());
+            rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+            miss.clear();
+            miss.reserve(rows.size());
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (const int32_t r : rows) {
+                    if (lookup_locked(r) == nullptr) {
+                        miss.push_back(r);
+                    }
+                }
+            }
+            if (miss.empty()) {
+                continue;
+            }
+
+            if (df11 != nullptr) {
+                const size_t n_u = miss.size();
+                if (n_u >= 4) {
+                    llama_memory_ranges mr_off;
+                    mr_off.reserve(n_u);
+                    for (size_t i = 0; i < n_u; ++i) {
+                        mr_off.push_back({ df11->offset_ptr((uint64_t) miss[i]), 2 * sizeof(uint64_t) });
+                    }
+                    llama_prefetch(std::move(mr_off));
+
+                    llama_memory_ranges mr_pay;
+                    mr_pay.reserve(n_u);
+                    for (size_t i = 0; i < n_u; ++i) {
+                        size_t nb = 0;
+                        const uint8_t * ptr = df11->row_ptr((uint64_t) miss[i], nb);
+                        if (nb > 0) {
+                            mr_pay.push_back({ ptr, nb });
+                        }
+                    }
+                    llama_prefetch(std::move(mr_pay));
+                }
+
+                const size_t head_dim = row_bytes / sizeof(uint16_t);
+                dec_buf.resize(n_u * head_dim);
+                const unsigned hw = std::thread::hardware_concurrency();
+                // Keep <=6 background decoder threads so Vulkan submission & GPU queues suffer zero CPU starvation.
+                const unsigned n_thr = (n_u >= 256 && hw > 3) ? std::min<unsigned>(6u, std::max<unsigned>(2u, hw / 4)) : 1u;
+                if (n_thr > 1) {
+                    std::vector<std::thread> sub;
+                    sub.reserve(n_thr - 1);
+                    const size_t chunk = (n_u + n_thr - 1) / n_thr;
+                    auto run_slice = [&](size_t beg, size_t end) {
+                        for (size_t u = beg; u < end; ++u) {
+                            df11->decode_row_bf16((uint64_t) miss[u], dec_buf.data() + u * head_dim);
+                        }
+                    };
+                    for (unsigned t = 1; t < n_thr; ++t) {
+                        const size_t beg = t * chunk;
+                        if (beg >= n_u) {
+                            break;
+                        }
+                        sub.emplace_back(run_slice, beg, std::min(n_u, beg + chunk));
+                    }
+                    run_slice(0, std::min(n_u, chunk));
+                    for (auto & w : sub) {
+                        w.join();
+                    }
+                } else {
+                    for (size_t u = 0; u < n_u; ++u) {
+                        df11->decode_row_bf16((uint64_t) miss[u], dec_buf.data() + u * head_dim);
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    for (size_t u = 0; u < n_u; ++u) {
+                        insert_predecoded_locked(miss[u], (const uint8_t *) (dec_buf.data() + u * head_dim));
+                    }
+                }
+            } else if (ple_base != nullptr) {
+                if (miss.size() >= 4) {
+                    llama_memory_ranges mr;
+                    mr.reserve(miss.size());
+                    for (const int32_t r : miss) {
+                        mr.push_back({ ple_base + (size_t) r * row_bytes, row_bytes });
+                    }
+                    llama_prefetch(std::move(mr));
+                }
+                std::lock_guard<std::mutex> lock(mtx);
+                size_t dummy = 0;
+                for (const int32_t r : miss) {
+                    (void) get_or_insert_locked(r, ple_base, dummy);
+                }
+            }
+        }
+    }
+
+    void enqueue_async(std::vector<int32_t> && rows, const arifi_df11::mmap_reader * df11, const uint8_t * ple_base) {
+        if (rows.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(bg_mtx);
+            if (bg_stop) {
+                return;
+            }
+            if (!bg_worker.joinable()) {
+                bg_worker = std::thread([this]() { run_bg_worker(); });
+            }
+            if (bg_queue.size() >= 3) {
+                bg_queue.pop_front();
+            }
+            bg_queue.push_back({ std::move(rows), df11, ple_base });
+        }
+        bg_cv.notify_one();
     }
 
     static uint32_t set_index(int32_t row) {
@@ -2460,6 +2622,93 @@ static const arifi_df11::mmap_reader * qwen4exp_df11_ple_for_shape(int64_t expec
 static const arifi_df11::mmap_reader * qwen4exp_df11_ple(const ggml_tensor * ple, int64_t head_dim) {
     const int64_t min_rows = (ple != nullptr) ? ple->ne[1] : 1;
     return qwen4exp_df11_ple_for_shape(head_dim, min_rows);
+}
+
+void llama_prefetch_ple_tokens(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens, int32_t offset, int32_t count) {
+    static const bool async_enabled = []() {
+        const char * e = std::getenv("LLAMA_QWEN4_PLE_ASYNC");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    if (!async_enabled || model == nullptr || model->arch != LLM_ARCH_QWEN4EXP ||
+        tokens == nullptr || n_tokens <= 0 || count <= 0 || offset >= n_tokens) {
+        return;
+    }
+    const auto & hparams = model->hparams;
+    const int64_t head_dim = hparams.ple_head_dim;
+    const int64_t n_heads  = hparams.ple_n_heads;
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    if (head_dim <= 0 || n_heads <= 0 || n_gram < 2 || n_gram > LLAMA_MAX_PLE_NGRAM) {
+        return;
+    }
+
+    const auto & qwen4_model = static_cast<const llama_model_qwen4exp &>(*model);
+    ggml_tensor * ple = model->per_layer_tok_embd;
+    const arifi_df11::mmap_reader * df11 = qwen4exp_df11_ple(ple, head_dim);
+    const bool mmap_ple = (df11 == nullptr && ple != nullptr && ple->data != nullptr &&
+                           ple->buffer != nullptr && ggml_backend_buffer_is_host(ple->buffer) &&
+                           model->can_prefetch.count(ple) > 0);
+    if (df11 == nullptr && !mmap_ple) {
+        return;
+    }
+
+    std::shared_ptr<llama_model_qwen4exp::ple_row_cache> cache;
+    {
+        std::lock_guard<std::mutex> lock(qwen4_model.ple_cache_mtx);
+        if (!qwen4_model.ple_cache) {
+            const size_t row_bytes = (df11 != nullptr) ? (size_t) head_dim * sizeof(uint16_t) : ple->nb[1];
+            qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(row_bytes);
+            LLAMA_LOG_INFO("%s: enabled 4-way RAM hot-row cache (%zu MiB) with direct GPU PLE upload (type=%s)\n",
+                __func__, (qwen4_model.ple_cache->data.size()) >> 20, df11 != nullptr ? "DF11-BF16" : ggml_type_name(ple->type));
+        }
+        cache = qwen4_model.ple_cache;
+    }
+    if (!cache) {
+        return;
+    }
+
+    const int64_t beg = std::max<int64_t>(0, offset);
+    const int64_t end = std::min<int64_t>(n_tokens, beg + count);
+    if (beg >= end) {
+        return;
+    }
+
+    const llama_token eos = hparams.ple_eos_token_id;
+    const llama_token img_tok = hparams.ple_image_token_id != 0
+        ? (llama_token) hparams.ple_image_token_id
+        : eos;
+    const int64_t max_rows = (df11 != nullptr) ? (int64_t) df11->n_rows() : ple->ne[1];
+
+    std::vector<int32_t> row_ids;
+    row_ids.reserve((size_t) (end - beg) * (size_t) n_heads);
+    for (int64_t i = beg; i < end; ++i) {
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+        const llama_token t0 = tokens[i];
+        ctx[0] = (t0 == LLAMA_TOKEN_NULL) ? img_tok : t0;
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = (cut || i - s < 0) ? LLAMA_TOKEN_NULL : tokens[i - s];
+            const llama_token tv = (t == LLAMA_TOKEN_NULL) ? (i - s < 0 ? LLAMA_TOKEN_NULL : img_tok) : t;
+            cut = cut || tv < 0 || tv == eos;
+            ctx[s] = cut ? eos : tv;
+        }
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+            }
+            const int64_t base = (n - 2) * per_gram;
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = base + g;
+                const int32_t rid = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                if (rid >= 0 && rid < max_rows) {
+                    row_ids.push_back(rid);
+                }
+            }
+        }
+    }
+
+    cache->enqueue_async(std::move(row_ids), df11, mmap_ple ? (const uint8_t *) ple->data : nullptr);
 }
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
@@ -2663,7 +2912,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
                     df11_decode_buf.resize(n_unique * (size_t) head_dim);
                     const unsigned hw = std::thread::hardware_concurrency();
-                    const unsigned n_thr = (n_unique >= 128 && hw > 1) ? std::min<unsigned>(8u, std::max<unsigned>(2u, hw / 2)) : 1u;
+                    const unsigned n_thr = (n_unique >= 128 && hw > 1) ? std::min<unsigned>(12u, std::max<unsigned>(2u, hw / 2)) : 1u;
                     if (n_thr > 1) {
                         std::vector<std::thread> workers;
                         workers.reserve(n_thr - 1);

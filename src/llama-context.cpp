@@ -2935,6 +2935,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // ArifiLabs v1.3.1: overlap upcoming ubatch PLE/DF11 NVMe prefetch + Huffman decode with ubatch 0 GPU compute.
+    if (model.arch == LLM_ARCH_QWEN4EXP && batch_inp.tokens.size() > (size_t) cparams.n_ubatch) {
+        std::vector<llama_token> lookahead_toks;
+        lookahead_toks.reserve(batch_inp.tokens.size());
+        for (const auto & tk : batch_inp.tokens) {
+            lookahead_toks.push_back(tk.id);
+        }
+        llama_prefetch_ple_tokens(&model, lookahead_toks.data(), (int32_t) lookahead_toks.size(),
+                (int32_t) cparams.n_ubatch, std::min<int32_t>((int32_t) lookahead_toks.size() - (int32_t) cparams.n_ubatch, 4096));
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
