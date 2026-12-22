@@ -2314,11 +2314,11 @@ static void pool_form() {
     if (buf && cpu_dev_guard && host_free_before > 0 && host_total_sys > 0) {
         const char * hr_env = getenv("GGML_ARIFI_MOE_POOL_HOST_RESERVE_MIB");
         // Universal host-RAM reserve formula across 16-128 GiB Windows UMA hosts:
-        // clamp(12.5% of host RAM, 2.5 GiB, 3.0 GiB) + 0.5 GiB staging margin on first form (+ 256 MiB trim pad).
-        // Leaves >= 3.2-3.7 GiB Available MBytes (~2x above 1.72 GiB RAM-guard floor) while keeping +2.1 GiB more
-        // resident experts in the pool for DeepSeek-V4.1 & GLM-5.3 prefill/decode throughput.
+        // clamp(12.5% of host RAM, 2.5 GiB, 3.0 GiB) + 1.5 GiB post-form staging/checkpoint margin on first form (+ 256 MiB trim pad).
+        // Accounts for stage (~196 MiB) + early (~115 MiB) + prompt_ahead (~480 MiB) + router (~185 MiB) + context checkpoints (~200 MiB)
+        // so 300B+ NVMe MoEs (Hydra-1-Flash 321B / GLM-5.3 / DeepSeek-1017) never graze the host RAM floor across 2K-256K.
         const size_t default_floor = std::clamp<size_t>(host_total_sys / 8, size_t(2560) << 20, size_t(3072) << 20);
-        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(512) << 20) : 0;
+        const size_t stage_margin  = (!s.pin || (prompt_scratch && !s.pa_buf)) ? (size_t(1536) << 20) : 0;
         // When llama_moe_pool_fit() re-forms the pool before sched_reserve() allocates a large (>1.5 GiB)
         // long-context compute buffer (256K-1M), include that upcoming allocation in the WDDM host-RAM floor
         // so sched_reserve() spilling past carved UMA VRAM cannot drain host Available MBytes to OOM.

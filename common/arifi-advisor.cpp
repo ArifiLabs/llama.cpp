@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace {
@@ -601,7 +603,7 @@ static void audit_linux_platform(const std::string & model_path, bool disk_strea
                     disk_streaming ? "warn" : "info", "power",
                     "Linux NVMe APST sleep states active (default_ps_max_latency_us=" + apst + " us)",
                     "Autonomous Power State Transitions put the NVMe drive into sleep states (PS3/PS4) between bursts, adding millisecond wake penalties on model load and disk-streamed expert misses.",
-                    "Add nvme_core.default_ps_max_latency_us=0 to kernel boot parameters (GRUB_CMDLINE_LINUX_DEFAULT)."
+                    "Add nvme_core.default_ps_max_latency_us=0 to kernel boot parameters (GRUB / Limine / systemd-boot)."
                 });
             }
         }
