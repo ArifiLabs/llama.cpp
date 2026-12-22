@@ -682,37 +682,9 @@ void main() {
         mixed_out[i] = 0.0f;
     }
 
-    // ArifiLabs v1.3.1: ping-pong K-block traversal across ih=0..3 keeps the last K-block of B (lo) resident in buf_b_qs
-    // across stream boundaries (skips 3/8 of B global loads & LDS stores for K=256, 3/4 for K<=128, zero extra LDS/VGPRs).
-    const uint k_stride  = BK * BK_STEP;
-    const uint n_kblocks = (end_k > start_k) ? ((end_k - start_k + k_stride - 1u) / k_stride) : 0u;
-    uint loaded_b_block  = 0xFFFFFFFFu;
-
     for (uint ih = 0u; ih < 4u; ++ih) {
-        const bool rev_k = (ih & 1u) != 0u;
-        for (uint ki = 0u; ki < n_kblocks; ++ki) {
-            const uint kb    = rev_k ? (n_kblocks - 1u - ki) : ki;
-            const uint block = start_k + kb * k_stride;
+#endif
 
-            STORE_A_TO_LDS_EX(block, block_a_scale_to_shmem, a_scale_zero, pre_sc, block_a_to_shmem, pre_a)
-            if (block != loaded_b_block) {
-                STORE_B_TO_LDS_ONLY(block)
-                loaded_b_block = block;
-            }
-
-            barrier();
-
-            if (ki + 1u < n_kblocks) {
-                const uint next_kb    = rev_k ? (n_kblocks - 2u - ki) : (ki + 1u);
-                const uint next_block = start_k + next_kb * k_stride;
-                pos_a_ib = ih * (p.batch_stride_a / BK) + (ir * BM * p.stride_a + next_block) / BK;
-                pos_b_ib = (ic * BN * p.stride_b + next_block) / BK;
-                PREFETCH_A_EX(next_block, block_a_scale_load, pre_sc, block_a_load, pre_a)
-                if (next_block != loaded_b_block) {
-                    PREFETCH_B_ONLY(next_block)
-                }
-            }
-#else
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
         STORE_BLOCK_TO_LDS(block)
 #ifdef ARIFI_GATE_UP_SWIGLU
@@ -731,7 +703,6 @@ void main() {
             PREFETCH_A_UP(next_block)
 #endif
         }
-#endif
 
         if (active_col_tile) {
         [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
@@ -800,6 +771,7 @@ void main() {
                                 g_val[k] = uintBitsToFloat(buf_a_qs[wbase + local_c * stage_stride + store_r]);
                             }
                         }
+                        memoryBarrierShared();
                         subgroupBarrier();
 
                         if (row_g < p.M) {
@@ -829,14 +801,10 @@ void main() {
             [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
                 sums[i] = ACC_TYPE(0.0);
             }
-            if (n_kblocks > 0u) {
-                const uint next_ih_block = ((ih + 1u) & 1u) != 0u ? (start_k + (n_kblocks - 1u) * k_stride) : start_k;
-                pos_a_ib = (ih + 1u) * (p.batch_stride_a / BK) + (ir * BM * p.stride_a + next_ih_block) / BK;
-                pos_b_ib = (ic * BN * p.stride_b + next_ih_block) / BK;
-                PREFETCH_A_EX(next_ih_block, block_a_scale_load, pre_sc, block_a_load, pre_a)
-                if (next_ih_block != loaded_b_block) {
-                    PREFETCH_B_ONLY(next_ih_block)
-                }
+            pos_a_ib = (ih + 1u) * (p.batch_stride_a / BK) + (ir * BM * p.stride_a + start_k) / BK;
+            pos_b_ib = (ic * BN * p.stride_b + start_k) / BK;
+            if (start_k < end_k) {
+                PREFETCH_BLOCK(start_k)
             }
             barrier();
         }
