@@ -1859,25 +1859,45 @@ public:
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        batch.clear();
-
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
-
+        // DFlash/DFlash2 block graphs require uniform block_size per batch (n_tokens == n_seqs_unq * block_size).
+        // Group drafting sequences by block length so mixed-dp.n_max multi-slot tails never mix lengths in one decode.
+        std::vector<int32_t> req_len(n_seq, 0);
+        std::vector<int32_t> lens;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+            const int32_t n_block_tokens = n_draft + 1;
+            req_len[seq_id] = n_block_tokens;
+            if (std::find(lens.begin(), lens.end(), n_block_tokens) == lens.end()) {
+                lens.push_back(n_block_tokens);
+            }
+        }
+        if (lens.empty()) {
+            return;
+        }
+
+        for (const int32_t target_len : lens) {
+        batch.clear();
+
+        // build one batch holding every drafting sequence's noise block of length target_len into a single decode
+        // record where each block starts and its size
+        std::vector<int32_t> i_block_beg(n_seq, -1);
+        std::vector<int32_t> n_block    (n_seq,  0);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (req_len[seq_id] != target_len) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_block_tokens = target_len;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1886,7 +1906,7 @@ public:
         }
 
         if (batch.size() == 0) {
-            return;
+            continue;
         }
 
         // decode all sequence's noise block in a single batch
@@ -1894,7 +1914,7 @@ public:
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-            return;
+            continue;
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1946,6 +1966,7 @@ public:
                 dflash_last_len[seq_id] = (int32_t) result.size();
                 dflash_last_cap[seq_id] = std::max(0, n_block_tokens - 1);
             }
+        }
         }
     }
 
@@ -2119,9 +2140,32 @@ public:
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        // DSpark/DSpine block graphs require uniform block_size per batch (n_tokens == n_seqs_unq * block_size).
+        std::vector<int32_t> req_len(n_seq, 0);
+        std::vector<int32_t> lens;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
+            if (n_block_tokens <= 0 || (uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
+            req_len[seq_id] = n_block_tokens;
+            if (std::find(lens.begin(), lens.end(), n_block_tokens) == lens.end()) {
+                lens.push_back(n_block_tokens);
+            }
+        }
+        if (lens.empty()) {
+            return;
+        }
+
+        for (const int32_t target_len : lens) {
         batch.clear();
 
-        // build one batch holding every drafting sequence's noise block into a single decode
+        // build one batch holding every drafting sequence's noise block of length target_len into a single decode
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
@@ -2130,10 +2174,10 @@ public:
         block_state.clear();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (req_len[seq_id] != target_len) {
                 continue;
             }
+            auto & dp = dparams[seq_id];
 
             // the Markov head reads the context state of the token before the block, no draft without it
             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
@@ -2152,14 +2196,7 @@ public:
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
-
-            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
-            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
-
-            // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
-            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
-                continue;
-            }
+            const int32_t n_block_tokens = target_len;
 
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2186,7 +2223,7 @@ public:
         }
 
         if (batch.size() == 0) {
-            return;
+            continue;
         }
 
         if (has_markov_context) {
@@ -2205,7 +2242,7 @@ public:
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-            return;
+            continue;
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2294,6 +2331,7 @@ public:
                 result.clear();
             }
             dspark_ac.record_draft(seq_id, (int32_t) result.size(), draft_cap);
+        }
         }
     }
 };
@@ -2410,25 +2448,45 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        batch.clear();
-
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
-
+        // DFlash2 conv/selector graphs require uniform block_size per batch (n_tokens == n_seqs_unq * block_size).
+        // Group drafting sequences by block length so mixed-dp.n_max multi-slot tails never hit dflash2.cpp:76 assert.
+        std::vector<int32_t> req_len(n_seq, 0);
+        std::vector<int32_t> lens;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
+            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+            const int32_t n_block_tokens = n_draft + 1;
+            req_len[seq_id] = n_block_tokens;
+            if (std::find(lens.begin(), lens.end(), n_block_tokens) == lens.end()) {
+                lens.push_back(n_block_tokens);
+            }
+        }
+        if (lens.empty()) {
+            return;
+        }
+
+        for (const int32_t target_len : lens) {
+        batch.clear();
+
+        // build one batch holding every drafting sequence's noise block of length target_len into a single decode
+        // record where each block starts and its size
+        std::vector<int32_t> i_block_beg(n_seq, -1);
+        std::vector<int32_t> n_block    (n_seq,  0);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (req_len[seq_id] != target_len) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_block_tokens = target_len;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -2437,7 +2495,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         if (batch.size() == 0) {
-            return;
+            continue;
         }
 
         // decode all sequence's noise block in a single batch
@@ -2445,7 +2503,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-            return;
+            continue;
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2625,6 +2683,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
             dflash2_ac.record_draft(seq_id, (int32_t) result.size(), std::max(0, n_block_tokens - 1));
+        }
         }
     }
 };
