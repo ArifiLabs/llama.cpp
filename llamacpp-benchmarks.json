@@ -2,10 +2,10 @@
   "schema_version": 2,
   "channel": "prod",
   "contract_version": "1.1.0",
-  "validator_version": "2.0.0",
+  "validator_version": "2.1.0",
   "ui_contract_version": "2.0.0",
   "schema_hash": "bdc90ecd94da9ab4",
-  "generated_utc": "2026-12-22T18:00:55Z",
+  "generated_utc": "2026-12-22T20:48:19Z",
   "source_build": "6ca84b2d40 (v1.3.0-b13203)",
   "policy": {
     "numbers_never_blended": true,
@@ -41,7 +41,7 @@
     "total_full_spectrum_cells": 302,
     "total_ledger_events_overlaid": 592,
     "total_history_releases": 13,
-    "total_quality_receipts": 37,
+    "total_quality_receipts": 45,
     "methods": [
       "0-KV DFly2",
       "D-MTP",
@@ -122,10 +122,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1898t) pp=49.23 tok/s, code=6.34, chat=6.63, long=6.26, peak=6.84 tok/s | 32K (26748t): 30.8 pp / 5.66 tok/s (5/5 + 7747)",
         "why": "763B 384-expert MoE + 196B lazy NVMe Engram running live on 890M iGPU via auto NVMe MoE pool"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 2.3072,
+      "kld": 0.0,
+      "top1_pct": 100.0,
+      "kld_ref": "F16 MLA KV (lossless)"
     },
     {
       "id": "dsv41-dspark",
@@ -174,10 +174,10 @@
         "note": "v1.2.6 11d493a14a: 2K (1898t) pp=44.04 tok/s, code=9.31, peak=13.00 tok/s (78.4% acc) | 32K (26748t): 29.06 pp / 6.97 tok/s (5/5+7747) | 64K (52591t): 21.36 pp / 7.15 tok/s (85.7% acc, 5/5+7747, Engram trim)",
         "why": "+76.1% over 763B Plain on warm chat (14.12 tok/s) and 2.01x peak ceiling (16.13 tok/s), bit-exact"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 2.3072,
+      "kld": 0.0,
+      "top1_pct": 100.0,
+      "kld_ref": "F16 MLA KV (lossless)"
     },
     {
       "id": "dsv41-dfly2-b6",
@@ -226,10 +226,10 @@
         "note": "v1.2.6 11d493a14a: 2K (1898t) pp=46.43 tok/s, code=6.50, peak=12.24 tok/s | 32K (26748t): 31.46 pp / 8.48 tok/s (100.0% acc, 5/5+7747, Engram trim)",
         "why": "Zero-KV 1-layer dense+MLA drafter eliminates draft KV cache and doubles real-world 763B coding speed"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 2.3072,
+      "kld": 0.0,
+      "top1_pct": 100.0,
+      "kld_ref": "F16 MLA KV (lossless)"
     },
     {
       "id": "dsv41-loop-dfly2",
@@ -278,10 +278,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1898t) pp=36.32 tok/s, code=5.16, chat=3.7, long=4.89, peak=9.97 tok/s, 40.2% acc",
         "why": "Proves Looped reasoning + zero-KV DFly2 compose cleanly on a 763B MoE iGPU target"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 2.3072,
+      "kld": 0.0,
+      "top1_pct": 100.0,
+      "kld_ref": "F16 MLA KV (lossless)"
     },
     {
       "id": "glm-maya",
@@ -330,10 +330,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1941t) pp=113.54 tok/s, code=6.01, chat=6.11, long=5.9, peak=5.98 tok/s | 32K (26964t): 68.29 pp / 5.61 tok/s (5/5 + 7747)",
         "why": "Beats Maya v1.1.88 HIP on plain (+6.0% warm 6.61 vs 6.23, +9.5% 2K prefill 68.7 vs 62.7); TOKENS_EXACT=True"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 3.1678,
+      "kld": 0.031814,
+      "top1_pct": 93.48,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "glm",
@@ -382,10 +382,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1941t) pp=105.73 tok/s, code=8.09, chat=8.28, long=7.83, peak=9.91 tok/s, 68.7% acc | 32K (26964t): 64.03 pp / 6.97 tok/s (5/5 + 7747)",
         "why": "+28.8% over Maya v1.1.88 HIP (10.75 warm / 9.03 real C++20 coding / 11.75 ceiling)"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 3.1678,
+      "kld": 0.031814,
+      "top1_pct": 93.48,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "glm",
@@ -434,10 +434,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1941t) pp=106.83 tok/s, code=8.05, chat=6.8, long=8.73, peak=11.11 tok/s, 80.3% acc | 64K (52780t): 51.05 pp / 7.1 tok/s (5/5 + 7747)",
         "why": "Shatters MTP d=2 ceiling (12.00 vs 11.75); 10.05 warm chat (+20.5% vs Maya MTP); Q4_K_M n5 = 11.94 (81.6% acc)"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 3.1678,
+      "kld": 0.031814,
+      "top1_pct": 93.48,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "glm-pub",
@@ -486,10 +486,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1941t) pp=78.32 tok/s, code=5.65, chat=4.94, long=7.65, peak=10.19 tok/s | 32K (26964t): 57.84 pp / 6.19 tok/s (5/5+7747) | 64K (52780t): 46.12 pp / 6.08 tok/s (5/5+7747)",
         "why": "First >10 tok/s on 109.4 GB 3.0-bit NVMe via +5.19 GiB MoE-pool scratch alias + 0-VRAM CPU lookahead: 10.19 peak (+244% vs Oct 2.96), 78.32 2K prefill (17.8x), 64K 6.08 tok/s (5/5+7747)"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 2.4766,
+      "kld": 0.013699,
+      "top1_pct": 95.98,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "glm-dflash2-r0831",
@@ -538,10 +538,10 @@
         "note": "v1.2.6 11d493a14a (n=5): 2K (1941t) pp=105.81 tok/s, code=9.05, chat=8.13, long=9.78, peak=12.22 tok/s, 51.4% acc | 32K (26964t): 66.48 pp / 7.05 tok/s (5/5+7747) | 64K (52780t): 51.01 pp / 6.68 tok/s (5/5+7747)",
         "why": "Highest speculative burst ceiling ever measured on 460B GLM-5.3-Flash on Radeon 890M iGPU"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 3.1678,
+      "kld": 0.031814,
+      "top1_pct": 93.48,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "glm-dspine2",
@@ -590,10 +590,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1941t) pp=106.65 tok/s, code=9.14, chat=8.28, long=9.07, peak=9.29 tok/s, 77.6% acc",
         "why": "Fastest sustained real-world coding & chat speed on 460B GLM-5.3-Flash"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 3.1678,
+      "kld": 0.031814,
+      "top1_pct": 93.48,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "hy4",
@@ -642,10 +642,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (2053t) pp=100.11 tok/s, code=8.74, chat=8.7, long=8.01, peak=8.75 tok/s | 32K (25348t): 57.15 pp / 6.18 tok/s (5/5 + 7747) | 64K (51017t): 47.08 pp / 5.0 tok/s (5/5 + 7747)",
         "why": "First Windows AMD Vulkan run of 220B Hy4-Flash: 8.84 chat, 8.80 coding, 114.5 peak 2K prefill"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 30.3053,
+      "kld": 0.1618,
+      "top1_pct": 86.37,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "hy4-dfly2",
@@ -694,10 +694,10 @@
         "note": "v1.2.6 9b38f4d654: O(1) ctx_cells + topk-128 (+7.1% A/B); 32K 58.30 pp / 10.37 (+52.1%), 64K 46.23 pp / 8.39 tok/s (73.9% acc), 5/5+7747",
         "why": "v1.1.2 Native 0-KV hy_v4_next_dfly Q8_0: coding 13.57 (+10.0% vs b15e9ac88, 88.2% acc), long 10.46 (+7.6%), short 9.61 (+2.3%), EXACT=4/4!"
       },
-      "ppl": null,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": ""
+      "ppl": 30.3053,
+      "kld": 0.1618,
+      "top1_pct": 86.37,
+      "kld_ref": "F16 MLA KV (same quant)"
     },
     {
       "id": "fn",
@@ -1214,10 +1214,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1872t) pp=734.28 tok/s, code=30.01, chat=29.03, long=28.51, peak=28.43 tok/s | 64K (51557t): 515.3 pp / 23.55 tok/s (5/5 + 7747) | 128K (111090t): 329.74 pp / 20.02 tok/s (5/5 + 7747)",
         "why": "Runs out of the box on v1.0.0-b12898 (NVFP4 is +16-29% faster)"
       },
-      "ppl": 95.8875,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": "standalone_ppl"
+      "ppl": 97.8091,
+      "kld": 0.409294,
+      "top1_pct": 83.53,
+      "kld_ref": "F16 KV (same quant)"
     },
     {
       "id": "orn",
@@ -2410,10 +2410,10 @@
         "note": "v1.2.6 c0e3de7a92: 2K (1979t) pp=879.01 tok/s, code=44.41, chat=42.41, long=42.67, peak=44.3 tok/s | 64K (44413t): 592.57 pp / 37.32 tok/s (5/5 + 7747) | 128K (105863t): 374.08 pp / 30.56 tok/s (5/5 + 7747)",
         "why": "Hardware DP4A IQ2_XXS MoE id/idg accelerates 2-bit MoE decode cleanly on Vulkan"
       },
-      "ppl": 13.845,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": "standalone_ppl"
+      "ppl": 13.953,
+      "kld": 0.039928,
+      "top1_pct": 90.39,
+      "kld_ref": "F16 KV (same quant)"
     },
     {
       "id": "q27-dspine-b16",
@@ -2618,10 +2618,10 @@
         "note": "v1.2.6 11d493a14a: 2K (2156t) pp=400.72 tok/s, code=27.96, chat=25.11, long=30.57, peak=32.68 tok/s, 59.0% acc",
         "why": "v1.1.0 NVFP4 DP4A + Inkling-2 subgroup: 4-bit Quality Tier (-8.05% PPL 6.675 vs Ora 7.259) jumps +40.5% ceil (27.23->38.26 EXACT), +26.7% short (18.73->23.73 EXACT), +11.7% code (14.95->16.70), +4.2% plain (16.51)!"
       },
-      "ppl": 8.3995,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": "standalone_ppl"
+      "ppl": 8.5156,
+      "kld": 0.01429,
+      "top1_pct": 93.92,
+      "kld_ref": "F16 KV (same quant)"
     },
     {
       "id": "qwen4-dmtp",
@@ -2930,10 +2930,10 @@
         "note": "SER7 780M Linux RADV v1.2.4 (444e4f61ec, 0 env, 0 resets): 50K PHOTON v2 Hull 367.11 pp (+24.06%, -32.4s) / 17.06 tg / -78.12% KV / 5/5 + 7747 exact (plus 58.41 peak DF2 ceil).",
         "why": "Automatic !is_radv guards unlock peak 780M wave64 throughput with zero env vars"
       },
-      "ppl": 13.845,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": "standalone_ppl"
+      "ppl": 13.953,
+      "kld": 0.039928,
+      "top1_pct": 90.39,
+      "kld_ref": "F16 KV (same quant)"
     },
     {
       "id": "ser7-780m-inkling-gsq",
@@ -2982,10 +2982,10 @@
         "note": "SER7 780M Linux Mesa RADV wave64 (v1.2.2-b12985, 0 env vars, 0 resets): 201.22 2K prefill (+11.3% vs v1.2.1), 29.37 ceil, 5/5 exact.",
         "why": "Automatic !is_radv dual-driver guards deliver +11% Linux RADV prefill automatically"
       },
-      "ppl": 8.3995,
-      "kld": null,
-      "top1_pct": null,
-      "kld_ref": "standalone_ppl"
+      "ppl": 8.5156,
+      "kld": 0.01429,
+      "top1_pct": 93.92,
+      "kld_ref": "F16 KV (same quant)"
     },
     {
       "id": "ser7-780m-nemotron-iq4nl",
@@ -10406,10 +10406,10 @@
             "why": "Runs out of the box on v1.0.0-b12898 (NVFP4 is +16-29% faster)",
             "ref_delta_pct": null,
             "ref_label": "39.8B MoE (2.5B active, 262K ctx)",
-            "ppl": 95.8875,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 97.8091,
+            "kld": 0.409294,
+            "top1_pct": 83.53,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -11209,10 +11209,10 @@
             "why": "Hardware DP4A IQ2_XXS MoE id/idg accelerates 2-bit MoE decode cleanly on Vulkan",
             "ref_delta_pct": 42.7,
             "ref_label": "Ornith Q4_K_M Plain (32.32)",
-            "ppl": 13.845,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 13.953,
+            "kld": 0.039928,
+            "top1_pct": 90.39,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -11544,8 +11544,8 @@
             "drafter_detail": "Ornith-1.5-35B-A3B-DFlash2-Q4_K_M.gguf",
             "option_tag": "SER7 RADV",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.3 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "IQ2_XXS · DFlash2 (SER7 RADV)",
             "is_best": false,
             "ver": "v1.2.3",
@@ -11556,10 +11556,10 @@
             "why": "Automatic !is_radv guards unlock peak 780M wave64 throughput with zero env vars",
             "ref_delta_pct": 3.7,
             "ref_label": "Prior 780M Record (56.3)",
-            "ppl": 13.845,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 13.953,
+            "kld": 0.039928,
+            "top1_pct": 90.39,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -11952,10 +11952,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": 193.0,
             "ref_label": "NVFP4 Plain (16.5)",
-            "ppl": 8.3995,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 8.5156,
+            "kld": 0.01429,
+            "top1_pct": 93.92,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -12533,10 +12533,10 @@
             "why": "Verified run on win_890m (v1.2.8 f819e9e847).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": 8.3995,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 8.5156,
+            "kld": 0.01429,
+            "top1_pct": 93.92,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -12844,8 +12844,8 @@
             "drafter_detail": "Base model alone on Linux Mesa RADV 780M",
             "option_tag": "SER7 RADV",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.3 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "IQ3_S · Plain (SER7 780M)",
             "is_best": false,
             "ver": "v1.2.3",
@@ -12856,10 +12856,10 @@
             "why": "Native Vulkan FP8 KV PPL 7.0223 (-0.05% vs Q8_0), 0 aborts",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": 8.3995,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 8.5156,
+            "kld": 0.01429,
+            "top1_pct": 93.92,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -12893,8 +12893,8 @@
             "drafter_detail": "IncoAI-DFlash2-b12843-Q8_0.gguf",
             "option_tag": "Standard",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.3 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "IQ3_S · DFlash2",
             "is_best": false,
             "ver": "v1.2.3",
@@ -12905,10 +12905,10 @@
             "why": "Automatic !is_radv dual-driver guards deliver +11% Linux RADV prefill automatically",
             "ref_delta_pct": 9.6,
             "ref_label": "Prior 780M Ceil (201.2 2K prefill +11.3%)",
-            "ppl": 8.3995,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone_ppl",
+            "ppl": 8.5156,
+            "kld": 0.01429,
+            "top1_pct": 93.92,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -14960,16 +14960,16 @@
         "star_pick": {
           "series_id": "dsv41-win-890m-iq2-xxs-0-kv-dfly2-std",
           "ram_tier_gb": 64,
-          "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.4 -> 8.3 tok/s @ 128K · 14 edit · 14.3 GiB",
-          "why_recommended": "763B frontier MoE (checkpoint 1017) on one mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, lossless F16 MLA KV, and Engram standby trim. Measured on Windows 890M: 2K: 8.4 code / 13.8 edit / 12.6 peak; 128K: 8.3 tok/s / 16.2 pp (5/5 + 7747) [14.29 GiB VRAM]."
+          "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.4 -> 8.3 tok/s @ 128K · 14 edit · KLD 0.0000 · 14.3 GiB",
+          "why_recommended": "763B frontier MoE (checkpoint 1017) on one mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, lossless F16 MLA KV, and Engram standby trim. Measured on Windows 890M: 2K: 8.4 code / 13.8 edit / 12.6 peak; 128K: 8.3 tok/s / 16.2 pp (5/5 + 7747) [KLD 0.0000, Top-1 100.00%, 14.29 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "dsv41-win-890m-iq2-xxs-0-kv-dfly2-std",
             "ram_tier_gb": 64,
             "headline_win": "12.6 tok/s 2K peak · 8.29 tok/s @ 128K (16.2 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.4 -> 8.3 tok/s @ 128K · 14 edit · 14.3 GiB",
-            "why_recommended": "763B frontier MoE (checkpoint 1017) on one mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, lossless F16 MLA KV, and Engram standby trim. Measured on Windows 890M: 2K: 8.4 code / 13.8 edit / 12.6 peak; 128K: 8.3 tok/s / 16.2 pp (5/5 + 7747) [14.29 GiB VRAM]."
+            "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.4 -> 8.3 tok/s @ 128K · 14 edit · KLD 0.0000 · 14.3 GiB",
+            "why_recommended": "763B frontier MoE (checkpoint 1017) on one mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, lossless F16 MLA KV, and Engram standby trim. Measured on Windows 890M: 2K: 8.4 code / 13.8 edit / 12.6 peak; 128K: 8.3 tok/s / 16.2 pp (5/5 + 7747) [KLD 0.0000, Top-1 100.00%, 14.29 GiB VRAM]."
           }
         },
         "quality": {
@@ -15065,10 +15065,10 @@
             "why": "Verified run on win_890m (v1.3.0 754bf07f65).",
             "ref_delta_pct": 96.9,
             "ref_label": "763B Plain Ceil (8.02)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.3072,
+            "kld": 0.0,
+            "top1_pct": 100.0,
+            "kld_ref": "F16 MLA KV (lossless)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15189,10 +15189,10 @@
             "why": "Verified run on win_890m (v1.2.8 f819e9e847).",
             "ref_delta_pct": 101.1,
             "ref_label": "763B Plain (890M)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.3072,
+            "kld": 0.0,
+            "top1_pct": 100.0,
+            "kld_ref": "F16 MLA KV (lossless)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15290,10 +15290,10 @@
             "why": "763B 384-expert MoE + 196B lazy NVMe Engram running live on 890M iGPU via auto NVMe MoE pool",
             "ref_delta_pct": null,
             "ref_label": "763B on 890M iGPU (0 manual env vars)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.3072,
+            "kld": 0.0,
+            "top1_pct": 100.0,
+            "kld_ref": "F16 MLA KV (lossless)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15360,10 +15360,10 @@
             "why": "Proves Looped reasoning + zero-KV DFly2 compose cleanly on a 763B MoE iGPU target",
             "ref_delta_pct": 79.7,
             "ref_label": "Cold Stock DSpark (3.84)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.3072,
+            "kld": 0.0,
+            "top1_pct": 100.0,
+            "kld_ref": "F16 MLA KV (lossless)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15409,16 +15409,16 @@
         "star_pick": {
           "series_id": "glm-win-890m-iq2-xxs-0-kv-dfly2-std",
           "ram_tier_gb": 64,
-          "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.6 -> 9.6 tok/s @ 944K · 8 edit · 22.7 GiB",
-          "why_recommended": "460B MoE streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, WDDM 1M compute-spill guard, and 0-KV DFly2. Measured on Windows 890M: 2K: 8.6 code / 8.1 edit / 13.3 peak; 944K: 9.6 tok/s / 63.2 pp (5/5 + 7747) [22.74 GiB VRAM]."
+          "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.6 -> 9.6 tok/s @ 944K · 8 edit · KLD 0.0318 · 22.7 GiB",
+          "why_recommended": "460B MoE streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, WDDM 1M compute-spill guard, and 0-KV DFly2. Measured on Windows 890M: 2K: 8.6 code / 8.1 edit / 13.3 peak; 944K: 9.6 tok/s / 63.2 pp (5/5 + 7747) [KLD 0.0318, Top-1 93.48%, 22.74 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "glm-win-890m-iq2-xxs-0-kv-dfly2-std",
             "ram_tier_gb": 64,
             "headline_win": "13.3 tok/s 2K peak · 9.56 tok/s @ 944K (63.2 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.6 -> 9.6 tok/s @ 944K · 8 edit · 22.7 GiB",
-            "why_recommended": "460B MoE streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, WDDM 1M compute-spill guard, and 0-KV DFly2. Measured on Windows 890M: 2K: 8.6 code / 8.1 edit / 13.3 peak; 944K: 9.6 tok/s / 63.2 pp (5/5 + 7747) [22.74 GiB VRAM]."
+            "summary_short": "IQ2_XXS · 0-KV DFly2 (Auto NVMe) · 8.6 -> 9.6 tok/s @ 944K · 8 edit · KLD 0.0318 · 22.7 GiB",
+            "why_recommended": "460B MoE streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, WDDM 1M compute-spill guard, and 0-KV DFly2. Measured on Windows 890M: 2K: 8.6 code / 8.1 edit / 13.3 peak; 944K: 9.6 tok/s / 63.2 pp (5/5 + 7747) [KLD 0.0318, Top-1 93.48%, 22.74 GiB VRAM]."
           }
         },
         "quality": {
@@ -15523,10 +15523,10 @@
             "why": "Verified run on win_890m (v1.3.0 754bf07f65).",
             "ref_delta_pct": 63.6,
             "ref_label": "Maya MTP (8.35)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1678,
+            "kld": 0.031814,
+            "top1_pct": 93.48,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15723,10 +15723,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.4766,
+            "kld": 0.013699,
+            "top1_pct": 95.98,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -15905,10 +15905,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": 244.3,
             "ref_label": "Oct Published",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 2.4766,
+            "kld": 0.013699,
+            "top1_pct": 95.98,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16029,10 +16029,10 @@
             "why": "Verified run on win_890m (v1.2.8 8c54a38dbb).",
             "ref_delta_pct": 101.3,
             "ref_label": "GLM Plain / 0-KV DFly2 (6.83)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1678,
+            "kld": 0.031814,
+            "top1_pct": 93.48,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16130,10 +16130,10 @@
             "why": "Verified 2K sweep on Windows 890M (v1.2.7 dd8cf2e741).",
             "ref_delta_pct": 13.0,
             "ref_label": "GLM 0-KV DFly2 Ceil (13.66)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1678,
+            "kld": 0.031814,
+            "top1_pct": 93.48,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16218,10 +16218,10 @@
             "why": "+28.8% over Maya v1.1.88 HIP (10.75 warm / 9.03 real C++20 coding / 11.75 ceiling)",
             "ref_delta_pct": 42.8,
             "ref_label": "Maya v1.1.88 HIP MTP (8.23)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1678,
+            "kld": 0.031814,
+            "top1_pct": 93.48,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16290,10 +16290,10 @@
             "why": "Beats Maya v1.1.88 HIP on plain (+6.0% warm 6.61 vs 6.23, +9.5% 2K prefill 68.7 vs 62.7); TOKENS_EXACT=True",
             "ref_delta_pct": 5.8,
             "ref_label": "Strata / Maya v1.1.88 HIP (6.26)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1678,
+            "kld": 0.031814,
+            "top1_pct": 93.48,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16353,16 +16353,16 @@
         "star_pick": {
           "series_id": "hy4-win-890m-iq2-s-0-kv-dfly2-std",
           "ram_tier_gb": 64,
-          "summary_short": "IQ2_S · 0-KV DFly2 (Auto NVMe) · 14.3 -> 13.8 tok/s @ 944K · 13 edit · 61.8 GiB",
-          "why_recommended": "220B MoE + lazy Engram streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, incremental F16 kpool cache, and 0-KV DFly2. Measured on Windows 890M: 2K: 14.3 code / 12.8 edit / 12.2 peak; 944K: 13.8 tok/s / 85.8 pp (5/5 + 7747) [61.83 GiB VRAM]."
+          "summary_short": "IQ2_S · 0-KV DFly2 (Auto NVMe) · 14.3 -> 13.8 tok/s @ 944K · 13 edit · KLD 0.1618 · 61.8 GiB",
+          "why_recommended": "220B MoE + lazy Engram streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, incremental F16 kpool cache, and 0-KV DFly2. Measured on Windows 890M: 2K: 14.3 code / 12.8 edit / 12.2 peak; 944K: 13.8 tok/s / 85.8 pp (5/5 + 7747) [KLD 0.1618, Top-1 86.37%, 61.83 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "hy4-win-890m-iq2-s-0-kv-dfly2-std",
             "ram_tier_gb": 64,
             "headline_win": "14.3 tok/s 2K peak · 13.8 tok/s @ 944K (85.8 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "IQ2_S · 0-KV DFly2 (Auto NVMe) · 14.3 -> 13.8 tok/s @ 944K · 13 edit · 61.8 GiB",
-            "why_recommended": "220B MoE + lazy Engram streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, incremental F16 kpool cache, and 0-KV DFly2. Measured on Windows 890M: 2K: 14.3 code / 12.8 edit / 12.2 peak; 944K: 13.8 tok/s / 85.8 pp (5/5 + 7747) [61.83 GiB VRAM]."
+            "summary_short": "IQ2_S · 0-KV DFly2 (Auto NVMe) · 14.3 -> 13.8 tok/s @ 944K · 13 edit · KLD 0.1618 · 61.8 GiB",
+            "why_recommended": "220B MoE + lazy Engram streaming to ~1M context via Auto NVMe MoE Pool, I32 Sparse MLA WMMA, incremental F16 kpool cache, and 0-KV DFly2. Measured on Windows 890M: 2K: 14.3 code / 12.8 edit / 12.2 peak; 944K: 13.8 tok/s / 85.8 pp (5/5 + 7747) [KLD 0.1618, Top-1 86.37%, 61.83 GiB VRAM]."
           }
         },
         "quality": {
@@ -16458,10 +16458,10 @@
             "why": "Verified run on win_890m (v1.3.0 754bf07f65).",
             "ref_delta_pct": 141.6,
             "ref_label": "220B Plain (890M)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 30.3053,
+            "kld": 0.1618,
+            "top1_pct": 86.37,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -16639,10 +16639,10 @@
             "why": "First Windows AMD Vulkan run of 220B Hy4-Flash: 8.84 chat, 8.80 coding, 114.5 peak 2K prefill",
             "ref_delta_pct": null,
             "ref_label": "First Win AMD Vulkan (Strata=NV, Maya=Linux)",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 30.3053,
+            "kld": 0.1618,
+            "top1_pct": 86.37,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -17783,8 +17783,8 @@
             "drafter_detail": "None (5 wave16/32/64 GLSL shaders, 0 overhead when OFF)",
             "option_tag": "PHOTON v2 + kv-tail 256",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.6 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "Q4_K_M · Plain (PHOTON v2 + kv-tail 256)",
             "is_best": false,
             "ver": "v1.2.6",
@@ -18799,8 +18799,8 @@
             "drafter_detail": "nvidia Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf",
             "option_tag": "Standard",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.6 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "IQ4_NL · DFlash",
             "is_best": false,
             "ver": "v1.2.6",
@@ -18850,8 +18850,8 @@
             "drafter_detail": "Built-in MTP4",
             "option_tag": "Standard",
             "has_modifier": false,
-            "status": "active",
-            "status_note": "",
+            "status": "superseded",
+            "status_note": "Archived v1.2.3 partial (1-ctx) baseline - superseded by full v1.3.0 canonical sweeps on this rig (preserved for history).",
             "label": "IQ4_NL · MTP",
             "is_best": false,
             "ver": "v1.2.3",
@@ -20661,16 +20661,16 @@
         "star_pick": {
           "series_id": "lfm3-win-890m-ha-v0-1-plain-std",
           "ram_tier_gb": 8,
-          "summary_short": "HA-v0.1 · Plain (Suffix-Copy + Q8_0 KV) · 67.2 -> 33.9 tok/s @ 128K · 394 -> 33 edit · 2.2 GiB",
-          "why_recommended": "Sub-3 GiB edge Liquid hybrid using lossless Q8_0 KV + Suffix-Copy for exact long-context recall on 8 GB laptops. Measured on Windows 890M: 2K: 67.2 code / 393.6 edit / 68.6 peak; 128K: 33.9 tok/s / 32.7 edit / 868.2 pp (5/5 + 7747) [2.22 GiB VRAM]."
+          "summary_short": "HA-v0.1 · Plain (Suffix-Copy + Q8_0 KV) · 67.2 -> 33.9 tok/s @ 128K · 394 -> 33 edit · KLD 0.0028 · 2.2 GiB",
+          "why_recommended": "Sub-3 GiB edge Liquid hybrid using lossless Q8_0 KV + Suffix-Copy for exact long-context recall on 8 GB laptops. Measured on Windows 890M: 2K: 67.2 code / 393.6 edit / 68.6 peak; 128K: 33.9 tok/s / 32.7 edit / 868.2 pp (5/5 + 7747) [KLD 0.0028, Top-1 97.01%, 2.22 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "lfm3-win-890m-ha-v0-1-plain-std",
             "ram_tier_gb": 8,
             "headline_win": "68.6 tok/s 2K peak · 33.89 tok/s @ 128K (868.2 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "HA-v0.1 · Plain (Suffix-Copy + Q8_0 KV) · 67.2 -> 33.9 tok/s @ 128K · 394 -> 33 edit · 2.2 GiB",
-            "why_recommended": "Sub-3 GiB edge Liquid hybrid using lossless Q8_0 KV + Suffix-Copy for exact long-context recall on 8 GB laptops. Measured on Windows 890M: 2K: 67.2 code / 393.6 edit / 68.6 peak; 128K: 33.9 tok/s / 32.7 edit / 868.2 pp (5/5 + 7747) [2.22 GiB VRAM]."
+            "summary_short": "HA-v0.1 · Plain (Suffix-Copy + Q8_0 KV) · 67.2 -> 33.9 tok/s @ 128K · 394 -> 33 edit · KLD 0.0028 · 2.2 GiB",
+            "why_recommended": "Sub-3 GiB edge Liquid hybrid using lossless Q8_0 KV + Suffix-Copy for exact long-context recall on 8 GB laptops. Measured on Windows 890M: 2K: 67.2 code / 393.6 edit / 68.6 peak; 128K: 33.9 tok/s / 32.7 edit / 868.2 pp (5/5 + 7747) [KLD 0.0028, Top-1 97.01%, 2.22 GiB VRAM]."
           },
           "linux_780m": {
             "series_id": "lfm3-linux-780m-q4-k-m-plain-std",
@@ -20686,7 +20686,7 @@
         },
         "setting_note": "Sub-2B Liquid hybrid using lossless Q8_0 KV (never 2-bit KV - with only 2 attention layers, Q8_0 KV costs <1 GiB even at 128K and preserves 5/5 + 7747 recall where 2-bit KV collapses) plus Suffix-Copy (--spec-prompt-copy 6).",
         "tab_takeaways": {
-          "code": "Windows 890M: Star Pick (HA-v0.1 + Plain) holds 33.9 tok/s at 128K.",
+          "code": "Windows 890M: Star Pick (HA-v0.1 + Plain) holds 33.9 tok/s at 128K (KLD 0.0028, Top-1 97.01%).",
           "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 32.7 tok/s multi-hunk code edits at 128K (HA-v0.1 + Plain).",
           "chat": "Windows 890M: Star Pick holds 34.9 tok/s conversational turns at 128K.",
           "long": "Windows 890M specialist tradeoff: Q4_K_M + Plain leads 128K verbatim recall at 38.4 tok/s (vs Star Pick 30.6 tok/s).",
@@ -20696,7 +20696,7 @@
         },
         "tab_takeaways_by_rig": {
           "win_890m": {
-            "code": "Windows 890M: Star Pick (HA-v0.1 + Plain) holds 33.9 tok/s at 128K.",
+            "code": "Windows 890M: Star Pick (HA-v0.1 + Plain) holds 33.9 tok/s at 128K (KLD 0.0028, Top-1 97.01%).",
             "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 32.7 tok/s multi-hunk code edits at 128K (HA-v0.1 + Plain).",
             "chat": "Windows 890M: Star Pick holds 34.9 tok/s conversational turns at 128K.",
             "long": "Windows 890M specialist tradeoff: Q4_K_M + Plain leads 128K verbatim recall at 38.4 tok/s (vs Star Pick 30.6 tok/s).",
@@ -20782,10 +20782,10 @@
             "why": "Verified run on win_890m (v1.3.0 754bf07f65).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": 145.5097,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "standalone",
+            "ppl": 145.8239,
+            "kld": 0.002799,
+            "top1_pct": 97.01,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -21177,23 +21177,23 @@
         "star_pick": {
           "series_id": "muse15-win-890m-ud-q4-k-xl-dflash2-std",
           "ram_tier_gb": 32,
-          "summary_short": "UD-Q4_K_XL · DFlash2 (kv-tail 256 + PHOTON v2) · 12.4 -> 10.1 tok/s @ 234K · 25 -> 11 edit · 17.4 GiB",
-          "why_recommended": "Apache 2.0 30B dense multimodal agent pairing DFlash2 (n=7, optimal on iGPU DDR5) with PHOTON v2 long-context sparse attention. Measured on Windows 890M: 2K: 12.4 code / 25.2 edit / 14.0 peak; 234K: 10.1 tok/s / 10.9 edit / 110.3 pp (5/5 + 7747) [17.43 GiB VRAM]."
+          "summary_short": "UD-Q4_K_XL · DFlash2 (kv-tail 256 + PHOTON v2) · 12.4 -> 10.1 tok/s @ 234K · 25 -> 11 edit · KLD 0.0033 · 17.4 GiB",
+          "why_recommended": "Apache 2.0 30B dense multimodal agent pairing DFlash2 (n=7, optimal on iGPU DDR5) with PHOTON v2 long-context sparse attention. Measured on Windows 890M: 2K: 12.4 code / 25.2 edit / 14.0 peak; 234K: 10.1 tok/s / 10.9 edit / 110.3 pp (5/5 + 7747) [KLD 0.0033, Top-1 97.65%, 17.43 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "muse15-win-890m-ud-q4-k-xl-dflash2-std",
             "ram_tier_gb": 32,
             "headline_win": "14.0 tok/s 2K peak · 10.13 tok/s @ 234K (110.3 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "UD-Q4_K_XL · DFlash2 (kv-tail 256 + PHOTON v2) · 12.4 -> 10.1 tok/s @ 234K · 25 -> 11 edit · 17.4 GiB",
-            "why_recommended": "Apache 2.0 30B dense multimodal agent pairing DFlash2 (n=7, optimal on iGPU DDR5) with PHOTON v2 long-context sparse attention. Measured on Windows 890M: 2K: 12.4 code / 25.2 edit / 14.0 peak; 234K: 10.1 tok/s / 10.9 edit / 110.3 pp (5/5 + 7747) [17.43 GiB VRAM]."
+            "summary_short": "UD-Q4_K_XL · DFlash2 (kv-tail 256 + PHOTON v2) · 12.4 -> 10.1 tok/s @ 234K · 25 -> 11 edit · KLD 0.0033 · 17.4 GiB",
+            "why_recommended": "Apache 2.0 30B dense multimodal agent pairing DFlash2 (n=7, optimal on iGPU DDR5) with PHOTON v2 long-context sparse attention. Measured on Windows 890M: 2K: 12.4 code / 25.2 edit / 14.0 peak; 234K: 10.1 tok/s / 10.9 edit / 110.3 pp (5/5 + 7747) [KLD 0.0033, Top-1 97.65%, 17.43 GiB VRAM]."
           },
           "linux_780m": {
             "series_id": "muse15-linux-780m-ud-q4-k-xl-dflash2-std",
             "ram_tier_gb": 32,
             "headline_win": "11.3 tok/s 2K peak · 5.85 tok/s @ 234K (101.0 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "UD-Q4_K_XL · DFlash2 (PHOTON v2 + kv-tail 256) · 7.2 -> 5.8 tok/s @ 234K · 12 -> 7 edit · 19.7 GiB",
-            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: UD-Q4_K_XL + DFlash2. Measured on Linux 780M: 2K: 7.2 code / 12.1 edit / 11.3 peak; 234K: 5.8 tok/s / 7.1 edit / 101.0 pp (5/5 + 7747) [19.74 GiB VRAM]."
+            "summary_short": "UD-Q4_K_XL · DFlash2 (PHOTON v2 + kv-tail 256) · 7.2 -> 5.8 tok/s @ 234K · 12 -> 7 edit · KLD 0.0033 · 19.7 GiB",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: UD-Q4_K_XL + DFlash2. Measured on Linux 780M: 2K: 7.2 code / 12.1 edit / 11.3 peak; 234K: 5.8 tok/s / 7.1 edit / 101.0 pp (5/5 + 7747) [KLD 0.0033, Top-1 97.65%, 19.74 GiB VRAM]."
           }
         },
         "quality": {
@@ -21202,7 +21202,7 @@
         },
         "setting_note": "Dense 30B Apache 2.0 multimodal model using DFlash2 (n=7; n=15 measured -11% slower on iGPU DDR5 for real code/chat), iq4_nl/iq2_nl KV + --kv-tail 256, and PHOTON v2 (--photon-open 0.25) at 32K+ to hold 10-14+ tok/s through 234K with 5/5 + 7747 exact recall.",
         "tab_takeaways": {
-          "code": "Windows 890M: Star Pick (UD-Q4_K_XL + DFlash2) holds 10.1 tok/s at 234K.",
+          "code": "Windows 890M: Star Pick (UD-Q4_K_XL + DFlash2) holds 10.1 tok/s at 234K (KLD 0.0033, Top-1 97.65%).",
           "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 10.9 tok/s multi-hunk code edits at 234K (UD-Q4_K_XL + DFlash2).",
           "chat": "Windows 890M: ℹ Note on UD-Q4_K_XL @ 32K - DFlash2 acceptance rises on conditioned long context.",
           "long": "Windows 890M: Verified 5/5 + 7747 exact needle recall through 234K at 9.4 tok/s.",
@@ -21212,7 +21212,7 @@
         },
         "tab_takeaways_by_rig": {
           "win_890m": {
-            "code": "Windows 890M: Star Pick (UD-Q4_K_XL + DFlash2) holds 10.1 tok/s at 234K.",
+            "code": "Windows 890M: Star Pick (UD-Q4_K_XL + DFlash2) holds 10.1 tok/s at 234K (KLD 0.0033, Top-1 97.65%).",
             "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 10.9 tok/s multi-hunk code edits at 234K (UD-Q4_K_XL + DFlash2).",
             "chat": "Windows 890M: ℹ Note on UD-Q4_K_XL @ 32K - DFlash2 acceptance rises on conditioned long context.",
             "long": "Windows 890M: Verified 5/5 + 7747 exact needle recall through 234K at 9.4 tok/s.",
@@ -21221,7 +21221,7 @@
             "vram_mib": "Lower is lighter. Windows 890M Star Pick fits full 234K context in 17.43 GiB unified GPU memory."
           },
           "linux_780m": {
-            "code": "Linux 780M: Star Pick (UD-Q4_K_XL + DFlash2) holds 5.8 tok/s at 234K.",
+            "code": "Linux 780M: Star Pick (UD-Q4_K_XL + DFlash2) holds 5.8 tok/s at 234K (KLD 0.0033, Top-1 97.65%).",
             "edit": "Linux 780M: Lossless 1M Suffix-Cascade reaches 7.1 tok/s multi-hunk code edits at 234K (UD-Q4_K_XL + DFlash2).",
             "chat": "Linux 780M: ℹ Note on UD-Q4_K_XL @ 64K - DFlash2 acceptance rises on conditioned long context.",
             "long": "Linux 780M: Verified 5/5 + 7747 exact needle recall through 234K at 9.8 tok/s.",
@@ -21302,10 +21302,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 7.9791,
+            "kld": 0.003338,
+            "top1_pct": 97.65,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -21478,10 +21478,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 7.8799,
+            "kld": 0.004031,
+            "top1_pct": 97.45,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -21628,10 +21628,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 7.9426,
+            "kld": 0.002585,
+            "top1_pct": 98.02,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -21784,10 +21784,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 7.9791,
+            "kld": 0.003338,
+            "top1_pct": 97.65,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -21844,10 +21844,10 @@
             "why": "Verified run on linux_780m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 7.9791,
+            "kld": 0.003338,
+            "top1_pct": 97.65,
+            "kld_ref": "F16 KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -22008,16 +22008,16 @@
         "star_pick": {
           "series_id": "hydra1-win-890m-iq2-xxs-dflash2-std",
           "ram_tier_gb": 64,
-          "summary_short": "IQ2_XXS · DFlash2 (Auto NVMe) · 9.7 -> 9.0 tok/s @ 128K · 11 -> 10 edit · 9.7 GiB",
-          "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) in <10 GiB VRAM via Auto NVMe MoE Pool, paired with GLM-5.3 DFlash2 (built-in blk.45 MTP and Plain also verified). Measured on Windows 890M: 2K: 9.7 code / 11.4 edit / 13.1 peak; 128K: 9.0 tok/s / 9.7 edit / 80.8 pp (5/5 + 7747) [9.73 GiB VRAM]."
+          "summary_short": "IQ2_XXS · DFlash2 (Auto NVMe) · 9.7 -> 9.0 tok/s @ 128K · 11 -> 10 edit · KLD 0.0325 · 9.7 GiB",
+          "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) in <10 GiB VRAM via Auto NVMe MoE Pool, paired with GLM-5.3 DFlash2 (built-in blk.45 MTP and Plain also verified). Measured on Windows 890M: 2K: 9.7 code / 11.4 edit / 13.1 peak; 128K: 9.0 tok/s / 9.7 edit / 80.8 pp (5/5 + 7747) [KLD 0.0325, Top-1 94.12%, 9.73 GiB VRAM]."
         },
         "star_picks_by_rig": {
           "win_890m": {
             "series_id": "hydra1-win-890m-iq2-xxs-dflash2-std",
             "ram_tier_gb": 64,
             "headline_win": "13.1 tok/s 2K peak · 8.98 tok/s @ 128K (80.8 tok/s prefill) · 5/5 + 7747",
-            "summary_short": "IQ2_XXS · DFlash2 (Auto NVMe) · 9.7 -> 9.0 tok/s @ 128K · 11 -> 10 edit · 9.7 GiB",
-            "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) in <10 GiB VRAM via Auto NVMe MoE Pool, paired with GLM-5.3 DFlash2 (built-in blk.45 MTP and Plain also verified). Measured on Windows 890M: 2K: 9.7 code / 11.4 edit / 13.1 peak; 128K: 9.0 tok/s / 9.7 edit / 80.8 pp (5/5 + 7747) [9.73 GiB VRAM]."
+            "summary_short": "IQ2_XXS · DFlash2 (Auto NVMe) · 9.7 -> 9.0 tok/s @ 128K · 11 -> 10 edit · KLD 0.0325 · 9.7 GiB",
+            "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) in <10 GiB VRAM via Auto NVMe MoE Pool, paired with GLM-5.3 DFlash2 (built-in blk.45 MTP and Plain also verified). Measured on Windows 890M: 2K: 9.7 code / 11.4 edit / 13.1 peak; 128K: 9.0 tok/s / 9.7 edit / 80.8 pp (5/5 + 7747) [KLD 0.0325, Top-1 94.12%, 9.73 GiB VRAM]."
           }
         },
         "quality": {
@@ -22026,7 +22026,7 @@
         },
         "setting_note": "321B MIT Perplexity hybrid MoE (glm5-next architecture) streamed directly from NVMe via Auto NVMe MoE Pool (--fit off) with Q8_0 MLA KV in <10 GiB VRAM. Sharing GLM-5.3's exact vocab/architecture unlocks GLM-5.3 DFlash2 (9.74 -> 8.98 code @ 128K, +60% over Plain), plus built-in zero-extra-file blk.45 MTP (7.58 -> 7.54 @ 128K) and Plain verified to 256K.",
         "tab_takeaways": {
-          "code": "Windows 890M: Star Pick (IQ2_XXS + DFlash2) holds 9.0 tok/s at 128K.",
+          "code": "Windows 890M: Star Pick (IQ2_XXS + DFlash2) holds 9.0 tok/s at 128K (KLD 0.0325, Top-1 94.12%).",
           "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 9.7 tok/s multi-hunk code edits at 128K (IQ2_XXS + DFlash2).",
           "chat": "Windows 890M: Star Pick holds 8.0 tok/s conversational turns at 128K.",
           "long": "Windows 890M: Verified 5/5 + 7747 exact needle recall through 128K at 10.3 tok/s.",
@@ -22036,7 +22036,7 @@
         },
         "tab_takeaways_by_rig": {
           "win_890m": {
-            "code": "Windows 890M: Star Pick (IQ2_XXS + DFlash2) holds 9.0 tok/s at 128K.",
+            "code": "Windows 890M: Star Pick (IQ2_XXS + DFlash2) holds 9.0 tok/s at 128K (KLD 0.0325, Top-1 94.12%).",
             "edit": "Windows 890M: Lossless 1M Suffix-Cascade reaches 9.7 tok/s multi-hunk code edits at 128K (IQ2_XXS + DFlash2).",
             "chat": "Windows 890M: Star Pick holds 8.0 tok/s conversational turns at 128K.",
             "long": "Windows 890M: Verified 5/5 + 7747 exact needle recall through 128K at 10.3 tok/s.",
@@ -22115,10 +22115,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1756,
+            "kld": 0.032475,
+            "top1_pct": 94.12,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -22256,10 +22256,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1756,
+            "kld": 0.032475,
+            "top1_pct": 94.12,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "2K": {
                 "ctx": "2K",
@@ -22397,10 +22397,10 @@
             "why": "Verified run on win_890m (v1.3.0 6ca84b2d40).",
             "ref_delta_pct": null,
             "ref_label": "",
-            "ppl": null,
-            "kld": null,
-            "top1_pct": null,
-            "kld_ref": "",
+            "ppl": 3.1756,
+            "kld": 0.032475,
+            "top1_pct": 94.12,
+            "kld_ref": "F16 MLA KV (same quant)",
             "points": {
               "64K": {
                 "ctx": "64K",
@@ -24353,7 +24353,7 @@
     "history": {
       "schema_version": 1,
       "channel": "prod",
-      "built_utc": "2026-12-22T18:00:52Z",
+      "built_utc": "2026-12-22T20:48:16Z",
       "releases": [
         {
           "version": "v1.0.0",
@@ -85157,9 +85157,9 @@
     "hero_facts": {
       "families_total": 17,
       "families_ready": "17/17",
-      "active_series": 82,
+      "active_series": 76,
       "total_series": 114,
-      "ser7_active_curves": 21,
+      "ser7_active_curves": 16,
       "qwen4_944k_code_tps": 46.26,
       "qwen4_944k_edit_tps": 149.27,
       "qwen4_944k_prefill_tps": 578.49,
@@ -85340,7 +85340,7 @@
         "tbo": "6,316/6,316 FLASH_ATTN_EXT + 161/161 PTQ1_0 + 394/394 FWHT + 694/694 TOPK_MOE + 418/418 LIGHTNING_INDEXER PASS (0 resets)",
         "live_8080": "15 canonical Linux 780M curves (70/70 full 6-workload PASS, 0 env vars, APST=0): Qwen4-35B D-MTP 2K-944K (~1M, 29.25 GiB GPU, 5/5+7747), Inkling NVFP4 472K, Muse/Ornith/27B/Bonsai/9B/4B 234K, Flint/Nemotron/LFM3 128K, live:8080 D-MTP short chat 23.1 / HA tool 38.2 tok/s",
         "e2e": "11/11 Jarvis E2E PASS + 4/4 Linux [arifi-advisor] PASS (APST=0, 0 power warnings, 0.0 MiB evicted VRAM, 0 resets)",
-        "badge": "21 CURVES · 1M ON 780M"
+        "badge": "16 CURVES · 1M ON 780M"
       },
       "latest_voice": {
         "release": "v1.2.8",

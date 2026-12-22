@@ -23,7 +23,7 @@ import sys
 from collections import Counter
 from typing import Any
 
-VALIDATOR_VERSION = "2.0.0"
+VALIDATOR_VERSION = "2.1.0"
 
 CANONICAL_CTX_BUCKETS = {
     "2K",
@@ -217,6 +217,11 @@ def check_data_integrity(payload: dict[str, Any]) -> list[tuple[Any, ...]]:
                     rigs_active.add(rig)
                 if rig == "linux_780m":
                     actual_ser7_active += 1
+                # Active non-modifier series MUST have complete WikiText-2 quality metrics (PPL, KLD, Top-1%)
+                if not s.get("has_modifier"):
+                    for qf in ("ppl", "kld", "top1_pct"):
+                        if not isinstance(s.get(qf), (int, float)):
+                            violations.append(("MISSING_QUALITY_METRIC", mid, sid, s.get("quant_short"), qf))
             if PUBLIC_JARGON_RE.search(opt):
                 violations.append(("JARGON_OPT", mid, sid, opt))
             opt_norm = " + ".join(p.strip() for p in opt.split("+") if p.strip() not in ("", "kv-tail 256", "Native QSA"))
