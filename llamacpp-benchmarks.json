@@ -3,7 +3,7 @@
   "channel": "prod",
   "contract_version": "1.1.0",
   "schema_hash": "bdc90ecd94da9ab4",
-  "generated_utc": "2026-12-22T17:19:22Z",
+  "generated_utc": "2026-12-22T17:38:41Z",
   "source_build": "6ca84b2d40 (v1.3.0-b13203)",
   "policy": {
     "numbers_never_blended": true,
@@ -3918,7 +3918,7 @@
       "hardware": "Beelink SER7 Pro · Radeon 780M (Linux RADV)",
       "backend": "Vulkan",
       "ctx": "2K",
-      "is_best_config": false,
+      "is_best_config": true,
       "is_rival_reference": false,
       "hero": {
         "value": 41.64,
@@ -4062,7 +4062,7 @@
       "hardware": "Beelink SER7 Pro · Radeon 780M (Linux RADV)",
       "backend": "Vulkan",
       "ctx": "2K",
-      "is_best_config": false,
+      "is_best_config": true,
       "is_rival_reference": false,
       "hero": {
         "value": 92.87,
@@ -4206,7 +4206,7 @@
       "hardware": "Beelink SER7 Pro · Radeon 780M (Linux RADV)",
       "backend": "Vulkan",
       "ctx": "2K",
-      "is_best_config": false,
+      "is_best_config": true,
       "is_rival_reference": false,
       "hero": {
         "value": 216.66,
@@ -4446,7 +4446,7 @@
       "hardware": "Beelink SER7 Pro · Radeon 780M (Linux RADV)",
       "backend": "Vulkan",
       "ctx": "2K",
-      "is_best_config": false,
+      "is_best_config": true,
       "is_rival_reference": false,
       "hero": {
         "value": 12.08,
@@ -7073,10 +7073,29 @@
         "footprint": "~18-20 GB",
         "best_for": "1-million-token codebases, daily coding, 98% Home Assistant tool-calling, instant NVMe reload.",
         "headline_win": "94.8 tok/s 2K peak · 46.26 tok/s @ 944K (578.5 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "94.8 tok/s 2K peak · 46.26 tok/s @ 944K (578.5 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "58.8 tok/s 2K peak · 14.21 tok/s @ 944K (326.6 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 32,
         "star_pick": {
           "series_id": "qwen4-win-890m-d-q3-k-s-dflash2-photon-512",
           "ram_tier_gb": 32,
           "why_recommended": "Best overall v1.3.0 balance of speed, quality (KLD 0.0170, Top-1 94.88%), and lossless DF11 BF16 PLE (-10.8 GiB disk, 0 bit error): 58.4 code / 187.9 edit / 94.8 peak at 2K and 46.3 code / 149.3 edit / 578.5 pp at 944K (~1M, 5/5 + 7747, 22.55 GiB VRAM). Native QSA hits 41.4 code / 147.2 edit at 944K, ISTA Q3_K hits 43.9 at 944K, and SER7 Linux 780M D-MTP hits full 944K (~1M, 74.2 edit / 26.1 long / 326.6 pp, 5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "qwen4-win-890m-d-q3-k-s-dflash2-photon-512",
+            "ram_tier_gb": 32,
+            "headline_win": "94.8 tok/s 2K peak · 46.26 tok/s @ 944K (578.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best overall v1.3.0 balance of speed, quality (KLD 0.0170, Top-1 94.88%), and lossless DF11 BF16 PLE (-10.8 GiB disk, 0 bit error): 58.4 code / 187.9 edit / 94.8 peak at 2K and 46.3 code / 149.3 edit / 578.5 pp at 944K (~1M, 5/5 + 7747, 22.55 GiB VRAM). Native QSA hits 41.4 code / 147.2 edit at 944K, ISTA Q3_K hits 43.9 at 944K, and SER7 Linux 780M D-MTP hits full 944K (~1M, 74.2 edit / 26.1 long / 326.6 pp, 5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "qwen4-linux-780m-d-q3-k-s-d-mtp-photon-512",
+            "ram_tier_gb": 48,
+            "headline_win": "58.8 tok/s 2K peak · 14.21 tok/s @ 944K (326.6 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: D-Q3_K_S + D-MTP; 30.15 code / 89.71 edit at 2K; verified to 944K (14.21 tok/s / 74.2 edit / 326.55 pp, 5/5 + 7747, 29.3 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -7092,6 +7111,27 @@
           "prefill": "PHOTON-512 holds 654-662 tok/s through 234K and 578 tok/s at 944K (~1M) - +50-60 tok/s faster than Native QSA at 1M.",
           "kv_mib": "Lower is lighter. v1.3.0 trims 944K (~1M) KV by ~3.0 GiB vs v1.2.7 (5,209 MiB vs 8,200 MiB) while preserving 5/5 + 7747 exact recall.",
           "vram_mib": "Lower is lighter. Star Pick runs full ~1M context in 22.55 GiB unified GPU memory (1.4 GiB lighter than UD-IQ3_S); ISTA Q3_K saves 0.8 GiB at slightly looser KLD."
+        },
+        "tab_takeaways_by_rig": {
+          "linux_780m": {
+            "code": "Linux 780M (SER7 RADV, APST=0): Star Pick D-MTP reaches full 944K (~1M, 14.2 code / 26.1 long, 5/5 + 7747) in 29.25 GiB GPU; DFlash2 hits 35.8 code through 234K.",
+            "edit": "Linux 780M 1M Suffix-Cascade sustains 84.9 tok/s code edits at 234K (DFlash2) and 74.2 tok/s at 944K (~1M, D-MTP).",
+            "chat": "Linux 780M chat holds 23.0 tok/s at 234K (DFlash2) and 12.6 tok/s at 944K (~1M, D-MTP).",
+            "long": "Linux 780M D-MTP verifies full 944K (~1M) needle recall (26.1 tok/s, 5/5 + 7747) on a 12-CU 780M iGPU with 0 AMDGPU resets.",
+            "prefill": "Linux 780M prefill holds 381.5 tok/s at 234K (DFlash2) and 326.6 tok/s at 944K (~1M, D-MTP).",
+            "kv_mib": "Lower is lighter. Full 944K (~1M) KV cache fits in 6,021 MiB on Linux 780M with 5/5 + 7747 recall.",
+            "vram_mib": "Lower is lighter. Full 944K (~1M) runs in 29.25 GiB GPU memory on 48 GB SER7 (9.7 GiB RAM still free)."
+          },
+          "win_890m": {
+            "code": "Star Pick (D-Q3_K_S + DFlash2 + PHOTON-512) leads 234K-944K (46.3 tok/s at ~1M) with tightest quality (KLD 0.0170, Top-1 94.88%) and lossless DF11 BF16 PLE.",
+            "edit": "1M Suffix-Cascade sustains 149 tok/s multi-hunk code edits even at 944K (~1M) on Windows 890M and 74 tok/s at 944K on Linux 780M.",
+            "chat": "Non-copying 944K chat holds 26-28 tok/s. Note: UD-IQ3_S @ 944K (53.6) reflects a real 1M Suffix-Cascade hit copying 69/160 cached tokens.",
+            "long": "Specialist tradeoff: D-MTP leads 32K-472K verbatim recall (56.8 -> 56.0 tok/s) via high MTP acceptance, while Star Pick DFlash2 wins general coding.",
+            "peak": "Star Pick leads 944K burst (79.0 tok/s); UD-IQ3_S edges 2K by +2.4 tok/s without DF11 decompression overhead but costs +1.4 GiB VRAM and trails at 944K.",
+            "prefill": "PHOTON-512 holds 654-662 tok/s through 234K and 578 tok/s at 944K (~1M) - +50-60 tok/s faster than Native QSA at 1M.",
+            "kv_mib": "Lower is lighter. v1.3.0 trims 944K (~1M) KV by ~3.0 GiB vs v1.2.7 (5,209 MiB vs 8,200 MiB) while preserving 5/5 + 7747 exact recall.",
+            "vram_mib": "Lower is lighter. Star Pick runs full ~1M context in 22.55 GiB unified GPU memory (1.4 GiB lighter than UD-IQ3_S); ISTA Q3_K saves 0.8 GiB at slightly looser KLD."
+          }
         },
         "tricks": [
           "df11-simd-avx512",
@@ -9444,7 +9484,7 @@
             "status": "active",
             "status_note": "",
             "label": "D-Q3_K_S · D-MTP (DF11 PLE + PHOTON-512)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-20",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -10054,10 +10094,29 @@
         "footprint": "~21.1 GB",
         "best_for": "Fastest 4-bit daily assistant, 221K documents with PHOTON v2, LoRA adapters, beats F16 PPL.",
         "headline_win": "39.8 tok/s 2K peak · 19.5 tok/s @ 221K (236.9 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "39.8 tok/s 2K peak · 19.5 tok/s @ 221K (236.9 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "25.0 tok/s 2K peak · 18.84 tok/s @ 128K (392.1 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 32,
         "star_pick": {
           "series_id": "flint11-win-890m-nvfp4-plain-std",
           "ram_tier_gb": 32,
           "why_recommended": "Zero-drafter native Vulkan NVFP4 with 100% CPU token parity (natural thinking): 39.8 code / 38.0 edit / 796.8 pp at 2K and 19.5 code / 23.8 long at 221K (236.9 pp, 5/5 + 7747) with PHOTON v2 + Suffix-Copy; SER7 Linux 780M hits 25.0 code at 2K and 18.8 code / 392.1 pp at 128K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "flint11-win-890m-nvfp4-plain-std",
+            "ram_tier_gb": 32,
+            "headline_win": "39.8 tok/s 2K peak · 19.5 tok/s @ 221K (236.9 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Zero-drafter native Vulkan NVFP4 with 100% CPU token parity (natural thinking): 39.8 code / 38.0 edit / 796.8 pp at 2K and 19.5 code / 23.8 long at 221K (236.9 pp, 5/5 + 7747) with PHOTON v2 + Suffix-Copy; SER7 Linux 780M hits 25.0 code at 2K and 18.8 code / 392.1 pp at 128K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "flint11-linux-780m-nvfp4-plain-std",
+            "ram_tier_gb": 32,
+            "headline_win": "25.0 tok/s 2K peak · 18.84 tok/s @ 128K (392.1 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: NVFP4 + Plain; 24.98 code / 30.01 edit at 2K; verified to 128K (18.84 tok/s / 20.92 edit / 392.11 pp, 5/5 + 7747, 23.2 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "improved",
@@ -10065,6 +10124,7 @@
         },
         "setting_note": "Native thinking NVFP4 model running zero-drafter native Vulkan FP4 kernels with 100% CPU token parity, Suffix-Copy (--spec-prompt-copy 6), iq4_nl/iq2_nl + --kv-tail 256, and PHOTON v2 (--photon-open 0.25). Always run natural thinking (never force thinking off).",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "rms-norm-mul-q8",
           "kv-tail-256",
@@ -10496,7 +10556,7 @@
             "status": "active",
             "status_note": "",
             "label": "NVFP4 · Plain (SER7 RADV + Suffix-Copy + PHOTON v2)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -10631,10 +10691,29 @@
         "footprint": "~10-21 GB",
         "best_for": "Fastest conversational typing (109.8 tok/s peak) and snappy 64K reading with 2-bit KV.",
         "headline_win": "118.2 tok/s 2K peak · 29.29 tok/s @ 256K (232.3 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "118.2 tok/s 2K peak · 29.29 tok/s @ 256K (232.3 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "82.9 tok/s 2K peak · 19.78 tok/s @ 234K (335.9 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 32,
         "star_pick": {
           "series_id": "orn-win-890m-q4-k-m-dflash2-std",
           "ram_tier_gb": 32,
           "why_recommended": "Fast 35B MoE coding and long context (v1.3.0): 55.6 code / 195.8 edit / 118.2 peak / 864.5 pp at 2K and 29.3 code / 56.6 edit at 256K (KLD 0.0251, Top-1 93.58%, 5/5 + 7747; built-in MTP hits 49.3 -> 21.2); SER7 Linux 780M hits 37.6 code / 97.8 edit at 2K and 19.8 code / 40.9 edit at 234K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "orn-win-890m-q4-k-m-dflash2-std",
+            "ram_tier_gb": 32,
+            "headline_win": "118.2 tok/s 2K peak · 29.29 tok/s @ 256K (232.3 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Fast 35B MoE coding and long context (v1.3.0): 55.6 code / 195.8 edit / 118.2 peak / 864.5 pp at 2K and 29.3 code / 56.6 edit at 256K (KLD 0.0251, Top-1 93.58%, 5/5 + 7747; built-in MTP hits 49.3 -> 21.2); SER7 Linux 780M hits 37.6 code / 97.8 edit at 2K and 19.8 code / 40.9 edit at 234K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "orn-linux-780m-q4-k-m-dflash2-std",
+            "ram_tier_gb": 48,
+            "headline_win": "82.9 tok/s 2K peak · 19.78 tok/s @ 234K (335.9 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q4_K_M + DFlash2; 37.58 code / 97.8 edit at 2K; verified to 234K (19.78 tok/s / 40.88 edit / 335.95 pp, 5/5 + 7747, 24.2 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -10642,6 +10721,7 @@
         },
         "setting_note": "35B MoE coding powerhouse using Q4_K_M (KLD 0.0251, Top-1 93.58%), DFlash2 (n=15) or built-in MTP (n=4), iq4_nl/iq2_nl + --kv-tail 256, and PHOTON v2 (--photon-open 0.25) at 32K+.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "rms-norm-mul-q8",
           "kv-tail-256",
@@ -11227,7 +11307,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q4_K_M · DFlash2 (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-20",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -11450,10 +11530,29 @@
         "footprint": "~8.4-11.5 GB",
         "best_for": "Deep built-in recurrent reasoning up to 246K with LoopCD over-thinking protection.",
         "headline_win": "38.3 tok/s 2K peak · 9.9 tok/s @ 472K (145.5 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "38.3 tok/s 2K peak · 9.9 tok/s @ 472K (145.5 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "25.6 tok/s 2K peak · 6.32 tok/s @ 472K (129.5 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 24,
         "star_pick": {
           "series_id": "ink2-win-890m-nvfp4-dflash2-std",
           "ram_tier_gb": 24,
           "why_recommended": "v1.3.0 verified native NVFP4 26B looped MoE with tightest quality (KLD 0.0140, Top-1 94.53%, natural thinking): 34.4 code / 38.3 peak at 2K and 9.9 code / 13.8 long at 472K (145.5 pp, 5/5 + 7747); ISTA IQ3_S hits 38.0 code / 48.7 peak at 2K and 11.0 code / 16.3 long at 472K; SER7 Linux 780M NVFP4 hits 472K (6.3 code / 7.3 long, 5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "ink2-win-890m-nvfp4-dflash2-std",
+            "ram_tier_gb": 24,
+            "headline_win": "38.3 tok/s 2K peak · 9.9 tok/s @ 472K (145.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "v1.3.0 verified native NVFP4 26B looped MoE with tightest quality (KLD 0.0140, Top-1 94.53%, natural thinking): 34.4 code / 38.3 peak at 2K and 9.9 code / 13.8 long at 472K (145.5 pp, 5/5 + 7747); ISTA IQ3_S hits 38.0 code / 48.7 peak at 2K and 11.0 code / 16.3 long at 472K; SER7 Linux 780M NVFP4 hits 472K (6.3 code / 7.3 long, 5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "ink2-linux-780m-nvfp4-dflash2-std",
+            "ram_tier_gb": 48,
+            "headline_win": "25.6 tok/s 2K peak · 6.32 tok/s @ 472K (129.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: NVFP4 + DFlash2; 18.31 code / 16.14 edit at 2K; verified to 472K (6.32 tok/s / 6.11 edit / 129.54 pp, 5/5 + 7747, 25.7 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "improved",
@@ -11461,6 +11560,7 @@
         },
         "setting_note": "Native thinking 26B looped MoE: always run with natural thinking enabled (never force thinking off, which breaks long-context recall) plus native NVFP4 or ISTA IQ3_S, DFlash2, iq4_nl/iq2_nl + --kv-tail 256, and PHOTON v2 (--photon-open 0.25).",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "rms-norm-mul-q8",
           "hsk512-cm1-dft-reclaim",
@@ -12464,7 +12564,7 @@
             "status": "active",
             "status_note": "",
             "label": "NVFP4 · DFlash2 (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -12749,10 +12849,29 @@
         "footprint": "~12-18 GB",
         "best_for": "Clinical, legal, and coding precision with zero MoE routing variance + Looped T=2 depth.",
         "headline_win": "32.9 tok/s 2K peak · 13.76 tok/s @ 256K (75.4 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "32.9 tok/s 2K peak · 13.76 tok/s @ 256K (75.4 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "32.3 tok/s 2K peak · 8.33 tok/s @ 234K (74.5 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 24,
         "star_pick": {
           "series_id": "q27-win-890m-iq3-s-dflash2-std",
           "ram_tier_gb": 24,
           "why_recommended": "Fastest dense 27B from 2K to 256K (v1.3.0): 27.4 code / 86.5 edit at 2K, 25.0 at 32K, 18.6 at 128K, and 13.8 code / 21.5 edit at 256K in 16.6 GiB VRAM (5/5 + 7747; DSpine hits 24.4 -> 12.8; SoloSpec hits 81.5 edit with 0 draft KV); SER7 Linux 780M hits 15.3 -> 8.3 at 234K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "q27-win-890m-iq3-s-dflash2-std",
+            "ram_tier_gb": 24,
+            "headline_win": "32.9 tok/s 2K peak · 13.76 tok/s @ 256K (75.4 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Fastest dense 27B from 2K to 256K (v1.3.0): 27.4 code / 86.5 edit at 2K, 25.0 at 32K, 18.6 at 128K, and 13.8 code / 21.5 edit at 256K in 16.6 GiB VRAM (5/5 + 7747; DSpine hits 24.4 -> 12.8; SoloSpec hits 81.5 edit with 0 draft KV); SER7 Linux 780M hits 15.3 -> 8.3 at 234K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "q27-linux-780m-iq3-s-dflash2-std",
+            "ram_tier_gb": 32,
+            "headline_win": "32.3 tok/s 2K peak · 8.33 tok/s @ 234K (74.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: IQ3_S + DFlash2; 15.3 code / 49.4 edit at 2K; verified to 234K (8.33 tok/s / 15.49 edit / 74.47 pp, 5/5 + 7747, 20.0 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "bit_exact",
@@ -12760,6 +12879,7 @@
         },
         "setting_note": "Dense 27B using ISTA GSQ-RCO IQ3_S + Kapitsa DFlash2 or DSpine (never force manual p-min 0.50 - adaptive acceptance lifts 2K code from 7.4 to 25.4 tok/s!), or UD-Q4_K_XL + SoloSpec 0-draft-KV self-drafting, with iq4_nl/iq2_nl + --kv-tail 256 + PHOTON v2.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "rms-norm-mul-q8",
           "hsk512-cm1-dft-reclaim",
@@ -14391,7 +14511,7 @@
             "status": "active",
             "status_note": "",
             "label": "IQ3_S · DFlash2 (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -14710,10 +14830,22 @@
         "footprint": "232 GB SSD -> 96 GB Mini-PC",
         "best_for": "Maximum local intelligence on a mini-PC via Auto NVMe MoE Pool + 0-KV DFly2 + Looped 52L.",
         "headline_win": "12.6 tok/s 2K peak · 8.29 tok/s @ 128K (16.2 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "12.6 tok/s 2K peak · 8.29 tok/s @ 128K (16.2 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 64,
         "star_pick": {
           "series_id": "dsv41-win-890m-iq2-xxs-0-kv-dfly2-std",
           "ram_tier_gb": 64,
           "why_recommended": "763B frontier MoE (checkpoint 1017) running 128K context on a mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, and 103 GiB Engram standby trim: 8.4 code / 12.6 peak / 13.9 edit and 8.29 long at 128K in just 430 MiB lossless F16 MLA KV (14.3 GiB VRAM, 96.2% acc, 5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "dsv41-win-890m-iq2-xxs-0-kv-dfly2-std",
+            "ram_tier_gb": 64,
+            "headline_win": "12.6 tok/s 2K peak · 8.29 tok/s @ 128K (16.2 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "763B frontier MoE (checkpoint 1017) running 128K context on a mini-PC iGPU via Auto NVMe MoE Pool, 16-head MLA WMMA, and 103 GiB Engram standby trim: 8.4 code / 12.6 peak / 13.9 edit and 8.29 long at 128K in just 430 MiB lossless F16 MLA KV (14.3 GiB VRAM, 96.2% acc, 5/5 + 7747)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -14721,6 +14853,7 @@
         },
         "setting_note": "763B MoE (checkpoint 1017) using Auto NVMe MoE Pool, 16-head MLA WMMA, 103 GiB Engram standby trim, lossless F16 MLA KV (430 MiB at 128K), and 0-KV DFly2 speculative decoding.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "mla-sparse-coopmat1",
           "swiglu-clamp-decode",
@@ -15130,10 +15263,22 @@
         "footprint": "85.4 GB SSD -> 64-96 GB",
         "best_for": "Flagship coding and agent tool-calling on portable Vulkan (beats AMD-specific HIP).",
         "headline_win": "13.3 tok/s 2K peak · 9.56 tok/s @ 944K (63.2 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "13.3 tok/s 2K peak · 9.56 tok/s @ 944K (63.2 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 64,
         "star_pick": {
           "series_id": "glm-win-890m-iq2-xxs-0-kv-dfly2-std",
           "ram_tier_gb": 64,
           "why_recommended": "460B MoE running ~1M context (944K / 836,844 real tokens) in just 22.7 GiB VRAM via Auto NVMe MoE Pool + I32 Sparse MLA WMMA + WDDM 1M guard + 0-KV DFly2: 11.4 at 32K, 9.71 at 256K (2.25x), and 9.56 long at 944K (63.3 prefill, 90% acc, 5/5 + 7747; GSQ-RCO 3.0-bit verified 5/5 + 7747 to 944K in 24.6 GiB VRAM)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "glm-win-890m-iq2-xxs-0-kv-dfly2-std",
+            "ram_tier_gb": 64,
+            "headline_win": "13.3 tok/s 2K peak · 9.56 tok/s @ 944K (63.2 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "460B MoE running ~1M context (944K / 836,844 real tokens) in just 22.7 GiB VRAM via Auto NVMe MoE Pool + I32 Sparse MLA WMMA + WDDM 1M guard + 0-KV DFly2: 11.4 at 32K, 9.71 at 256K (2.25x), and 9.56 long at 944K (63.3 prefill, 90% acc, 5/5 + 7747; GSQ-RCO 3.0-bit verified 5/5 + 7747 to 944K in 24.6 GiB VRAM)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -15141,6 +15286,7 @@
         },
         "setting_note": "460B MoE streamed via Auto NVMe MoE Pool + I32 Sparse MLA WMMA + Q8_0 MLA KV. Omit manual p-min so adaptive AutoConf stays active; DFlash2 saves ~3.1 GiB VRAM on 3.0-bit weights at 2K-128K while 0-KV DFly2 scales cleanly to 944K (~1M) in 22.7-24.6 GiB VRAM.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "mla-sparse-coopmat1",
           "wddm-1m-spill-guard",
@@ -16045,10 +16191,22 @@
         "footprint": "49.3 GB + 59 GB Lazy SSD",
         "best_for": "Heavy multilingual reasoning with 59 GB Lazy Disk Engram staying off RAM.",
         "headline_win": "14.3 tok/s 2K peak · 13.8 tok/s @ 944K (85.8 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "14.3 tok/s 2K peak · 13.8 tok/s @ 944K (85.8 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 64,
         "star_pick": {
           "series_id": "hy4-win-890m-iq2-s-0-kv-dfly2-std",
           "ram_tier_gb": 64,
           "why_recommended": "220B MoE + 59 GiB lazy Engram running ~1M context (944K / 863,581 real tokens) via Auto NVMe MoE Pool + I32 Sparse MLA WMMA + incremental F16 kpool cache: 18.3 at 32K, 14.80 at 256K (2.75x), and 13.80 long at 944K (85.9 prefill, 61.8 GiB VRAM, 5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "hy4-win-890m-iq2-s-0-kv-dfly2-std",
+            "ram_tier_gb": 64,
+            "headline_win": "14.3 tok/s 2K peak · 13.8 tok/s @ 944K (85.8 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "220B MoE + 59 GiB lazy Engram running ~1M context (944K / 863,581 real tokens) via Auto NVMe MoE Pool + I32 Sparse MLA WMMA + incremental F16 kpool cache: 18.3 at 32K, 14.80 at 256K (2.75x), and 13.80 long at 944K (85.9 prefill, 61.8 GiB VRAM, 5/5 + 7747)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -16056,6 +16214,7 @@
         },
         "setting_note": "220B MoE + 59 GiB lazy Engram using Auto NVMe MoE Pool, I32 Sparse MLA WMMA, incremental F16 kpool cache, Q8_0 MLA KV, and 0-KV DFly2 (no manual p-min) to verify 944K (~1M) at 5/5 + 7747.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "mla-sparse-coopmat1",
           "hy4-kpool-cache",
@@ -16380,10 +16539,22 @@
         "footprint": "~55 GB",
         "best_for": "Frontier coding on a single 64-96 GB workstation (2.17x faster prefill than Strata HIP).",
         "headline_win": "39.0 tok/s 2K peak · 28.16 tok/s @ 256K (252.7 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "39.0 tok/s 2K peak · 28.16 tok/s @ 256K (252.7 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 64,
         "star_pick": {
           "series_id": "fn-win-890m-iq3-s-dflash2-std",
           "ram_tier_gb": 64,
           "why_recommended": "125B flagship MoE verified up to native 256K with tight quality (KLD 0.0445, Top-1 94.39%): 35.5 code / 45.6 edit / 39.0 peak at 2K and 28.2 code / 43.4 edit / 30.5 long at 256K (252.7 pp flat prefill, 5/5 + 7747; built-in MTP shard hits 25.6 -> 22.2 code / 41.3 edit at 256K)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "fn-win-890m-iq3-s-dflash2-std",
+            "ram_tier_gb": 64,
+            "headline_win": "39.0 tok/s 2K peak · 28.16 tok/s @ 256K (252.7 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "125B flagship MoE verified up to native 256K with tight quality (KLD 0.0445, Top-1 94.39%): 35.5 code / 45.6 edit / 39.0 peak at 2K and 28.2 code / 43.4 edit / 30.5 long at 256K (252.7 pp flat prefill, 5/5 + 7747; built-in MTP shard hits 25.6 -> 22.2 code / 41.3 edit at 256K)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -16391,6 +16562,7 @@
         },
         "setting_note": "125B flagship MoE using ISTA GSQ-RCO IQ3_S (KLD 0.0445, Top-1 94.39%), iq4_nl/iq2_nl + --kv-tail 256, PHOTON v2 (--photon-open 0.25) at 32K+, and either DFlash2 (n=5) or shared MTP shard.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "mla-sparse-coopmat1",
           "kv-tail-256",
@@ -16954,10 +17126,29 @@
         "footprint": "~3.2 GB",
         "best_for": "Sub-4 GB edge agents, 64K PHOTON v2 reading, and fast pure-CPU Zen 4 inference.",
         "headline_win": "66.8 tok/s 2K peak · 21.38 tok/s @ 256K (276.5 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "66.8 tok/s 2K peak · 21.38 tok/s @ 256K (276.5 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "36.2 tok/s 2K peak · 13.78 tok/s @ 234K (175.7 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 16,
         "star_pick": {
           "series_id": "q35-win-890m-q5-k-m-mtp-std",
           "ram_tier_gb": 16,
           "why_recommended": "Ultra-light 4B model with built-in MTP (no separate drafter) and near-lossless quality (KLD 0.0081, Top-1 95.22%): 54.1 code / 322.8 edit / 66.8 peak at 2K and 21.4 code / 55.5 edit at 256K in 5.77 GiB VRAM (276.5 pp, 5/5 + 7747); SER7 Linux 780M hits 28.3 -> 13.8 at 234K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "q35-win-890m-q5-k-m-mtp-std",
+            "ram_tier_gb": 16,
+            "headline_win": "66.8 tok/s 2K peak · 21.38 tok/s @ 256K (276.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Ultra-light 4B model with built-in MTP (no separate drafter) and near-lossless quality (KLD 0.0081, Top-1 95.22%): 54.1 code / 322.8 edit / 66.8 peak at 2K and 21.4 code / 55.5 edit at 256K in 5.77 GiB VRAM (276.5 pp, 5/5 + 7747); SER7 Linux 780M hits 28.3 -> 13.8 at 234K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "q35-linux-780m-q5-k-m-mtp-std",
+            "ram_tier_gb": 16,
+            "headline_win": "36.2 tok/s 2K peak · 13.78 tok/s @ 234K (175.7 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q5_K_M + MTP; 28.26 code / 134.82 edit at 2K; verified to 234K (13.78 tok/s / 28.32 edit / 175.74 pp, 5/5 + 7747, 9.3 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -16965,6 +17156,7 @@
         },
         "setting_note": "Ultra-light 4B hybrid using near-lossless Q5_K_M (KLD 0.0081, Top-1 95.22%), built-in zero-extra-model MTP (n=3), and iq4_nl/iq2_nl + --kv-tail 256.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "rms-norm-mul-q8",
           "kv-tail-256",
@@ -17424,7 +17616,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q5_K_M · MTP (kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -17581,10 +17773,29 @@
         "footprint": "~2.6 GB",
         "best_for": "Instant edge routing, voice assistants, and 1,384 tok/s prompt ingestion on built-in laptop iGPUs.",
         "headline_win": "103.2 tok/s 2K peak · 43.84 tok/s @ 128K (889.4 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "103.2 tok/s 2K peak · 43.84 tok/s @ 128K (889.4 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "69.8 tok/s 2K peak · 27.53 tok/s @ 128K (537.0 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 16,
         "star_pick": {
           "series_id": "nem-win-890m-q4-k-m-dflash-std",
           "ram_tier_gb": 16,
           "why_recommended": "Fastest 16 GB laptop hybrid Mamba/attention setup (v1.3.0): 1,270 prefill, 66.2 code / 284.3 edit / 103.2 peak at 2K, and 43.8 code / 91.1 edit at 128K (889.4 pp, 5/5 + 7747; IQ4_NL hits 69.2 -> 51.0 code / 94.1 edit at 128K); SER7 Linux 780M hits 42.9 -> 27.5 code / 65.4 edit at 128K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "nem-win-890m-q4-k-m-dflash-std",
+            "ram_tier_gb": 16,
+            "headline_win": "103.2 tok/s 2K peak · 43.84 tok/s @ 128K (889.4 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Fastest 16 GB laptop hybrid Mamba/attention setup (v1.3.0): 1,270 prefill, 66.2 code / 284.3 edit / 103.2 peak at 2K, and 43.8 code / 91.1 edit at 128K (889.4 pp, 5/5 + 7747; IQ4_NL hits 69.2 -> 51.0 code / 94.1 edit at 128K); SER7 Linux 780M hits 42.9 -> 27.5 code / 65.4 edit at 128K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "nem-linux-780m-q4-k-m-dflash-std",
+            "ram_tier_gb": 16,
+            "headline_win": "69.8 tok/s 2K peak · 27.53 tok/s @ 128K (537.0 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q4_K_M + DFlash; 42.89 code / 200.36 edit at 2K; verified to 128K (27.53 tok/s / 65.43 edit / 536.97 pp, 5/5 + 7747, 9.0 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "bit_exact",
@@ -17592,6 +17803,7 @@
         },
         "setting_note": "16 GB laptop hybrid using DFlash (n=7), iq4_nl/iq2_nl + --kv-tail 256, and PHOTON 0.12 at 32K+. Q4_K_M GGUF requires --override-kv gemma4.context_length=int:135168 to unlock verified 128K context.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "kv-tail-256",
           "photon-verify-union",
@@ -18129,7 +18341,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q4_K_M · DFlash (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -18436,10 +18648,29 @@
         "footprint": "~3.8-8.4 GiB",
         "best_for": "Ultra-compact reasoning & coding on low-RAM laptops with built-in looped depth + DFlash2 drafting from 2K to 128K.",
         "headline_win": "47.9 tok/s 2K peak · 16.06 tok/s @ 128K (281.9 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "47.9 tok/s 2K peak · 16.06 tok/s @ 128K (281.9 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "32.1 tok/s 2K peak · 7.9 tok/s @ 64K (187.5 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 16,
         "star_pick": {
           "series_id": "nanbeige-win-890m-q4-k-m-dflash2-std",
           "ram_tier_gb": 16,
           "why_recommended": "Tiny 3B 2x-looped dense thinking model (natural thinking): 35.2 code / 47.9 peak / 582.3 pp at 2K and verified 5/5 + 7747 through 64K (128K honest 4/5 boundary on both rigs); SER7 Linux 780M hits 21.0 -> 7.9 at 64K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "nanbeige-win-890m-q4-k-m-dflash2-std",
+            "ram_tier_gb": 16,
+            "headline_win": "47.9 tok/s 2K peak · 16.06 tok/s @ 128K (281.9 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Tiny 3B 2x-looped dense thinking model (natural thinking): 35.2 code / 47.9 peak / 582.3 pp at 2K and verified 5/5 + 7747 through 64K (128K honest 4/5 boundary on both rigs); SER7 Linux 780M hits 21.0 -> 7.9 at 64K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "nanbeige-linux-780m-q4-k-m-dflash2-std",
+            "ram_tier_gb": 16,
+            "headline_win": "32.1 tok/s 2K peak · 7.9 tok/s @ 64K (187.5 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q4_K_M + DFlash2; 21.04 code / 29.17 edit at 2K; verified to 64K (7.9 tok/s / 7.77 edit / 187.52 pp, 5/5 + 7747, 7.9 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -18447,6 +18678,7 @@
         },
         "setting_note": "Tiny 3B 2x-looped native thinking model using DFlash2 (n=7), iq4_nl/iq2_nl + --kv-tail 256 (prevents 2-bit V collapse), and PHOTON v2 with natural thinking enabled.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "photon-verify-union",
           "dflash2",
@@ -18726,7 +18958,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q4_K_M · DFlash2 (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -18833,10 +19065,29 @@
         "footprint": "~6.16-8.17 GiB",
         "best_for": "27B dense model quality inside 8 GB VRAM with native PrismML PTQ1_0/PQ2_0 SWAR Vulkan kernels, fused FWHT_SIGNED, and built-in MTP drafting.",
         "headline_win": "23.5 tok/s 2K peak · 9.2 tok/s @ 256K (72.0 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "23.5 tok/s 2K peak · 9.2 tok/s @ 256K (72.0 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "19.1 tok/s 2K peak · 6.27 tok/s @ 234K (63.8 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 16,
         "star_pick": {
           "series_id": "bonsai25-win-890m-ptq1-0-mtp-std",
           "ram_tier_gb": 16,
           "why_recommended": "Full 27B dense model inside 6.2-10.0 GiB VRAM via native 1.75-bit SWAR PTQ1_0 Vulkan kernels, fused FWHT_SIGNED, and built-in MTP: 17.2 code / 66.6 edit / 23.5 peak at 2K and 9.2 code / 20.3 edit at 256K (5/5 + 7747); SER7 Linux 780M hits 13.6 -> 6.3 at 234K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "bonsai25-win-890m-ptq1-0-mtp-std",
+            "ram_tier_gb": 16,
+            "headline_win": "23.5 tok/s 2K peak · 9.2 tok/s @ 256K (72.0 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Full 27B dense model inside 6.2-10.0 GiB VRAM via native 1.75-bit SWAR PTQ1_0 Vulkan kernels, fused FWHT_SIGNED, and built-in MTP: 17.2 code / 66.6 edit / 23.5 peak at 2K and 9.2 code / 20.3 edit at 256K (5/5 + 7747); SER7 Linux 780M hits 13.6 -> 6.3 at 234K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "bonsai25-linux-780m-ptq1-0-mtp-std",
+            "ram_tier_gb": 32,
+            "headline_win": "19.1 tok/s 2K peak · 6.27 tok/s @ 234K (63.8 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: PTQ1_0 + MTP; 13.62 code / 41.64 edit at 2K; verified to 234K (6.27 tok/s / 14.48 edit / 63.78 pp, 5/5 + 7747, 14.2 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -18844,6 +19095,7 @@
         },
         "setting_note": "Full 27B dense model packed into 6.2-10.0 GiB VRAM via native 1.75-bit SWAR PTQ1_0 Vulkan kernels, fused FWHT_SIGNED, built-in MTP (n=4), iq4_nl/iq2_nl + --kv-tail 256, and PHOTON v2.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "bonsai-25-ternary-vulkan",
           "built-in-mtp",
@@ -19316,7 +19568,7 @@
             "status": "active",
             "status_note": "",
             "label": "PTQ1_0 · MTP (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -19473,10 +19725,29 @@
         "footprint": "~5.1-7.5 GiB",
         "best_for": "Sweet-spot 9B hybrid daily coding and 128K document analysis on 16 GB laptops with 2-bit IQ2_NL KV.",
         "headline_win": "74.2 tok/s 2K peak · 24.25 tok/s @ 256K (234.9 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "74.2 tok/s 2K peak · 24.25 tok/s @ 256K (234.9 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "23.2 tok/s 2K peak · 10.12 tok/s @ 234K (143.9 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 16,
         "star_pick": {
           "series_id": "q359b-win-890m-q4-k-m-dflash-std",
           "ram_tier_gb": 16,
           "why_recommended": "Mid-size 9B hybrid daily coder upgraded with DFlash + PHOTON v2 (v1.3.0): 47.4 code / 248.6 edit / 74.2 peak at 2K, 32.9 at 128K, and 24.3 code / 54.3 edit at 256K (234.9 pp, 5/5 + 7747; Plain + Suffix-Copy hits 215.7 edit at 2K and 10.8 at 256K); SER7 Linux 780M MTP hits 17.7 -> 10.1 at 234K."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "q359b-win-890m-q4-k-m-dflash-std",
+            "ram_tier_gb": 16,
+            "headline_win": "74.2 tok/s 2K peak · 24.25 tok/s @ 256K (234.9 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Mid-size 9B hybrid daily coder upgraded with DFlash + PHOTON v2 (v1.3.0): 47.4 code / 248.6 edit / 74.2 peak at 2K, 32.9 at 128K, and 24.3 code / 54.3 edit at 256K (234.9 pp, 5/5 + 7747; Plain + Suffix-Copy hits 215.7 edit at 2K and 10.8 at 256K); SER7 Linux 780M MTP hits 17.7 -> 10.1 at 234K."
+          },
+          "linux_780m": {
+            "series_id": "q359b-linux-780m-q4-k-m-mtp-std",
+            "ram_tier_gb": 16,
+            "headline_win": "23.2 tok/s 2K peak · 10.12 tok/s @ 234K (143.9 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q4_K_M + MTP; 17.73 code / 92.87 edit at 2K; verified to 234K (10.12 tok/s / 24.37 edit / 143.91 pp, 5/5 + 7747, 11.6 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -19484,6 +19755,7 @@
         },
         "setting_note": "9B daily coder pairing Q4_K_M with DFlash (n=7) or built-in MTP (on MTP-enabled GGUFs), iq4_nl/iq2_nl + --kv-tail 256, and PHOTON v2 through 256K.",
         "tab_takeaways": {},
+        "tab_takeaways_by_rig": {},
         "tricks": [
           "bitplane-lmhead-exact",
           "kv-tail-256",
@@ -19887,7 +20159,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q4_K_M · MTP (kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -20044,10 +20316,29 @@
         "footprint": "~1.14-1.99 GiB",
         "best_for": "Sub-2 GB edge inference, Home Assistant smart-home tool-calling, and ultra-low-latency local routing.",
         "headline_win": "68.6 tok/s 2K peak · 33.89 tok/s @ 128K (868.2 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "68.6 tok/s 2K peak · 33.89 tok/s @ 128K (868.2 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "33.0 tok/s 2K peak · 19.29 tok/s @ 128K (692.0 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 8,
         "star_pick": {
           "series_id": "lfm3-win-890m-ha-v0-1-plain-std",
           "ram_tier_gb": 8,
           "why_recommended": "Sub-2.3 GiB edge Liquid hybrid verified 5/5 + 7747 up to 128K with lossless Q8_0 KV + Suffix-Copy: HA-v0.1 hits 2,729 prefill, 67.2 code / 393.6 edit at 2K and 33.9 code / 868.2 pp at 128K (2.22 GiB VRAM); Q4_K_M hits 680.6 edit at 2K; SER7 Linux 780M Q4_K_M hits 128K 5/5 + 7747 (19.3 code / 129.6 edit / 692.0 pp in 3.09 GiB GPU)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "lfm3-win-890m-ha-v0-1-plain-std",
+            "ram_tier_gb": 8,
+            "headline_win": "68.6 tok/s 2K peak · 33.89 tok/s @ 128K (868.2 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Sub-2.3 GiB edge Liquid hybrid verified 5/5 + 7747 up to 128K with lossless Q8_0 KV + Suffix-Copy: HA-v0.1 hits 2,729 prefill, 67.2 code / 393.6 edit at 2K and 33.9 code / 868.2 pp at 128K (2.22 GiB VRAM); Q4_K_M hits 680.6 edit at 2K; SER7 Linux 780M Q4_K_M hits 128K 5/5 + 7747 (19.3 code / 129.6 edit / 692.0 pp in 3.09 GiB GPU)."
+          },
+          "linux_780m": {
+            "series_id": "lfm3-linux-780m-q4-k-m-plain-std",
+            "ram_tier_gb": 16,
+            "headline_win": "33.0 tok/s 2K peak · 19.29 tok/s @ 128K (692.0 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: Q4_K_M + Plain; 32.68 code / 216.66 edit at 2K; verified to 128K (19.29 tok/s / 129.58 edit / 692.01 pp, 5/5 + 7747, 3.1 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -20057,6 +20348,12 @@
         "tab_takeaways": {
           "code": "Lossless Q8_0 KV (instead of 2-bit KV) unlocks verified 128K 5/5 + 7747 recall in just 2.2-3.1 GiB GPU memory on both rigs.",
           "edit": "Suffix-Copy accelerates edge code edits up to 681 tok/s on Windows 890M and 217 tok/s on Linux 780M."
+        },
+        "tab_takeaways_by_rig": {
+          "win_890m": {
+            "code": "Lossless Q8_0 KV (instead of 2-bit KV) unlocks verified 128K 5/5 + 7747 recall in just 2.2-3.1 GiB GPU memory on both rigs.",
+            "edit": "Suffix-Copy accelerates edge code edits up to 681 tok/s on Windows 890M and 217 tok/s on Linux 780M."
+          }
         },
         "tricks": [
           "kv-tail-256",
@@ -20381,7 +20678,7 @@
             "status": "active",
             "status_note": "",
             "label": "Q4_K_M · Plain (Suffix-Copy + Q8_0 KV)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -20513,10 +20810,29 @@
         "footprint": "~13.7-16.9 GB",
         "best_for": "Coding, computer-use, screen-recording vision, and compressed neuralese reasoning up to 1M context.",
         "headline_win": "14.0 tok/s 2K peak · 10.13 tok/s @ 234K (110.3 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "14.0 tok/s 2K peak · 10.13 tok/s @ 234K (110.3 tok/s prefill) · 5/5 + 7747",
+          "linux_780m": "11.3 tok/s 2K peak · 5.85 tok/s @ 234K (101.0 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 32,
         "star_pick": {
           "series_id": "muse15-win-890m-ud-q4-k-xl-dflash2-std",
           "ram_tier_gb": 32,
           "why_recommended": "Apache 2.0 30B dense multimodal agent verified 2K -> 234K with PHOTON v2 + DFlash2: 12.4 code / 25.2 edit at 2K and 10.1 code / 12.4 chat at 234K (110.3 pp, 5/5 + 7747; NVFP4 and KLDQ v4 Q3_K_M verified through 128K); SER7 Linux 780M hits 7.2 -> 5.9 code / 9.8 long at 234K (5/5 + 7747)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "muse15-win-890m-ud-q4-k-xl-dflash2-std",
+            "ram_tier_gb": 32,
+            "headline_win": "14.0 tok/s 2K peak · 10.13 tok/s @ 234K (110.3 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Apache 2.0 30B dense multimodal agent verified 2K -> 234K with PHOTON v2 + DFlash2: 12.4 code / 25.2 edit at 2K and 10.1 code / 12.4 chat at 234K (110.3 pp, 5/5 + 7747; NVFP4 and KLDQ v4 Q3_K_M verified through 128K); SER7 Linux 780M hits 7.2 -> 5.9 code / 9.8 long at 234K (5/5 + 7747)."
+          },
+          "linux_780m": {
+            "series_id": "muse15-linux-780m-ud-q4-k-xl-dflash2-std",
+            "ram_tier_gb": 32,
+            "headline_win": "11.3 tok/s 2K peak · 5.85 tok/s @ 234K (101.0 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "Best verified Linux 780M (SER7 RADV, APST=0, 0 env vars) setup: UD-Q4_K_XL + DFlash2; 7.17 code / 12.08 edit at 2K; verified to 234K (5.85 tok/s / 7.08 edit / 100.97 pp, 5/5 + 7747, 19.7 GiB GPU)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -20524,8 +20840,18 @@
         },
         "setting_note": "Dense 30B Apache 2.0 multimodal model using DFlash2 (n=7; n=15 measured -11% slower on iGPU DDR5 for real code/chat), iq4_nl/iq2_nl KV + --kv-tail 256, and PHOTON v2 (--photon-open 0.25) at 32K+ to hold 10-14+ tok/s through 234K with 5/5 + 7747 exact recall.",
         "tab_takeaways": {
-          "code": "Dense 30B with DFlash2 (n=7, optimal on iGPU DDR5) + PHOTON v2 holds 10-14 tok/s through 234K (5/5 + 7747). DFlash2 acceptance rises from ~52% at 2K to ~70% on conditioned 32K-64K context.",
-          "chat": "Both Windows 890M and Linux 780M reproduce higher DFlash2 acceptance on conditioned 32K-64K context under PHOTON v2."
+          "code": "Dense 30B with DFlash2 (n=7, optimal on iGPU DDR5) + PHOTON v2 holds 10-14 tok/s through 234K (5/5 + 7747). Note (ℹ on NVFP4 @ 64K 17.8): DFlash2 acceptance climbs from ~52% at 2K to ~70% on conditioned 32K-64K context on both rigs.",
+          "chat": "Note (ℹ at 32K-64K): both Windows 890M and Linux 780M reproduce higher DFlash2 acceptance on conditioned 32K-64K context under PHOTON v2."
+        },
+        "tab_takeaways_by_rig": {
+          "linux_780m": {
+            "code": "Linux 780M (SER7): UD-Q4_K_XL + DFlash2 + PHOTON v2 holds 7.2 -> 5.9 code and 9.8 long through 234K in 19.7 GiB GPU (5/5 + 7747).",
+            "chat": "Linux 780M (ℹ at 64K 7.0 vs 2K 5.2): reproduces the same conditioned-context DFlash2 acceptance lift seen on Windows 890M."
+          },
+          "win_890m": {
+            "code": "Dense 30B with DFlash2 (n=7, optimal on iGPU DDR5) + PHOTON v2 holds 10-14 tok/s through 234K (5/5 + 7747). Note (ℹ on NVFP4 @ 64K 17.8): DFlash2 acceptance climbs from ~52% at 2K to ~70% on conditioned 32K-64K context on both rigs.",
+            "chat": "Note (ℹ at 32K-64K): both Windows 890M and Linux 780M reproduce higher DFlash2 acceptance on conditioned 32K-64K context under PHOTON v2."
+          }
         },
         "tricks": [
           "dflash2",
@@ -21132,7 +21458,7 @@
             "status": "active",
             "status_note": "",
             "label": "UD-Q4_K_XL · DFlash2 (PHOTON v2 + kv-tail 256)",
-            "is_best": false,
+            "is_best": true,
             "ver": "v1.3.0",
             "date": "2026-12-21",
             "build": "6ca84b2d40 (v1.3.0)",
@@ -21298,10 +21624,22 @@
         "footprint": "96.5 GB SSD -> 64-96 GB",
         "best_for": "Deep research and legal/agentic synthesis (30% smaller than GLM-5.3-460B) via Auto NVMe MoE Pool.",
         "headline_win": "13.1 tok/s 2K peak · 8.98 tok/s @ 128K (80.8 tok/s prefill) · 5/5 + 7747",
+        "headline_win_by_rig": {
+          "win_890m": "13.1 tok/s 2K peak · 8.98 tok/s @ 128K (80.8 tok/s prefill) · 5/5 + 7747"
+        },
+        "ram_tier_gb": 64,
         "star_pick": {
           "series_id": "hydra1-win-890m-iq2-xxs-dflash2-std",
           "ram_tier_gb": 64,
           "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) running on a single mini-PC iGPU via Auto NVMe MoE Pool in <10 GiB VRAM: pairing with GLM-5.3 DFlash2 hits 9.74 code / 11.37 edit / 13.06 peak at 2K and holds 8.98 code / 9.66 edit / 13.25 peak / 80.8 pp at 128K (9.73 GiB VRAM, 5/5 + 7747, +60% over Plain and faster than GLM-5.3 Maya!). Built-in zero-extra-file blk.45 MTP hits 7.58 -> 7.54 @ 128K (8.66 GiB VRAM); Plain verified to 256K (5.71 code in 9.69 GiB)."
+        },
+        "star_picks_by_rig": {
+          "win_890m": {
+            "series_id": "hydra1-win-890m-iq2-xxs-dflash2-std",
+            "ram_tier_gb": 64,
+            "headline_win": "13.1 tok/s 2K peak · 8.98 tok/s @ 128K (80.8 tok/s prefill) · 5/5 + 7747",
+            "why_recommended": "MIT 321B Perplexity hybrid MoE (glm5-next arch) running on a single mini-PC iGPU via Auto NVMe MoE Pool in <10 GiB VRAM: pairing with GLM-5.3 DFlash2 hits 9.74 code / 11.37 edit / 13.06 peak at 2K and holds 8.98 code / 9.66 edit / 13.25 peak / 80.8 pp at 128K (9.73 GiB VRAM, 5/5 + 7747, +60% over Plain and faster than GLM-5.3 Maya!). Built-in zero-extra-file blk.45 MTP hits 7.58 -> 7.54 @ 128K (8.66 GiB VRAM); Plain verified to 256K (5.71 code in 9.69 GiB)."
+          }
         },
         "quality": {
           "badge": "exact_recall",
@@ -21312,6 +21650,13 @@
           "code": "GLM-5.3 DFlash2 cross-drafter lifts Hydra-1-Flash 321B +60% over Plain (9.74 -> 8.98 @ 128K in 9.73 GiB VRAM), beating GLM-5.3 Maya; built-in blk.45 MTP hits 7.58 -> 7.54 with zero extra file.",
           "edit": "Cross-drafter DFlash2 holds 9.66-11.37 tok/s code edits across 2K-128K in <10 GiB VRAM via Auto NVMe MoE Pool.",
           "vram_mib": "321B model stays under 10 GiB VRAM through 128K-256K by streaming cold MoE experts directly from NVMe with Q8_0 MLA KV."
+        },
+        "tab_takeaways_by_rig": {
+          "win_890m": {
+            "code": "GLM-5.3 DFlash2 cross-drafter lifts Hydra-1-Flash 321B +60% over Plain (9.74 -> 8.98 @ 128K in 9.73 GiB VRAM), beating GLM-5.3 Maya; built-in blk.45 MTP hits 7.58 -> 7.54 with zero extra file.",
+            "edit": "Cross-drafter DFlash2 holds 9.66-11.37 tok/s code edits across 2K-128K in <10 GiB VRAM via Auto NVMe MoE Pool.",
+            "vram_mib": "321B model stays under 10 GiB VRAM through 128K-256K by streaming cold MoE experts directly from NVMe with Q8_0 MLA KV."
+          }
         },
         "tricks": [
           "mla-sparse-coopmat1",
@@ -23621,7 +23966,7 @@
     "history": {
       "schema_version": 1,
       "channel": "prod",
-      "built_utc": "2026-12-22T17:19:19Z",
+      "built_utc": "2026-12-22T17:38:37Z",
       "releases": [
         {
           "version": "v1.0.0",
@@ -84422,6 +84767,61 @@
       "hide_archived_by_default": true,
       "prefer_active_latest_in_top3": true
     },
+    "hero_facts": {
+      "families_total": 17,
+      "families_ready": "17/17",
+      "active_series": 82,
+      "total_series": 114,
+      "ser7_active_curves": 21,
+      "qwen4_944k_code_tps": 46.26,
+      "qwen4_944k_edit_tps": 149.27,
+      "qwen4_944k_prefill_tps": 578.49,
+      "qwen4_780m_944k_long_tps": 26.09,
+      "qwen4_780m_944k_edit_tps": 74.2,
+      "hy4_944k_tps": 13.8,
+      "glm_944k_tps": 9.56,
+      "hydra_128k_code_tps": 8.98,
+      "regressions": 0,
+      "integrity_violations": 0
+    },
+    "ram_tier_picks": [
+      {
+        "tier_id": "16gb",
+        "label": "8-16 GB Laptop",
+        "ram_gb": 16,
+        "model_id": "nemotron-4b",
+        "rig": "win_890m",
+        "headline": "66.2 -> 43.8 tok/s @ 128K (284 edit)",
+        "why": "Fastest 16 GB laptop hybrid (or Ternary-Bonsai-2.5 27B in 6.2 GiB VRAM, LFM3 in 2.2 GiB)."
+      },
+      {
+        "tier_id": "32gb",
+        "label": "24-32 GB Daily Driver",
+        "ram_gb": 32,
+        "model_id": "qwen4-35b",
+        "rig": "win_890m",
+        "headline": "58.4 -> 46.3 tok/s @ 944K (~1M, 149 edit)",
+        "why": "Best overall balance: KLD 0.0170, lossless DF11 PLE, verified ~1M context in 22.6 GiB VRAM."
+      },
+      {
+        "tier_id": "48gb_linux",
+        "label": "48 GB Linux Mini-PC (780M)",
+        "ram_gb": 48,
+        "model_id": "qwen4-35b",
+        "rig": "linux_780m",
+        "headline": "30.2 -> 74.2 edit / 26.1 long @ 944K (~1M)",
+        "why": "Full ~1M context on a 12-CU Radeon 780M under Mesa RADV + APST=0 with 0 resets and 9.7 GiB RAM free."
+      },
+      {
+        "tier_id": "64gb_giant",
+        "label": "64-96 GB Giant MoE (321B-763B)",
+        "ram_gb": 64,
+        "model_id": "hydra-1-flash-321b",
+        "rig": "win_890m",
+        "headline": "9.74 -> 8.98 tok/s @ 128K in 9.7 GiB VRAM",
+        "why": "321B Perplexity Hydra + GLM-5.3 DFlash2 via Auto NVMe MoE Pool (plus 460B GLM-5.3 & 220B Hy4 at ~1M, 763B DeepSeek at 128K)."
+      }
+    ],
     "os_notes": {
       "global": "X1 (Radeon 890M, 16 CU, 96 GB DDR5) currently runs Windows 11 Vulkan; SER7 (Radeon 780M, 12 CU, 48 GB DDR5) runs CachyOS Linux Mesa RADV wave64 with NVMe APST=0. Same-hardware Windows vs Linux deltas will auto-populate when dual-OS sweeps land."
     },
