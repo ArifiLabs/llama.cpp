@@ -1460,6 +1460,24 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         params.kv_unified   = true;
         cparams.kv_unified  = true;
         cparams.n_seq_max  *= 2;
+    } else if (params.speculative.has_dft() && !cparams.embeddings && params.n_parallel <= 4 &&
+               !llama_model_is_hybrid(model) && !llama_model_is_recurrent(model)) {
+        static const bool arifi_spec_tree = [] {
+            const char * e = std::getenv("LLAMA_ARIFI_SPEC_TREE");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (arifi_spec_tree) {
+            const uint32_t extra = std::min<uint32_t>((uint32_t) params.n_parallel, 2u);
+            params.kv_unified   = true;
+            cparams.kv_unified  = true;
+            cparams.n_seq_max  += extra;
+            if (cparams.n_outputs_max > 0) {
+                const uint32_t per_seq = std::max<uint32_t>(1u, cparams.n_outputs_max_per_seq);
+                cparams.n_outputs_max = std::max<uint32_t>(cparams.n_outputs_max, cparams.n_seq_max * per_seq);
+            }
+            LOG_INF("%s: ArifiLabs 2-branch tree-spec shadow sequences enabled (+%u shadow, n_seq_max=%u, kv_unified=true, n_outputs_max=%u)\n",
+                    __func__, extra, cparams.n_seq_max, cparams.n_outputs_max);
+        }
     }
 
     // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch

@@ -88,6 +88,33 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
+// ArifiLabs v1.3.1: Ocyroe 2-branch speculative tree verification (exact greedy + Zero-Entropy residual rejection).
+// Both branches have equal length L (draft_0.size() == draft_1.size() == L) and share prefix [0..fork_depth-1].
+// Sets winning_branch to 0 or 1 and returns accepted tokens + 1 bonus token from the winning branch.
+std::vector<llama_token> common_sampler_sample_and_accept_tree(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int> & idxs_0,
+        const llama_tokens     & draft_0,
+        const std::vector<int> & idxs_1,
+        const llama_tokens     & draft_1,
+        int32_t                  fork_depth,
+        int                    & winning_branch,
+        bool                     grammar_first = false);
+
+std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int> & idxs_0,
+        const llama_tokens     & draft_0,
+        const std::vector<std::vector<llama_token_data>> & draft_0_q,
+        const std::vector<int> & idxs_1,
+        const llama_tokens     & draft_1,
+        const std::vector<std::vector<llama_token_data>> & draft_1_q,
+        int32_t                  fork_depth,
+        int                    & winning_branch,
+        bool                     grammar_first = false);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 

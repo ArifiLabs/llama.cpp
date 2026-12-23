@@ -308,8 +308,14 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    llama_tokens spec_draft_alt;
+    std::vector<std::vector<llama_token_data>> spec_draft_alt_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
+    std::vector<int32_t> spec_i_batch_alt;
+    int32_t   spec_alt_fork_depth = -1;
+    int32_t   spec_tree_seq_id    = -1;
+    llama_pos spec_tree_pos0      = 0;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     bool same_pieces_done = false; // lane-304 D1331: LLAMA_ARIFI_PROMPT_SAME_PIECES rewound this task once
@@ -499,8 +505,15 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_alt.clear();
+            spec_draft_alt_q.clear();
             spec_i_batch.clear();
+            spec_i_batch_alt.clear();
+            spec_alt_fork_depth = -1;
             spec_ckpt.clear();
+            if (spec_tree_seq_id >= 0 && ctx_tgt != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), spec_tree_seq_id, -1, -1);
+            }
         }
         generated_tokens.clear();
         generated_token_probs.clear();
@@ -699,16 +712,34 @@ struct server_slot {
 
             GGML_ASSERT(spec_i_batch.empty());
 
+            auto pos0 = prompt.tokens.pos_next();
+            spec_tree_pos0 = pos0;
+
             spec_i_batch.push_back(batch.size());
             for (size_t i = 0; i < spec_draft.size(); i++) {
-                spec_i_batch.push_back(batch.size() + i + 1);
+                spec_i_batch.push_back(batch.size() + (int32_t) i + 1);
             }
 
-            auto pos0 = prompt.tokens.pos_next();
+            add_ok &= batch.add(id, sampled, pos0, true, false);
+            for (size_t i = 0; i < spec_draft.size(); i++) {
+                add_ok &= batch.add(this->id, spec_draft[i], pos0 + (llama_pos) i + 1, true, false);
+            }
 
-            add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            // ArifiLabs v1.3.1: Ocyroe 2-branch tree verification — enqueue equal-length shadow branch on spec_tree_seq_id.
+            // Both branches share [0..pos0-1] via O(1) zero-copy seq_cp; shadow branch skips redundant LM-head on [0..fork_depth].
+            if (!spec_draft_alt.empty() && spec_draft_alt.size() == spec_draft.size() &&
+                spec_tree_seq_id >= 0 && spec_alt_fork_depth >= 0) {
+                GGML_ASSERT(spec_i_batch_alt.empty());
+                llama_memory_seq_cp(llama_get_memory(ctx_tgt), id, spec_tree_seq_id, -1, -1);
+                spec_i_batch_alt.push_back(batch.size());
+                for (size_t i = 0; i < spec_draft_alt.size(); i++) {
+                    spec_i_batch_alt.push_back(batch.size() + (int32_t) i + 1);
+                }
+                add_ok &= batch.add(spec_tree_seq_id, sampled, pos0, false, false);
+                for (size_t i = 0; i < spec_draft_alt.size(); i++) {
+                    const bool need_out = ((int32_t) i + 1) > spec_alt_fork_depth;
+                    add_ok &= batch.add(spec_tree_seq_id, spec_draft_alt[i], pos0 + (llama_pos) i + 1, need_out, false);
+                }
             }
         }
 
@@ -1680,6 +1711,10 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+            const int extra_tree_seqs = (int) llama_n_seq_max(ctx_tgt) - params_base.n_parallel;
+            slot.spec_tree_seq_id = (extra_tree_seqs > 0 && i < extra_tree_seqs)
+                ? (params_base.n_parallel + i)
+                : -1;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -4185,6 +4220,10 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_draft_alt.clear();
+                    slot.spec_draft_alt_q.clear();
+                    slot.spec_i_batch_alt.clear();
+                    slot.spec_alt_fork_depth = -1;
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4206,19 +4245,28 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool allow_tree =
+                            slot.spec_tree_seq_id >= 0 &&
+                            ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                            ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                            !slot.spec_is_replay &&
+                            slot.task->params.sampling.n_probs == 0;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp > 0.0f
-                                                ? slot.task->params.sampling.temp
-                                                : std::max(0.0f, slot.task->params.sampling.temp_think),
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting       = */ true,
+                            /* .n_max          = */ n_draft_max,
+                            /* .pos0           = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last        = */ slot.sampled,
+                            /* .prompt         = */ &slot.spec_prompt,
+                            /* .result         = */ &slot.spec_draft,
+                            /* .result_q       = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp           = */ slot.task->params.sampling.temp > 0.0f
+                                                        ? slot.task->params.sampling.temp
+                                                        : std::max(0.0f, slot.task->params.sampling.temp_think),
+                            /* .seed           = */ slot.task->params.sampling.seed,
+                            /* .alt_fork_depth = */ -1,
+                            /* .alt_result     = */ allow_tree ? &slot.spec_draft_alt : nullptr,
+                            /* .alt_result_q   = */ (allow_tree && spec_reject) ? &slot.spec_draft_alt_q : nullptr,
                         };
 
                         drafting.push_back(&slot);
@@ -4232,6 +4280,20 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            for (server_slot * sptr : drafting) {
+                const auto & dp_out = common_speculative_get_draft_params(spec.get(), sptr->id);
+                if (!sptr->spec_draft_alt.empty() &&
+                    sptr->spec_draft_alt.size() == sptr->spec_draft.size() &&
+                    dp_out.alt_fork_depth >= 0 &&
+                    dp_out.alt_fork_depth < (int32_t) sptr->spec_draft.size() &&
+                    (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || sptr->spec_draft.size() <= llama_n_rs_seq(ctx_tgt))) {
+                    sptr->spec_alt_fork_depth = dp_out.alt_fork_depth;
+                } else {
+                    sptr->spec_draft_alt.clear();
+                    sptr->spec_draft_alt_q.clear();
+                    sptr->spec_alt_fork_depth = -1;
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -5254,10 +5316,36 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            bool any_tree = false;
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING && !slot.spec_draft_alt.empty()) {
+                    any_tree = true;
+                    break;
+                }
+            }
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            if (!any_tree) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            } else {
+                // Defer tree slots' feature injection until verification picks the winning branch;
+                // process any non-tree slots in this batch normally via row subsets.
+                std::vector<std::vector<int32_t>> non_tree_rows(slots.size());
+                for (int32_t k = 0; k < batch.view.size(); ++k) {
+                    const llama_seq_id sid = batch.view.tokens[k].seq_id;
+                    if (sid >= 0 && sid < (llama_seq_id) slots.size() && slots[sid].spec_draft_alt.empty()) {
+                        non_tree_rows[sid].push_back(k);
+                    }
+                }
+                queue_tasks.yield_to_queue([&]() {
+                    for (size_t sid = 0; sid < slots.size() && ok; ++sid) {
+                        if (!non_tree_rows[sid].empty()) {
+                            ok = common_speculative_process_rows(spec.get(), (llama_seq_id) sid, batch.view, non_tree_rows[sid]);
+                        }
+                    }
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5774,7 +5862,10 @@ private:
             GGML_ASSERT(n_draft > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
-            auto spec_i_batch = std::move(slot.spec_i_batch);
+            auto spec_i_batch     = std::move(slot.spec_i_batch);
+            auto spec_i_batch_alt = std::move(slot.spec_i_batch_alt);
+            const bool is_tree_verify = !slot.spec_draft_alt.empty() && !spec_i_batch_alt.empty() &&
+                                        slot.spec_alt_fork_depth >= 0 && slot.spec_tree_seq_id >= 0;
 
             // verify and try to accept the draft
             {
@@ -5787,6 +5878,7 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                int winning_branch = 0;
                 std::vector<llama_token> accepted;
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
@@ -5795,6 +5887,18 @@ private:
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (is_tree_verify && use_rejection && slot.spec_draft_alt_q.size() == slot.spec_draft_alt.size()) {
+                    accepted = common_sampler_sample_and_accept_tree_rejection(
+                            slot.smpl.get(), slot.ctx_tgt,
+                            spec_i_batch, slot.spec_draft, slot.spec_draft_q,
+                            spec_i_batch_alt, slot.spec_draft_alt, slot.spec_draft_alt_q,
+                            slot.spec_alt_fork_depth, winning_branch);
+                } else if (is_tree_verify) {
+                    accepted = common_sampler_sample_and_accept_tree(
+                            slot.smpl.get(), slot.ctx_tgt,
+                            spec_i_batch, slot.spec_draft,
+                            spec_i_batch_alt, slot.spec_draft_alt,
+                            slot.spec_alt_fork_depth, winning_branch);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
@@ -5802,6 +5906,51 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                if (is_tree_verify) {
+                    static const bool tree_dbg = [] {
+                        const char * e = std::getenv("LLAMA_ARIFI_SPEC_TREE_DBG");
+                        return e != nullptr && e[0] == '1';
+                    }();
+                    if (tree_dbg) {
+                        static uint64_t t_steps = 0, t_b1 = 0, t_acc_tot = 0, t_b1_acc = 0;
+                        t_steps++;
+                        t_acc_tot += (accepted.size() - 1);
+                        if (winning_branch == 1) { t_b1++; t_b1_acc += (accepted.size() - 1); }
+                        if (t_steps % 25 == 0) {
+                            SRV_INF("tree-spec stats: steps=%llu b1_wins=%llu (%.1f%%) avg_acc=%.2f b1_avg_acc=%.2f\n",
+                                    (unsigned long long) t_steps, (unsigned long long) t_b1,
+                                    100.0 * (double) t_b1 / (double) t_steps,
+                                    (double) t_acc_tot / (double) t_steps,
+                                    t_b1 ? (double) t_b1_acc / (double) t_b1 : 0.0);
+                        }
+                    }
+                    auto * mem_tgt = llama_get_memory(slot.ctx_tgt);
+                    const size_t n_acc_tree = accepted.size() - 1;
+                    const llama_pos pos0 = slot.spec_tree_pos0;
+                    if (winning_branch == 1) {
+                        // Branch 1 won: trim shadow seq to accepted pos, drop losing branch 0 tail, zero-copy s1 -> s0.
+                        llama_memory_seq_rm(mem_tgt, slot.spec_tree_seq_id, pos0 + (llama_pos) n_acc_tree + 1, -1);
+                        llama_memory_seq_rm(mem_tgt, slot.id, -1, -1);
+                        llama_memory_seq_cp(mem_tgt, slot.spec_tree_seq_id, slot.id, -1, -1);
+                        llama_memory_seq_rm(mem_tgt, slot.spec_tree_seq_id, -1, -1);
+                    } else {
+                        llama_memory_seq_rm(mem_tgt, slot.spec_tree_seq_id, -1, -1);
+                    }
+                    // Inject ONLY the exact 1 + n_acc_tree winning rows into ctx_dft (zero wasted tail work, zero rollback).
+                    const auto & win_ib = (winning_branch == 1) ? spec_i_batch_alt : spec_i_batch;
+                    std::vector<int32_t> win_rows;
+                    win_rows.reserve(n_acc_tree + 1);
+                    for (size_t k = 0; k <= n_acc_tree; ++k) {
+                        win_rows.push_back(win_ib[k] - off);
+                    }
+                    if (!common_speculative_process_rows(spec.get(), slot.id, batch.view, win_rows)) {
+                        throw std::runtime_error("failed to process winning tree branch speculative rows");
+                    }
+                    slot.spec_draft_alt.clear();
+                    slot.spec_draft_alt_q.clear();
+                    slot.spec_alt_fork_depth = -1;
+                }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 

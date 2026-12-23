@@ -79,6 +79,11 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // ArifiLabs v1.3.1: optional Ocyroe 2nd tree branch (same length as result, shares prefix [0..alt_fork_depth-1])
+    int32_t                                      alt_fork_depth = -1;
+    llama_tokens *                               alt_result     = nullptr;
+    std::vector<std::vector<llama_token_data>> * alt_result_q   = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -97,6 +102,9 @@ void common_speculative_set_draft_window(common_speculative * spec, llama_seq_id
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// ArifiLabs v1.3.1: inject an explicit subset of target batch rows for a single sequence (used by 2-branch tree verify)
+bool common_speculative_process_rows(common_speculative * spec, llama_seq_id seq_id, const common_batch & batch, const std::vector<int32_t> & rows);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

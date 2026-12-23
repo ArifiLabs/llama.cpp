@@ -1011,6 +1011,266 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     return result;
 }
 
+std::vector<llama_token> common_sampler_sample_and_accept_tree(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int> & idxs_0,
+        const llama_tokens     & draft_0,
+        const std::vector<int> & idxs_1,
+        const llama_tokens     & draft_1,
+        int32_t                  fork_depth,
+        int                    & winning_branch,
+        bool                     grammar_first) {
+    GGML_ASSERT(draft_0.size() == draft_1.size());
+    GGML_ASSERT(idxs_0.size() == draft_0.size() + 1 && idxs_1.size() == draft_1.size() + 1);
+    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_0.size());
+
+    winning_branch = 0;
+    std::vector<llama_token> result;
+    result.reserve(idxs_0.size());
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const size_t n = draft_0.size();
+    const size_t d = (size_t) fork_depth;
+
+    size_t i = 0;
+    // 1. Verify shared prefix [0..d-1] on branch 0
+    for (; i < d; ++i) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs_0[i], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (draft_0[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < n)) {
+            return result;
+        }
+    }
+
+    // 2. Fork decision at depth d (from idxs_0[d], which is identical to idxs_1[d])
+    {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs_0[d], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (llama_vocab_is_eog(vocab, id) && d + 1 < n) {
+            return result;
+        }
+        if (id == draft_0[d]) {
+            winning_branch = 0;
+        } else if (id == draft_1[d]) {
+            winning_branch = 1;
+        } else {
+            return result;
+        }
+    }
+
+    // 3. Continue verifying the winning branch [d+1 .. n-1] + bonus at n
+    const auto & w_idxs  = (winning_branch == 1) ? idxs_1  : idxs_0;
+    const auto & w_draft = (winning_branch == 1) ? draft_1 : draft_0;
+    for (i = d + 1; i < n; ++i) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[i], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (w_draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < n)) {
+            return result;
+        }
+    }
+    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[n], grammar_first);
+    common_sampler_accept(gsmpl, id, true);
+    result.push_back(id);
+    return result;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        const std::vector<int> & idxs_0,
+        const llama_tokens     & draft_0,
+        const std::vector<std::vector<llama_token_data>> & draft_0_q,
+        const std::vector<int> & idxs_1,
+        const llama_tokens     & draft_1,
+        const std::vector<std::vector<llama_token_data>> & draft_1_q,
+        int32_t                  fork_depth,
+        int                    & winning_branch,
+        bool                     grammar_first) {
+    GGML_ASSERT(draft_0.size() == draft_1.size());
+    GGML_ASSERT(idxs_0.size() == draft_0.size() + 1 && idxs_1.size() == draft_1.size() + 1);
+    GGML_ASSERT(draft_0_q.size() == draft_0.size() && draft_1_q.size() == draft_1.size());
+    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_0.size());
+
+    winning_branch = 0;
+    std::vector<llama_token> result;
+    result.reserve(idxs_0.size());
+
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    std::vector<llama_token_data> residual;
+    std::vector<llama_token_data> cand;
+
+    const size_t n = draft_0.size();
+    const size_t d = (size_t) fork_depth;
+
+    auto verify_linear_step = [&](int idx_tok, llama_token x, const std::vector<llama_token_data> & q, bool & accepted_out) -> llama_token {
+        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idx_tok, grammar_first);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        if (masked) {
+            cand.assign(cur_p->data, cur_p->data + cur_p->size);
+            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+            llama_sampler_apply(gsmpl->grmr, &arr);
+        }
+        auto p_raw = [&](size_t k) {
+            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+        };
+        float p_sum = 0.0f;
+        if (masked) {
+            for (size_t k = 0; k < cur_p->size; ++k) { p_sum += p_raw(k); }
+        }
+        const float p_norm = masked && p_sum > 0.0f ? 1.0f / p_sum : 1.0f;
+        auto p_of = [&](size_t k) { return p_raw(k) * p_norm; };
+
+        const float q_x = prob_of(q.data(), q.size(), x);
+        float p_x = 0.0f;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            if (cur_p->data[k].id == x) { p_x = p_of(k); break; }
+        }
+        if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+            accepted_out = true;
+            return x;
+        }
+        accepted_out = false;
+        residual.clear();
+        float sum = 0.0f;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            if (r > 0.0f) {
+                residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                sum += r;
+            }
+        }
+        llama_token id = id_tgt;
+        if (sum > 0.0f) {
+            float u = uni(gsmpl->rng) * sum;
+            id = residual.back().id;
+            for (const auto & e : residual) {
+                u -= e.p;
+                if (u <= 0.0f) { id = e.id; break; }
+            }
+        }
+        return id;
+    };
+
+    // 1. Shared prefix [0..d-1]
+    for (size_t i = 0; i < d; ++i) {
+        bool acc = false;
+        const llama_token id = verify_linear_step(idxs_0[i], draft_0[i], draft_0_q[i], acc);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (!acc) {
+            return result;
+        }
+    }
+
+    // 2. Fork depth d: Zero-Entropy / SpecInfer exact 2-branch residual rejection
+    {
+        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs_0[d], grammar_first);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const auto & q0    = draft_0_q[d];
+        const auto & q1    = draft_1_q[d];
+
+        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        if (masked) {
+            cand.assign(cur_p->data, cur_p->data + cur_p->size);
+            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+            llama_sampler_apply(gsmpl->grmr, &arr);
+        }
+        auto p_raw = [&](size_t k) {
+            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+        };
+        float p_sum = 0.0f;
+        if (masked) {
+            for (size_t k = 0; k < cur_p->size; ++k) { p_sum += p_raw(k); }
+        }
+        const float p_norm = masked && p_sum > 0.0f ? 1.0f / p_sum : 1.0f;
+        auto p_of = [&](size_t k) { return p_raw(k) * p_norm; };
+
+        const float q0_x = prob_of(q0.data(), q0.size(), draft_0[d]);
+        float p_x0 = 0.0f;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            if (cur_p->data[k].id == draft_0[d]) { p_x0 = p_of(k); break; }
+        }
+        if (q0_x > 0.0f && (p_x0 >= q0_x || uni(gsmpl->rng) < p_x0 / q0_x)) {
+            winning_branch = 0;
+            common_sampler_accept(gsmpl, draft_0[d], true);
+            result.push_back(draft_0[d]);
+        } else {
+            // Exact residual p_res = norm(max(0, p - q0)), then test draft_1[d] against p_res / q1
+            residual.clear();
+            float sum_res = 0.0f;
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const float r = p_of(k) - prob_of(q0.data(), q0.size(), cur_p->data[k].id);
+                if (r > 0.0f) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                    sum_res += r;
+                }
+            }
+            if (sum_res > 0.0f) {
+                const float inv_res = 1.0f / sum_res;
+                float pr_x1 = 0.0f;
+                for (auto & e : residual) {
+                    e.p *= inv_res;
+                    if (e.id == draft_1[d]) { pr_x1 = e.p; }
+                }
+                const float q1_x = prob_of(q1.data(), q1.size(), draft_1[d]);
+                if (q1_x > 0.0f && (pr_x1 >= q1_x || uni(gsmpl->rng) < pr_x1 / q1_x)) {
+                    winning_branch = 1;
+                    common_sampler_accept(gsmpl, draft_1[d], true);
+                    result.push_back(draft_1[d]);
+                } else {
+                    // Reject both: sample bonus from exact 2nd residual norm(max(0, p_res - q1))
+                    float sum2 = 0.0f;
+                    for (auto & e : residual) {
+                        const float r2 = e.p - prob_of(q1.data(), q1.size(), e.id);
+                        e.p = r2 > 0.0f ? r2 : 0.0f;
+                        sum2 += e.p;
+                    }
+                    llama_token id = id_tgt;
+                    if (sum2 > 0.0f) {
+                        float u = uni(gsmpl->rng) * sum2;
+                        for (const auto & e : residual) {
+                            if (e.p <= 0.0f) { continue; }
+                            id = e.id;
+                            u -= e.p;
+                            if (u <= 0.0f) { break; }
+                        }
+                    }
+                    common_sampler_accept(gsmpl, id, true);
+                    result.push_back(id);
+                    return result;
+                }
+            } else {
+                common_sampler_accept(gsmpl, id_tgt, true);
+                result.push_back(id_tgt);
+                return result;
+            }
+        }
+    }
+
+    // 3. Continue winning branch [d+1 .. n-1] + bonus
+    const auto & w_idxs  = (winning_branch == 1) ? idxs_1    : idxs_0;
+    const auto & w_draft = (winning_branch == 1) ? draft_1   : draft_0;
+    const auto & w_q     = (winning_branch == 1) ? draft_1_q : draft_0_q;
+    for (size_t i = d + 1; i < n; ++i) {
+        bool acc = false;
+        const llama_token id = verify_linear_step(w_idxs[i], w_draft[i], w_q[i], acc);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (!acc) {
+            return result;
+        }
+    }
+    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[n], grammar_first);
+    common_sampler_accept(gsmpl, id, true);
+    result.push_back(id);
+    return result;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {
     std::vector<int> idxs(draft.size() + 1);
     for (size_t i = 0; i < idxs.size(); ++i) {
