@@ -1501,6 +1501,43 @@ struct vk_device_struct {
     vk_pipeline pipeline_ftq_mul_mat_id_dp4a_grp;
     vk_buffer   ftq_lut_buf;
     vk_buffer   ftq_lut_i8_buf;
+    // ArifiLabs v1.3.1: clean-room MITNC-1.0 native Vulkan EXL3 (GGML_TYPE_EXL3 = 203)
+    vk_pipeline pipeline_exl3_get_rows;
+    vk_pipeline pipeline_exl3_had128;
+    vk_pipeline pipeline_exl3_had128_f16;
+    vk_pipeline pipeline_exl3_had128_q8;
+    vk_pipeline pipeline_exl3_dequant;
+    vk_pipeline pipeline_exl3_mul_mat_vec_n1;
+    vk_pipeline pipeline_exl3_mul_mat_vec_n1_wide;
+    vk_pipeline pipeline_exl3_mul_mat_vec_n8;
+    vk_pipeline pipeline_exl3_mul_mat_vec_n8_wide;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n1;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n1_wide;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n1_fused;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n1_wide_fused;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n8;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n8_wide;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n16;
+    vk_pipeline pipeline_exl3_mul_mat_vec_dp4a_n16_wide;
+    vk_pipeline pipeline_exl3_mul_mat_id_dir;
+    vk_pipeline pipeline_exl3_mul_mat_id_grp;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_dir;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_dir_wide;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_dir_fused;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_dir_wide_fused;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_grp;
+    vk_pipeline pipeline_exl3_mul_mat_id_dp4a_grp16;
+    // Specialized EXL3 DP4A pipelines (eliminates 8-rate/fallback VGPR & L0 icache bloat):
+    // vec_spec[cb_idx: 0=MUL1/TC, 1=MUL24/WMMA][rate_idx: 0..7 for {4,5,6,7,8,10,12,16}][mode: 0=n1, 1=n1_wide, 2=n1_fused, 3=n1_wide_fused, 4=n8, 5=n8_wide, 6=n16, 7=n16_wide]
+    vk_pipeline pipeline_exl3_vec_spec[2][8][8];
+    // id_spec[cb_idx: 0=MUL1/TC, 1=MUL24/WMMA][cap: 0=all, 1=fast_le10, 2=fast_le8][mode: 0=dir, 1=dir_wide, 2=dir_fused, 3=dir_wide_fused, 4=grp8, 5=grp16]
+    vk_pipeline pipeline_exl3_id_spec[2][3][6];
+    // Fused EXL3 MoE GATE_UP_SWIGLU: id_gu_spec[cb_idx][cap][mode: 0=dir, 1=dir_wide(WY=4), 2=grp8, 3=grp8_wide(WY=4), 4=grp16]
+    vk_pipeline pipeline_exl3_id_gu[5];
+    vk_pipeline pipeline_exl3_id_gu_spec[2][3][5];
+    // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) on-the-fly EXL3 GEMM (0=BN16 verify, 1=BN64, 2=BN128 prefill)
+    vk_pipeline pipeline_exl3_mm_cm1[3];
+    vk_pipeline pipeline_exl3_mm_cm1_spec[2][8][3];
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;

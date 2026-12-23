@@ -1,0 +1,808 @@
+#version 450
+
+// Clean-room MITNC-1.0 EXL3 v6 Silicon-Roofline Vulkan GEMV / batched-GEMV (N = 1..16) + FUSED output had128 * svh!
+// Optimizations (v6):
+//   1. [[unroll]] compile-time-constant acc[0..N_MAX-1] indexing across init, K-loop, and epilogue -> 100% SROA VGPR
+//      promotion with ZERO scratch_load/scratch_store memory spills!
+//   2. Eliminated MUL1 iacc_hi[N] + iacc_lo[N] double arrays -> direct ht=0/ht=1 acc[n] FMA (-16..32 VGPRs)!
+//   3. Single-pass N_MAX=16 (Ocyroe N=13..15 & DSpine-b16 N=16 verify read weights ONCE instead of 2x)!
+//   4. Vulkan Specialization Constants (SPEC_CB, SPEC_RATE_X2) + split_k for N<=16 small-M & wave-tail shapes!
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifdef USE_DP4A
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#ifndef N_MAX
+#define N_MAX 1
+#endif
+
+#ifndef WY
+#define WY 1
+#endif
+
+layout(constant_id = 0) const uint SPEC_CB      = 0u; // 0=dynamic, 2=MUL1/TC, 3=MUL24_INT8/WMMA
+layout(constant_id = 1) const uint SPEC_RATE_X2 = 0u; // 0=dynamic, 4/5/6/7/8/10/12/16=specialized
+
+layout(local_size_x = 128, local_size_y = WY, local_size_z = 1) in;
+
+#if defined(USE_DP4A) && !defined(FUSED_HAD_IN)
+#include "types.glsl"
+#endif
+
+layout(binding = 0) readonly  buffer A { uint  data_src0[]; };
+#if defined(USE_DP4A) && !defined(FUSED_HAD_IN)
+layout(binding = 1) readonly  buffer B { block_q8_1_x4 data_b[]; };
+#else
+layout(binding = 1) readonly  buffer B { float data_src1[]; };
+#endif
+layout(binding = 2) writeonly buffer D { float data_dst[]; };
+
+layout(push_constant) uniform parameter {
+    uint M;             // logical output rows (may be prefix-capped view_2d)
+    uint K;             // padded_cols (multiple of 128)
+    uint N;             // active tokens in this launch (1..N_MAX)
+    uint n_base;        // token start index
+    uint src1_nb1;      // row stride in block_q8_1_x4 (pre-quantized DP4A) or floats (FUSED_HAD_IN / FP32)
+    uint src1_nb2;      // batch stride in block_q8_1_x4 or floats
+    uint dst_nb1;       // dst row stride in floats
+    uint dst_nb2;       // dst batch stride in floats
+    uint r2;            // batch broadcast ratio
+    uint ne12;          // batch count
+    uint split_k;       // >= 1 K-split count across gl_WorkGroupID.z
+    uint split_stride;  // output floats per split slice (0 when split_k == 1)
+} p;
+
+#include "exl3_common.glsl"
+
+shared float sh_had[128];
+#if WY > 1
+shared float sh_red[WY][128];
+#endif
+#if defined(USE_DP4A) && defined(FUSED_HAD_IN)
+shared int  sh_qs[32];
+shared vec2 sh_ds[4];
+#endif
+
+#ifdef USE_DP4A
+int exl3_pack4_i8_mul24(uint s0, uint s1, uint s2, uint s3) {
+    uint u0 = (dotPacked4x8EXT(s0 * 0x00DCD12Du, 0x40404040u) + 0x80C0u) >> 8;
+    uint u1 = (dotPacked4x8EXT(s1 * 0x00DCD12Du, 0x40404040u) + 0x80C0u) >> 8;
+    uint u2 = (dotPacked4x8EXT(s2 * 0x00DCD12Du, 0x40404040u) + 0x80C0u) >> 8;
+    uint u3 = (dotPacked4x8EXT(s3 * 0x00DCD12Du, 0x40404040u) + 0x80C0u) >> 8;
+    return int((u0 & 0xFFu) | ((u1 & 0xFFu) << 8) | ((u2 & 0xFFu) << 16) | ((u3 & 0xFFu) << 24));
+}
+
+void exl3_pack4_mul1(uint s0, uint s1, uint s2, uint s3, out int whi, out int wlo) {
+    uint u0 = dotPacked4x8EXT(s0 * 0x83DCD12Du, 0x01010101u);
+    uint u1 = dotPacked4x8EXT(s1 * 0x83DCD12Du, 0x01010101u);
+    uint u2 = dotPacked4x8EXT(s2 * 0x83DCD12Du, 0x01010101u);
+    uint u3 = dotPacked4x8EXT(s3 * 0x83DCD12Du, 0x01010101u);
+    whi = int(((u0 >> 2) | ((u1 & 0x3FCu) << 6) | ((u2 & 0x3FCu) << 14) | ((u3 & 0x3FCu) << 22)) ^ 0x80808080u);
+    wlo = int((u0 & 3u)  | ((u1 & 3u)     << 8) | ((u2 & 3u)     << 16) | ((u3 & 3u)     << 24));
+}
+
+int exl3_dot4_mul1_n1(uint s0, uint s1, uint s2, uint s3, int qw) {
+    uint uq = uint(qw);
+    int q0 = int(( uq        & 0xFFu) * 0x01010101u);
+    int q1 = int(((uq >>  8) & 0xFFu) * 0x01010101u);
+    int q2 = int(((uq >> 16) & 0xFFu) * 0x01010101u);
+    int q3 = int(( uq >> 24         ) * 0x01010101u);
+    return dotPacked4x8EXT(int((s0 * 0x83DCD12Du) ^ 0x80808080u), q0)
+         + dotPacked4x8EXT(int((s1 * 0x83DCD12Du) ^ 0x80808080u), q1)
+         + dotPacked4x8EXT(int((s2 * 0x83DCD12Du) ^ 0x80808080u), q2)
+         + dotPacked4x8EXT(int((s3 * 0x83DCD12Du) ^ 0x80808080u), q3);
+}
+
+void exl3_unpack4_l1(uint tb, exl3_burst4_t b, out uint s0, out uint s1, out uint s2, out uint s3) {
+    exl3_unpack4_pair(data_src0[tb + b.wi0], data_src0[tb + b.wi1], b, s0, s1, s2, s3);
+}
+
+void exl3_unpack2_l1(uint tb, exl3_burst2_t b, out uint s0, out uint s1) {
+    exl3_unpack2_pair(data_src0[tb + b.wi0], data_src0[tb + b.wi1], b, s0, s1);
+}
+
+void exl3_decode_wmma_b32(uint tb0, uint tb1, uint wi_lo, uint wi_hi, uint off0, uint eff_r,
+                          out int w0, out int w1, out int w2, out int w3,
+                          out int w4, out int w5, out int w6, out int w7) {
+    uint s0, s1, s2, s3, s4, s5, s6, s7;
+    if (eff_r == 4u) {
+        exl3_wmma8_r4(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r4(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r4(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r4(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 5u) {
+        exl3_wmma8_r5(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r5(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r5(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r5(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 6u) {
+        exl3_wmma8_r6(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r6(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r6(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r6(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 7u) {
+        exl3_wmma8_r7(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r7(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r7(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r7(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 8u) {
+        exl3_wmma8_r8(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r8(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r8(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r8(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 10u) {
+        exl3_wmma8_r10(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r10(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r10(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r10(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else if (eff_r == 12u) {
+        exl3_wmma8_r12(tb0, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r12(tb0, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r12(tb1, wi_lo, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r12(tb1, wi_hi, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    } else {
+        exl3_wmma8_r16(tb0, wi_lo, s0, s1, s2, s3, s4, s5, s6, s7);
+        w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w1 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r16(tb0, wi_hi, s0, s1, s2, s3, s4, s5, s6, s7);
+        w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w3 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r16(tb1, wi_lo, s0, s1, s2, s3, s4, s5, s6, s7);
+        w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w5 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+        exl3_wmma8_r16(tb1, wi_hi, s0, s1, s2, s3, s4, s5, s6, s7);
+        w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3); w7 = exl3_pack4_i8_mul24(s4, s5, s6, s7);
+    }
+}
+
+void exl3_decode_tc16_ht(uint tb, uint wi0, uint off, uint eff_r,
+                         out uint a0, out uint a1, out uint a2, out uint a3,
+                         out uint c0, out uint c1, out uint c2, out uint c3,
+                         out uint d0, out uint d1, out uint d2, out uint d3,
+                         out uint e0, out uint e1, out uint e2, out uint e3) {
+    if (eff_r == 4u) {
+        exl3_tc16_r4(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 5u) {
+        exl3_tc16_r5(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 6u) {
+        exl3_tc16_r6(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 7u) {
+        exl3_tc16_r7(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 8u) {
+        exl3_tc16_r8(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 10u) {
+        exl3_tc16_r10(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else if (eff_r == 12u) {
+        exl3_tc16_r12(tb, wi0, off, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    } else {
+        exl3_tc16_r16(tb, wi0, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+    }
+}
+
+#ifdef FUSED_HAD_IN
+void exl3_load_had128_q8_lds(uint b128, uint x_base, uint eid, exl3_hdr_t h, uint tid, uint wy) {
+    bool do_had_in = (h.flags & EXL3_FLAG_NO_HAD_IN) == 0u;
+    bool has_suh   = (h.flags & EXL3_FLAG_HAS_SUH) != 0u;
+    if (wy == 0u) {
+        uint col = b128 * 128u + tid;
+        float xv = data_src1[x_base + col];
+        if (has_suh) {
+            xv *= exl3_load_fp16(h.suh_u32, eid * h.padded_cols + col);
+        }
+        if (do_had_in) {
+            for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                float b = subgroupShuffleXor(xv, d);
+                xv = ((tid & d) == 0u) ? (xv + b) : (b - xv);
+            }
+        }
+        sh_had[tid] = xv;
+    }
+    barrier();
+    if (do_had_in) {
+        for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+            float vtmp = 0.0;
+            if (wy == 0u) {
+                float a = sh_had[tid];
+                float b = sh_had[tid ^ d];
+                vtmp = ((tid & d) == 0u) ? (a + b) : (b - a);
+            }
+            barrier();
+            if (wy == 0u) sh_had[tid] = vtmp;
+            barrier();
+        }
+    }
+    if (wy == 0u) {
+        float vq = sh_had[tid];
+        if (do_had_in) {
+            float b = sh_had[tid ^ 64u];
+            vq = (((tid & 64u) == 0u) ? (vq + b) : (b - vq)) * EXL3_HAD_SCALE;
+        }
+        uint bin = tid >> 5;
+        uint sub = tid & 31u;
+        float amax = abs(vq);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax,  8u));
+        amax = max(amax, subgroupShuffleXor(amax,  4u));
+        amax = max(amax, subgroupShuffleXor(amax,  2u));
+        amax = max(amax, subgroupShuffleXor(amax,  1u));
+        float d = amax / 127.0;
+        int   q = (amax > 0.0) ? clamp(int(roundEven(vq / d)), -127, 127) : 0;
+        int qsum = q;
+        qsum += subgroupShuffleXor(qsum, 16u);
+        qsum += subgroupShuffleXor(qsum,  8u);
+        qsum += subgroupShuffleXor(qsum,  4u);
+        qsum += subgroupShuffleXor(qsum,  2u);
+        qsum += subgroupShuffleXor(qsum,  1u);
+        int q1 = subgroupShuffleXor(q, 1u);
+        int q2 = subgroupShuffleXor(q, 2u);
+        int q3 = subgroupShuffleXor(q, 3u);
+        if (sub == 0u) {
+            sh_ds[bin] = vec2(d, d * float(qsum));
+        }
+        if ((sub & 3u) == 0u) {
+            uint b0 = uint(q)  & 0xFFu;
+            uint b1 = uint(q1) & 0xFFu;
+            uint b2 = uint(q2) & 0xFFu;
+            uint b3 = uint(q3) & 0xFFu;
+            sh_qs[bin * 8u + (sub >> 2)] = int(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+    }
+    barrier();
+}
+#endif
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint wy  = gl_LocalInvocationID.y; // 0..WY-1
+    uint nb  = gl_WorkGroupID.x;       // 128-row block index
+    uint b12 = gl_WorkGroupID.y;       // batch index
+    uint sk  = gl_WorkGroupID.z;       // split_k slice index
+
+    if (b12 >= p.ne12 || sk >= p.split_k) {
+        return;
+    }
+
+    exl3_hdr_t h = exl3_parse_hdr();
+    uint n_blocks = (p.M + 127u) >> 7;
+    if (nb >= n_blocks) {
+        return;
+    }
+
+    uint b02 = (p.r2 > 0u) ? (b12 / p.r2) : 0u;
+    uint eid = (b02 < h.n_experts) ? b02 : 0u;
+
+    uint exp_tr_u32, rate_x2_dyn;
+    exl3_get_expert(h, eid, exp_tr_u32, rate_x2_dyn);
+
+    uint eff_r         = (SPEC_RATE_X2 != 0u) ? SPEC_RATE_X2 : rate_x2_dyn;
+    bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
+    bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB == 2u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn));
+    bool is_mul1_tc    = (SPEC_CB == 2u) ? true : ((SPEC_CB == 3u) ? false : (!tile_wmma_dyn));
+
+    uint tg     = tid >> 4;   // 0..7 tile within 128-row block
+    uint r      = tid & 15u;  // 0..15 row within 16-row tile
+    uint kt     = h.padded_cols >> 4;
+    uint nwords = 4u * eff_r;
+    uint nbits  = 128u * eff_r;
+    uint nt_idx = nb * 8u + tg;
+    uint row_tr_base = exp_tr_u32 + nt_idx * kt * nwords;
+
+    float acc[N_MAX];
+    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+        acc[n] = 0.0;
+    }
+
+#ifdef USE_DP4A
+    float mul1_k_inv  = unpackHalf2x16(0x1eeeu).x;
+    float mul1_c_bias = fma(1536.0, mul1_k_inv, unpackHalf2x16(0xc931u).x);
+    bool fast_r = (eff_r == 4u || eff_r == 5u || eff_r == 6u || eff_r == 7u ||
+                   eff_r == 8u || eff_r == 10u || eff_r == 12u || eff_r == 16u);
+
+#ifdef FUSED_HAD_IN
+    // Fused N=1 path: reads raw float src1 directly, runs Wave64 had128 -> FP32-scale Q8_1 in LDS!
+    uint n_b128   = h.padded_cols >> 7;
+    uint b128_per = (n_b128 + p.split_k - 1u) / p.split_k;
+    uint b128_beg = sk * b128_per;
+    uint b128_end = min(n_b128, b128_beg + b128_per);
+    uint x_base   = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
+
+    if (is_mul24_wmma) {
+        uint t_lo = r * 8u;
+        uint e0   = ((t_lo + 1u) * eff_r) >> 1;
+        uint p0   = e0 + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi_lo = p0 >> 5;
+        uint off0  = p0 & 31u;
+        uint wi_hi = exl3_wadd(wi_lo, 2u * eff_r, nwords);
+        for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
+            exl3_load_had128_q8_lds(b128, x_base, eid, h, tid, wy);
+            for (uint bin = wy; bin < 4u; bin += uint(WY)) {
+                uint b32 = b128 * 4u + bin;
+                uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                uint tb1 = tb0 + nwords;
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                exl3_decode_wmma_b32(tb0, tb1, wi_lo, wi_hi, off0, eff_r, w0, w1, w2, w3, w4, w5, w6, w7);
+                uint q0 = bin * 8u;
+                int iacc = dotPacked4x8EXT(w0, sh_qs[q0 + 0u])
+                         + dotPacked4x8EXT(w1, sh_qs[q0 + 1u])
+                         + dotPacked4x8EXT(w2, sh_qs[q0 + 2u])
+                         + dotPacked4x8EXT(w3, sh_qs[q0 + 3u])
+                         + dotPacked4x8EXT(w4, sh_qs[q0 + 4u])
+                         + dotPacked4x8EXT(w5, sh_qs[q0 + 5u])
+                         + dotPacked4x8EXT(w6, sh_qs[q0 + 6u])
+                         + dotPacked4x8EXT(w7, sh_qs[q0 + 7u]);
+                acc[0] = fma(float(iacc), sh_ds[bin].x * EXL3_INT8_GRID_STEP, acc[0]);
+            }
+        }
+    } else {
+        uint tc_base0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
+        uint e0  = ((tc_base0 + 1u) * eff_r) >> 1;
+        uint p0  = e0 + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi0 = p0 >> 5;
+        uint off = p0 & 31u;
+        for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
+            exl3_load_had128_q8_lds(b128, x_base, eid, h, tid, wy);
+            for (uint bin = wy; bin < 4u; bin += uint(WY)) {
+                uint b32 = b128 * 4u + bin;
+                uint q0  = bin * 8u;
+                int iacc = 0;
+                for (uint ht = 0u; ht < 2u; ++ht) {
+                    uint tb = row_tr_base + (b32 * 2u + ht) * nwords;
+                    uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3;
+                    exl3_decode_tc16_ht(tb, wi0, off, eff_r, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3);
+                    uint q_off = q0 + ht * 4u;
+                    iacc += exl3_dot4_mul1_n1(a0, a1, c0, c1, sh_qs[q_off + 0u])
+                          + exl3_dot4_mul1_n1(d0, d1, e_0, e_1, sh_qs[q_off + 1u])
+                          + exl3_dot4_mul1_n1(a2, a3, c2, c3, sh_qs[q_off + 2u])
+                          + exl3_dot4_mul1_n1(d2, d3, e_2, e_3, sh_qs[q_off + 3u]);
+                }
+                vec2 ds = sh_ds[bin];
+                acc[0] = fma(float(iacc), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[0]));
+            }
+        }
+    }
+#else
+    uint n_b32   = h.padded_cols >> 5;
+    uint b32_per = (n_b32 + p.split_k - 1u) / p.split_k;
+    uint b32_beg = sk * b32_per;
+    uint b32_end = min(n_b32, b32_beg + b32_per);
+    uint b_base  = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
+
+    if (is_mul24_wmma) {
+        uint t_lo = r * 8u;
+        uint e0   = ((t_lo + 1u) * eff_r) >> 1;
+        uint p0   = e0 + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi_lo = p0 >> 5;
+        uint off0  = p0 & 31u;
+        uint wi_hi = exl3_wadd(wi_lo, 2u * eff_r, nwords);
+
+        if (fast_r) {
+            for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                uint tb1 = tb0 + nwords;
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                exl3_decode_wmma_b32(tb0, tb1, wi_lo, wi_hi, off0, eff_r, w0, w1, w2, w3, w4, w5, w6, w7);
+                uint bx4_rel = b32 >> 2;
+                uint bin     = b32 & 3u;
+                uint q0      = bin * 8u;
+                [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc = dotPacked4x8EXT(w0, data_b[bx4].qs[q0 + 0u])
+                                 + dotPacked4x8EXT(w1, data_b[bx4].qs[q0 + 1u])
+                                 + dotPacked4x8EXT(w2, data_b[bx4].qs[q0 + 2u])
+                                 + dotPacked4x8EXT(w3, data_b[bx4].qs[q0 + 3u])
+                                 + dotPacked4x8EXT(w4, data_b[bx4].qs[q0 + 4u])
+                                 + dotPacked4x8EXT(w5, data_b[bx4].qs[q0 + 5u])
+                                 + dotPacked4x8EXT(w6, data_b[bx4].qs[q0 + 6u])
+                                 + dotPacked4x8EXT(w7, data_b[bx4].qs[q0 + 7u]);
+                        acc[n] = fma(float(iacc), float(data_b[bx4].ds[bin].x) * EXL3_INT8_GRID_STEP, acc[n]);
+                    }
+                }
+            }
+        } else if (eff_r <= 8u) {
+            uint t_hi = 128u + t_lo;
+            exl3_burst4_t B0 = exl3_make_burst4(t_lo + 0u, eff_r, nbits, nwords);
+            exl3_burst4_t B1 = exl3_make_burst4(t_lo + 4u, eff_r, nbits, nwords);
+            exl3_burst4_t B2 = exl3_make_burst4(t_hi + 0u, eff_r, nbits, nwords);
+            exl3_burst4_t B3 = exl3_make_burst4(t_hi + 4u, eff_r, nbits, nwords);
+            for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                uint tb1 = tb0 + nwords;
+                uint s0, s1, s2, s3;
+                exl3_unpack4_l1(tb0, B0, s0, s1, s2, s3); int w0 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb0, B1, s0, s1, s2, s3); int w1 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb0, B2, s0, s1, s2, s3); int w2 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb0, B3, s0, s1, s2, s3); int w3 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb1, B0, s0, s1, s2, s3); int w4 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb1, B1, s0, s1, s2, s3); int w5 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb1, B2, s0, s1, s2, s3); int w6 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                exl3_unpack4_l1(tb1, B3, s0, s1, s2, s3); int w7 = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                uint bx4_rel = b32 >> 2;
+                uint bin     = b32 & 3u;
+                uint q0      = bin * 8u;
+                [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc = dotPacked4x8EXT(w0, data_b[bx4].qs[q0 + 0u])
+                                 + dotPacked4x8EXT(w1, data_b[bx4].qs[q0 + 1u])
+                                 + dotPacked4x8EXT(w2, data_b[bx4].qs[q0 + 2u])
+                                 + dotPacked4x8EXT(w3, data_b[bx4].qs[q0 + 3u])
+                                 + dotPacked4x8EXT(w4, data_b[bx4].qs[q0 + 4u])
+                                 + dotPacked4x8EXT(w5, data_b[bx4].qs[q0 + 5u])
+                                 + dotPacked4x8EXT(w6, data_b[bx4].qs[q0 + 6u])
+                                 + dotPacked4x8EXT(w7, data_b[bx4].qs[q0 + 7u]);
+                        acc[n] = fma(float(iacc), float(data_b[bx4].ds[bin].x) * EXL3_INT8_GRID_STEP, acc[n]);
+                    }
+                }
+            }
+        } else {
+            uint t_hi = 128u + t_lo;
+            exl3_burst2_t H0 = exl3_make_burst2(t_lo + 0u, eff_r, nbits, nwords);
+            exl3_burst2_t H1 = exl3_make_burst2(t_lo + 2u, eff_r, nbits, nwords);
+            exl3_burst2_t H2 = exl3_make_burst2(t_lo + 4u, eff_r, nbits, nwords);
+            exl3_burst2_t H3 = exl3_make_burst2(t_lo + 6u, eff_r, nbits, nwords);
+            exl3_burst2_t H4 = exl3_make_burst2(t_hi + 0u, eff_r, nbits, nwords);
+            exl3_burst2_t H5 = exl3_make_burst2(t_hi + 2u, eff_r, nbits, nwords);
+            exl3_burst2_t H6 = exl3_make_burst2(t_hi + 4u, eff_r, nbits, nwords);
+            exl3_burst2_t H7 = exl3_make_burst2(t_hi + 6u, eff_r, nbits, nwords);
+            for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                int wv[8];
+                [[unroll]] for (uint ht = 0u; ht < 2u; ++ht) {
+                    uint tb = row_tr_base + (b32 * 2u + ht) * nwords;
+                    uint s0, s1, s2, s3;
+                    exl3_unpack2_l1(tb, H0, s0, s1); exl3_unpack2_l1(tb, H1, s2, s3); wv[ht * 4u + 0u] = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                    exl3_unpack2_l1(tb, H2, s0, s1); exl3_unpack2_l1(tb, H3, s2, s3); wv[ht * 4u + 1u] = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                    exl3_unpack2_l1(tb, H4, s0, s1); exl3_unpack2_l1(tb, H5, s2, s3); wv[ht * 4u + 2u] = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                    exl3_unpack2_l1(tb, H6, s0, s1); exl3_unpack2_l1(tb, H7, s2, s3); wv[ht * 4u + 3u] = exl3_pack4_i8_mul24(s0, s1, s2, s3);
+                }
+                uint bx4_rel = b32 >> 2;
+                uint bin     = b32 & 3u;
+                uint q0      = bin * 8u;
+                [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc = dotPacked4x8EXT(wv[0], data_b[bx4].qs[q0 + 0u])
+                                 + dotPacked4x8EXT(wv[1], data_b[bx4].qs[q0 + 1u])
+                                 + dotPacked4x8EXT(wv[2], data_b[bx4].qs[q0 + 2u])
+                                 + dotPacked4x8EXT(wv[3], data_b[bx4].qs[q0 + 3u])
+                                 + dotPacked4x8EXT(wv[4], data_b[bx4].qs[q0 + 4u])
+                                 + dotPacked4x8EXT(wv[5], data_b[bx4].qs[q0 + 5u])
+                                 + dotPacked4x8EXT(wv[6], data_b[bx4].qs[q0 + 6u])
+                                 + dotPacked4x8EXT(wv[7], data_b[bx4].qs[q0 + 7u]);
+                        acc[n] = fma(float(iacc), float(data_b[bx4].ds[bin].x) * EXL3_INT8_GRID_STEP, acc[n]);
+                    }
+                }
+            }
+        }
+    } else {
+        uint tc_base0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
+        if (is_mul1_tc && fast_r) {
+            uint e0  = ((tc_base0 + 1u) * eff_r) >> 1;
+            uint p0  = e0 + nbits - 16u;
+            if (p0 >= nbits) p0 -= nbits;
+            uint wi0 = p0 >> 5;
+            uint off = p0 & 31u;
+            for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                uint bx4_rel = b32 >> 2;
+                uint bin     = b32 & 3u;
+                uint q0      = bin * 8u;
+#if N_MAX == 1
+                int iacc = 0;
+                uint bx4 = b_base + bx4_rel;
+#endif
+                [[unroll]] for (uint ht = 0u; ht < 2u; ++ht) {
+                    uint tb = row_tr_base + (b32 * 2u + ht) * nwords;
+                    uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3;
+                    exl3_decode_tc16_ht(tb, wi0, off, eff_r, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3);
+                    uint q_off = q0 + ht * 4u;
+#if N_MAX == 1
+                    iacc += exl3_dot4_mul1_n1(a0, a1, c0, c1, data_b[bx4].qs[q_off + 0u])
+                          + exl3_dot4_mul1_n1(d0, d1, e_0, e_1, data_b[bx4].qs[q_off + 1u])
+                          + exl3_dot4_mul1_n1(a2, a3, c2, c3, data_b[bx4].qs[q_off + 2u])
+                          + exl3_dot4_mul1_n1(d2, d3, e_2, e_3, data_b[bx4].qs[q_off + 3u]);
+#else
+                    int wh0, wl0, wh1, wl1, wh2, wl2, wh3, wl3;
+                    exl3_pack4_mul1(a0, a1, c0, c1, wh0, wl0);
+                    exl3_pack4_mul1(d0, d1, e_0, e_1, wh1, wl1);
+                    exl3_pack4_mul1(a2, a3, c2, c3, wh2, wl2);
+                    exl3_pack4_mul1(d2, d3, e_2, e_3, wh3, wl3);
+                    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                        if (n < p.N) {
+                            uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                            int qw0 = data_b[bx4].qs[q_off + 0u];
+                            int qw1 = data_b[bx4].qs[q_off + 1u];
+                            int qw2 = data_b[bx4].qs[q_off + 2u];
+                            int qw3 = data_b[bx4].qs[q_off + 3u];
+                            int hi  = dotPacked4x8EXT(wh0, qw0) + dotPacked4x8EXT(wh1, qw1)
+                                    + dotPacked4x8EXT(wh2, qw2) + dotPacked4x8EXT(wh3, qw3);
+                            int lo  = dotPacked4x8EXT(wl0, qw0) + dotPacked4x8EXT(wl1, qw1)
+                                    + dotPacked4x8EXT(wl2, qw2) + dotPacked4x8EXT(wl3, qw3);
+                            int iacc_ht = (hi << 2) + lo;
+                            if (ht == 0u) {
+                                vec2 ds = vec2(data_b[bx4].ds[bin]);
+                                acc[n] = fma(float(iacc_ht), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[n]));
+                            } else {
+                                float dx = float(data_b[bx4].ds[bin].x);
+                                acc[n] = fma(float(iacc_ht), dx * mul1_k_inv, acc[n]);
+                            }
+                        }
+                    }
+#endif
+                }
+#if N_MAX == 1
+                vec2 ds = vec2(data_b[bx4].ds[bin]);
+                acc[0] = fma(float(iacc), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[0]));
+#endif
+            }
+        } else {
+            uint t_b0 = tile_wmma_dyn ? (r * 8u + 0u)        : (tc_base0 + 0u);
+            uint t_b1 = tile_wmma_dyn ? (r * 8u + 4u)        : (tc_base0 + 8u);
+            uint t_b2 = tile_wmma_dyn ? (128u + r * 8u + 0u) : (tc_base0 + 16u);
+            uint t_b3 = tile_wmma_dyn ? (128u + r * 8u + 4u) : (tc_base0 + 24u);
+            if (eff_r <= 8u) {
+                exl3_burst4_t B0 = exl3_make_burst4(t_b0, eff_r, nbits, nwords);
+                exl3_burst4_t B1 = exl3_make_burst4(t_b1, eff_r, nbits, nwords);
+                exl3_burst4_t B2 = exl3_make_burst4(t_b2, eff_r, nbits, nwords);
+                exl3_burst4_t B3 = exl3_make_burst4(t_b3, eff_r, nbits, nwords);
+                for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                    uint bx4_rel = b32 >> 2;
+                    uint bin     = b32 & 3u;
+                    uint q0      = bin * 8u;
+                    [[unroll]] for (uint ht = 0u; ht < 2u; ++ht) {
+                        uint tb = row_tr_base + (b32 * 2u + ht) * nwords;
+                        uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3;
+                        exl3_unpack4_l1(tb, B0, a0, a1, a2, a3);
+                        exl3_unpack4_l1(tb, B1, c0, c1, c2, c3);
+                        exl3_unpack4_l1(tb, B2, d0, d1, d2, d3);
+                        exl3_unpack4_l1(tb, B3, e_0, e_1, e_2, e_3);
+                        int wh0, wl0, wh1, wl1, wh2, wl2, wh3, wl3;
+                        if (tile_wmma_dyn) {
+                            exl3_pack4_mul1(a0, a1, a2, a3, wh0, wl0);
+                            exl3_pack4_mul1(c0, c1, c2, c3, wh1, wl1);
+                            exl3_pack4_mul1(d0, d1, d2, d3, wh2, wl2);
+                            exl3_pack4_mul1(e_0, e_1, e_2, e_3, wh3, wl3);
+                        } else {
+                            exl3_pack4_mul1(a0, a1, c0, c1, wh0, wl0);
+                            exl3_pack4_mul1(d0, d1, e_0, e_1, wh1, wl1);
+                            exl3_pack4_mul1(a2, a3, c2, c3, wh2, wl2);
+                            exl3_pack4_mul1(d2, d3, e_2, e_3, wh3, wl3);
+                        }
+                        uint q_off = q0 + ht * 4u;
+                        [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                            if (n < p.N) {
+                                uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                                int qw0 = data_b[bx4].qs[q_off + 0u];
+                                int qw1 = data_b[bx4].qs[q_off + 1u];
+                                int qw2 = data_b[bx4].qs[q_off + 2u];
+                                int qw3 = data_b[bx4].qs[q_off + 3u];
+                                int hi  = dotPacked4x8EXT(wh0, qw0) + dotPacked4x8EXT(wh1, qw1)
+                                        + dotPacked4x8EXT(wh2, qw2) + dotPacked4x8EXT(wh3, qw3);
+                                int lo  = dotPacked4x8EXT(wl0, qw0) + dotPacked4x8EXT(wl1, qw1)
+                                        + dotPacked4x8EXT(wl2, qw2) + dotPacked4x8EXT(wl3, qw3);
+                                int iacc_ht = (hi << 2) + lo;
+                                if (ht == 0u) {
+                                    vec2 ds = vec2(data_b[bx4].ds[bin]);
+                                    acc[n] = fma(float(iacc_ht), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[n]));
+                                } else {
+                                    float dx = float(data_b[bx4].ds[bin].x);
+                                    acc[n] = fma(float(iacc_ht), dx * mul1_k_inv, acc[n]);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                exl3_burst2_t H0 = exl3_make_burst2(t_b0 + 0u, eff_r, nbits, nwords);
+                exl3_burst2_t H1 = exl3_make_burst2(t_b0 + 2u, eff_r, nbits, nwords);
+                exl3_burst2_t H2 = exl3_make_burst2(t_b1 + 0u, eff_r, nbits, nwords);
+                exl3_burst2_t H3 = exl3_make_burst2(t_b1 + 2u, eff_r, nbits, nwords);
+                exl3_burst2_t H4 = exl3_make_burst2(t_b2 + 0u, eff_r, nbits, nwords);
+                exl3_burst2_t H5 = exl3_make_burst2(t_b2 + 2u, eff_r, nbits, nwords);
+                exl3_burst2_t H6 = exl3_make_burst2(t_b3 + 0u, eff_r, nbits, nwords);
+                exl3_burst2_t H7 = exl3_make_burst2(t_b3 + 2u, eff_r, nbits, nwords);
+                for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+                    uint bx4_rel = b32 >> 2;
+                    uint bin     = b32 & 3u;
+                    uint q0      = bin * 8u;
+                    [[unroll]] for (uint ht = 0u; ht < 2u; ++ht) {
+                        uint tb = row_tr_base + (b32 * 2u + ht) * nwords;
+                        uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3;
+                        exl3_unpack2_l1(tb, H0, a0, a1); exl3_unpack2_l1(tb, H1, a2, a3);
+                        exl3_unpack2_l1(tb, H2, c0, c1); exl3_unpack2_l1(tb, H3, c2, c3);
+                        exl3_unpack2_l1(tb, H4, d0, d1); exl3_unpack2_l1(tb, H5, d2, d3);
+                        exl3_unpack2_l1(tb, H6, e_0, e_1); exl3_unpack2_l1(tb, H7, e_2, e_3);
+                        int wh0, wl0, wh1, wl1, wh2, wl2, wh3, wl3;
+                        if (tile_wmma_dyn) {
+                            exl3_pack4_mul1(a0, a1, a2, a3, wh0, wl0);
+                            exl3_pack4_mul1(c0, c1, c2, c3, wh1, wl1);
+                            exl3_pack4_mul1(d0, d1, d2, d3, wh2, wl2);
+                            exl3_pack4_mul1(e_0, e_1, e_2, e_3, wh3, wl3);
+                        } else {
+                            exl3_pack4_mul1(a0, a1, c0, c1, wh0, wl0);
+                            exl3_pack4_mul1(d0, d1, e_0, e_1, wh1, wl1);
+                            exl3_pack4_mul1(a2, a3, c2, c3, wh2, wl2);
+                            exl3_pack4_mul1(d2, d3, e_2, e_3, wh3, wl3);
+                        }
+                        uint q_off = q0 + ht * 4u;
+                        [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                            if (n < p.N) {
+                                uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                                int qw0 = data_b[bx4].qs[q_off + 0u];
+                                int qw1 = data_b[bx4].qs[q_off + 1u];
+                                int qw2 = data_b[bx4].qs[q_off + 2u];
+                                int qw3 = data_b[bx4].qs[q_off + 3u];
+                                int hi  = dotPacked4x8EXT(wh0, qw0) + dotPacked4x8EXT(wh1, qw1)
+                                        + dotPacked4x8EXT(wh2, qw2) + dotPacked4x8EXT(wh3, qw3);
+                                int lo  = dotPacked4x8EXT(wl0, qw0) + dotPacked4x8EXT(wl1, qw1)
+                                        + dotPacked4x8EXT(wl2, qw2) + dotPacked4x8EXT(wl3, qw3);
+                                int iacc_ht = (hi << 2) + lo;
+                                if (ht == 0u) {
+                                    vec2 ds = vec2(data_b[bx4].ds[bin]);
+                                    acc[n] = fma(float(iacc_ht), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[n]));
+                                } else {
+                                    float dx = float(data_b[bx4].ds[bin].x);
+                                    acc[n] = fma(float(iacc_ht), dx * mul1_k_inv, acc[n]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+#else
+    // Portable Direct-L1D FP32 path (supports ALL 4 codebooks: 3INST, MCG, MUL1, MUL24_INT8 on any Vulkan GPU)
+    uint kt_per  = (kt + p.split_k - 1u) / p.split_k;
+    uint kt_beg  = sk * kt_per;
+    uint kt_end  = min(kt, kt_beg + kt_per);
+    uint x_base   = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
+    uint tc_base0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
+    for (uint kti = kt_beg + wy; kti < kt_end; kti += uint(WY)) {
+        uint tb = row_tr_base + kti * nwords;
+        float wf[16];
+        if (tile_wmma_dyn) {
+            uint t_lo = r * 8u;
+            uint t_hi = 128u + r * 8u;
+            for (uint k = 0u; k < 8u; ++k) {
+                wf[k]      = exl3_decode_f32(exl3_extract_state_global(tb, t_lo + k, eff_r), h.codebook);
+                wf[k + 8u] = exl3_decode_f32(exl3_extract_state_global(tb, t_hi + k, eff_r), h.codebook);
+            }
+        } else {
+            wf[0]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 0u,  eff_r), h.codebook);
+            wf[1]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 1u,  eff_r), h.codebook);
+            wf[8]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 2u,  eff_r), h.codebook);
+            wf[9]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 3u,  eff_r), h.codebook);
+            wf[2]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 8u,  eff_r), h.codebook);
+            wf[3]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 9u,  eff_r), h.codebook);
+            wf[10] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 10u, eff_r), h.codebook);
+            wf[11] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 11u, eff_r), h.codebook);
+            wf[4]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 16u, eff_r), h.codebook);
+            wf[5]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 17u, eff_r), h.codebook);
+            wf[12] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 18u, eff_r), h.codebook);
+            wf[13] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 19u, eff_r), h.codebook);
+            wf[6]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 24u, eff_r), h.codebook);
+            wf[7]  = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 25u, eff_r), h.codebook);
+            wf[14] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 26u, eff_r), h.codebook);
+            wf[15] = exl3_decode_f32(exl3_extract_state_global(tb, tc_base0 + 27u, eff_r), h.codebook);
+        }
+        uint col0 = kti * 16u;
+        [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+            if (n < p.N) {
+                uint xb = x_base + n * p.src1_nb1 + col0;
+                float s = 0.0;
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) s = fma(wf[k], data_src1[xb + k], s);
+                acc[n] += s;
+            }
+        }
+    }
+#endif
+
+    // FUSED output Hadamard128 + svh epilogue (linear -> exact under split_k!)
+    uint gr = nb * 128u + tid;
+    bool do_had_out = (h.flags & EXL3_FLAG_NO_HAD_OUT) == 0u;
+    float sv = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
+        ? exl3_load_fp16(h.svh_u32, eid * h.padded_rows + gr) : 1.0;
+    uint d_base = sk * p.split_stride + b12 * p.dst_nb2 + p.n_base * p.dst_nb1;
+
+    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+        if (n < p.N) {
+#if WY > 1
+            sh_red[wy][tid] = acc[n];
+            barrier();
+            float v = 0.0;
+            if (wy == 0u) {
+                [[unroll]] for (uint k = 0u; k < uint(WY); ++k) v += sh_red[k][tid];
+            }
+#else
+            float v = acc[n];
+#endif
+            if (do_had_out) {
+#ifdef USE_SUBGROUP_SHUFFLE
+                if (wy == 0u) {
+                    for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                        float b = subgroupShuffleXor(v, d);
+                        v = ((tid & d) == 0u) ? (v + b) : (b - v);
+                    }
+                    sh_had[tid] = v;
+                }
+                barrier();
+                for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+                    if (wy == 0u) {
+                        float a = sh_had[tid];
+                        float b = sh_had[tid ^ d];
+                        v = ((tid & d) == 0u) ? (a + b) : (b - a);
+                    }
+                    barrier();
+                    if (wy == 0u) sh_had[tid] = v;
+                    barrier();
+                }
+                if (wy == 0u && gr < p.M) {
+                    float a = sh_had[tid];
+                    float b = sh_had[tid ^ 64u];
+                    data_dst[d_base + n * p.dst_nb1 + gr] = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+#else
+                if (wy == 0u) sh_had[tid] = v;
+                barrier();
+                for (uint d = 1u; d < 128u; d <<= 1) {
+                    float a = 0.0, b = 0.0;
+                    if (wy == 0u) { a = sh_had[tid]; b = sh_had[tid ^ d]; }
+                    barrier();
+                    if (wy == 0u) sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+                    barrier();
+                }
+                if (wy == 0u && gr < p.M) {
+                    data_dst[d_base + n * p.dst_nb1 + gr] = sh_had[tid] * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+#endif
+            } else {
+                if (wy == 0u && gr < p.M) {
+                    data_dst[d_base + n * p.dst_nb1 + gr] = v * sv;
+                }
+#if WY > 1
+                barrier();
+#endif
+            }
+        }
+    }
+}

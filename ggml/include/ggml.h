@@ -287,6 +287,7 @@ extern "C" {
         // 44..255 is a sparse range by design; every hole is fail-closed above.
         GGML_TYPE_IQ2_NL  = 200, // runtime-only 2-bit symmetric Gaussian Lloyd-Max KV (10 B / 32)
         GGML_TYPE_FTQ     = 202, // ArifiLabs clean-room FTQ v1 split-trellis variable-rate blob
+        GGML_TYPE_EXL3    = 203, // ArifiLabs clean-room EXL3 unified trellis blob (EXL3-KFC mul1 + EXL3-INT8 mul24)
         GGML_TYPE_COUNT   = 256,
     };
 
@@ -359,6 +360,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_PQ2_0             = 128, // except 1d tensors (PrismML group-128 Q2_0)
         GGML_FTYPE_MOSTLY_PTQ1_0            = 129, // except 1d tensors (PrismML group-128 ternary)
         GGML_FTYPE_MOSTLY_FTQ               = 202, // except 1d tensors (FTQ v1 split-trellis)
+        GGML_FTYPE_MOSTLY_EXL3              = 203, // except 1d tensors (EXL3-KFC / EXL3-INT8 trellis)
     };
 
     // available tensor operations:

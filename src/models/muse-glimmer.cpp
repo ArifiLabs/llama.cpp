@@ -94,6 +94,12 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
     }
+
+    // EXL3 checkpoints keep HF rotate_half (NEOX) Q/K row layout because the 128-point
+    // Hadamard output rotation prevents within-head row interleaving at conversion time.
+    if (!layers.empty() && layers[0].wq != nullptr && layers[0].wq->type == GGML_TYPE_EXL3) {
+        hparams.rope_type = LLAMA_ROPE_TYPE_NEOX;
+    }
 }
 
 class llama_model_muse_glimmer::llm_graph_input_pool : public llm_graph_input_i {

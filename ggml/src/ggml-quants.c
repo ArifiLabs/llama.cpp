@@ -6060,7 +6060,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq2_nl, data, nb);
             } break;
         case GGML_TYPE_FTQ:
-            // FTQ blobs carry self-describing FTQ1 headers validated at load time
+        case GGML_TYPE_EXL3:
+            // FTQ/EXL3 blobs carry self-describing headers validated at load time
             break;
 
         case GGML_TYPE_I8:

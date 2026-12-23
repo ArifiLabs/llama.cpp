@@ -1297,6 +1297,61 @@ void process_shaders() {
     string_to_spv("ftq_mul_mat_id_dp4a_grp",        "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}, {"MODE_GROUPED", "1"}});
     string_to_spv("ftq_mul_mat_id_dp4a_grp_shfl",   "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}, {"MODE_GROUPED", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
 #endif
+    // arifi v1.3.1: clean-room MITNC-1.0 native Vulkan EXL3 (GGML_TYPE_EXL3 = 203: EXL3-KFC mul1 + EXL3-INT8 mul24)
+    string_to_spv("exl3_get_rows",                       "exl3_get_rows.comp",       {});
+    string_to_spv("exl3_had128",                         "exl3_had128.comp",         {});
+    string_to_spv("exl3_had128_shfl",                    "exl3_had128.comp",         {{"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_had128_f16",                     "exl3_had128.comp",         {{"OUTPUT_F16", "1"}});
+    string_to_spv("exl3_had128_f16_shfl",                "exl3_had128.comp",         {{"OUTPUT_F16", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_had128_q8",                      "exl3_had128.comp",         {{"OUTPUT_Q8_1", "1"}});
+    string_to_spv("exl3_had128_q8_shfl",                 "exl3_had128.comp",         {{"OUTPUT_Q8_1", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_dequant",                        "exl3_dequant.comp",        {});
+    string_to_spv("exl3_mul_mat_vec_n1",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "1"}});
+    string_to_spv("exl3_mul_mat_vec_n1_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "4"}});
+    string_to_spv("exl3_mul_mat_vec_n8",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"}, {"WY", "1"}});
+    string_to_spv("exl3_mul_mat_vec_n8_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"}, {"WY", "4"}});
+    string_to_spv("exl3_mul_mat_id_dir",                 "exl3_mul_mat_id.comp",     {{"WY", "1"}});
+    string_to_spv("exl3_mul_mat_id_grp",                 "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"MODE_GROUPED", "1"}});
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "1"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "2"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n8",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "1"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n8_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "2"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n16",                "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "1"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n16_wide",           "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "2"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_dir",                 "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_grp",                 "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_grp16",               "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "16"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1_shfl",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide_shfl",       "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1_fused_shfl",      "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide_fused_shfl", "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n8_shfl",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n8_wide_shfl",       "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n16_shfl",           "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n16_wide_shfl",      "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_dir_shfl",            "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_dir_wide_shfl",       "exl3_mul_mat_id.comp",     {{"WY", "4"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_dir_fused_shfl",      "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_dir_wide_fused_shfl", "exl3_mul_mat_id.comp",     {{"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_grp_shfl",            "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_dp4a_grp16_shfl",          "exl3_mul_mat_id.comp",     {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "16"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_dir",                   "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_dir_shfl",              "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_dir_wide_shfl",         "exl3_mul_mat_id_gu.comp",  {{"WY", "4"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_grp8",                  "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"}});
+    string_to_spv("exl3_mul_mat_id_gu_grp8_shfl",             "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_grp8_wide_shfl",        "exl3_mul_mat_id_gu.comp",  {{"WY", "4"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_grp16_shfl",            "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "16"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    string_to_spv("exl3_mul_mm_cm1_bn16_sg64",                "exl3_mul_mm_cm1.comp",     {{"BN", "16"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_bn64_sg64",                "exl3_mul_mm_cm1.comp",     {{"BN", "64"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_bn32_sg64",                "exl3_mul_mm_cm1.comp",     {{"BN", "32"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_bn16_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "16"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_bn64_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "64"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_bn32_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "32"},  {"SG_SIZE", "32"}}, true, true, false, false);
+#endif
+#endif
     string_to_spv("kv_tail_write_pick",  "kv_tail_write.comp",       {{"PICK_PASS", "1"}});
     string_to_spv("kv_tail_write_copy",  "kv_tail_write.comp",       {});
     string_to_spv("kv_tail_scatter_f16", "kv_tail_scatter_f16.comp", {});

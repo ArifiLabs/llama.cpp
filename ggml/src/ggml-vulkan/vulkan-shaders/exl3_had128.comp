@@ -1,0 +1,223 @@
+#version 450
+
+// Clean-room MITNC-1.0 EXL3 128-point Sylvester Walsh-Hadamard transform + suh/svh scaling.
+// Modes:
+//   Default (FP32):
+//     p.mode == 0: Input  y = had128(x * suh) * (1/sqrt(128))   [padded_cols]
+//     p.mode == 1: Output y = had128(x) * (1/sqrt(128)) * svh   [logical rows]
+//   #ifdef OUTPUT_Q8_1 (requires GL_EXT_shader_16bit_storage):
+//     Fused input x * suh -> had128 * (1/sqrt(128)) -> block_q8_1_x4 (1 block = 128 elements!)
+// Supports both dense (use_ids == 0) and MoE per-expert suh (use_ids == 1).
+
+#if defined(OUTPUT_Q8_1) || defined(OUTPUT_F16)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef OUTPUT_Q8_1
+#include "types.glsl"
+#endif
+
+layout(binding = 0) readonly  buffer A { uint  data_src0[]; };
+layout(binding = 1) readonly  buffer X { float data_in[];   };
+#ifdef OUTPUT_Q8_1
+layout(binding = 2) writeonly buffer Y { block_q8_1_x4 data_q8[]; };
+#elif defined(OUTPUT_F16)
+layout(binding = 2) writeonly buffer Y { float16_t data_out[]; };
+#else
+layout(binding = 2) writeonly buffer Y { float data_out[]; };
+#endif
+layout(binding = 3) readonly  buffer I { int   data_ids[]; };
+
+layout(push_constant) uniform parameter {
+    uint in_len;     // logical K (mode 0) or padded_rows (mode 1)
+    uint out_len;    // padded_cols (mode 0) or logical rows (mode 1)
+    uint in_nb1;     // row stride of data_in in floats
+    uint in_nb2;     // batch stride of data_in in floats (for use_ids=1, token stride)
+    uint out_nb1;    // row stride of data_out in floats (or in block_q8_1_x4 when OUTPUT_Q8_1)
+    uint n_rows;     // total rows (dense: N * ne12; MoE: n_tokens * n_ids)
+    uint mode;       // 0 = input (suh + had), 1 = output (had + svh)
+    uint use_ids;    // 0 = dense (eid = row / rows_per_exp), 1 = MoE (lookup data_ids)
+    uint n_ids;      // MoE top-k (or rows_per_exp for dense)
+    uint ids_nb1;    // MoE ids row stride in int32
+    uint src1_ne1;   // MoE src1->ne[1] (1 or n_ids)
+    uint r2_div;     // dense: N * r2 (divisor to get b02 from row index)
+} p;
+
+#include "exl3_common.glsl"
+
+shared float sh_had[128];
+#if defined(OUTPUT_Q8_1) && !defined(USE_SUBGROUP_SHUFFLE)
+shared float sh_amax[4][32];
+shared int   sh_qsum[4][32];
+shared int   sh_qs[4][32];
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 128-element block
+    uint row = gl_WorkGroupID.y;       // row index in [0..p.n_rows)
+
+    if (row >= p.n_rows) {
+        return;
+    }
+
+    exl3_hdr_t h = exl3_parse_hdr();
+    uint idx = blk * 128u + tid;
+
+    uint eid = 0u;
+    uint in_row_off = row * p.in_nb1;
+    if (p.use_ids != 0u) {
+        uint tok  = row / p.n_ids;
+        uint slot = row % p.n_ids;
+        int  ei   = data_ids[tok * p.ids_nb1 + slot];
+        if (ei < 0 || uint(ei) >= h.n_experts) {
+#ifdef OUTPUT_Q8_1
+            uint ob = row * p.out_nb1 + blk;
+            if (tid < 4u)  data_q8[ob].ds[tid] = f16vec2(vec2(0.0, 0.0));
+            if (tid < 32u) data_q8[ob].qs[tid] = 0;
+#elif defined(OUTPUT_F16)
+            if (idx < p.out_len) data_out[row * p.out_nb1 + idx] = float16_t(0.0);
+#else
+            if (idx < p.out_len) data_out[row * p.out_nb1 + idx] = 0.0;
+#endif
+            return;
+        }
+        eid = uint(ei);
+        uint s1_slot = (p.src1_ne1 == 1u) ? 0u : slot;
+        in_row_off = tok * p.in_nb2 + s1_slot * p.in_nb1;
+    } else if (p.r2_div > 0u) {
+        uint b02 = row / p.r2_div;
+        eid = (b02 < h.n_experts) ? b02 : 0u;
+    }
+
+    float v = (idx < p.in_len) ? data_in[in_row_off + idx] : 0.0;
+    bool do_had = (p.mode == 0u)
+        ? ((h.flags & EXL3_FLAG_NO_HAD_IN) == 0u)
+        : ((h.flags & EXL3_FLAG_NO_HAD_OUT) == 0u);
+
+    if (p.mode == 0u && (h.flags & EXL3_FLAG_HAS_SUH) != 0u) {
+        v *= exl3_load_fp16(h.suh_u32, eid * h.padded_cols + idx);
+    }
+
+    if (do_had) {
+#ifdef USE_SUBGROUP_SHUFFLE
+        for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+            float b = subgroupShuffleXor(v, d);
+            v = ((tid & d) == 0u) ? (v + b) : (b - v);
+        }
+        sh_had[tid] = v;
+        barrier();
+        for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ d];
+            barrier();
+            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+        }
+        {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ 64u];
+            v = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE;
+        }
+#else
+        sh_had[tid] = v;
+        barrier();
+        for (uint d = 1u; d < 128u; d <<= 1) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ d];
+            barrier();
+            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+        }
+        v = sh_had[tid] * EXL3_HAD_SCALE;
+#endif
+    }
+
+#ifdef OUTPUT_Q8_1
+    // Quantize 128 transformed floats directly into 1 block_q8_1_x4 (4 sub-blocks of 32)!
+    uint bin = tid >> 5;  // 0..3
+    uint sub = tid & 31u; // 0..31
+    uint ob  = row * p.out_nb1 + blk;
+#ifdef USE_SUBGROUP_SHUFFLE
+    // Zero-LDS, zero-barrier 32-lane subgroup reduction & 4-byte pack (requires gl_SubgroupSize >= 32, runtime-gated!)
+    float amax = abs(v);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax,  8u));
+    amax = max(amax, subgroupShuffleXor(amax,  4u));
+    amax = max(amax, subgroupShuffleXor(amax,  2u));
+    amax = max(amax, subgroupShuffleXor(amax,  1u));
+    float d    = amax / 127.0;
+    int   q    = (amax > 0.0) ? clamp(int(roundEven(v / d)), -127, 127) : 0;
+    int   qsum = q;
+    qsum += subgroupShuffleXor(qsum, 16u);
+    qsum += subgroupShuffleXor(qsum,  8u);
+    qsum += subgroupShuffleXor(qsum,  4u);
+    qsum += subgroupShuffleXor(qsum,  2u);
+    qsum += subgroupShuffleXor(qsum,  1u);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q, 3u);
+    if (sub == 0u) {
+        data_q8[ob].ds[bin] = f16vec2(vec2(d, d * float(qsum)));
+    }
+    if ((sub & 3u) == 0u) {
+        uint b0 = uint(q)  & 0xFFu;
+        uint b1 = uint(q1) & 0xFFu;
+        uint b2 = uint(q2) & 0xFFu;
+        uint b3 = uint(q3) & 0xFFu;
+        data_q8[ob].qs[bin * 8u + (sub >> 2)] = int(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+#else
+    sh_amax[bin][sub] = abs(v);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (sub < s) {
+            sh_amax[bin][sub] = max(sh_amax[bin][sub], sh_amax[bin][sub + s]);
+        }
+        barrier();
+    }
+    float amax = sh_amax[bin][0];
+    float d    = amax / 127.0;
+    int   q    = (amax > 0.0) ? clamp(int(roundEven(v / d)), -127, 127) : 0;
+    sh_qs[bin][sub]   = q;
+    sh_qsum[bin][sub] = q;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (sub < s) {
+            sh_qsum[bin][sub] += sh_qsum[bin][sub + s];
+        }
+        barrier();
+    }
+    if (sub == 0u) {
+        float s_val = d * float(sh_qsum[bin][0]);
+        data_q8[ob].ds[bin] = f16vec2(vec2(d, s_val));
+    }
+    if (sub < 8u) {
+        uint k0 = sub * 4u;
+        uint b0 = uint(sh_qs[bin][k0 + 0u]) & 0xFFu;
+        uint b1 = uint(sh_qs[bin][k0 + 1u]) & 0xFFu;
+        uint b2 = uint(sh_qs[bin][k0 + 2u]) & 0xFFu;
+        uint b3 = uint(sh_qs[bin][k0 + 3u]) & 0xFFu;
+        data_q8[ob].qs[bin * 8u + sub] = int(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+#endif
+#else
+    if (p.mode == 1u && (h.flags & EXL3_FLAG_HAS_SVH) != 0u) {
+        v *= exl3_load_fp16(h.svh_u32, eid * h.padded_rows + idx);
+    }
+    if (idx < p.out_len) {
+#ifdef OUTPUT_F16
+        data_out[row * p.out_nb1 + idx] = float16_t(v);
+#else
+        data_out[row * p.out_nb1 + idx] = v;
+#endif
+    }
+#endif
+}

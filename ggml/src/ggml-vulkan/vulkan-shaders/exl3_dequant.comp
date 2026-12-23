@@ -1,0 +1,88 @@
+#version 450
+
+// Clean-room MITNC-1.0 EXL3 coalesced tile-to-F16 dequantizer for WMMA / coopmat1 prefill GEMM.
+// Decodes [nt][kt] n-major trellis tiles into row-major float16_t W_rot[padded_rows, padded_cols]
+// (trellis domain: caller applies input suh+had128 before GEMM and output had128+svh after GEMM).
+
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer A { uint      data_src0[]; };
+layout(binding = 1) writeonly buffer D { float16_t data_dst[];  };
+
+layout(push_constant) uniform parameter {
+    uint eid_base;   // expert index (0 for dense)
+    uint dst_stride; // padded_cols (elements per row in data_dst)
+    uint dst_slice;  // padded_rows * padded_cols (per expert slice in data_dst)
+    uint n_tr_limit; // number of 16-row tiles to dequantize (<= padded_rows / 16)
+} p;
+
+#include "exl3_common.glsl"
+
+shared uint  sh_tw[64];
+shared float sh_mat[16][17]; // +1 padding eliminates bank conflicts
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    uint kti = gl_WorkGroupID.x;
+    uint nti = gl_WorkGroupID.y;
+    uint eid = p.eid_base + gl_WorkGroupID.z;
+
+    exl3_hdr_t h = exl3_parse_hdr();
+    uint kt = h.padded_cols >> 4;
+    if (kti >= kt || nti >= p.n_tr_limit || eid >= h.n_experts) {
+        return;
+    }
+
+    uint exp_tr_u32, rate_x2;
+    exl3_get_expert(h, eid, exp_tr_u32, rate_x2);
+
+    uint nwords   = 4u * rate_x2;
+    uint nbits    = 128u * rate_x2;
+    uint tile_u32 = exp_tr_u32 + (nti * kt + kti) * nwords;
+
+    for (uint w = tid; w < nwords; w += 64u) {
+        sh_tw[w] = data_src0[tile_u32 + w];
+    }
+    barrier();
+
+    bool tile_wmma = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
+    for (uint q = 0u; q < 4u; ++q) {
+        uint t     = tid * 4u + q;
+        uint end_b = ((t + 1u) * rate_x2) >> 1;
+        uint p0    = end_b + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi    = p0 >> 5;
+        uint off   = p0 & 31u;
+        uint wi1   = (wi + 1u == nwords) ? 0u : (wi + 1u);
+        uint a     = sh_tw[wi];
+        uint b     = sh_tw[wi1];
+        uint st    = (off <= 16u)
+            ? ((a >> (16u - off)) & 0xFFFFu)
+            : (((a << (off - 16u)) | (b >> (48u - off))) & 0xFFFFu);
+        float val  = exl3_decode_f32(st, h.codebook);
+
+        uint lane = t >> 3;
+        uint j    = t & 7u;
+        uint rk, rn;
+        if (tile_wmma) {
+            rk = 8u * (lane >> 4) + j;
+            rn = lane & 15u;
+        } else {
+            rk = (lane & 3u) * 2u + (j & 1u) + 8u * ((j >> 1) & 1u);
+            rn = (lane >> 2) + 8u * (j >> 2);
+        }
+        sh_mat[rn][rk] = val;
+    }
+    barrier();
+
+    // Coalesced store: 64 threads write 16 rows x 16 cols (4 contiguous cols per thread, 4 threads/row)
+    uint r_loc = tid >> 2;         // 0..15
+    uint c_blk = (tid & 3u) << 2;  // 0, 4, 8, 12
+    uint dst_base = gl_WorkGroupID.z * p.dst_slice + (nti * 16u + r_loc) * p.dst_stride + kti * 16u + c_blk;
+    data_dst[dst_base + 0u] = float16_t(sh_mat[r_loc][c_blk + 0u]);
+    data_dst[dst_base + 1u] = float16_t(sh_mat[r_loc][c_blk + 1u]);
+    data_dst[dst_base + 2u] = float16_t(sh_mat[r_loc][c_blk + 2u]);
+    data_dst[dst_base + 3u] = float16_t(sh_mat[r_loc][c_blk + 3u]);
+}

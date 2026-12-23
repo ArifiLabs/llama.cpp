@@ -191,8 +191,9 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY = 142, // pre-rename PQ2_0 value in published GGUFs
         LLAMA_FTYPE_MOSTLY_PTQ1_0       = 143, // except 1d tensors (Prism group-128 ternary, 1.75 bpw)
 
-        // ArifiLabs clean-room FTQ v1 split-trellis file type.
+        // ArifiLabs clean-room FTQ v1 split-trellis and EXL3 unified trellis file types.
         LLAMA_FTYPE_MOSTLY_FTQ          = 202, // except 1d tensors (FTQ v1 variable-rate trellis)
+        LLAMA_FTYPE_MOSTLY_EXL3         = 203, // except 1d tensors (EXL3-KFC / EXL3-INT8 trellis)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

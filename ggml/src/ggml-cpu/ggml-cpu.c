@@ -6,6 +6,7 @@
 #include "traits.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-ftq.h"
+#include "ggml-exl3.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -620,6 +621,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
     [GGML_TYPE_FTQ] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EXL3] = {
         .from_float               = NULL,
         .vec_dot                  = NULL,
         .vec_dot_type             = GGML_TYPE_F32,
@@ -1584,6 +1591,24 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    if (src0->type == GGML_TYPE_EXL3) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+        const uint32_t r2 = (uint32_t) (src1->ne[2] / src0->ne[2]);
+        for (int64_t i13 = 0; i13 < src1->ne[3]; ++i13) {
+            const float * x_ptr = (const float *) ((const char *) src1->data + i13 * src1->nb[3]);
+            float * d_ptr       = (float *) ((char *) dst->data + i13 * dst->nb[3]);
+            ggml_exl3_mul_mat_f32(
+                src0->data, ggml_nbytes(src0),
+                x_ptr, src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float),
+                d_ptr, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
+                (uint32_t) dst->ne[0], (uint32_t) src0->ne[0], (uint32_t) src1->ne[1],
+                (uint32_t) src1->ne[2], r2, params->ith, params->nth);
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     if (src0->type == GGML_TYPE_FTQ) {
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
         GGML_ASSERT(dst->type  == GGML_TYPE_F32);
@@ -1951,6 +1976,23 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    if (src0->type == GGML_TYPE_EXL3) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+        GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+        ggml_exl3_mul_mat_id_f32(
+            src0->data, ggml_nbytes(src0),
+            (const float *) src1->data, (uint32_t) src1->ne[1],
+            src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float),
+            (const int32_t *) ids->data, ids->nb[1] / sizeof(int32_t),
+            (float *) dst->data, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
+            (uint32_t) src0->ne[1], (uint32_t) src0->ne[0], (uint32_t) src0->ne[2],
+            (uint32_t) ids->ne[0], (uint32_t) ids->ne[1],
+            params->ith, params->nth);
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     if (src0->type == GGML_TYPE_FTQ) {
         GGML_ASSERT(src1->type == GGML_TYPE_F32);

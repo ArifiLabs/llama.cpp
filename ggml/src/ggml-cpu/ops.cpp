@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "ggml-ftq.h"
+#include "ggml-exl3.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
@@ -5680,6 +5681,21 @@ void ggml_compute_forward_get_rows(
                         const int32_t * id_ptr = (const int32_t *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]);
                         float * d_ptr = (float *) ((char *) dst->data + i11 * dst->nb[2] + i12 * dst->nb[3]);
                         ggml_ftq_get_rows_f32(s0_ptr, id_ptr, src1->ne[0], d_ptr, dst->nb[1] / sizeof(float), params->ith, params->nth);
+                    }
+                }
+            } break;
+        case GGML_TYPE_EXL3:
+            {
+                const ggml_tensor * src1 = dst->src[1];
+                GGML_ASSERT(dst->type == GGML_TYPE_F32);
+                GGML_ASSERT(src1->type == GGML_TYPE_I32);
+                const size_t src0_bytes = ggml_nbytes(src0);
+                for (int64_t i12 = 0; i12 < src1->ne[2]; ++i12) {
+                    for (int64_t i11 = 0; i11 < src1->ne[1]; ++i11) {
+                        const char * s0_ptr = (const char *) src0->data + i11 * src0->nb[2] + i12 * src0->nb[3];
+                        const int32_t * id_ptr = (const int32_t *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]);
+                        float * d_ptr = (float *) ((char *) dst->data + i11 * dst->nb[2] + i12 * dst->nb[3]);
+                        ggml_exl3_get_rows_f32(s0_ptr, src0_bytes, id_ptr, src1->ne[0], d_ptr, dst->nb[1] / sizeof(float), params->ith, params->nth);
                     }
                 }
             } break;

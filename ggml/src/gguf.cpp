@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-ftq.h"
+#include "ggml-exl3.h"
 #include "ggml-impl.h"
 #include "gguf.h"
 
@@ -784,49 +785,106 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // store the current file offset - this is where the data section starts
     ctx->offset = gr.tell();
 
-    // Resolve variable-size FTQ1 blob byte strides from each FTQ tensor's 64-byte header
+    // Resolve variable-size FTQ1 & EX31 blob byte strides from each blob tensor's header
     {
-        bool had_ftq = false;
+        bool had_blob = false;
         for (size_t i = 0; i < ctx->info.size(); ++i) {
             gguf_tensor_info & ti = ctx->info[i];
-            if (ti.t.type != GGML_TYPE_FTQ) {
-                continue;
+            if (ti.t.type == GGML_TYPE_FTQ) {
+                had_blob = true;
+                uint8_t hdr_buf[GGML_FTQ_HEADER_BYTES];
+                if (!gr.seek(ctx->offset + ti.offset) || !gr.read(hdr_buf, sizeof(hdr_buf))) {
+                    GGML_LOG_ERROR("%s: failed to read FTQ header for tensor '%s'\n", __func__, ti.t.name);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                ggml_ftq_header hdr;
+                if (!ggml_ftq_parse_header(hdr_buf, sizeof(hdr_buf), &hdr)) {
+                    GGML_LOG_ERROR("%s: invalid FTQ1 header for tensor '%s'\n", __func__, ti.t.name);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                if ((int64_t) hdr.cols != ti.t.ne[0] || (int64_t) hdr.rows != ti.t.ne[1]) {
+                    GGML_LOG_ERROR("%s: FTQ tensor '%s' header shape (%u x %u) mismatches GGUF dims (%" PRIi64 " x %" PRIi64 ")\n",
+                        __func__, ti.t.name, hdr.cols, hdr.rows, ti.t.ne[0], ti.t.ne[1]);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                ti.t.nb[0] = 1;
+                ti.t.nb[1] = 1;
+                ti.t.nb[2] = (size_t) hdr.blob_bytes;
+                ti.t.nb[3] = (size_t) hdr.blob_bytes * (size_t) ti.t.ne[2];
+                uint32_t meta_u32[4] = {
+                    hdr.flags,
+                    hdr.padded_rows,
+                    hdr.padded_cols,
+                    (uint32_t) hdr.rate_q3 | ((uint32_t) hdr.lut_kind << 16) | ((uint32_t) (hdr.flags_ext & 1u) << 24),
+                };
+                memcpy(ti.t.op_params, meta_u32, sizeof(meta_u32));
+            } else if (ti.t.type == GGML_TYPE_EXL3) {
+                had_blob = true;
+                uint8_t hdr_buf[GGML_EXL3_HEADER_BYTES];
+                if (!gr.seek(ctx->offset + ti.offset) || !gr.read(hdr_buf, sizeof(hdr_buf))) {
+                    GGML_LOG_ERROR("%s: failed to read EXL3 header for tensor '%s'\n", __func__, ti.t.name);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                ggml_exl3_header hdr;
+                if (!ggml_exl3_parse_header(hdr_buf, (size_t) -1, &hdr)) {
+                    GGML_LOG_ERROR("%s: invalid EX31 header for tensor '%s'\n", __func__, ti.t.name);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                if ((int64_t) hdr.cols != ti.t.ne[0] || (int64_t) hdr.rows != ti.t.ne[1] || (int64_t) hdr.n_experts != ti.t.ne[2]) {
+                    GGML_LOG_ERROR("%s: EXL3 tensor '%s' header shape (%u x %u x %u) mismatches GGUF dims (%" PRIi64 " x %" PRIi64 " x %" PRIi64 ")\n",
+                        __func__, ti.t.name, hdr.cols, hdr.rows, hdr.n_experts, ti.t.ne[0], ti.t.ne[1], ti.t.ne[2]);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                ti.t.nb[0] = 1;
+                ti.t.nb[1] = 1;
+                ti.t.nb[2] = (size_t) hdr.blob_bytes;
+                ti.t.nb[3] = (size_t) hdr.blob_bytes;
+                // Cache EX31 summary in leaf op_params for O(1) backend dispatch:
+                // [0]=padded_rows, [1]=padded_cols, [2]=codebook | (rate_x2<<8) | (flags<<16), [3]=n_experts
+                // [4]=max_rate_x2, [5]=all_rates_in_fast_le10 (1 iff every expert rate is in {4,5,6,7,8,10})
+                uint32_t max_rx2 = hdr.rate_x2;
+                auto is_fast_le10 = [](uint32_t r) {
+                    return r == 4u || r == 5u || r == 6u || r == 7u || r == 8u || r == 10u;
+                };
+                uint32_t all_fast_le10 = is_fast_le10(hdr.rate_x2) ? 1u : 0u;
+                if ((hdr.flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u && hdr.n_experts > 0u) {
+                    max_rx2 = 0u;
+                    all_fast_le10 = 1u;
+                    std::vector<ggml_exl3_expert_meta> emeta(hdr.n_experts);
+                    if (gr.seek(ctx->offset + ti.offset + hdr.meta_off) &&
+                        gr.read(emeta.data(), emeta.size() * sizeof(ggml_exl3_expert_meta))) {
+                        for (uint32_t ei = 0; ei < hdr.n_experts; ++ei) {
+                            const uint32_t r = emeta[ei].rate_x2;
+                            if (r > max_rx2) {
+                                max_rx2 = r;
+                            }
+                            if (!is_fast_le10(r)) {
+                                all_fast_le10 = 0u;
+                            }
+                        }
+                    } else {
+                        all_fast_le10 = 0u;
+                    }
+                }
+                uint32_t meta_u32[6] = {
+                    hdr.padded_rows,
+                    hdr.padded_cols,
+                    (hdr.codebook & 0xFFu) | ((hdr.rate_x2 & 0xFFu) << 8) | ((hdr.flags & 0xFFFFu) << 16),
+                    hdr.n_experts,
+                    max_rx2,
+                    all_fast_le10,
+                };
+                memcpy(ti.t.op_params, meta_u32, sizeof(meta_u32));
             }
-            had_ftq = true;
-            uint8_t hdr_buf[GGML_FTQ_HEADER_BYTES];
-            if (!gr.seek(ctx->offset + ti.offset) || !gr.read(hdr_buf, sizeof(hdr_buf))) {
-                GGML_LOG_ERROR("%s: failed to read FTQ header for tensor '%s'\n", __func__, ti.t.name);
-                gguf_free(ctx);
-                return nullptr;
-            }
-            ggml_ftq_header hdr;
-            if (!ggml_ftq_parse_header(hdr_buf, sizeof(hdr_buf), &hdr)) {
-                GGML_LOG_ERROR("%s: invalid FTQ1 header for tensor '%s'\n", __func__, ti.t.name);
-                gguf_free(ctx);
-                return nullptr;
-            }
-            if ((int64_t) hdr.cols != ti.t.ne[0] || (int64_t) hdr.rows != ti.t.ne[1]) {
-                GGML_LOG_ERROR("%s: FTQ tensor '%s' header shape (%u x %u) mismatches GGUF dims (%" PRIi64 " x %" PRIi64 ")\n",
-                    __func__, ti.t.name, hdr.cols, hdr.rows, ti.t.ne[0], ti.t.ne[1]);
-                gguf_free(ctx);
-                return nullptr;
-            }
-            ti.t.nb[0] = 1;
-            ti.t.nb[1] = 1;
-            ti.t.nb[2] = (size_t) hdr.blob_bytes;
-            ti.t.nb[3] = (size_t) hdr.blob_bytes * (size_t) ti.t.ne[2];
-            // Cache header summary in leaf op_params for O(1) host backend dispatch:
-            // [0]=flags, [1]=padded_rows, [2]=padded_cols, [3]=rate_q3 | (lut_kind<<16) | ((flags_ext&1)<<24)
-            uint32_t meta_u32[4] = {
-                hdr.flags,
-                hdr.padded_rows,
-                hdr.padded_cols,
-                (uint32_t) hdr.rate_q3 | ((uint32_t) hdr.lut_kind << 16) | ((uint32_t) (hdr.flags_ext & 1u) << 24),
-            };
-            memcpy(ti.t.op_params, meta_u32, sizeof(meta_u32));
         }
-        if (had_ftq && !gr.seek(ctx->offset)) {
-            GGML_LOG_ERROR("%s: failed to seek back to data section after FTQ header scan\n", __func__);
+        if (had_blob && !gr.seek(ctx->offset)) {
+            GGML_LOG_ERROR("%s: failed to seek back to data section after blob header scan\n", __func__);
             gguf_free(ctx);
             return nullptr;
         }
@@ -954,7 +1012,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
 
-            if (info.t.type == GGML_TYPE_FTQ) {
+            if (info.t.type == GGML_TYPE_FTQ || info.t.type == GGML_TYPE_EXL3) {
                 memcpy(cur->nb, info.t.nb, sizeof(cur->nb));
                 memcpy(cur->op_params, info.t.op_params, sizeof(cur->op_params));
             }

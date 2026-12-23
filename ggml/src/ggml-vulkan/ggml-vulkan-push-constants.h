@@ -1886,6 +1886,89 @@ struct vk_op_ftq_mul_mat_id_push_constants {
 };
 static_assert(sizeof(vk_op_ftq_mul_mat_id_push_constants) <= 128, "ftq_mul_mat_id pc > 128B");
 
+struct vk_op_exl3_had128_push_constants {
+    uint32_t in_len;
+    uint32_t out_len;
+    uint32_t in_nb1;
+    uint32_t in_nb2;
+    uint32_t out_nb1;
+    uint32_t n_rows;
+    uint32_t mode;
+    uint32_t use_ids;
+    uint32_t n_ids;
+    uint32_t ids_nb1;
+    uint32_t src1_ne1;
+    uint32_t r2_div;
+};
+static_assert(sizeof(vk_op_exl3_had128_push_constants) <= 128, "exl3_had128 pc > 128B");
+
+struct vk_op_exl3_dequant_push_constants {
+    uint32_t eid_base;
+    uint32_t dst_stride;
+    uint32_t dst_slice;
+    uint32_t n_tr_limit;
+};
+static_assert(sizeof(vk_op_exl3_dequant_push_constants) <= 128, "exl3_dequant pc > 128B");
+
+struct vk_op_exl3_mul_mat_vec_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t N;
+    uint32_t n_base;
+    uint32_t src1_nb1;
+    uint32_t src1_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t r2;
+    uint32_t ne12;
+    uint32_t split_k;
+    uint32_t split_stride;
+};
+static_assert(sizeof(vk_op_exl3_mul_mat_vec_push_constants) <= 128, "exl3_mul_mat_vec pc > 128B");
+
+struct vk_op_exl3_mul_mat_id_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t n_experts;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t src1_nb1;
+    uint32_t src1_nb2;
+    uint32_t src1_ne1;
+    uint32_t ids_nb1;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+};
+static_assert(sizeof(vk_op_exl3_mul_mat_id_push_constants) <= 128, "exl3_mul_mat_id pc > 128B");
+
+struct vk_op_exl3_mul_mat_id_gu_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t n_experts;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t src1_nb1;
+    uint32_t ids_nb1;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    float    glu_limit;
+};
+static_assert(sizeof(vk_op_exl3_mul_mat_id_gu_push_constants) <= 128, "exl3_mul_mat_id_gu pc > 128B");
+
+struct vk_op_exl3_get_rows_push_constants {
+    uint32_t cols;
+    uint32_t ne10;
+    uint32_t ne11;
+    uint32_t ne12;
+    uint32_t ids_nb0;
+    uint32_t ids_nb1;
+    uint32_t ids_nb2;
+    uint32_t dst_nb0;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+};
+static_assert(sizeof(vk_op_exl3_get_rows_push_constants) <= 128, "exl3_get_rows pc > 128B");
+
 static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         float eps, uint32_t num_partials) {
