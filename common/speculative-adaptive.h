@@ -104,9 +104,15 @@ struct common_speculative_adaptive {
         if (i < 0) {
             return 0;
         }
-        // ponytail: one sampled count = slope prior 6% of that round per drafted token (ad5: +17 ms on ~295 ms)
-        const double b = std::max(j < 0 ? 0.06 * tm[i] : (tm[i] - tm[j]) / (i - j), 0.0);
-        const double a = std::max(tm[i] - b * i, 1.0);
+        // Tile-cliff-aware cost model (Wave 4D-2):
+        //   1. Anchor the fallback linear prior at the most-sampled depth i with slope clamped so
+        //      a = tm[i] - b * i >= 1.0 ALWAYS holds (a cliff between i and j can never inflate a + b*i != tm[i]).
+        //   2. When depth d has direct timing samples (nt[d] > 0), blend tm[d] directly (w = nt[d] / (nt[d] + 2.0))
+        //      so both upward GPU tile cliffs (N=8->9, N=16->17) and downward WMMA speedups (EXL3 N=4->5) are
+        //      respected instead of masked by a 2-point global line.
+        const double b_raw = j < 0 ? 0.06 * tm[i] : (tm[i] - tm[j]) / (i - j);
+        const double b_cap = (i > 0 && tm[i] > 1.0) ? ((tm[i] - 1.0) / i) : 0.0;
+        const double b     = std::min(std::max(b_raw, 0.0), b_cap);
         double tok = 1, drafted = 0, qk = 1, rk = 1, qp = 1;
         for (int k = 1; k <= d && k <= MAXD; ++k) {
             // a thinly sampled position leans on the geometric guess (prior weight 8 rounds)
@@ -116,7 +122,24 @@ struct common_speculative_adaptive {
             rk = nr[k] ? r[k] : rk;
             tok += qk * rk; drafted += rk;
         }
-        return tok / (a + b * drafted);
+        // For unmeasured d, extrapolate from the nearest measured neighbor rather than across a cliff.
+        int near = i;
+        for (int n = 1; n <= MAXD; ++n) {
+            if (nt[n] && std::abs(n - d) < std::abs(near - d)) {
+                near = n;
+            }
+        }
+        const double b_loc    = std::min(b, (near > 0 && tm[near] > 1.0) ? ((tm[near] - 1.0) / near) : 0.0);
+        const double a_loc    = std::max(tm[near] - b_loc * near, 1.0);
+        const double cost_lin = std::max(a_loc + b_loc * drafted, 1.0);
+        double cost = cost_lin;
+        if (d >= 1 && d <= MAXD && nt[d] > 0) {
+            const double w        = (double) nt[d] / (nt[d] + 2.0);
+            const double full_lin = std::max(a_loc + b_loc * d, 1.0);
+            const double cost_dir = std::max(tm[d] * (cost_lin / full_lin), 1.0);
+            cost = cost_lin + w * (cost_dir - cost_lin);
+        }
+        return tok / cost;
     }
 
     void update(int n_draft, int n_accepted, int n_max, int n_min_adaptive, int64_t t_round_us) {
@@ -134,11 +157,20 @@ struct common_speculative_adaptive {
             n_cur++;
             return;
         }
+        // Pick global best depth in [floor, cap] and step 1 toward it (escapes non-convex GPU tile-cliff valleys)
         const double here = rate(n_cur);
-        if (n_cur < cap && rate(n_cur + 1) > here * 1.01) {
-            n_cur++;
-        } else if (n_cur > floor && rate(n_cur - 1) > here * 1.01) {
-            n_cur--;
+        int    best_d = n_cur;
+        double best_r = here;
+        for (int d = floor; d <= cap; ++d) {
+            if (d == n_cur) continue;
+            const double rd = rate(d);
+            if (rd > best_r) {
+                best_r = rd;
+                best_d = d;
+            }
+        }
+        if (best_d != n_cur && best_r > here * 1.01) {
+            n_cur += (best_d > n_cur) ? 1 : -1;
         }
     }
 

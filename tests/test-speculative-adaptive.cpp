@@ -1,9 +1,9 @@
+#undef NDEBUG
+
 #include "speculative-adaptive.h"
 
 #include <cassert>
 #include <cstdio>
-
-#undef NDEBUG
 
 static void test_reset(void) {
     common_speculative_adaptive ctrl;
@@ -250,8 +250,68 @@ static void test_cost_aware(void) {
     assert(ctrl.n_cur == 2);
 }
 
+static void test_tile_cliff(void) {
+    // Non-linear GPU tile cliff: d=1..7 sit on a cheap 240 + 8*d ms curve (BN=8 tile),
+    // while d>=8 jumps +140 ms (crossing into a slower verify tile). Even with strong
+    // acceptance at d=8 (q8=0.60), d=7 beats d=8 in tok/s:
+    //   d=7: ~6.14 tok / 296 ms = 20.7 tok/s
+    //   d=8: ~6.74 tok / 444 ms = 15.2 tok/s
+    // A 2-point global linear fit through d=6,7 would falsely climb onto d=8 and stay there;
+    // tile-cliff-aware tm[d] blending must stay at d=7.
+    const double hi_acc[] = { 1.0, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
+    common_speculative_adaptive ctrl;
+    ctrl.reset(9, 1);
+    ctrl.n_cur = 5;
+    uint32_t s = 54321;
+    auto u = [&s]() { s = s * 1664525u + 1013904223u; return (s >> 8) / 16777216.0; };
+    int hist[17] = {};
+    for (int i = 0; i < 4000; ++i) {
+        const int d = ctrl.n_cur;
+        int acc = 0;
+        while (acc < d && u() < hi_acc[acc + 1] / hi_acc[acc]) {
+            acc++;
+        }
+        const int64_t t_us = (d <= 7) ? (240000 + 8000 * d) : (380000 + 8000 * d);
+        ctrl.update(d, acc, 9, 1, t_us);
+        if (i >= 2000) {
+            hist[ctrl.n_cur]++;
+        }
+    }
+    int best = 1;
+    for (int d = 1; d <= 16; ++d) {
+        if (hist[d] > hist[best]) best = d;
+    }
+    assert(best == 7);
+
+    // Opposite (beneficial) WMMA crossover: d=4 (N=5) is FASTER than d=3 (N=4) because
+    // cooperative-matrix kicks in at N=5 (e.g. EXL3 cm1_min_n=5). Controller must prefer d=4 over d=3.
+    const double mild[] = { 1.0, 0.70, 0.45, 0.25, 0.15, 0.02, 0.01 };
+    common_speculative_adaptive ctrl2;
+    ctrl2.reset(6, 1);
+    ctrl2.n_cur = 3;
+    int hist2[17] = {};
+    for (int i = 0; i < 4000; ++i) {
+        const int d = ctrl2.n_cur;
+        int acc = 0;
+        while (acc < d && u() < mild[acc + 1] / mild[acc]) {
+            acc++;
+        }
+        const int64_t t_us = (d <= 3) ? (260000 + 18000 * d) : (265000 + 18000 * (d - 4));
+        ctrl2.update(d, acc, 6, 1, t_us);
+        if (i >= 2000) {
+            hist2[ctrl2.n_cur]++;
+        }
+    }
+    int best2 = 1;
+    for (int d = 1; d <= 16; ++d) {
+        if (hist2[d] > hist2[best2]) best2 = d;
+    }
+    assert(best2 == 4);
+}
+
 int main(void) {
     test_cost_aware();
+    test_tile_cliff();
     test_reset();
     test_climb();
     test_drop();
