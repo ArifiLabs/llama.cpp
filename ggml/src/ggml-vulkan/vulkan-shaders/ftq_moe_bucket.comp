@@ -1,0 +1,68 @@
+#version 450
+
+// Clean-room MITNC-1.0 FTQ MoE expert bucketizer (1 workgroup of 256 threads).
+// Groups (tok, slot) assignments by expert id for 8-token weight-reusing FTQ MUL_MAT_ID.
+// Supports up to 1024 experts in a single workgroup (< 5 us).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer IDS { int data_ids[]; };
+// Output buffer layout (all uint32):
+// [0 .. 2*n_experts - 1]: (offset, count) per expert
+// [2*n_experts .. 2*n_experts + n_pairs - 1]: packed (tok << 16) | slot
+layout(binding = 1) buffer BUCKET { uint data_bucket[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_experts;
+    uint n_ids;      // n_expert_used
+    uint n_tokens;
+    uint ids_nb1;    // stride in int32 elements between tokens
+} p;
+
+shared uint sh_cnt[1024];
+shared uint sh_cur[1024];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n_exp = p.n_experts;
+    uint n_pairs = p.n_ids * p.n_tokens;
+
+    for (uint e = tid; e < n_exp; e += 256u) {
+        sh_cnt[e] = 0u;
+    }
+    barrier();
+
+    for (uint idx = tid; idx < n_pairs; idx += 256u) {
+        uint tok  = idx / p.n_ids;
+        uint slot = idx - tok * p.n_ids;
+        uint eid  = uint(data_ids[tok * p.ids_nb1 + slot]);
+        if (eid < n_exp) {
+            atomicAdd(sh_cnt[eid], 1u);
+        }
+    }
+    barrier();
+
+    // Exclusive prefix sum over sh_cnt[0..n_exp-1] (single thread for <=1024 takes <1 us)
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0u; e < n_exp; ++e) {
+            uint c = sh_cnt[e];
+            sh_cur[e] = acc;
+            data_bucket[2u * e + 0u] = acc;
+            data_bucket[2u * e + 1u] = c;
+            acc += c;
+        }
+    }
+    barrier();
+
+    uint pair_base = 2u * n_exp;
+    for (uint idx = tid; idx < n_pairs; idx += 256u) {
+        uint tok  = idx / p.n_ids;
+        uint slot = idx - tok * p.n_ids;
+        uint eid  = uint(data_ids[tok * p.ids_nb1 + slot]);
+        if (eid < n_exp) {
+            uint pos = atomicAdd(sh_cur[eid], 1u);
+            data_bucket[pair_base + pos] = (tok << 16) | slot;
+        }
+    }
+}

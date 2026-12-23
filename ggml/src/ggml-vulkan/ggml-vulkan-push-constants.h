@@ -1811,6 +1811,81 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     GGML_UNUSED(src3);
 }
 
+struct vk_op_ftq_get_rows_push_constants {
+    uint32_t ne00;
+    uint32_t ne10;
+    uint32_t ne11;
+    uint32_t nb10;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t src0_nb2_u32;
+    uint32_t ne12;
+};
+static_assert(sizeof(vk_op_ftq_get_rows_push_constants) <= 128, "ftq_get_rows pc > 128B");
+
+struct vk_op_ftq_dequant_push_constants {
+    uint32_t out_rows;
+    uint32_t out_cols;
+    uint32_t src0_nb2_u32;
+    uint32_t dst_slice_u32;
+    uint32_t n_slices;
+};
+static_assert(sizeof(vk_op_ftq_dequant_push_constants) <= 128, "ftq_dequant pc > 128B");
+
+struct vk_op_ftq_fwht128_push_constants {
+    uint32_t in_len;
+    uint32_t out_len;
+    uint32_t padded_len;
+    uint32_t in_stride;
+    uint32_t out_stride;
+    uint32_t n_rows;
+    uint32_t inverse;
+    uint32_t signs_off_u32;
+};
+static_assert(sizeof(vk_op_ftq_fwht128_push_constants) <= 128, "ftq_fwht128 pc > 128B");
+
+struct vk_op_ftq_mul_mat_vec_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t N;
+    uint32_t n_base;
+    uint32_t src1_nb1;
+    uint32_t src1_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t src0_nb2_u32;
+    uint32_t r2;
+    uint32_t ne12;
+    uint32_t out_padded_m;
+};
+static_assert(sizeof(vk_op_ftq_mul_mat_vec_push_constants) <= 128, "ftq_mul_mat_vec pc > 128B");
+
+struct vk_op_ftq_moe_bucket_push_constants {
+    uint32_t n_experts;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t ids_nb1;
+};
+static_assert(sizeof(vk_op_ftq_moe_bucket_push_constants) <= 128, "ftq_moe_bucket pc > 128B");
+
+struct vk_op_ftq_mul_mat_id_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t n_experts;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t src0_nb2_u32;
+    uint32_t src1_ne1;
+    uint32_t src1_nb1;
+    uint32_t src1_nb2;
+    uint32_t ids_nb1;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+};
+static_assert(sizeof(vk_op_ftq_mul_mat_id_push_constants) <= 128, "ftq_mul_mat_id pc > 128B");
+
 static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         float eps, uint32_t num_partials) {

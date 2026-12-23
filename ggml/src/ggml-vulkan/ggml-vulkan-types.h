@@ -1483,6 +1483,24 @@ struct vk_device_struct {
     vk_pipeline pipeline_bp_filter;
     vk_pipeline pipeline_bp_seed[VK_BITPLANE_NUM_TYPES];
     vk_pipeline pipeline_bp_stage2[VK_BITPLANE_NUM_TYPES];
+
+    // ArifiLabs v1.3.1: clean-room MITNC-1.0 native Vulkan FTQ (GGML_TYPE_FTQ = 202)
+    vk_pipeline pipeline_ftq_get_rows;
+    vk_pipeline pipeline_ftq_fwht128;
+    vk_pipeline pipeline_ftq_dequant;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n1;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n1_wide;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n1_xwide;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n8;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n8_wide;
+    vk_pipeline pipeline_ftq_mul_mat_vec_n8_xwide;
+    vk_pipeline pipeline_ftq_moe_bucket;
+    vk_pipeline pipeline_ftq_mul_mat_id_dir;
+    vk_pipeline pipeline_ftq_mul_mat_id_grp;
+    vk_pipeline pipeline_ftq_mul_mat_id_dp4a_dir;
+    vk_pipeline pipeline_ftq_mul_mat_id_dp4a_grp;
+    vk_buffer   ftq_lut_buf;
+    vk_buffer   ftq_lut_i8_buf;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;

@@ -1268,6 +1268,35 @@ void process_shaders() {
 
     // arifi v1.2.5: standalone FP16 KV precision tail (--kv-tail N)
     string_to_spv("kv_tail_inval",       "kv_tail_inval.comp",       {});
+
+    // arifi v1.3.1: clean-room MITNC-1.0 native Vulkan FTQ (GGML_TYPE_FTQ = 202)
+    string_to_spv("ftq_get_rows",                   "ftq_get_rows.comp",    {});
+    string_to_spv("ftq_fwht128",                    "ftq_fwht128.comp",     {});
+    string_to_spv("ftq_moe_bucket",                 "ftq_moe_bucket.comp",  {});
+    string_to_spv("ftq_dequant",                    "ftq_dequant.comp",     {});
+    string_to_spv("ftq_dequant_shfl",               "ftq_dequant.comp",     {{"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n1",             "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "8"}});
+    string_to_spv("ftq_mul_mat_vec_n1_shfl",        "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n1_wide",        "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "16"}});
+    string_to_spv("ftq_mul_mat_vec_n1_wide_shfl",   "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "16"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n1_xwide",       "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "32"}});
+    string_to_spv("ftq_mul_mat_vec_n1_xwide_shfl",  "ftq_mul_mat_vec.comp", {{"N_MAX", "1"}, {"WY", "32"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n8",             "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "8"}});
+    string_to_spv("ftq_mul_mat_vec_n8_shfl",        "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n8_wide",        "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "16"}});
+    string_to_spv("ftq_mul_mat_vec_n8_wide_shfl",   "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "16"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_vec_n8_xwide",       "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "32"}});
+    string_to_spv("ftq_mul_mat_vec_n8_xwide_shfl",  "ftq_mul_mat_vec.comp", {{"N_MAX", "8"}, {"WY", "32"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_id_dir",             "ftq_mul_mat_id.comp",  {{"WY", "8"}});
+    string_to_spv("ftq_mul_mat_id_dir_shfl",        "ftq_mul_mat_id.comp",  {{"WY", "8"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_id_grp",             "ftq_mul_mat_id.comp",  {{"WY", "8"}, {"MODE_GROUPED", "1"}});
+    string_to_spv("ftq_mul_mat_id_grp_shfl",        "ftq_mul_mat_id.comp",  {{"WY", "8"}, {"MODE_GROUPED", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("ftq_mul_mat_id_dp4a_dir",        "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}});
+    string_to_spv("ftq_mul_mat_id_dp4a_dir_shfl",   "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("ftq_mul_mat_id_dp4a_grp",        "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}, {"MODE_GROUPED", "1"}});
+    string_to_spv("ftq_mul_mat_id_dp4a_grp_shfl",   "ftq_mul_mat_id_dp4a.comp", {{"WY", "8"}, {"MODE_GROUPED", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
+#endif
     string_to_spv("kv_tail_write_pick",  "kv_tail_write.comp",       {{"PICK_PASS", "1"}});
     string_to_spv("kv_tail_write_copy",  "kv_tail_write.comp",       {});
     string_to_spv("kv_tail_scatter_f16", "kv_tail_scatter_f16.comp", {});

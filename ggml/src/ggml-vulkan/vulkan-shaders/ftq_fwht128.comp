@@ -1,0 +1,101 @@
+#version 450
+
+// Clean-room MITNC-1.0 FTQ optional FWHT-128 input/output transform shader.
+// Only dispatched when FTQ_FLAG_ROT_IN_128 or FTQ_FLAG_ROT_OUT_128 is set.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer S { uint  data_src0[]; }; // FTQ blob (for signs bitmask)
+layout(binding = 1) readonly buffer X { float data_in[]; };
+layout(binding = 2) writeonly buffer Y { float data_out[]; };
+
+layout(push_constant) uniform parameter {
+    uint in_len;
+    uint out_len;
+    uint padded_len;
+    uint in_stride;
+    uint out_stride;
+    uint n_rows;
+    uint inverse;    // 0 = H * diag(s) * x (ROT_IN forward), 1 = diag(s) * H * y (ROT_OUT inverse)
+    uint signs_off_u32; // word offset into data_src0 (or 0xFFFFFFFF to parse from header)
+} p;
+
+shared float sh[128];
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    if (row >= p.n_rows || blk * 128u >= p.padded_len) {
+        return;
+    }
+
+    uint s_base = p.signs_off_u32;
+    if (s_base == 0xFFFFFFFFu) {
+        // Parse signs offset directly from FTQ1 header at word 0
+        uint flags   = data_src0[6u];
+        uint pay_lo  = data_src0[10u];
+        uint sc_lo   = data_src0[12u];
+        uint fext    = data_src0[15u];
+        uint w7      = data_src0[7u];
+        uint lk      = (w7 >> 16) & 0xFFu;
+        uint cols    = data_src0[5u];
+        uint pcols   = (cols + 127u) & ~127u;
+        uint off     = 16u + (((pay_lo + 15u) & ~15u) >> 2) + (((sc_lo + 15u) & ~15u) >> 2);
+        if ((fext & 1u) != 0u) {
+            uint M = (lk == 0u || lk == 2u) ? 1024u : 512u;
+            uint lb = (lk <= 1u) ? (M * 2u) : (M * 4u);
+            off += (((lb + 15u) & ~15u) >> 2);
+        }
+        if (p.inverse == 0u) {
+            s_base = off;
+        } else {
+            if ((flags & 1u) != 0u) {
+                off += ((((pcols >> 3) + 15u) & ~15u) >> 2);
+            }
+            s_base = off;
+        }
+    }
+
+    uint c0 = blk * 128u + tid * 2u;
+    uint c1 = c0 + 1u;
+    float v0 = (c0 < p.in_len) ? data_in[row * p.in_stride + c0] : 0.0;
+    float v1 = (c1 < p.in_len) ? data_in[row * p.in_stride + c1] : 0.0;
+
+    uint b0 = tid * 2u;
+    uint b1 = b0 + 1u;
+    uint sw = data_src0[s_base + blk * 4u + (b0 >> 5)];
+    bool neg0 = ((sw >> (b0 & 31u)) & 1u) != 0u;
+    bool neg1 = ((sw >> (b1 & 31u)) & 1u) != 0u;
+
+    if (p.inverse == 0u) {
+        if (neg0) v0 = -v0;
+        if (neg1) v1 = -v1;
+    }
+
+    sh[b0] = v0;
+    sh[b1] = v1;
+    barrier();
+
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        uint grp  = tid / step;
+        uint rem  = tid % step;
+        uint idx0 = grp * (step << 1u) + rem;
+        uint idx1 = idx0 + step;
+        float a = sh[idx0];
+        float b = sh[idx1];
+        sh[idx0] = a + b;
+        sh[idx1] = a - b;
+        barrier();
+    }
+
+    const float inv_s = 0.08838834764831844;
+    float o0 = sh[b0] * inv_s;
+    float o1 = sh[b1] * inv_s;
+    if (p.inverse != 0u) {
+        if (neg0) o0 = -o0;
+        if (neg1) o1 = -o1;
+    }
+    if (c0 < p.out_len) data_out[row * p.out_stride + c0] = o0;
+    if (c1 < p.out_len) data_out[row * p.out_stride + c1] = o1;
+}

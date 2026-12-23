@@ -1,0 +1,195 @@
+#version 450
+
+// Clean-room MITNC-1.0 FTQ GET_ROWS shader (supports ROW_TILE 1x128, standard 16x16, and ROT_IN_128).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_src0[]; };
+layout(binding = 1) readonly buffer B { int  data_ids[]; };
+layout(binding = 2) writeonly buffer D { float data_dst[]; };
+layout(binding = 3) readonly buffer L { uint data_lut[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne00;
+    uint ne10;
+    uint ne11;
+    uint nb10;
+    uint nb11;
+    uint nb12;
+    uint dst_nb1;
+    uint dst_nb2;
+    uint src0_nb2_u32;
+    uint ne12;
+} p;
+
+#include "ftq_common.glsl"
+
+shared float sh_fwht[128];
+
+uint ftq_load_u8_byte(uint byte_off) {
+    uint w = data_src0[byte_off >> 2];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint ftq_load_u16_byte(uint byte_off) {
+    return ftq_load_u8_byte(byte_off) | (ftq_load_u8_byte(byte_off + 1u) << 8);
+}
+
+uint ftq_load_u32_byte(uint byte_off) {
+    return ftq_load_u16_byte(byte_off) | (ftq_load_u16_byte(byte_off + 2u) << 16);
+}
+
+void main() {
+    // Workgroup: x = 128-col block index, y = i10 (row id slot), z = i11 + i12 * ne11
+    uint blk128 = gl_WorkGroupID.x;
+    uint i10    = gl_WorkGroupID.y;
+    uint z      = gl_WorkGroupID.z;
+    uint i11    = z % p.ne11;
+    uint i12    = z / p.ne11;
+    uint tid    = gl_LocalInvocationID.x; // 0..63 (each thread decodes 1 pair = 2 cols)
+
+    if (i10 >= p.ne10 || i12 >= p.ne12) {
+        return;
+    }
+
+    uint slice_u32 = i11 * p.src0_nb2_u32;
+    ftq_hdr_t h    = ftq_parse_hdr(slice_u32);
+    uint n_blk128  = (h.padded_cols + 127u) >> 7;
+    if (blk128 >= n_blk128) {
+        return;
+    }
+
+    int rid_i = data_ids[i10 * p.nb10 + i11 * p.nb11 + i12 * p.nb12];
+    uint rid  = uint(rid_i);
+    float sc  = ftq_load_scale(h, rid);
+    bool is_row = (h.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    bool rot_in = (h.flags & FTQ_FLAG_ROT_IN_128) != 0u;
+
+    float v0 = 0.0;
+    float v1 = 0.0;
+
+    if (is_row) {
+        uint rq3    = h.rate_q3;
+        uint fb     = (rq3 < 24u) ? 0u : (rq3 - 16u) / 8u;
+        uint nc     = (rq3 - 8u * fb) * 2u;
+        uint Bc     = 8u * nc;
+        uint tpr    = h.padded_cols >> 7;
+        uint tbytes = 2u * rq3;
+        uint tb_off = (h.payload_u32 << 2) + (rid * tpr + blk128) * tbytes;
+
+        uint end_b   = ((tid + 1u) * nc) >> 3;
+        uint start_b = (end_b + Bc - 16u) % Bc;
+        uint bi      = start_b >> 3;
+        uint bo      = start_b & 7u;
+        uint b0      = ftq_load_u8_byte(tb_off + bi);
+        uint b1_c    = ftq_load_u8_byte(tb_off + ((bi + 1u) % nc));
+        uint b2_c    = ftq_load_u8_byte(tb_off + ((bi + 2u) % nc));
+        uint v24     = (b0 << 16) | (b1_c << 8) | b2_c;
+        uint st      = (v24 >> (8u - bo)) & 0xFFFFu;
+        vec2 wp      = ftq_emit_pair(st, h);
+
+        if (fb > 0u) {
+            uint fp_off = tb_off + nc;
+            uint g      = tid >> 3;       // 0..7 (group of 16 cols)
+            uint c0     = (tid & 7u) * 2u;
+            uint b4_lo = 0u, b4_hi = 0u, b2 = 0u, b1 = 0u;
+            if (fb == 1u) {
+                b1 = ftq_load_u16_byte(fp_off + g * 2u);
+            } else if (fb == 2u) {
+                b2 = ftq_load_u32_byte(fp_off + g * 4u);
+            } else if (fb == 3u) {
+                b2 = ftq_load_u32_byte(fp_off + g * 4u);
+                b1 = ftq_load_u16_byte(fp_off + 32u + g * 2u);
+            } else if (fb == 4u) {
+                b4_lo = ftq_load_u32_byte(fp_off + g * 4u);
+                b4_hi = ftq_load_u32_byte(fp_off + 32u + g * 4u);
+            } else if (fb == 5u) {
+                b4_lo = ftq_load_u32_byte(fp_off + g * 4u);
+                b4_hi = ftq_load_u32_byte(fp_off + 32u + g * 4u);
+                b1    = ftq_load_u16_byte(fp_off + 64u + g * 2u);
+            } else if (fb == 6u) {
+                b4_lo = ftq_load_u32_byte(fp_off + g * 4u);
+                b4_hi = ftq_load_u32_byte(fp_off + 32u + g * 4u);
+                b2    = ftq_load_u32_byte(fp_off + 64u + g * 4u);
+            }
+            float bias = 0.5 * float((1u << fb) - 1u);
+            uint u0 = ftq_extract_fine_code(fb, c0,      b4_lo, b4_hi, b2, b1);
+            uint u1 = ftq_extract_fine_code(fb, c0 + 1u, b4_lo, b4_hi, b2, b1);
+            wp.x += h.fine_delta * (float(u0) - bias);
+            wp.y += h.fine_delta * (float(u1) - bias);
+        }
+        v0 = sc * wp.x;
+        v1 = sc * wp.y;
+    } else {
+        // Standard 16x16 tile path: 8 tiles cover 128 cols
+        uint tr = rid >> 4;
+        uint lr = rid & 15u;
+        uint row_pay_u32, rq3;
+        float fdelta;
+        ftq_get_row_params(h, tr, row_pay_u32, rq3, fdelta);
+        uint fb     = (rq3 < 24u) ? 0u : (rq3 - 16u) / 8u;
+        uint nc     = (rq3 - 8u * fb) * 2u;
+        uint cwords = nc >> 1;
+        uint Bc     = 16u * nc;
+        uint tpr    = h.padded_cols >> 4;
+
+        uint tc = blk128 * 8u + (tid >> 3);
+        uint pi = tid & 7u;
+        if (tc < tpr) {
+            uint tile_u32 = row_pay_u32 + tc * rq3;
+            uint j        = lr * 8u + pi;
+            uint end_b    = ((j + 1u) * nc) >> 3;
+            uint start_b  = (end_b + Bc - 16u) % Bc;
+            uint wi       = start_b >> 5;
+            uint wo       = start_b & 31u;
+            uint w_hi     = data_src0[tile_u32 + wi];
+            uint w_lo     = data_src0[tile_u32 + ((wi + 1u) % cwords)];
+            uint st       = (wo <= 16u) ? ((w_hi >> (16u - wo)) & 0xFFFFu)
+                                        : (((w_hi << (wo - 16u)) | (w_lo >> (48u - wo))) & 0xFFFFu);
+            vec2 wp = ftq_emit_pair(st, h);
+            if (fb > 0u) {
+                uint b4_lo, b4_hi, b2, b1;
+                ftq_load_fine_row(tile_u32 + cwords, fb, lr, b4_lo, b4_hi, b2, b1);
+                float bias = 0.5 * float((1u << fb) - 1u);
+                uint u0 = ftq_extract_fine_code(fb, 2u * pi,      b4_lo, b4_hi, b2, b1);
+                uint u1 = ftq_extract_fine_code(fb, 2u * pi + 1u, b4_lo, b4_hi, b2, b1);
+                wp.x += fdelta * (float(u0) - bias);
+                wp.y += fdelta * (float(u1) - bias);
+            }
+            v0 = sc * wp.x;
+            v1 = sc * wp.y;
+        }
+    }
+
+    uint col0 = blk128 * 128u + tid * 2u;
+    uint dst_row = i10 * p.dst_nb1 + i11 * p.dst_nb2 + i12 * (p.ne11 * p.dst_nb2);
+
+    if (!rot_in) {
+        if (col0      < p.ne00) data_dst[dst_row + col0]      = v0;
+        if (col0 + 1u < p.ne00) data_dst[dst_row + col0 + 1u] = v1;
+    } else {
+        sh_fwht[tid * 2u]      = v0;
+        sh_fwht[tid * 2u + 1u] = v1;
+        barrier();
+        for (uint step = 1u; step < 128u; step <<= 1u) {
+            uint grp = tid / step;
+            uint rem = tid % step;
+            uint idx0 = grp * (step << 1u) + rem;
+            uint idx1 = idx0 + step;
+            float a = sh_fwht[idx0];
+            float b = sh_fwht[idx1];
+            sh_fwht[idx0] = a + b;
+            sh_fwht[idx1] = a - b;
+            barrier();
+        }
+        const float inv_s = 0.08838834764831844;
+        uint s_word_off = h.signs_in_u32 + (blk128 * 4u);
+        uint bit0 = tid * 2u;
+        uint bit1 = bit0 + 1u;
+        uint sw0  = data_src0[s_word_off + (bit0 >> 5)];
+        float f0  = sh_fwht[bit0] * (((sw0 >> (bit0 & 31u)) & 1u) != 0u ? -inv_s : inv_s);
+        float f1  = sh_fwht[bit1] * (((sw0 >> (bit1 & 31u)) & 1u) != 0u ? -inv_s : inv_s);
+        if (col0      < p.ne00) data_dst[dst_row + col0]      = f0;
+        if (col0 + 1u < p.ne00) data_dst[dst_row + col0 + 1u] = f1;
+    }
+}

@@ -1041,6 +1041,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq2_nl,
         .from_float_ref           = (ggml_from_float_t) quantize_row_iq2_nl_ref,
     },
+    [GGML_TYPE_FTQ] = {
+        .type_name                = "ftq",
+        .blck_size                = 1,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -1404,6 +1412,10 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
 
+    if (tensor->type == GGML_TYPE_FTQ) {
+        return tensor->nb[3] * (size_t) tensor->ne[3];
+    }
+
     size_t nbytes;
     const size_t blck_size = ggml_blck_size(tensor->type);
     if (blck_size == 1) {
@@ -1562,6 +1574,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q2_0:          wtype = GGML_TYPE_Q2_0;  break;
         case GGML_FTYPE_MOSTLY_PQ2_0:         wtype = GGML_TYPE_PQ2_0; break;
         case GGML_FTYPE_MOSTLY_PTQ1_0:        wtype = GGML_TYPE_PTQ1_0; break;
+        case GGML_FTYPE_MOSTLY_FTQ:           wtype = GGML_TYPE_FTQ; break;
         // Taken-from: charlie12345/ROCmFPX@3edc3d31e (ggml/src/ggml.c).
         // The labels are unconditional (this switch is exhaustive over ggml_ftype,
         // so gating them costs six -Wswitch warnings in the OFF arm); only the
@@ -1617,6 +1630,9 @@ bool ggml_is_transposed(const struct ggml_tensor * tensor) {
 }
 
 static bool ggml_is_contiguous_m_n(const struct ggml_tensor * tensor, int m, int n) {
+    if (tensor->type == GGML_TYPE_FTQ) {
+        return tensor->nb[2] > 0 && tensor->nb[3] == tensor->nb[2] * (size_t) tensor->ne[2];
+    }
     size_t next_nb = ggml_type_size(tensor->type);
     if (tensor->ne[0] != ggml_blck_size(tensor->type) && tensor->nb[0] != next_nb) {
         return false;
@@ -1665,6 +1681,9 @@ bool ggml_is_contiguous_to_3(const struct ggml_tensor * tensor) {
 }
 
 bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor) {
+    if (tensor->type == GGML_TYPE_FTQ) {
+        return true;
+    }
     return ggml_nbytes(tensor) == ggml_nelements(tensor) * ggml_type_size(tensor->type)/ggml_blck_size(tensor->type);
 }
 
@@ -1939,6 +1958,9 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     for (int i = 1; i < n_dims; i++) {
         data_size *= ne[i];
     }
+    if (type == GGML_TYPE_FTQ && nb != NULL) {
+        data_size = nb[3] * (size_t) (n_dims > 3 ? ne[3] : 1);
+    }
 
     void * data = view_src != NULL ? view_src->data : NULL;
     if (data != NULL) {
@@ -2057,6 +2079,11 @@ void * ggml_new_buffer(struct ggml_context * ctx, size_t nbytes) {
 }
 
 struct ggml_tensor * ggml_dup_tensor(struct ggml_context * ctx, const struct ggml_tensor * src) {
+    if (src->type == GGML_TYPE_FTQ) {
+        struct ggml_tensor * res = ggml_new_tensor_impl(ctx, src->type, GGML_MAX_DIMS, src->ne, src->nb, NULL, 0);
+        memcpy(res->op_params, src->op_params, sizeof(res->op_params));
+        return res;
+    }
     return ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
 }
 
@@ -4060,9 +4087,17 @@ struct ggml_tensor * ggml_view_2d(
         size_t                nb1,
         size_t                offset) {
     const int64_t ne[2] = { ne0, ne1 };
-    const size_t  nb[4] = { ggml_type_size(a->type), nb1, nb1*ne1, nb1*ne1 };
+    const size_t  nb[4] = {
+        ggml_type_size(a->type),
+        nb1,
+        (a->type == GGML_TYPE_FTQ && offset == 0) ? a->nb[2] : nb1*ne1,
+        (a->type == GGML_TYPE_FTQ && offset == 0) ? a->nb[2] : nb1*ne1,
+    };
 
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 2, ne, nb, offset);
+    if (a->type == GGML_TYPE_FTQ && offset == 0) {
+        memcpy(result->op_params, a->op_params, 4 * sizeof(int32_t));
+    }
 
     return result;
 }

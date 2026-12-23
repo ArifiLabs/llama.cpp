@@ -1,0 +1,251 @@
+#version 450
+
+// Clean-room MITNC-1.0 FTQ native Vulkan hardware INT8 DP4A (dotPacked4x8EXT) MoE MUL_MAT_ID shader.
+// Fast path for INT8_1024, nc == 32 (2.0 bpw), fb == 0, K % 128 == 0, contiguous Q8_1_X4 activations!
+// Eliminates unpackHalf2x16, cuts activation bandwidth 4x, and runs 8 hardware v_dot4_i32_i8 per 32-elem Q8_1 block!
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#ifndef WY
+#define WY 8
+#endif
+
+layout(local_size_x = 16, local_size_y = WY, local_size_z = 1) in;
+
+#include "types.glsl"
+
+layout(binding = 0) readonly buffer A { uint          data_src0[]; };
+layout(binding = 1) readonly buffer B { block_q8_1_x4 data_b[];    };
+layout(binding = 2) readonly buffer I { int           data_ids[];  }; // direct ids or bucket
+layout(binding = 3) writeonly buffer D { float        data_dst[];  };
+layout(binding = 4) readonly buffer L { uint          data_lut[];  }; // 4096 pre-signed int8x2
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint K;
+    uint n_experts;
+    uint n_ids;
+    uint n_tokens;
+    uint src0_nb2_u32;
+    uint src1_ne1;      // 1 (gate/up) or n_ids (down)
+    uint src1_nb1;      // row stride in floats (== K)
+    uint src1_nb2;      // batch stride in floats (== src1_ne1 * K)
+    uint ids_nb1;       // in int32
+    uint dst_nb1;       // in floats
+    uint dst_nb2;       // in floats
+} p;
+
+#include "ftq_common.glsl"
+
+shared uint  sh_cw[WY][16];
+shared float sh_red[WY][16];
+
+// Decode 16-col nc=32 tile (curr, prev) into 4 packed int32 (16 signed int8 weights) via 2-op pre-signed LUT!
+#define FTQ_DECODE_TILE_4X_I8(CURR, PREV, W0, W1, W2, W3) \
+    { \
+        uint h0 = ((((PREV) & 0xFFFu) << 4) | ((CURR) >> 28)) * 0x61C88647u; \
+        uint h1 = ((((PREV) & 0xFFu)  << 8) | ((CURR) >> 24)) * 0x61C88647u; \
+        uint h2 = ((((PREV) & 0xFu)   << 12)| ((CURR) >> 20)) * 0x61C88647u; \
+        uint h3 = (((CURR) >> 16) & 0xFFFFu)                  * 0x61C88647u; \
+        uint h4 = (((CURR) >> 12) & 0xFFFFu)                  * 0x61C88647u; \
+        uint h5 = (((CURR) >> 8)  & 0xFFFFu)                  * 0x61C88647u; \
+        uint h6 = (((CURR) >> 4)  & 0xFFFFu)                  * 0x61C88647u; \
+        uint h7 = ((CURR)         & 0xFFFFu)                  * 0x61C88647u; \
+        uint p0 = data_lut[(h0 >> 21) | ((h0 & 0x8000u) >> 4)]; \
+        uint p1 = data_lut[(h1 >> 21) | ((h1 & 0x8000u) >> 4)]; \
+        uint p2 = data_lut[(h2 >> 21) | ((h2 & 0x8000u) >> 4)]; \
+        uint p3 = data_lut[(h3 >> 21) | ((h3 & 0x8000u) >> 4)]; \
+        uint p4 = data_lut[(h4 >> 21) | ((h4 & 0x8000u) >> 4)]; \
+        uint p5 = data_lut[(h5 >> 21) | ((h5 & 0x8000u) >> 4)]; \
+        uint p6 = data_lut[(h6 >> 21) | ((h6 & 0x8000u) >> 4)]; \
+        uint p7 = data_lut[(h7 >> 21) | ((h7 & 0x8000u) >> 4)]; \
+        (W0) = int(p0 | (p1 << 16)); \
+        (W1) = int(p2 | (p3 << 16)); \
+        (W2) = int(p4 | (p5 << 16)); \
+        (W3) = int(p6 | (p7 << 16)); \
+    }
+
+void main() {
+    uint r  = gl_LocalInvocationID.x; // 0..15
+    uint wy = gl_LocalInvocationID.y; // 0..WY-1
+    uint tr = gl_WorkGroupID.x;
+
+#ifdef MODE_GROUPED
+    uint eid = gl_WorkGroupID.y;
+    if (eid >= p.n_experts) {
+        return;
+    }
+    uint b_off = uint(data_ids[2u * eid + 0u]);
+    uint b_cnt = uint(data_ids[2u * eid + 1u]);
+    if (b_cnt == 0u) {
+        return;
+    }
+    uint pair_base = 2u * p.n_experts;
+#else
+    uint slot = gl_WorkGroupID.y;
+    uint tok  = gl_WorkGroupID.z;
+    if (slot >= p.n_ids || tok >= p.n_tokens) {
+        return;
+    }
+    uint eid = uint(data_ids[tok * p.ids_nb1 + slot]);
+    if (eid >= p.n_experts) {
+        return;
+    }
+#endif
+
+    uint slice_u32 = eid * p.src0_nb2_u32;
+    ftq_hdr_t h    = ftq_parse_hdr(slice_u32);
+    uint n_tr      = (p.M + 15u) >> 4;
+    if (tr >= n_tr) {
+        return;
+    }
+
+    uint row_pay_u32, rq3;
+    float fdelta;
+    ftq_get_row_params(h, tr, row_pay_u32, rq3, fdelta);
+
+    uint gr      = tr * 16u + r;
+    float sc     = (gr < p.M) ? (ftq_load_scale(h, gr) * (1.0 / 64.0)) : 0.0;
+    uint n_b32   = p.K >> 5;  // number of 32-element Q8_1 blocks per row (K % 128 == 0)
+    uint n_iters = (n_b32 + uint(WY) - 1u) / uint(WY);
+
+#ifdef USE_SUBGROUP_SHUFFLE
+    uint sg_base = gl_SubgroupInvocationID & ~15u;
+    uint prev_id = sg_base | ((r - 1u) & 15u);
+#endif
+
+#ifdef MODE_GROUPED
+    for (uint c0_idx = 0u; c0_idx < b_cnt; c0_idx += 8u) {
+        uint cn = min(8u, b_cnt - c0_idx);
+        uint b32_offs[8];
+        uint d_offs[8];
+        for (uint n = 0u; n < cn; ++n) {
+            uint packed = uint(data_ids[pair_base + b_off + c0_idx + n]);
+            uint tk     = packed >> 16;
+            uint sl     = packed & 0xFFFFu;
+            uint s1_row = (p.src1_ne1 == 1u) ? 0u : sl;
+            // Contiguous src1: row index in Q8_1 32-element blocks
+            b32_offs[n] = (tk * p.src1_ne1 + s1_row) * n_b32;
+            d_offs[n]   = tk * p.dst_nb2 + sl * p.dst_nb1;
+        }
+
+        float acc[8];
+        for (uint n = 0u; n < 8u; ++n) {
+            acc[n] = 0.0;
+        }
+
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint b32    = it * uint(WY) + wy;
+            bool is_act = (b32 < n_b32);
+            uint t0_u32 = row_pay_u32 + (b32 * 2u) * 16u;
+            uint curr0  = is_act ? data_src0[t0_u32 + r]       : 0u;
+            uint curr1  = is_act ? data_src0[t0_u32 + 16u + r] : 0u;
+#ifdef USE_SUBGROUP_SHUFFLE
+            uint prev0  = subgroupShuffle(curr0, prev_id);
+            uint prev1  = subgroupShuffle(curr1, prev_id);
+#else
+            sh_cw[wy][r] = curr0;
+            barrier();
+            uint prev0 = sh_cw[wy][(r - 1u) & 15u];
+            barrier();
+            sh_cw[wy][r] = curr1;
+            barrier();
+            uint prev1 = sh_cw[wy][(r - 1u) & 15u];
+            barrier();
+#endif
+            if (is_act) {
+                int w0, w1, w2, w3, w4, w5, w6, w7;
+                FTQ_DECODE_TILE_4X_I8(curr0, prev0, w0, w1, w2, w3)
+                FTQ_DECODE_TILE_4X_I8(curr1, prev1, w4, w5, w6, w7)
+                for (uint n = 0u; n < cn; ++n) {
+                    uint ib_tot = b32_offs[n] + b32;
+                    uint bx4    = ib_tot >> 2;
+                    uint bin    = ib_tot & 3u;
+                    uint q0_idx = bin * 8u;
+                    int iacc = dotPacked4x8EXT(w0, data_b[bx4].qs[q0_idx + 0u])
+                             + dotPacked4x8EXT(w1, data_b[bx4].qs[q0_idx + 1u])
+                             + dotPacked4x8EXT(w2, data_b[bx4].qs[q0_idx + 2u])
+                             + dotPacked4x8EXT(w3, data_b[bx4].qs[q0_idx + 3u])
+                             + dotPacked4x8EXT(w4, data_b[bx4].qs[q0_idx + 4u])
+                             + dotPacked4x8EXT(w5, data_b[bx4].qs[q0_idx + 5u])
+                             + dotPacked4x8EXT(w6, data_b[bx4].qs[q0_idx + 6u])
+                             + dotPacked4x8EXT(w7, data_b[bx4].qs[q0_idx + 7u]);
+                    acc[n] = fma(float(iacc), float(data_b[bx4].ds[bin].x), acc[n]);
+                }
+            }
+        }
+
+        for (uint n = 0u; n < cn; ++n) {
+            sh_red[wy][r] = acc[n];
+            barrier();
+            if (wy == 0u && gr < p.M) {
+                float sum = sh_red[0][r];
+                for (uint k = 1u; k < uint(WY); ++k) {
+                    sum += sh_red[k][r];
+                }
+                data_dst[d_offs[n] + gr] = sum * sc;
+            }
+            barrier();
+        }
+    }
+#else
+    uint s1_row  = (p.src1_ne1 == 1u) ? 0u : slot;
+    uint b32_off = (tok * p.src1_ne1 + s1_row) * n_b32;
+    uint d_off   = tok * p.dst_nb2 + slot * p.dst_nb1;
+    float acc    = 0.0;
+
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint b32    = it * uint(WY) + wy;
+        bool is_act = (b32 < n_b32);
+        uint t0_u32 = row_pay_u32 + (b32 * 2u) * 16u;
+        uint curr0  = is_act ? data_src0[t0_u32 + r]       : 0u;
+        uint curr1  = is_act ? data_src0[t0_u32 + 16u + r] : 0u;
+#ifdef USE_SUBGROUP_SHUFFLE
+        uint prev0  = subgroupShuffle(curr0, prev_id);
+        uint prev1  = subgroupShuffle(curr1, prev_id);
+#else
+        sh_cw[wy][r] = curr0;
+        barrier();
+        uint prev0 = sh_cw[wy][(r - 1u) & 15u];
+        barrier();
+        sh_cw[wy][r] = curr1;
+        barrier();
+        uint prev1 = sh_cw[wy][(r - 1u) & 15u];
+        barrier();
+#endif
+        if (is_act) {
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            FTQ_DECODE_TILE_4X_I8(curr0, prev0, w0, w1, w2, w3)
+            FTQ_DECODE_TILE_4X_I8(curr1, prev1, w4, w5, w6, w7)
+            uint ib_tot = b32_off + b32;
+            uint bx4    = ib_tot >> 2;
+            uint bin    = ib_tot & 3u;
+            uint q0_idx = bin * 8u;
+            int iacc = dotPacked4x8EXT(w0, data_b[bx4].qs[q0_idx + 0u])
+                     + dotPacked4x8EXT(w1, data_b[bx4].qs[q0_idx + 1u])
+                     + dotPacked4x8EXT(w2, data_b[bx4].qs[q0_idx + 2u])
+                     + dotPacked4x8EXT(w3, data_b[bx4].qs[q0_idx + 3u])
+                     + dotPacked4x8EXT(w4, data_b[bx4].qs[q0_idx + 4u])
+                     + dotPacked4x8EXT(w5, data_b[bx4].qs[q0_idx + 5u])
+                     + dotPacked4x8EXT(w6, data_b[bx4].qs[q0_idx + 6u])
+                     + dotPacked4x8EXT(w7, data_b[bx4].qs[q0_idx + 7u]);
+            acc = fma(float(iacc), float(data_b[bx4].ds[bin].x), acc);
+        }
+    }
+
+    sh_red[wy][r] = acc;
+    barrier();
+    if (wy == 0u && gr < p.M) {
+        float sum = sh_red[0][r];
+        for (uint k = 1u; k < uint(WY); ++k) {
+            sum += sh_red[k][r];
+        }
+        data_dst[d_off + gr] = sum * sc;
+    }
+#endif
+}

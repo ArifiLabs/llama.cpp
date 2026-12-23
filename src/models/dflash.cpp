@@ -650,7 +650,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         raw_head = llama_get_model(cparams.ctx_other)->output;
     }
     const bool dual_slice = !model.d2t && !model.dflash_selector_hidden && !model.dspark_markov_w1 &&
-        raw_head != nullptr &&
+        raw_head != nullptr && raw_head->type != GGML_TYPE_FTQ &&
         cparams.draft_vocab_cap > 0 && cparams.draft_vocab_extra_len > 0 &&
         cparams.draft_vocab_extra_beg >= cparams.draft_vocab_cap &&
         (int64_t) cparams.draft_vocab_extra_beg + (int64_t) cparams.draft_vocab_extra_len <= raw_head->ne[1] &&

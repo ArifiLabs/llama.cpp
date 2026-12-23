@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-ftq.h"
 #include "ggml-impl.h"
 #include "gguf.h"
 
@@ -783,6 +784,54 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // store the current file offset - this is where the data section starts
     ctx->offset = gr.tell();
 
+    // Resolve variable-size FTQ1 blob byte strides from each FTQ tensor's 64-byte header
+    {
+        bool had_ftq = false;
+        for (size_t i = 0; i < ctx->info.size(); ++i) {
+            gguf_tensor_info & ti = ctx->info[i];
+            if (ti.t.type != GGML_TYPE_FTQ) {
+                continue;
+            }
+            had_ftq = true;
+            uint8_t hdr_buf[GGML_FTQ_HEADER_BYTES];
+            if (!gr.seek(ctx->offset + ti.offset) || !gr.read(hdr_buf, sizeof(hdr_buf))) {
+                GGML_LOG_ERROR("%s: failed to read FTQ header for tensor '%s'\n", __func__, ti.t.name);
+                gguf_free(ctx);
+                return nullptr;
+            }
+            ggml_ftq_header hdr;
+            if (!ggml_ftq_parse_header(hdr_buf, sizeof(hdr_buf), &hdr)) {
+                GGML_LOG_ERROR("%s: invalid FTQ1 header for tensor '%s'\n", __func__, ti.t.name);
+                gguf_free(ctx);
+                return nullptr;
+            }
+            if ((int64_t) hdr.cols != ti.t.ne[0] || (int64_t) hdr.rows != ti.t.ne[1]) {
+                GGML_LOG_ERROR("%s: FTQ tensor '%s' header shape (%u x %u) mismatches GGUF dims (%" PRIi64 " x %" PRIi64 ")\n",
+                    __func__, ti.t.name, hdr.cols, hdr.rows, ti.t.ne[0], ti.t.ne[1]);
+                gguf_free(ctx);
+                return nullptr;
+            }
+            ti.t.nb[0] = 1;
+            ti.t.nb[1] = 1;
+            ti.t.nb[2] = (size_t) hdr.blob_bytes;
+            ti.t.nb[3] = (size_t) hdr.blob_bytes * (size_t) ti.t.ne[2];
+            // Cache header summary in leaf op_params for O(1) host backend dispatch:
+            // [0]=flags, [1]=padded_rows, [2]=padded_cols, [3]=rate_q3 | (lut_kind<<16) | ((flags_ext&1)<<24)
+            uint32_t meta_u32[4] = {
+                hdr.flags,
+                hdr.padded_rows,
+                hdr.padded_cols,
+                (uint32_t) hdr.rate_q3 | ((uint32_t) hdr.lut_kind << 16) | ((uint32_t) (hdr.flags_ext & 1u) << 24),
+            };
+            memcpy(ti.t.op_params, meta_u32, sizeof(meta_u32));
+        }
+        if (had_ftq && !gr.seek(ctx->offset)) {
+            GGML_LOG_ERROR("%s: failed to seek back to data section after FTQ header scan\n", __func__);
+            gguf_free(ctx);
+            return nullptr;
+        }
+    }
+
     // compute the total size of the data section, taking into account the alignment
     {
         ctx->size = 0;
@@ -903,6 +952,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             if (!ok) {
                 break;
+            }
+
+            if (info.t.type == GGML_TYPE_FTQ) {
+                memcpy(cur->nb, info.t.nb, sizeof(cur->nb));
+                memcpy(cur->op_params, info.t.op_params, sizeof(cur->op_params));
             }
 
             ggml_set_name(cur, info.t.name);

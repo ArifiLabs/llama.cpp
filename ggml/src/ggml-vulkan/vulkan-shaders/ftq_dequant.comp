@@ -1,0 +1,253 @@
+#version 450
+
+// Clean-room MITNC-1.0 FTQ -> FP16 tile dequantizer for fast coopmat1/WMMA prefill GEMM.
+// Writes packed half2 (uint32) row-major [out_rows, out_cols] (out_cols must be even).
+// Zero-barrier, zero-LDS, zero-modulo coarse decode for nc == 32 & nc == 40, followed by
+// an LDS transpose (sh_out[8][16][9]) so global stores are 100% coalesced 32B bursts!
+
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_src0[]; };
+layout(binding = 1) writeonly buffer D { uint data_dst_h2[]; };
+layout(binding = 2) readonly buffer L { uint data_lut[]; };
+
+layout(push_constant) uniform parameter {
+    uint out_rows;
+    uint out_cols;
+    uint src0_nb2_u32;
+    uint dst_slice_u32;
+    uint n_slices;
+} p;
+
+#include "ftq_common.glsl"
+
+shared uint sh_cw[8][24];
+shared uint sh_out[8][16][9]; // +1 pad avoids 32-bank LDS conflicts
+
+#define FTQ_DEQ_PACK_8PAIRS(ST0, ST1, ST2, ST3, ST4, ST5, ST6, ST7) \
+    if (!h.custom_lut) { \
+        uint h0 = (ST0) * 0x61C88647u; uint ph0 = data_lut[lbase + ((h0 >> lshift) & lmask)] ^ (h0 & 0x80008000u); \
+        uint h1 = (ST1) * 0x61C88647u; uint ph1 = data_lut[lbase + ((h1 >> lshift) & lmask)] ^ (h1 & 0x80008000u); \
+        uint h2 = (ST2) * 0x61C88647u; uint ph2 = data_lut[lbase + ((h2 >> lshift) & lmask)] ^ (h2 & 0x80008000u); \
+        uint h3 = (ST3) * 0x61C88647u; uint ph3 = data_lut[lbase + ((h3 >> lshift) & lmask)] ^ (h3 & 0x80008000u); \
+        uint h4 = (ST4) * 0x61C88647u; uint ph4 = data_lut[lbase + ((h4 >> lshift) & lmask)] ^ (h4 & 0x80008000u); \
+        uint h5 = (ST5) * 0x61C88647u; uint ph5 = data_lut[lbase + ((h5 >> lshift) & lmask)] ^ (h5 & 0x80008000u); \
+        uint h6 = (ST6) * 0x61C88647u; uint ph6 = data_lut[lbase + ((h6 >> lshift) & lmask)] ^ (h6 & 0x80008000u); \
+        uint h7 = (ST7) * 0x61C88647u; uint ph7 = data_lut[lbase + ((h7 >> lshift) & lmask)] ^ (h7 & 0x80008000u); \
+        vec2 w0 = unpackHalf2x16(ph0); vec2 w1 = unpackHalf2x16(ph1); \
+        vec2 w2 = unpackHalf2x16(ph2); vec2 w3 = unpackHalf2x16(ph3); \
+        vec2 w4 = unpackHalf2x16(ph4); vec2 w5 = unpackHalf2x16(ph5); \
+        vec2 w6 = unpackHalf2x16(ph6); vec2 w7 = unpackHalf2x16(ph7); \
+        if (fb == 2u) { \
+            w0.x += fma(fdelta, float((b2 >>  0u) & 3u), fbias); w0.y += fma(fdelta, float((b2 >>  2u) & 3u), fbias); \
+            w1.x += fma(fdelta, float((b2 >>  4u) & 3u), fbias); w1.y += fma(fdelta, float((b2 >>  6u) & 3u), fbias); \
+            w2.x += fma(fdelta, float((b2 >>  8u) & 3u), fbias); w2.y += fma(fdelta, float((b2 >> 10u) & 3u), fbias); \
+            w3.x += fma(fdelta, float((b2 >> 12u) & 3u), fbias); w3.y += fma(fdelta, float((b2 >> 14u) & 3u), fbias); \
+            w4.x += fma(fdelta, float((b2 >> 16u) & 3u), fbias); w4.y += fma(fdelta, float((b2 >> 18u) & 3u), fbias); \
+            w5.x += fma(fdelta, float((b2 >> 20u) & 3u), fbias); w5.y += fma(fdelta, float((b2 >> 22u) & 3u), fbias); \
+            w6.x += fma(fdelta, float((b2 >> 24u) & 3u), fbias); w6.y += fma(fdelta, float((b2 >> 26u) & 3u), fbias); \
+            w7.x += fma(fdelta, float((b2 >> 28u) & 3u), fbias); w7.y += fma(fdelta, float((b2 >> 30u) & 3u), fbias); \
+        } else if (fb == 3u) { \
+            w0.x += fma(fdelta, float(((b2 >>  0u) & 3u) | (((b1 >>  0u) & 1u) << 2)), fbias); w0.y += fma(fdelta, float(((b2 >>  2u) & 3u) | (((b1 >>  1u) & 1u) << 2)), fbias); \
+            w1.x += fma(fdelta, float(((b2 >>  4u) & 3u) | (((b1 >>  2u) & 1u) << 2)), fbias); w1.y += fma(fdelta, float(((b2 >>  6u) & 3u) | (((b1 >>  3u) & 1u) << 2)), fbias); \
+            w2.x += fma(fdelta, float(((b2 >>  8u) & 3u) | (((b1 >>  4u) & 1u) << 2)), fbias); w2.y += fma(fdelta, float(((b2 >> 10u) & 3u) | (((b1 >>  5u) & 1u) << 2)), fbias); \
+            w3.x += fma(fdelta, float(((b2 >> 12u) & 3u) | (((b1 >>  6u) & 1u) << 2)), fbias); w3.y += fma(fdelta, float(((b2 >> 14u) & 3u) | (((b1 >>  7u) & 1u) << 2)), fbias); \
+            w4.x += fma(fdelta, float(((b2 >> 16u) & 3u) | (((b1 >>  8u) & 1u) << 2)), fbias); w4.y += fma(fdelta, float(((b2 >> 18u) & 3u) | (((b1 >>  9u) & 1u) << 2)), fbias); \
+            w5.x += fma(fdelta, float(((b2 >> 20u) & 3u) | (((b1 >> 10u) & 1u) << 2)), fbias); w5.y += fma(fdelta, float(((b2 >> 22u) & 3u) | (((b1 >> 11u) & 1u) << 2)), fbias); \
+            w6.x += fma(fdelta, float(((b2 >> 24u) & 3u) | (((b1 >> 12u) & 1u) << 2)), fbias); w6.y += fma(fdelta, float(((b2 >> 26u) & 3u) | (((b1 >> 13u) & 1u) << 2)), fbias); \
+            w7.x += fma(fdelta, float(((b2 >> 28u) & 3u) | (((b1 >> 14u) & 1u) << 2)), fbias); w7.y += fma(fdelta, float(((b2 >> 30u) & 3u) | (((b1 >> 15u) & 1u) << 2)), fbias); \
+        } else if (fb > 0u) { \
+            w0.x += fma(fdelta, float(ftq_extract_fine_code(fb,  0u, b4_lo, b4_hi, b2, b1)), fbias); w0.y += fma(fdelta, float(ftq_extract_fine_code(fb,  1u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w1.x += fma(fdelta, float(ftq_extract_fine_code(fb,  2u, b4_lo, b4_hi, b2, b1)), fbias); w1.y += fma(fdelta, float(ftq_extract_fine_code(fb,  3u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w2.x += fma(fdelta, float(ftq_extract_fine_code(fb,  4u, b4_lo, b4_hi, b2, b1)), fbias); w2.y += fma(fdelta, float(ftq_extract_fine_code(fb,  5u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w3.x += fma(fdelta, float(ftq_extract_fine_code(fb,  6u, b4_lo, b4_hi, b2, b1)), fbias); w3.y += fma(fdelta, float(ftq_extract_fine_code(fb,  7u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w4.x += fma(fdelta, float(ftq_extract_fine_code(fb,  8u, b4_lo, b4_hi, b2, b1)), fbias); w4.y += fma(fdelta, float(ftq_extract_fine_code(fb,  9u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w5.x += fma(fdelta, float(ftq_extract_fine_code(fb, 10u, b4_lo, b4_hi, b2, b1)), fbias); w5.y += fma(fdelta, float(ftq_extract_fine_code(fb, 11u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w6.x += fma(fdelta, float(ftq_extract_fine_code(fb, 12u, b4_lo, b4_hi, b2, b1)), fbias); w6.y += fma(fdelta, float(ftq_extract_fine_code(fb, 13u, b4_lo, b4_hi, b2, b1)), fbias); \
+            w7.x += fma(fdelta, float(ftq_extract_fine_code(fb, 14u, b4_lo, b4_hi, b2, b1)), fbias); w7.y += fma(fdelta, float(ftq_extract_fine_code(fb, 15u, b4_lo, b4_hi, b2, b1)), fbias); \
+        } \
+        sh_out[wy][r][0] = packHalf2x16(w0 * sc); \
+        sh_out[wy][r][1] = packHalf2x16(w1 * sc); \
+        sh_out[wy][r][2] = packHalf2x16(w2 * sc); \
+        sh_out[wy][r][3] = packHalf2x16(w3 * sc); \
+        sh_out[wy][r][4] = packHalf2x16(w4 * sc); \
+        sh_out[wy][r][5] = packHalf2x16(w5 * sc); \
+        sh_out[wy][r][6] = packHalf2x16(w6 * sc); \
+        sh_out[wy][r][7] = packHalf2x16(w7 * sc); \
+    } else { \
+        uint sts[8] = uint[8](ST0, ST1, ST2, ST3, ST4, ST5, ST6, ST7); \
+        for (uint i = 0u; i < 8u; ++i) { \
+            vec2 wp = ftq_emit_pair(sts[i], h); \
+            if (fb > 0u) { \
+                wp.x += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i,      b4_lo, b4_hi, b2, b1)), fbias); \
+                wp.y += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i + 1u, b4_lo, b4_hi, b2, b1)), fbias); \
+            } \
+            sh_out[wy][r][i] = packHalf2x16(wp * sc); \
+        } \
+    }
+
+void main() {
+    uint r  = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint tr = gl_WorkGroupID.x;
+    uint tc = gl_WorkGroupID.y * 8u + wy;
+    uint sl = gl_WorkGroupID.z;
+
+    if (sl >= p.n_slices) {
+        return;
+    }
+
+    uint slice_u32 = sl * p.src0_nb2_u32;
+    ftq_hdr_t h    = ftq_parse_hdr(slice_u32);
+    uint tpr       = h.padded_cols >> 4;
+    uint n_tr      = h.padded_rows >> 4;
+    if (tr >= n_tr) {
+        return;
+    }
+
+    bool is_act = (tc < tpr);
+    uint row_pay_u32, rq3;
+    float fdelta;
+    ftq_get_row_params(h, tr, row_pay_u32, rq3, fdelta);
+
+    uint fb     = (rq3 < 24u) ? 0u : (rq3 - 16u) / 8u;
+    uint nc     = (rq3 - 8u * fb) * 2u;
+    uint cwords = nc >> 1;
+    uint Bc     = 16u * nc;
+    uint tile_u32 = row_pay_u32 + tc * rq3;
+
+    uint gr = tr * 16u + r;
+    float sc = (is_act && gr < p.out_rows) ? ftq_load_scale(h, gr) : 0.0;
+
+    uint b4_lo = 0u, b4_hi = 0u, b2 = 0u, b1 = 0u;
+    if (is_act && fb > 0u) {
+        if (fb == 2u) {
+            b2 = data_src0[tile_u32 + cwords + r];
+        } else if (fb == 3u) {
+            b2 = data_src0[tile_u32 + cwords + r];
+            b1 = (data_src0[tile_u32 + cwords + 16u + (r >> 1)] >> ((r & 1u) * 16u)) & 0xFFFFu;
+        } else {
+            ftq_load_fine_row(tile_u32 + cwords, fb, r, b4_lo, b4_hi, b2, b1);
+        }
+    }
+    float bias  = (fb > 0u) ? (0.5 * float((1u << fb) - 1u)) : 0.0;
+    float fbias = -fdelta * bias;
+    uint lbase  = h.lut_base;
+    uint lshift = h.lut_shift;
+    uint lmask  = h.lut_mask;
+
+    if (nc == 32u) {
+        uint curr = is_act ? data_src0[tile_u32 + r] : 0u;
+#ifdef USE_SUBGROUP_SHUFFLE
+        uint sg_base = gl_SubgroupInvocationID & ~15u;
+        uint prev    = subgroupShuffle(curr, sg_base | ((r - 1u) & 15u));
+#else
+        sh_cw[wy][r] = curr;
+        barrier();
+        uint prev = sh_cw[wy][(r - 1u) & 15u];
+#endif
+        if (is_act && gr < p.out_rows) {
+            uint s0 = ((prev & 0xFFFu) << 4) | (curr >> 28);
+            uint s1 = ((prev & 0xFFu)  << 8) | (curr >> 24);
+            uint s2 = ((prev & 0xFu)   << 12)| (curr >> 20);
+            uint s3 = (curr >> 16) & 0xFFFFu;
+            uint s4 = (curr >> 12) & 0xFFFFu;
+            uint s5 = (curr >> 8)  & 0xFFFFu;
+            uint s6 = (curr >> 4)  & 0xFFFFu;
+            uint s7 =  curr        & 0xFFFFu;
+            FTQ_DEQ_PACK_8PAIRS(s0, s1, s2, s3, s4, s5, s6, s7)
+        }
+    } else if (nc == 40u) {
+        uint row_bit0 = (r == 0u) ? 629u : (40u * r - 11u);
+        uint wi0      = row_bit0 >> 5;
+        uint bo0      = row_bit0 & 31u;
+        uint rbo0     = 32u - bo0;
+        uint wi1      = (wi0 == 19u) ? 0u : (wi0 + 1u);
+        uint wi2      = (wi1 == 19u) ? 0u : (wi1 + 1u);
+#ifdef USE_SUBGROUP_SHUFFLE
+        uint sg_base  = gl_SubgroupInvocationID & ~15u;
+        uint c0 = is_act ? data_src0[tile_u32 + r] : 0u;
+        uint c1 = (is_act && r < 4u) ? data_src0[tile_u32 + 16u + r] : 0u;
+        uint s0a = subgroupShuffle(c0, sg_base | (wi0 & 15u)); uint s0b = subgroupShuffle(c1, sg_base | (wi0 & 3u)); uint cw0 = (wi0 < 16u) ? s0a : s0b;
+        uint s1a = subgroupShuffle(c0, sg_base | (wi1 & 15u)); uint s1b = subgroupShuffle(c1, sg_base | (wi1 & 3u)); uint cw1 = (wi1 < 16u) ? s1a : s1b;
+        uint s2a = subgroupShuffle(c0, sg_base | (wi2 & 15u)); uint s2b = subgroupShuffle(c1, sg_base | (wi2 & 3u)); uint cw2 = (wi2 < 16u) ? s2a : s2b;
+#else
+        if (is_act) {
+            sh_cw[wy][r] = data_src0[tile_u32 + r];
+            if (r < 4u) sh_cw[wy][16u + r] = data_src0[tile_u32 + 16u + r];
+        }
+        barrier();
+        uint cw0 = sh_cw[wy][wi0];
+        uint cw1 = sh_cw[wy][wi1];
+        uint cw2 = sh_cw[wy][wi2];
+#endif
+        if (is_act && gr < p.out_rows) {
+            uint hi32 = (cw0 << bo0) | (cw1 >> rbo0);
+            uint lo32 = (cw1 << bo0) | (cw2 >> rbo0);
+            uint s0 =  hi32 >> 16;
+            uint s1 = (hi32 >> 11) & 0xFFFFu;
+            uint s2 = (hi32 >> 6)  & 0xFFFFu;
+            uint s3 = (hi32 >> 1)  & 0xFFFFu;
+            uint s4 = ((hi32 << 4)  | (lo32 >> 28)) & 0xFFFFu;
+            uint s5 = ((hi32 << 9)  | (lo32 >> 23)) & 0xFFFFu;
+            uint s6 = ((hi32 << 14) | (lo32 >> 18)) & 0xFFFFu;
+            uint s7 = (lo32 >> 13) & 0xFFFFu;
+            FTQ_DEQ_PACK_8PAIRS(s0, s1, s2, s3, s4, s5, s6, s7)
+        }
+    } else {
+        if (is_act) {
+            if (r < cwords) sh_cw[wy][r] = data_src0[tile_u32 + r];
+            if (r + 16u < cwords) sh_cw[wy][r + 16u] = data_src0[tile_u32 + r + 16u];
+        }
+        barrier();
+
+        if (is_act && gr < p.out_rows) {
+            for (uint i = 0u; i < 8u; ++i) {
+                uint j       = r * 8u + i;
+                uint end_b   = ((j + 1u) * nc) >> 3;
+                uint raw_s   = end_b + Bc - 16u;
+                uint start_b = (raw_s >= Bc) ? (raw_s - Bc) : raw_s;
+                uint wi      = start_b >> 5;
+                uint wo      = start_b & 31u;
+                uint wi_nxt  = (wi + 1u == cwords) ? 0u : (wi + 1u);
+                uint w_hi    = sh_cw[wy][wi];
+                uint w_lo    = sh_cw[wy][wi_nxt];
+                uint st      = (wo <= 16u) ? ((w_hi >> (16u - wo)) & 0xFFFFu)
+                                           : (((w_hi << (wo - 16u)) | (w_lo >> (48u - wo))) & 0xFFFFu);
+                vec2 wp = ftq_emit_pair(st, h);
+                if (fb > 0u) {
+                    wp.x += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i,      b4_lo, b4_hi, b2, b1)), fbias);
+                    wp.y += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i + 1u, b4_lo, b4_hi, b2, b1)), fbias);
+                }
+                sh_out[wy][r][i] = packHalf2x16(wp * sc);
+            }
+        }
+    }
+
+    barrier();
+
+    // Coalesced global stores: all 128 threads cooperate across 8 consecutive K-tiles (64 consecutive uint32 = 256B per row!)
+    // tid 0..127 -> row_off = tid >> 6 (0..1 per iteration, 8 iterations = 16 rows), col_u32 = tid & 63 (8 tiles x 8 uint32)!
+    uint tid      = wy * 16u + r;
+    uint sub_row  = tid >> 6;        // 0 or 1
+    uint col_u32  = tid & 63u;       // 0..63 (256 contiguous bytes!)
+    uint src_wy   = col_u32 >> 3;    // 0..7
+    uint src_i    = col_u32 & 7u;    // 0..7
+    uint dst_tc0  = gl_WorkGroupID.y * 8u;
+    uint col_h2   = dst_tc0 * 8u + col_u32;
+    uint stride_r = p.out_cols >> 1;
+    if (col_h2 < stride_r) {
+        uint base_slice = sl * p.dst_slice_u32 + col_h2;
+        for (uint rg = 0u; rg < 16u; rg += 2u) {
+            uint lr   = rg + sub_row;
+            uint row  = tr * 16u + lr;
+            if (row < p.out_rows) {
+                data_dst_h2[base_slice + row * stride_r] = sh_out[src_wy][lr][src_i];
+            }
+        }
+    }
+}

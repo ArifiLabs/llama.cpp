@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+#include "ggml-ftq.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -615,6 +616,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ2_NL] = {
         .from_float               = quantize_row_iq2_nl,
         .vec_dot                  = ggml_vec_dot_iq2_nl_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_FTQ] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
@@ -1577,6 +1584,27 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    if (src0->type == GGML_TYPE_FTQ) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+        const int64_t r2 = src1->ne[2] / src0->ne[2];
+        const int64_t r3 = src1->ne[3] / src0->ne[3];
+        for (int64_t i13 = 0; i13 < src1->ne[3]; ++i13) {
+            for (int64_t i12 = 0; i12 < src1->ne[2]; ++i12) {
+                const int64_t i02 = i12 / r2;
+                const int64_t i03 = i13 / r3;
+                const char * s0_ptr = (const char *) src0->data + i02 * src0->nb[2] + i03 * src0->nb[3];
+                const float * x_ptr = (const float *) ((const char *) src1->data + i12 * src1->nb[2] + i13 * src1->nb[3]);
+                float * d_ptr       = (float *) ((char *) dst->data + i12 * dst->nb[2] + i13 * dst->nb[3]);
+                ggml_ftq_mul_mat_f32(
+                    s0_ptr, x_ptr, src1->ne[1], src1->nb[1] / sizeof(float),
+                    d_ptr, dst->nb[1] / sizeof(float), dst->ne[0], params->ith, params->nth);
+            }
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -1923,6 +1951,20 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    if (src0->type == GGML_TYPE_FTQ) {
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+        GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+        ggml_ftq_mul_mat_id_f32(
+            src0->data, src0->nb[2], src0->ne[2],
+            (const float *) src1->data, src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->ne[1],
+            (const int32_t *) ids->data, ids->nb[1] / sizeof(int32_t), ids->ne[0], ids->ne[1],
+            (float *) dst->data, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
+            params->ith, params->nth);
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

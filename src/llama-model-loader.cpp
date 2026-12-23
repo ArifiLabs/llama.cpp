@@ -53,6 +53,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_PQ2_0:        name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128)"; break;
         case LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY: name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128, legacy)"; break;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0:       name = LLAMA_FTYPE_PREFIX "PTQ1_0 - 1.75 bpw ternary (group 128)"; break;
+        case LLAMA_FTYPE_MOSTLY_FTQ:          name = LLAMA_FTYPE_PREFIX "FTQ"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
         // ROCmFPX file types. Named unconditionally, even when
         // GGML_ARIFI_ROCMFPX_FORMATS is OFF: a file may carry the metadata value
@@ -1002,6 +1003,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_PQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ2_0;   break;
             case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
+            case GGML_TYPE_FTQ:     ftype = LLAMA_FTYPE_MOSTLY_FTQ;     break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
 #ifdef GGML_ARIFI_ROCMFPX_FORMATS
             // Taken-from: charlie12345/ROCmFPX@3edc3d31e (src/llama-model-loader.cpp).
@@ -1024,7 +1026,7 @@ llama_model_loader::llama_model_loader(
 
         {
             uint32_t ftype_val = 0;
-            if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false)) {
+            if (get_key(LLM_KV_GENERAL_FILE_TYPE, ftype_val, false) && ftype_val != LLAMA_FTYPE_GUESSED) {
                 ftype = (llama_ftype) ftype_val;
             }
         }
@@ -1717,7 +1719,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
+    if ((flags & TENSOR_ALLOW_RESHAPE) && t_meta.type != GGML_TYPE_FTQ) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             if (dim == 0) {
