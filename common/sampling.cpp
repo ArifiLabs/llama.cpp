@@ -1021,16 +1021,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(
         int32_t                  fork_depth,
         int                    & winning_branch,
         bool                     grammar_first) {
-    GGML_ASSERT(draft_0.size() == draft_1.size());
+    GGML_ASSERT(!draft_1.empty() && draft_1.size() <= draft_0.size());
     GGML_ASSERT(idxs_0.size() == draft_0.size() + 1 && idxs_1.size() == draft_1.size() + 1);
-    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_0.size());
+    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_1.size());
 
     winning_branch = 0;
     std::vector<llama_token> result;
     result.reserve(idxs_0.size());
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
-    const size_t n = draft_0.size();
     const size_t d = (size_t) fork_depth;
 
     size_t i = 0;
@@ -1039,7 +1038,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs_0[i], grammar_first);
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
-        if (draft_0[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < n)) {
+        if (draft_0[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft_0.size())) {
             return result;
         }
     }
@@ -1049,7 +1048,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs_0[d], grammar_first);
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
-        if (llama_vocab_is_eog(vocab, id) && d + 1 < n) {
+        if (llama_vocab_is_eog(vocab, id) && d + 1 < draft_0.size()) {
             return result;
         }
         if (id == draft_0[d]) {
@@ -1061,18 +1060,19 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(
         }
     }
 
-    // 3. Continue verifying the winning branch [d+1 .. n-1] + bonus at n
+    // 3. Continue verifying the winning branch [d+1 .. w_n-1] + bonus at w_n
     const auto & w_idxs  = (winning_branch == 1) ? idxs_1  : idxs_0;
     const auto & w_draft = (winning_branch == 1) ? draft_1 : draft_0;
-    for (i = d + 1; i < n; ++i) {
+    const size_t w_n     = w_draft.size();
+    for (i = d + 1; i < w_n; ++i) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[i], grammar_first);
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
-        if (w_draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < n)) {
+        if (w_draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < w_n)) {
             return result;
         }
     }
-    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[n], grammar_first);
+    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[w_n], grammar_first);
     common_sampler_accept(gsmpl, id, true);
     result.push_back(id);
     return result;
@@ -1090,10 +1090,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
         int32_t                  fork_depth,
         int                    & winning_branch,
         bool                     grammar_first) {
-    GGML_ASSERT(draft_0.size() == draft_1.size());
+    GGML_ASSERT(!draft_1.empty() && draft_1.size() <= draft_0.size());
     GGML_ASSERT(idxs_0.size() == draft_0.size() + 1 && idxs_1.size() == draft_1.size() + 1);
     GGML_ASSERT(draft_0_q.size() == draft_0.size() && draft_1_q.size() == draft_1.size());
-    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_0.size());
+    GGML_ASSERT(fork_depth >= 0 && (size_t) fork_depth < draft_1.size());
 
     winning_branch = 0;
     std::vector<llama_token> result;
@@ -1103,7 +1103,6 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
     std::vector<llama_token_data> residual;
     std::vector<llama_token_data> cand;
 
-    const size_t n = draft_0.size();
     const size_t d = (size_t) fork_depth;
 
     auto verify_linear_step = [&](int idx_tok, llama_token x, const std::vector<llama_token_data> & q, bool & accepted_out) -> llama_token {
@@ -1252,11 +1251,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
         }
     }
 
-    // 3. Continue winning branch [d+1 .. n-1] + bonus
+    // 3. Continue winning branch [d+1 .. w_n-1] + bonus
     const auto & w_idxs  = (winning_branch == 1) ? idxs_1    : idxs_0;
     const auto & w_draft = (winning_branch == 1) ? draft_1   : draft_0;
     const auto & w_q     = (winning_branch == 1) ? draft_1_q : draft_0_q;
-    for (size_t i = d + 1; i < n; ++i) {
+    const size_t w_n     = w_draft.size();
+    for (size_t i = d + 1; i < w_n; ++i) {
         bool acc = false;
         const llama_token id = verify_linear_step(w_idxs[i], w_draft[i], w_q[i], acc);
         common_sampler_accept(gsmpl, id, true);
@@ -1265,7 +1265,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree_rejection(
             return result;
         }
     }
-    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[n], grammar_first);
+    const llama_token id = common_sampler_sample(gsmpl, ctx, w_idxs[w_n], grammar_first);
     common_sampler_accept(gsmpl, id, true);
     result.push_back(id);
     return result;

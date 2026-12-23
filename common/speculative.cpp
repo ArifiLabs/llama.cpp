@@ -2423,8 +2423,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     bool    draft_conf_explicit = false;
     bool    auto_conf      = true; // ArifiLabs v1.2.6: online EMA self-calibrating draft_conf
     bool    use_dp         = false; // UBTree exact Expected-Accepted-Length Bellman DP
-    bool    tree_enabled   = true;  // ArifiLabs v1.3.1: Ocyroe 2-branch optimal tree-spec (pure-attention models; 0 env vars)
-    int32_t tree_branch_len = 3;    // 3 drafts/branch (2x4=8 tokens total -> single BN=8 tile)
+    bool    tree_enabled   = true;  // ArifiLabs v1.3.1: Ocyroe 2-branch shared-prefix optimal tree-spec (pure-attention models; 0 env vars)
+    int32_t tree_branch_len = 3;    // shared-prefix optimal budget: fork_d=0 -> (3,3) = 1+3+3=7; fork_d=1 -> (3,3) = 1+1+2+2=6 (beats L=4 on code!)
     float   tree_gain_min  = 1.04f; // require E_tree > E_lin * tree_gain_min
     float   tree_alt_min   = 0.15f; // require runner-up marginal gain >= 0.15 expected tokens
 
@@ -2778,11 +2778,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
 
-            // ArifiLabs v1.3.1: Ocyroe 2-branch optimal tree-spec extractor (0 extra draft passes — reads same DFlash2 lattice).
+            // ArifiLabs v1.3.1: Ocyroe 2-branch shared-prefix optimal tree-spec extractor (0 extra draft passes).
+            // With shared-prefix multi-seq batching on pure-KV models:
+            //   fork_depth=0 -> primary L_b (4) + alt L_alt=max(2, L_b-1) (3) + 1 shared root = 8 tokens (single BN=8 tile!)
+            //   fork_depth=1 -> primary L_b (4) + alt L_b (4) sharing root + d[0] = 1+1+3+3 = 8 tokens!
             if (tree_enabled && dp.alt_result != nullptr && n_block_tokens >= 4) {
-                const int32_t D   = n_block_tokens - 1;
-                const int32_t K   = selector_top_k;
-                const int32_t L_b = std::min<int32_t>({ D, tree_branch_len, dp.n_max > 0 ? dp.n_max : D });
+                const int32_t D     = n_block_tokens - 1;
+                const int32_t K     = selector_top_k;
+                const int32_t L_b   = std::min<int32_t>({ D, tree_branch_len, dp.n_max > 0 ? dp.n_max : D });
+                const int32_t L_alt = (L_b >= 4) ? (L_b - 1) : L_b; // keeps 1 + L_b + L_alt <= 8 for fork_depth=0
                 if (L_b >= 2 && K >= 2) {
                     if (!sample) {
                         std::vector<float>   tv_next((size_t) K, 0.0f);
@@ -2816,6 +2820,35 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             std::swap(tv_next, tv_cur);
                         }
 
+                        // Exact Bellman values for shorter alt branch L_alt (when L_alt < L_b) at fork_depth=0
+                        std::vector<float>   t_val_at_1_alt = t_val_at_1;
+                        std::vector<int32_t> t_best_k_alt   = t_best_k;
+                        if (L_alt < L_b) {
+                            std::fill(tv_next.begin(), tv_next.end(), 0.0f);
+                            t_best_k_alt.assign((size_t) L_alt * (size_t) K, 0);
+                            for (int32_t t = L_alt - 1; t >= 1; --t) {
+                                const float * row = lattice + (size_t) (beg + t + 1) * n_embd_dec;
+                                for (int32_t p = 0; p < K; ++p) {
+                                    const float * scores = row + K + (size_t) p * K;
+                                    float max_s = scores[0];
+                                    for (int32_t k = 1; k < K; ++k) { if (scores[k] > max_s) { max_s = scores[k]; } }
+                                    float sum = 0.0f;
+                                    for (int32_t k = 0; k < K; ++k) { probs[k] = std::exp(scores[k] - max_s); sum += probs[k]; }
+                                    const float inv_sum = 1.0f / sum;
+                                    int32_t bk = 0;
+                                    float   bv = -1.0f;
+                                    for (int32_t k = 0; k < K; ++k) {
+                                        const float v = (probs[k] * inv_sum) * (1.0f + tv_next[k]);
+                                        if (v > bv) { bv = v; bk = k; }
+                                    }
+                                    tv_cur[p] = bv;
+                                    t_best_k_alt[(size_t) t * K + p] = bk;
+                                }
+                                std::swap(tv_next, tv_cur);
+                            }
+                            t_val_at_1_alt = tv_next;
+                        }
+
                         const float * row0 = lattice + (size_t) (beg + 1) * n_embd_dec;
                         const float * sc0  = row0 + K;
                         float max0 = sc0[0];
@@ -2829,10 +2862,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             const float pk = probs[k] * inv0;
                             const float v  = pk * (1.0f + t_val_at_1[k]);
                             if (v > s0) {
-                                s1 = s0; k1 = k0;
-                                s0 = v;  k0 = k; p_k0 = pk;
-                            } else if (v > s1) {
-                                s1 = v;  k1 = k;
+                                s0 = v; k0 = k; p_k0 = pk;
+                            }
+                        }
+                        for (int32_t k = 0; k < K; ++k) {
+                            if (k == k0) { continue; }
+                            const float pk = probs[k] * inv0;
+                            const float v  = pk * (1.0f + t_val_at_1_alt[k]);
+                            if (v > s1) {
+                                s1 = v; k1 = k;
                             }
                         }
                         const float e_d0 = s0 + std::max(0.0f, s1);
@@ -2872,27 +2910,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             e_tree > (float) lin_expected_acc * tree_gain_min && alt_m >= tree_alt_min) {
                             llama_tokens b0, b1;
                             b0.reserve(L_b);
-                            b1.reserve(L_b);
-                            auto trace_tail = [&](llama_tokens & dst, int32_t start_t, int32_t cur_k) {
-                                for (int32_t t = start_t; t < L_b; ++t) {
+                            b1.reserve(best_d == 0 ? L_alt : L_b);
+                            auto trace_tail = [&](llama_tokens & dst, int32_t start_t, int32_t len, int32_t cur_k, const std::vector<int32_t> & bk_tbl) {
+                                for (int32_t t = start_t; t < len; ++t) {
                                     const float * rw = lattice + (size_t) (beg + t + 1) * n_embd_dec;
                                     dst.push_back((llama_token) rw[cur_k]);
-                                    if (t + 1 < L_b) {
-                                        cur_k = t_best_k[(size_t) (t + 1) * K + cur_k];
+                                    if (t + 1 < len) {
+                                        cur_k = bk_tbl[(size_t) (t + 1) * K + cur_k];
                                     }
                                 }
                             };
                             if (best_d == 0) {
-                                trace_tail(b0, 0, k0);
-                                trace_tail(b1, 0, k1);
+                                trace_tail(b0, 0, L_b,   k0, t_best_k);
+                                trace_tail(b1, 0, L_alt, k1, t_best_k_alt);
                             } else {
                                 const llama_token tok_t1 = (llama_token) row0[k0];
                                 b0.push_back(tok_t1);
                                 b1.push_back(tok_t1);
-                                trace_tail(b0, 1, j0);
-                                trace_tail(b1, 1, j1);
+                                trace_tail(b0, 1, L_b, j0, t_best_k);
+                                trace_tail(b1, 1, L_b, j1, t_best_k);
                             }
-                            if (b0.size() == (size_t) L_b && b1.size() == (size_t) L_b && b0[best_d] != b1[best_d]) {
+                            const size_t exp_b1 = (size_t) (best_d == 0 ? L_alt : L_b);
+                            if (b0.size() == (size_t) L_b && b1.size() == exp_b1 && b0[best_d] != b1[best_d]) {
                                 result            = std::move(b0);
                                 *dp.alt_result    = std::move(b1);
                                 dp.alt_fork_depth = best_d;
@@ -2904,7 +2943,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         float p_x0 = 0.0f;
                         for (const auto & e : q0) { if (e.id == x0) { p_x0 = e.p; break; } }
                         const float rem_mass = 1.0f - p_x0;
-                        const int32_t eff_lb = std::min<int32_t>((int32_t) result.size(), L_b);
+                        const int32_t eff_lb  = std::min<int32_t>((int32_t) result.size(), L_b);
+                        const int32_t eff_alt = std::min<int32_t>(eff_lb, L_alt);
                         if (rem_mass >= 0.25f && eff_lb >= 2) {
                             const float * row0 = lattice + (size_t) (beg + 1) * n_embd_dec;
                             std::vector<llama_token_data> q1;
@@ -2935,7 +2975,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                                     for (int32_t k = 0; k < K; ++k) {
                                         if ((llama_token) row0[k] == (*dp.alt_result)[0]) { pred = k; break; }
                                     }
-                                    for (int32_t i = 2; i <= eff_lb; ++i) {
+                                    for (int32_t i = 2; i <= eff_alt; ++i) {
                                         const float * rw = lattice + (size_t) (beg + i) * n_embd_dec;
                                         const float * sc = rw + K + (size_t) pred * K;
                                         int32_t best_k = (int32_t) std::distance(sc, std::max_element(sc, sc + K));

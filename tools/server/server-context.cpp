@@ -165,6 +165,7 @@ struct server_batch {
         int32_t decision_order = 0;
         int32_t decision_group = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        int32_t id_slot_alt = -1; // optional 2nd shared seq_id for Ocyroe shared-prefix tree verification
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -191,6 +192,14 @@ struct server_batch {
             return false;
         }
         tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
+        return true;
+    }
+
+    bool add_shared(int32_t id_slot, int32_t id_slot_alt, llama_token token, llama_pos pos, bool output, bool is_prompt) {
+        if ((int32_t)tokens.size() >= n_tokens_alloc) {
+            return false;
+        }
+        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt, 0, 0, -1, id_slot_alt });
         return true;
     }
 
@@ -261,6 +270,9 @@ struct server_batch {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
+                if (t.id_slot_alt >= 0) {
+                    view.add_seq(view.size() - 1, t.id_slot_alt);
+                }
             }
             view.tokens.back().decision_order = t.decision_order;
             view.tokens.back().decision_group = t.decision_group;
@@ -715,30 +727,48 @@ struct server_slot {
             auto pos0 = prompt.tokens.pos_next();
             spec_tree_pos0 = pos0;
 
-            spec_i_batch.push_back(batch.size());
-            for (size_t i = 0; i < spec_draft.size(); i++) {
-                spec_i_batch.push_back(batch.size() + (int32_t) i + 1);
-            }
+            const bool use_tree_shared =
+                !spec_draft_alt.empty() &&
+                spec_draft_alt.size() <= spec_draft.size() &&
+                spec_tree_seq_id >= 0 &&
+                spec_alt_fork_depth >= 0 &&
+                (size_t) spec_alt_fork_depth < spec_draft_alt.size();
 
-            add_ok &= batch.add(id, sampled, pos0, true, false);
-            for (size_t i = 0; i < spec_draft.size(); i++) {
-                add_ok &= batch.add(this->id, spec_draft[i], pos0 + (llama_pos) i + 1, true, false);
-            }
-
-            // ArifiLabs v1.3.1: Ocyroe 2-branch tree verification — enqueue equal-length shadow branch on spec_tree_seq_id.
-            // Both branches share [0..pos0-1] via O(1) zero-copy seq_cp; shadow branch skips redundant LM-head on [0..fork_depth].
-            if (!spec_draft_alt.empty() && spec_draft_alt.size() == spec_draft.size() &&
-                spec_tree_seq_id >= 0 && spec_alt_fork_depth >= 0) {
+            if (use_tree_shared) {
+                // ArifiLabs v1.3.1: Ocyroe shared-prefix n=8 tree verification (pure-KV unified seq_ids).
+                // Shared root + shared prefix [0..fork_depth-1] occupy 1 token slot each with {id, spec_tree_seq_id},
+                // freeing 1-2 slots inside n=8 so fork_d=0 fits (4,3) and fork_d=1 fits (4,4)!
                 GGML_ASSERT(spec_i_batch_alt.empty());
                 llama_memory_seq_cp(llama_get_memory(ctx_tgt), id, spec_tree_seq_id, -1, -1);
-                spec_i_batch_alt.push_back(batch.size());
-                for (size_t i = 0; i < spec_draft_alt.size(); i++) {
-                    spec_i_batch_alt.push_back(batch.size() + (int32_t) i + 1);
+
+                const int32_t idx_root = batch.size();
+                spec_i_batch.push_back(idx_root);
+                spec_i_batch_alt.push_back(idx_root);
+                add_ok &= batch.add_shared(id, spec_tree_seq_id, sampled, pos0, true, false);
+
+                for (size_t i = 0; i < (size_t) spec_alt_fork_depth; i++) {
+                    const int32_t idx_sh = batch.size();
+                    spec_i_batch.push_back(idx_sh);
+                    spec_i_batch_alt.push_back(idx_sh);
+                    add_ok &= batch.add_shared(id, spec_tree_seq_id, spec_draft[i], pos0 + (llama_pos) i + 1, true, false);
                 }
-                add_ok &= batch.add(spec_tree_seq_id, sampled, pos0, false, false);
-                for (size_t i = 0; i < spec_draft_alt.size(); i++) {
-                    const bool need_out = ((int32_t) i + 1) > spec_alt_fork_depth;
-                    add_ok &= batch.add(spec_tree_seq_id, spec_draft_alt[i], pos0 + (llama_pos) i + 1, need_out, false);
+                for (size_t i = (size_t) spec_alt_fork_depth; i < spec_draft.size(); i++) {
+                    spec_i_batch.push_back(batch.size());
+                    add_ok &= batch.add(id, spec_draft[i], pos0 + (llama_pos) i + 1, true, false);
+                }
+                for (size_t i = (size_t) spec_alt_fork_depth; i < spec_draft_alt.size(); i++) {
+                    spec_i_batch_alt.push_back(batch.size());
+                    add_ok &= batch.add(spec_tree_seq_id, spec_draft_alt[i], pos0 + (llama_pos) i + 1, true, false);
+                }
+            } else {
+                spec_i_batch.push_back(batch.size());
+                for (size_t i = 0; i < spec_draft.size(); i++) {
+                    spec_i_batch.push_back(batch.size() + (int32_t) i + 1);
+                }
+
+                add_ok &= batch.add(id, sampled, pos0, true, false);
+                for (size_t i = 0; i < spec_draft.size(); i++) {
+                    add_ok &= batch.add(this->id, spec_draft[i], pos0 + (llama_pos) i + 1, true, false);
                 }
             }
         }
@@ -4283,9 +4313,9 @@ private:
             for (server_slot * sptr : drafting) {
                 const auto & dp_out = common_speculative_get_draft_params(spec.get(), sptr->id);
                 if (!sptr->spec_draft_alt.empty() &&
-                    sptr->spec_draft_alt.size() == sptr->spec_draft.size() &&
+                    sptr->spec_draft_alt.size() <= sptr->spec_draft.size() &&
                     dp_out.alt_fork_depth >= 0 &&
-                    dp_out.alt_fork_depth < (int32_t) sptr->spec_draft.size() &&
+                    dp_out.alt_fork_depth < (int32_t) sptr->spec_draft_alt.size() &&
                     (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || sptr->spec_draft.size() <= llama_n_rs_seq(ctx_tgt))) {
                     sptr->spec_alt_fork_depth = dp_out.alt_fork_depth;
                 } else {
