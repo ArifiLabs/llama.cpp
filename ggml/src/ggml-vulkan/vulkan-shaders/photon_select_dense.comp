@@ -278,6 +278,35 @@ void main() {
             }
         }
         barrier();
+    } else if (k_req > 0u && p.head_mode == 2u) {
+        // StrideKV reuse mode: BSCORE (binding 3) holds saved uint32 opened mask [n_blks].
+        // Pass 1 above already opened all partial/sink/local blocks freshly from data_fm;
+        // reopen cached middle blocks strictly capped at k_req so n_kv_max is never exceeded.
+        uint opened_so_far = 0u;
+        for (uint b0 = 0u; b0 < p.n_blks && opened_so_far < k_req; b0 += WG_U) {
+            const uint blk = b0 + tid;
+            const uint want = (blk < p.n_blks && data_opened[om_base + blk] == 0u &&
+                               floatBitsToUint(data_bscore[blk]) == 1u) ? 1u : 0u;
+            const uint sg_inc = subgroupInclusiveAdd(want);
+            if (lane == SG_SIZE - 1u) {
+                s_red_u[sg] = sg_inc;
+            }
+            barrier();
+            uint sg_off = 0u;
+            uint chunk_cnt = 0u;
+            [[unroll]] for (uint s = 0u; s < N_SG; ++s) {
+                const uint sv = s_red_u[s];
+                if (s < sg) {
+                    sg_off += sv;
+                }
+                chunk_cnt += sv;
+            }
+            if (want != 0u && (opened_so_far + sg_off + sg_inc - 1u) < k_req) {
+                data_opened[om_base + blk] = 1u;
+            }
+            opened_so_far += chunk_cnt;
+            barrier();
+        }
     } else if (k_req > 0u) {
         // Step A & B: Equal-weight max-pool of per-block normalized attention mass across all t_cnt tokens
         // in this group, PLUS per-head #1 needle peak preservation (ArifiLabs v1.3.0) so aggressive

@@ -14566,6 +14566,7 @@ static void ggml_vk_photon_free_buffer(const vk_buffer & dev_buf) {
             if (it->second.hull)    ggml_vk_destroy_buffer(it->second.hull);
             if (it->second.s_hull)  ggml_vk_destroy_buffer(it->second.s_hull);
             if (it->second.s_meta)  ggml_vk_destroy_buffer(it->second.s_meta);
+            if (it->second.cached_opened) ggml_vk_destroy_buffer(it->second.cached_opened);
             it = dev->photon_banks.erase(it);
         } else {
             ++it;
@@ -16508,6 +16509,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
         // Flush pending KV invalidations on d_built and s_meta asynchronously on the command buffer
         bool did_clear = false;
+        bool stride_inval_hist = false;
         {
             std::lock_guard<std::mutex> lk(ctx->device->photon_mutex);
             if (photon_bank->need_full_clear) {
@@ -16516,11 +16518,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 photon_bank->need_full_clear = false;
                 photon_bank->inval_ranges.clear();
                 did_clear = true;
+                stride_inval_hist = true;
             } else if (!photon_bank->inval_ranges.empty()) {
                 for (const auto & rg : photon_bank->inval_ranges) {
                     const uint32_t b0 = std::min(rg.first, photon_bank->cap_blks);
                     const uint32_t b1 = std::min(rg.second, photon_bank->cap_blks);
                     if (b1 > b0) {
+                        if (b0 + 4u < photon_n_blks) {
+                            stride_inval_hist = true;
+                        }
                         const uint32_t sb0 = std::min(b0 >> 4u, photon_bank->cap_sblks);
                         const uint32_t sb1 = std::min(CEIL_DIV(b1, 16u), photon_bank->cap_sblks);
                         for (uint32_t s = 0; s < photon_bank->nek3; ++s) {
@@ -16537,6 +16543,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     }
                 }
                 photon_bank->inval_ranges.clear();
+            }
+            if (stride_inval_hist || photon_dense_prefill) {
+                photon_bank->stride_valid = false;
+                photon_bank->stride_step  = 0u;
             }
         }
         if (did_clear) {
@@ -16591,29 +16601,83 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
 
         if (photon_dense) {
-            const uint32_t score_wg_z = use_score_hd128_q4
-                                      ? (CEIL_DIV((uint32_t)neq1, 4u) * (uint32_t)neq3)
-                                      : (uint32_t)(neq1 * neq3);
-            const uint32_t score_base_wgs = (uint32_t)nek2 * score_wg_z;
-            const uint32_t score_splits = std::min<uint32_t>(16u,
-                std::min<uint32_t>(std::max<uint32_t>(1u, CEIL_DIV(photon_n_blks, 8u)),
-                                   std::max<uint32_t>(1u, CEIL_DIV(64u, std::max<uint32_t>(1u, score_base_wgs)))));
-            const vk_op_photon_score_dense_push_constants score_pc = {
-                HSK, photon_n_blks, photon_bank->cap_blks, score_splits,
-                (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
-                (uint32_t)nek2, (uint32_t)nek3,
-                (uint32_t)(nbq1 / sizeof(float)), (uint32_t)(nbq2 / sizeof(float)), (uint32_t)(nbq3 / sizeof(float)),
-                scale,
-            };
-            ggml_vk_dispatch_pipeline(ctx, subctx, photon_score_pipe,
-                                      { q_buf,
-                                        ggml_vk_subbuffer(ctx, photon_bank->ak, 0),
-                                        ggml_vk_subbuffer(ctx, photon_bank->alw, 0),
-                                        ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
-                                        ggml_vk_subbuffer(ctx, photon_bank->hull, 0),
-                                        ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0) },
-                                      score_pc, { score_splits, (uint32_t)nek2, score_wg_z });
-            ggml_vk_sync_buffers(ctx, subctx);
+            static const uint32_t photon_stride_val = [] {
+                const char * s = getenv("GGML_ARIFI_PHOTON_STRIDE");
+                return (s != nullptr && *s != '\0') ? (uint32_t)std::max(0, atoi(s)) : 2u;
+            }();
+            static const uint32_t photon_stride_min_blks = [] {
+                const char * s = getenv("GGML_ARIFI_PHOTON_STRIDE_MIN_BLKS");
+                return (s != nullptr && *s != '\0') ? (uint32_t)std::max(1, atoi(s)) : 512u;
+            }();
+
+            const bool photon_stride_elig =
+                photon_stride_val > 1u &&
+                !ctx->device->disable_fusion &&
+                neq1 <= 16 && neq3 == 1 &&
+                photon_n_blks >= photon_stride_min_blks &&
+                photon_param < 0.999f;
+            bool photon_stride_reuse = false;
+            bool photon_stride_save  = false;
+            if (photon_stride_elig) {
+                const bool can_reuse =
+                    photon_bank->stride_valid &&
+                    photon_bank->cached_opened != nullptr &&
+                    photon_bank->stride_n_blks == photon_n_blks &&
+                    photon_bank->stride_max_open == photon_max_open_blks &&
+                    (photon_bank->stride_step % photon_stride_val) != 0u;
+                if (can_reuse) {
+                    photon_stride_reuse = true;
+                    photon_bank->stride_step++;
+                    static std::atomic<bool> logged_pstride { false };
+                    if (!logged_pstride.exchange(true, std::memory_order_relaxed)) {
+                        fprintf(stderr, "ggml_vulkan: PHOTON StrideKV active (stride=%u, min_blks=%u, n_blks=%u, n_tok=%lld)\n",
+                                photon_stride_val, photon_stride_min_blks, photon_n_blks, (long long)neq1);
+                    }
+                } else {
+                    if (!photon_bank->cached_opened || photon_bank->stride_cap_blks < photon_bank->cap_blks) {
+                        vk_buffer new_co = ggml_vk_create_buffer_device(ctx->device, (size_t)photon_bank->cap_blks * sizeof(uint32_t));
+                        if (photon_bank->cached_opened) {
+                            ggml_vk_destroy_buffer(photon_bank->cached_opened);
+                        }
+                        photon_bank->cached_opened   = std::move(new_co);
+                        photon_bank->stride_cap_blks = photon_bank->cap_blks;
+                    }
+                    photon_stride_save = true;
+                    photon_bank->stride_n_blks   = photon_n_blks;
+                    photon_bank->stride_max_open = photon_max_open_blks;
+                    photon_bank->stride_step     = 1u;
+                    photon_bank->stride_valid    = true;
+                }
+            } else {
+                photon_bank->stride_valid = false;
+                photon_bank->stride_step  = 0u;
+            }
+
+            if (!photon_stride_reuse) {
+                const uint32_t score_wg_z = use_score_hd128_q4
+                                          ? (CEIL_DIV((uint32_t)neq1, 4u) * (uint32_t)neq3)
+                                          : (uint32_t)(neq1 * neq3);
+                const uint32_t score_base_wgs = (uint32_t)nek2 * score_wg_z;
+                const uint32_t score_splits = std::min<uint32_t>(16u,
+                    std::min<uint32_t>(std::max<uint32_t>(1u, CEIL_DIV(photon_n_blks, 8u)),
+                                       std::max<uint32_t>(1u, CEIL_DIV(64u, std::max<uint32_t>(1u, score_base_wgs)))));
+                const vk_op_photon_score_dense_push_constants score_pc = {
+                    HSK, photon_n_blks, photon_bank->cap_blks, score_splits,
+                    (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
+                    (uint32_t)nek2, (uint32_t)nek3,
+                    (uint32_t)(nbq1 / sizeof(float)), (uint32_t)(nbq2 / sizeof(float)), (uint32_t)(nbq3 / sizeof(float)),
+                    scale,
+                };
+                ggml_vk_dispatch_pipeline(ctx, subctx, photon_score_pipe,
+                                          { q_buf,
+                                            ggml_vk_subbuffer(ctx, photon_bank->ak, 0),
+                                            ggml_vk_subbuffer(ctx, photon_bank->alw, 0),
+                                            ggml_vk_subbuffer(ctx, photon_bank->d_built, 0),
+                                            ggml_vk_subbuffer(ctx, photon_bank->hull, 0),
+                                            ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0) },
+                                          score_pc, { score_splits, (uint32_t)nek2, score_wg_z });
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
 
             static const uint32_t photon_head_mode = [] {
                 const char * s = getenv("GGML_ARIFI_PHOTON_HEAD_MAX");
@@ -16629,16 +16693,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 photon_dense_union ? gqa_tok : 1u,
                 sel_groups,
                 photon_local_blks,
-                photon_head_mode,
+                photon_stride_reuse ? 2u : photon_head_mode,
             };
+            const vk_subbuffer bscore_bind = photon_stride_reuse
+                ? ggml_vk_subbuffer(ctx, photon_bank->cached_opened, 0)
+                : ggml_vk_subbuffer(ctx, ctx->photon_bscore_buf, 0);
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_photon_select_dense,
                                       { photon_fm_buf,
                                         ggml_vk_subbuffer(ctx, ctx->photon_hscore_buf, 0),
                                         ggml_vk_subbuffer(ctx, ctx->photon_opened_buf, 0),
-                                        ggml_vk_subbuffer(ctx, ctx->photon_bscore_buf, 0),
+                                        bscore_bind,
                                         indices_buf },
                                       sel_pc, { sel_groups, 1u, (uint32_t)neq3 });
             ggml_vk_sync_buffers(ctx, subctx);
+
+            if (photon_stride_save && photon_bank->cached_opened != nullptr) {
+                // Save group 0 (anchored on the verified token tok0, never the unverified speculative tail!)
+                const uint64_t cpy_sz = (uint64_t)photon_n_blks * sizeof(uint32_t);
+                if (cpy_sz > 0 && cpy_sz <= photon_bank->cached_opened->size) {
+                    subctx->s->buffer->buf.copyBuffer(ctx->photon_opened_buf->buffer, photon_bank->cached_opened->buffer,
+                        { vk::BufferCopy{ 0, 0, cpy_sz } });
+                }
+            }
         }
     }
 
@@ -34833,6 +34909,7 @@ vk_device_struct::~vk_device_struct() {
             if (kv.second.hull)    ggml_vk_destroy_buffer(kv.second.hull);
             if (kv.second.s_hull)  ggml_vk_destroy_buffer(kv.second.s_hull);
             if (kv.second.s_meta)  ggml_vk_destroy_buffer(kv.second.s_meta);
+            if (kv.second.cached_opened) ggml_vk_destroy_buffer(kv.second.cached_opened);
         }
         photon_banks.clear();
     }

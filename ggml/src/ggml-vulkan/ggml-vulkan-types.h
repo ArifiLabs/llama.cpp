@@ -863,11 +863,17 @@ struct vk_photon_bank {
     vk_buffer hull;
     vk_buffer s_hull;
     vk_buffer s_meta;
+    vk_buffer cached_opened;
     uint32_t cap_blks  = 0;
     uint32_t cap_sblks = 0;
     uint32_t HD        = 0;
     uint32_t nek2      = 0;
     uint32_t nek3      = 0;
+    uint32_t stride_cap_blks = 0;
+    uint32_t stride_n_blks   = 0;
+    uint32_t stride_max_open = 0;
+    uint32_t stride_step     = 0;
+    bool     stride_valid    = false;
     bool     need_full_clear = true;
     std::vector<std::pair<uint32_t, uint32_t>> inval_ranges;
 };
