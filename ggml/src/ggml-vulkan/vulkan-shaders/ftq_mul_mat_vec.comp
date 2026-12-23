@@ -43,8 +43,107 @@ layout(push_constant) uniform parameter {
 
 shared uint  sh_cw[WY][24];
 shared float sh_red[WY][16];
+#if N_MAX == 1
+shared uint  sh_lut[1024];
+#endif
 
-// Decode 8 states (16 weights) using fast batched built-in LUT loads + overlapped fine refinement.
+// Decode 8 states (16 weights) using 4-cycle LDS LUT cache + overlapped fine refinement.
+#if N_MAX == 1
+#define FTQ_LUT_LOAD(HVAL) (use_sh_lut ? sh_lut[((HVAL) >> lshift) & lmask] : data_lut[lbase + (((HVAL) >> lshift) & lmask)])
+#define FTQ_ACCUM_8PAIRS(ST0, ST1, ST2, ST3, ST4, ST5, ST6, ST7) \
+    if (!h.custom_lut) { \
+        uint h0 = (ST0) * 0x61C88647u; uint ph0 = FTQ_LUT_LOAD(h0) ^ (h0 & 0x80008000u); \
+        uint h1 = (ST1) * 0x61C88647u; uint ph1 = FTQ_LUT_LOAD(h1) ^ (h1 & 0x80008000u); \
+        uint h2 = (ST2) * 0x61C88647u; uint ph2 = FTQ_LUT_LOAD(h2) ^ (h2 & 0x80008000u); \
+        uint h3 = (ST3) * 0x61C88647u; uint ph3 = FTQ_LUT_LOAD(h3) ^ (h3 & 0x80008000u); \
+        uint h4 = (ST4) * 0x61C88647u; uint ph4 = FTQ_LUT_LOAD(h4) ^ (h4 & 0x80008000u); \
+        uint h5 = (ST5) * 0x61C88647u; uint ph5 = FTQ_LUT_LOAD(h5) ^ (h5 & 0x80008000u); \
+        uint h6 = (ST6) * 0x61C88647u; uint ph6 = FTQ_LUT_LOAD(h6) ^ (h6 & 0x80008000u); \
+        uint h7 = (ST7) * 0x61C88647u; uint ph7 = FTQ_LUT_LOAD(h7) ^ (h7 & 0x80008000u); \
+        vec2 w0 = unpackHalf2x16(ph0); vec2 w1 = unpackHalf2x16(ph1); \
+        vec2 w2 = unpackHalf2x16(ph2); vec2 w3 = unpackHalf2x16(ph3); \
+        vec2 w4 = unpackHalf2x16(ph4); vec2 w5 = unpackHalf2x16(ph5); \
+        vec2 w6 = unpackHalf2x16(ph6); vec2 w7 = unpackHalf2x16(ph7); \
+        if (col0 + 16u <= K_lim) { \
+            uint xb = x_batch_base + col0; \
+            float x0  = data_src1[xb +  0u]; float x1  = data_src1[xb +  1u]; \
+            float x2  = data_src1[xb +  2u]; float x3  = data_src1[xb +  3u]; \
+            float x4  = data_src1[xb +  4u]; float x5  = data_src1[xb +  5u]; \
+            float x6  = data_src1[xb +  6u]; float x7  = data_src1[xb +  7u]; \
+            float x8  = data_src1[xb +  8u]; float x9  = data_src1[xb +  9u]; \
+            float x10 = data_src1[xb + 10u]; float x11 = data_src1[xb + 11u]; \
+            float x12 = data_src1[xb + 12u]; float x13 = data_src1[xb + 13u]; \
+            float x14 = data_src1[xb + 14u]; float x15 = data_src1[xb + 15u]; \
+            float a0 = fma(w0.x, x0,  w0.y * x1);  float a1 = fma(w1.x, x2,  w1.y * x3); \
+            float a2 = fma(w2.x, x4,  w2.y * x5);  float a3 = fma(w3.x, x6,  w3.y * x7); \
+            float a4 = fma(w4.x, x8,  w4.y * x9);  float a5 = fma(w5.x, x10, w5.y * x11); \
+            float a6 = fma(w6.x, x12, w6.y * x13); float a7 = fma(w7.x, x14, w7.y * x15); \
+            acc[0] += ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7)); \
+            if (fb == 2u) { \
+                acc_x += (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) \
+                       + (((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15))); \
+                float f0 = fma(float((b2 >>  0u) & 3u), x0,  float((b2 >>  2u) & 3u) * x1); \
+                float f1 = fma(float((b2 >>  4u) & 3u), x2,  float((b2 >>  6u) & 3u) * x3); \
+                float f2 = fma(float((b2 >>  8u) & 3u), x4,  float((b2 >> 10u) & 3u) * x5); \
+                float f3 = fma(float((b2 >> 12u) & 3u), x6,  float((b2 >> 14u) & 3u) * x7); \
+                float f4 = fma(float((b2 >> 16u) & 3u), x8,  float((b2 >> 18u) & 3u) * x9); \
+                float f5 = fma(float((b2 >> 20u) & 3u), x10, float((b2 >> 22u) & 3u) * x11); \
+                float f6 = fma(float((b2 >> 24u) & 3u), x12, float((b2 >> 26u) & 3u) * x13); \
+                float f7 = fma(float((b2 >> 28u) & 3u), x14, float((b2 >> 30u) & 3u) * x15); \
+                acc_f += ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7)); \
+            } else if (fb == 3u) { \
+                acc_x += (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) \
+                       + (((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15))); \
+                float f0 = fma(float(((b2 >>  0u) & 3u) | (((b1 >>  0u) & 1u) << 2)), x0,  float(((b2 >>  2u) & 3u) | (((b1 >>  1u) & 1u) << 2)) * x1); \
+                float f1 = fma(float(((b2 >>  4u) & 3u) | (((b1 >>  2u) & 1u) << 2)), x2,  float(((b2 >>  6u) & 3u) | (((b1 >>  3u) & 1u) << 2)) * x3); \
+                float f2 = fma(float(((b2 >>  8u) & 3u) | (((b1 >>  4u) & 1u) << 2)), x4,  float(((b2 >> 10u) & 3u) | (((b1 >>  5u) & 1u) << 2)) * x5); \
+                float f3 = fma(float(((b2 >> 12u) & 3u) | (((b1 >>  6u) & 1u) << 2)), x6,  float(((b2 >> 14u) & 3u) | (((b1 >>  7u) & 1u) << 2)) * x7); \
+                float f4 = fma(float(((b2 >> 16u) & 3u) | (((b1 >>  8u) & 1u) << 2)), x8,  float(((b2 >> 18u) & 3u) | (((b1 >>  9u) & 1u) << 2)) * x9); \
+                float f5 = fma(float(((b2 >> 20u) & 3u) | (((b1 >> 10u) & 1u) << 2)), x10, float(((b2 >> 22u) & 3u) | (((b1 >> 11u) & 1u) << 2)) * x11); \
+                float f6 = fma(float(((b2 >> 24u) & 3u) | (((b1 >> 12u) & 1u) << 2)), x12, float(((b2 >> 26u) & 3u) | (((b1 >> 13u) & 1u) << 2)) * x13); \
+                float f7 = fma(float(((b2 >> 28u) & 3u) | (((b1 >> 14u) & 1u) << 2)), x14, float(((b2 >> 30u) & 3u) | (((b1 >> 15u) & 1u) << 2)) * x15); \
+                acc_f += ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7)); \
+            } else if (fb > 0u) { \
+                acc_x += (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) \
+                       + (((x8 + x9) + (x10 + x11)) + ((x12 + x13) + (x14 + x15))); \
+                float f0 = fma(float(ftq_extract_fine_code(fb,  0u, b4_lo, b4_hi, b2, b1)), x0,  float(ftq_extract_fine_code(fb,  1u, b4_lo, b4_hi, b2, b1)) * x1); \
+                float f1 = fma(float(ftq_extract_fine_code(fb,  2u, b4_lo, b4_hi, b2, b1)), x2,  float(ftq_extract_fine_code(fb,  3u, b4_lo, b4_hi, b2, b1)) * x3); \
+                float f2 = fma(float(ftq_extract_fine_code(fb,  4u, b4_lo, b4_hi, b2, b1)), x4,  float(ftq_extract_fine_code(fb,  5u, b4_lo, b4_hi, b2, b1)) * x5); \
+                float f3 = fma(float(ftq_extract_fine_code(fb,  6u, b4_lo, b4_hi, b2, b1)), x6,  float(ftq_extract_fine_code(fb,  7u, b4_lo, b4_hi, b2, b1)) * x7); \
+                float f4 = fma(float(ftq_extract_fine_code(fb,  8u, b4_lo, b4_hi, b2, b1)), x8,  float(ftq_extract_fine_code(fb,  9u, b4_lo, b4_hi, b2, b1)) * x9); \
+                float f5 = fma(float(ftq_extract_fine_code(fb, 10u, b4_lo, b4_hi, b2, b1)), x10, float(ftq_extract_fine_code(fb, 11u, b4_lo, b4_hi, b2, b1)) * x11); \
+                float f6 = fma(float(ftq_extract_fine_code(fb, 12u, b4_lo, b4_hi, b2, b1)), x12, float(ftq_extract_fine_code(fb, 13u, b4_lo, b4_hi, b2, b1)) * x13); \
+                float f7 = fma(float(ftq_extract_fine_code(fb, 14u, b4_lo, b4_hi, b2, b1)), x14, float(ftq_extract_fine_code(fb, 15u, b4_lo, b4_hi, b2, b1)) * x15); \
+                acc_f += ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7)); \
+            } \
+        } else { \
+            if (fb > 0u) { \
+                w0.x += fma(fdelta, float(ftq_extract_fine_code(fb,  0u, b4_lo, b4_hi, b2, b1)), fbias); w0.y += fma(fdelta, float(ftq_extract_fine_code(fb,  1u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w1.x += fma(fdelta, float(ftq_extract_fine_code(fb,  2u, b4_lo, b4_hi, b2, b1)), fbias); w1.y += fma(fdelta, float(ftq_extract_fine_code(fb,  3u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w2.x += fma(fdelta, float(ftq_extract_fine_code(fb,  4u, b4_lo, b4_hi, b2, b1)), fbias); w2.y += fma(fdelta, float(ftq_extract_fine_code(fb,  5u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w3.x += fma(fdelta, float(ftq_extract_fine_code(fb,  6u, b4_lo, b4_hi, b2, b1)), fbias); w3.y += fma(fdelta, float(ftq_extract_fine_code(fb,  7u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w4.x += fma(fdelta, float(ftq_extract_fine_code(fb,  8u, b4_lo, b4_hi, b2, b1)), fbias); w4.y += fma(fdelta, float(ftq_extract_fine_code(fb,  9u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w5.x += fma(fdelta, float(ftq_extract_fine_code(fb, 10u, b4_lo, b4_hi, b2, b1)), fbias); w5.y += fma(fdelta, float(ftq_extract_fine_code(fb, 11u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w6.x += fma(fdelta, float(ftq_extract_fine_code(fb, 12u, b4_lo, b4_hi, b2, b1)), fbias); w6.y += fma(fdelta, float(ftq_extract_fine_code(fb, 13u, b4_lo, b4_hi, b2, b1)), fbias); \
+                w7.x += fma(fdelta, float(ftq_extract_fine_code(fb, 14u, b4_lo, b4_hi, b2, b1)), fbias); w7.y += fma(fdelta, float(ftq_extract_fine_code(fb, 15u, b4_lo, b4_hi, b2, b1)), fbias); \
+            } \
+            FTQ_DOT_TAIL_16(w0, w1, w2, w3, w4, w5, w6, w7) \
+        } \
+    } else { \
+        uint sts[8] = uint[8](ST0, ST1, ST2, ST3, ST4, ST5, ST6, ST7); \
+        for (uint i = 0u; i < 8u; ++i) { \
+            vec2 wp = ftq_emit_pair(sts[i], h); \
+            if (fb > 0u) { \
+                wp.x += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i,      b4_lo, b4_hi, b2, b1)), fbias); \
+                wp.y += fma(fdelta, float(ftq_extract_fine_code(fb, 2u * i + 1u, b4_lo, b4_hi, b2, b1)), fbias); \
+            } \
+            uint c_even = col0 + 2u * i; \
+            bool ok0 = (c_even < K_lim); \
+            bool ok1 = (c_even + 1u < K_lim); \
+            FTQ_DOT_PAIR_CHECKED(wp, c_even, ok0, ok1) \
+        } \
+    }
+#else
 #define FTQ_ACCUM_8PAIRS(ST0, ST1, ST2, ST3, ST4, ST5, ST6, ST7) \
     if (!h.custom_lut) { \
         uint h0 = (ST0) * 0x61C88647u; uint ph0 = data_lut[lbase + ((h0 >> lshift) & lmask)] ^ (h0 & 0x80008000u); \
@@ -106,6 +205,7 @@ shared float sh_red[WY][16];
             FTQ_DOT_PAIR_CHECKED(wp, c_even, ok0, ok1) \
         } \
     }
+#endif
 
 #if N_MAX == 1
 #define FTQ_DOT_FULL_16(W0, W1, W2, W3, W4, W5, W6, W7) \
@@ -210,10 +310,27 @@ void main() {
     uint lshift = h.lut_shift;
     uint lmask  = h.lut_mask;
 
+#if N_MAX == 1
+    bool use_sh_lut = !h.custom_lut && (tpr >= 64u);
+    if (use_sh_lut) {
+        uint tid    = wy * 16u + r;
+        uint stride = uint(WY) * 16u;
+        uint n_ent  = lmask + 1u;
+        for (uint i = tid; i < n_ent; i += stride) {
+            sh_lut[i] = data_lut[lbase + i];
+        }
+        barrier();
+    }
+#endif
+
     float acc[N_MAX];
     for (uint n = 0u; n < N_MAX; ++n) {
         acc[n] = 0.0;
     }
+#if N_MAX == 1
+    float acc_f = 0.0;
+    float acc_x = 0.0;
+#endif
 
     uint x_batch_base = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
     uint K_lim = p.K;
@@ -371,6 +488,9 @@ void main() {
     uint d_batch_base = b12 * p.dst_nb2 + p.n_base * p.dst_nb1;
 
 #if N_MAX == 1
+    if (fb > 0u) {
+        acc[0] = fma(fdelta, acc_f, fma(fbias, acc_x, acc[0]));
+    }
     sh_red[wy][r] = acc[0];
     barrier();
     if (wy == 0u && gr < out_M) {

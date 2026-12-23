@@ -252,7 +252,8 @@ int main(int argc, char ** argv) {
             char lbl[128];
             snprintf(lbl, sizeof(lbl), "MUL_MAT_ID %s (s1=%d)", mt.nm, mt.s1_ne1);
             for (int n : {1, 2, 5, 8, 128}) {
-                float tol = (n == 1) ? 2e-4f : 6e-3f;
+                // blk.1 uses hardware INT8 DP4A + Q8_1_X4 for all N >= 1 (rel_l2 ~3.8e-3); blk.0 uses FP32 direct (~3e-7)
+                float tol = (strncmp(mt.nm, "blk.1.", 6) == 0) ? 6e-3f : 2e-4f;
                 all_ok &= run_graph_pair(cpu, gpu, t, raw.data(), raw.size(), lbl, 2, n, mt.s1_ne1, tol);
             }
         }

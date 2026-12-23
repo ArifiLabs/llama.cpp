@@ -13079,10 +13079,10 @@ static void ggml_vk_ftq_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
     const bool rot_out       = (ftq_flags & GGML_FTQ_FLAG_ROT_OUT_128) != 0u;
     const bool is_dual_src_pass2 = (dst->src[3] != nullptr && dst->view_src == dst->src[3]);
 
-    // Hardware INT8 DP4A (dotPacked4x8EXT + Q8_1_X4) fast path for INT8_1024 nc=32 fb=0 MoE tensors (N >= 2):
+    // Hardware INT8 DP4A (dotPacked4x8EXT + Q8_1_X4) fast path for INT8_1024 nc=32 fb=0 MoE tensors (N >= 1):
     // 4x fewer activation reads + 4 MACs/clock, zero 536MB F16 dequant writeback even at N=512 prefill!
     const bool use_dp4a =
-        n_tokens >= 2u &&
+        n_tokens >= 1u &&
         ctx->device->pipeline_ftq_mul_mat_id_dp4a_dir != nullptr &&
         ctx->device->pipeline_ftq_mul_mat_id_dp4a_grp != nullptr &&
         ctx->device->pipeline_quantize_q8_1_x4 != nullptr &&
