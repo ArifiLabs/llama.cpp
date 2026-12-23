@@ -1474,8 +1474,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k, bool by_order, bool k_only = false) :
-        mctx(mctx), kpool(kpool), top_k(top_k), by_order(by_order), k_only(k_only) {}
+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t top_k, bool by_order,
+                          bool k_only = false, bool stride_causal = false, bool decode_all_out = false) :
+        mctx(mctx), kpool(kpool), top_k(top_k), by_order(by_order), k_only(k_only),
+        stride_causal(stride_causal), decode_all_out(decode_all_out) {}
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -1484,6 +1486,17 @@ public:
                               ubatch, new_pool_pos);
         if (prefix_mask) {
             mctx->set_input_kpool_prefix_mask(prefix_mask, ubatch);
+        }
+        if (!sel_nodes.empty()) {
+            const bool stride_ok = stride_causal && decode_all_out &&
+                                   ubatch->n_seqs_unq == 1 && ubatch->n_tokens <= 16 &&
+                                   pool_mask != nullptr && pool_mask->type == GGML_TYPE_F16;
+            const int32_t stride_meta = stride_ok ? (1 | ((int32_t) ubatch->seq_id_unq[0] << 1)) : 0;
+            const int32_t stride_pos0 = (ubatch->n_tokens > 0 && ubatch->pos != nullptr) ? (int32_t) ubatch->pos[0] : -1;
+            for (ggml_tensor * sel : sel_nodes) {
+                sel->op_params[1] = stride_meta;
+                sel->op_params[2] = stride_pos0;
+            }
         }
     }
 
@@ -1517,6 +1530,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= pool_stride       == mctx->get_kpool_stride();
+        res &= decode_all_out    == (params.n_outputs == params.ubatch.n_tokens);
 
         return res;
     }
@@ -1537,6 +1551,9 @@ public:
     const uint32_t top_k;
     const bool     by_order;
     const bool     k_only;
+    const bool     stride_causal;
+    const bool     decode_all_out;
+    std::vector<ggml_tensor *> sel_nodes;
     llama_memory_hybrid_idx_context::kpool_stride pool_stride;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
@@ -1567,7 +1584,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const bool want_prefix = hparams.indexer_kpool_by_order && cparams.causal_attn &&
                              n_pool > 0 && n_pool - 1 <= top_k_eff / kpool;
 
-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, top_k_eff, hparams.indexer_kpool_by_order, k_only);
+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, top_k_eff, hparams.indexer_kpool_by_order, k_only,
+                                                       cparams.causal_attn, n_outputs == n_tokens);
 
     inp->k_idxs      = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->n_kv        = mctx_idx->get_n_kv();
@@ -1729,6 +1747,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                                  (cparams.auto_ftki || n_tokens <= 16 || inp_kpool->n_kv >= 2 * inp_kpool->n_sel);
         if (use_i32_sel) {
             ggml_tensor * sel = ggml_top_k_indices(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_sel, n_tokens] I32
+            inp_kpool->sel_nodes.push_back(sel);
             res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
             cb(sel, "indexer_sel", il);
 

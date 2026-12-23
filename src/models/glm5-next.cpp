@@ -230,12 +230,25 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
 // K-pool indexer inputs
 class llama_model_glm5_next::llm_graph_input_kpool : public llm_graph_input_i {
 public:
-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool,
+                          bool stride_causal = false, bool decode_all_out = false) :
+        mctx(mctx), kpool(kpool), stride_causal(stride_causal), decode_all_out(decode_all_out) {}
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        if (!sel_nodes.empty()) {
+            const bool stride_ok = stride_causal && decode_all_out &&
+                                   ubatch->n_seqs_unq == 1 && ubatch->n_tokens <= 16 &&
+                                   pool_mask != nullptr && pool_mask->type == GGML_TYPE_F16;
+            const int32_t stride_meta = stride_ok ? (1 | ((int32_t) ubatch->seq_id_unq[0] << 1)) : 0;
+            const int32_t stride_pos0 = (ubatch->n_tokens > 0 && ubatch->pos != nullptr) ? (int32_t) ubatch->pos[0] : -1;
+            for (ggml_tensor * sel : sel_nodes) {
+                sel->op_params[1] = stride_meta;
+                sel->op_params[2] = stride_pos0;
+            }
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -256,6 +269,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
         res &= pool_stride       == mctx->get_kpool_stride();
+        res &= decode_all_out    == (params.n_outputs == params.ubatch.n_tokens);
 
         return res;
     }
@@ -272,6 +286,9 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    const bool stride_causal;
+    const bool decode_all_out;
+    std::vector<ggml_tensor *> sel_nodes;
     llama_memory_hybrid_idx_context::kpool_stride pool_stride;
     uint32_t n_new = 0;
     uint32_t n_sel = 0;
@@ -289,7 +306,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     // change shape every kpool tokens
     const uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
 
-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, cparams.causal_attn, n_outputs == n_tokens);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
@@ -984,6 +1001,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
             if (cparams.fused_top_k_indices && cparams.flash_attn) {
                 ggml_tensor * sel = ggml_top_k_indices(ctx0, n_kv, top_k, score, inp_kpool->pool_idxs, tail); // [n_sel, n_tokens] I32
+                inp_kpool->sel_nodes.push_back(sel);
                 res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
                 cb(sel, "indexer_sel", il);
 

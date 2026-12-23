@@ -115,6 +115,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-vulkan-shaders.hpp"
+#include <unordered_set>
 
 #if !defined(VK_KHR_shader_bfloat16)
 
@@ -841,6 +842,19 @@ static constexpr std::array<ggml_type, 11> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+struct vk_qsa_stride_entry {
+    vk_buffer saved_topk;
+    uint32_t  cap_elems      = 0;
+    uint32_t  saved_n_top    = 0;
+    uint32_t  saved_n_pool   = 0;
+    uint32_t  saved_n_kv     = 0;
+    uint32_t  saved_n_tokens = 0;
+    int32_t   saved_seq_id   = -1;
+    int32_t   saved_pos0     = -1;
+    uint32_t  step           = 0;
+    bool      valid          = false;
+};
+
 struct vk_photon_bank {
     vk_buffer ak;
     vk_buffer av;
@@ -1481,6 +1495,9 @@ struct vk_device_struct {
     std::mutex photon_mutex;
     std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_photon_bank> photon_banks;
 
+    std::mutex qsa_stride_mutex;
+    std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_qsa_stride_entry> qsa_stride_entries;
+
     std::mutex kv_tail_mutex;
     std::map<std::pair<const vk_buffer_struct *, uint64_t>, vk_kv_tail_bank> kv_tail_banks;
     std::atomic<uint32_t> kv_tail_count { 0 };
@@ -2059,6 +2076,22 @@ struct ggml_backend_vk_context {
                                           VK_PREPASS_SKIP_MOE_WSUM_SHEXP |
                                           VK_PREPASS_SKIP_FWHT_SIGNED,
     };
+    struct qsa_stride_triplet {
+        const ggml_tensor * li_node;
+        const ggml_tensor * topk_node;
+        const ggml_tensor * sel_node;
+    };
+    struct qsa_stride_action {
+        bool                  reuse = false;
+        vk_qsa_stride_entry * entry = nullptr;
+        uint32_t              pick_row = 0;
+        uint32_t              n_recent = 4;
+        const ggml_tensor *   pool_mask = nullptr;
+    };
+    std::vector<qsa_stride_triplet>                            qsa_stride_triplets;
+    std::unordered_set<const ggml_tensor *>                    qsa_stride_skip_nodes;
+    std::unordered_map<const ggml_tensor *, qsa_stride_action> qsa_stride_actions;
+
     struct prepass_cache_slot {
         std::unordered_map<const ggml_tensor *, gdn_bank_fusion>        gdn_bank;
         std::unordered_map<const ggml_tensor *, gdn_prologue_fusion>    gdn_prologue;
@@ -2070,6 +2103,7 @@ struct ggml_backend_vk_context {
         std::unordered_map<const ggml_tensor *, dflash2_conv_fusion>    dflash2_conv;
         std::unordered_map<const ggml_tensor *, moe_wsum_shexp_fusion>  moe_wsum_shexp;
         std::unordered_map<const ggml_tensor *, fwht_signed_fusion>     fwht_signed;
+        std::vector<qsa_stride_triplet>                                 qsa_stride_triplets;
         std::vector<uint16_t>            node_flags;
         std::vector<const ggml_tensor *> ptrs;
         uint64_t h1 {};

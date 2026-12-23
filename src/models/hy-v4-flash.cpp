@@ -662,8 +662,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_hc_head(
 // the pools of the indexer, incrementally cached in kv_pool when available (fallback: full rebuild)
 class llama_model_hy_v4_flash::llm_graph_input_pool : public llm_graph_input_i {
 public:
-    llm_graph_input_pool(const llama_kv_cache_dsa_context * mctx_dsa, uint32_t kpool) :
-        mctx_dsa(mctx_dsa), mctx(mctx_dsa->get_lid()), kpool(kpool) {}
+    llm_graph_input_pool(const llama_kv_cache_dsa_context * mctx_dsa, uint32_t kpool,
+                         bool stride_causal = false, bool decode_all_out = false) :
+        mctx_dsa(mctx_dsa), mctx(mctx_dsa->get_lid()), kpool(kpool),
+        stride_causal(stride_causal), decode_all_out(decode_all_out) {}
     virtual ~llm_graph_input_pool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -672,6 +674,17 @@ public:
                     new_pool_idxs, new_pool_pos, new_pool_slots, ubatch, kpool);
         } else {
             mctx->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, kpool);
+        }
+        if (!sel_nodes.empty()) {
+            const bool stride_ok = stride_causal && decode_all_out &&
+                                   ubatch->n_seqs_unq == 1 && ubatch->n_tokens <= 16 &&
+                                   pool_mask != nullptr && pool_mask->type == GGML_TYPE_F16;
+            const int32_t stride_meta = stride_ok ? (1 | ((int32_t) ubatch->seq_id_unq[0] << 1)) : 0;
+            const int32_t stride_pos0 = (ubatch->n_tokens > 0 && ubatch->pos != nullptr) ? (int32_t) ubatch->pos[0] : -1;
+            for (ggml_tensor * sel : sel_nodes) {
+                sel->op_params[1] = stride_meta;
+                sel->op_params[2] = stride_pos0;
+            }
         }
     }
 
@@ -686,6 +699,7 @@ public:
             const uint32_t n_dirty = mctx_dsa->count_kpool_dirty(params.ubatch, kpool);
             res &= (int64_t) n_dirty <= new_pool_slots->ne[0];
         }
+        res &= decode_all_out == (params.n_outputs == params.ubatch.n_tokens);
         return res;
     }
 
@@ -712,6 +726,9 @@ public:
     const llama_kv_cache_dsa_context * mctx_dsa;
     const llama_kv_cache_context     * mctx;
     const uint32_t kpool;
+    const bool stride_causal;
+    const bool decode_all_out;
+    std::vector<ggml_tensor *> sel_nodes;
 };
 
 llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::build_inp_pool(
@@ -722,7 +739,7 @@ llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::
     const uint32_t kpool  = hparams.indexer_kpool;
     const int64_t  n_pool = llm_graph_input_pool::n_pool(mctx_lid, cparams.n_seq_max, kpool);
 
-    auto inp = std::make_unique<llm_graph_input_pool>(mctx_dsa, kpool);
+    auto inp = std::make_unique<llm_graph_input_pool>(mctx_dsa, kpool, cparams.causal_attn, n_outputs == n_tokens);
 
     inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
@@ -881,6 +898,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     if (cparams.fused_top_k_mask) {
         if (cparams.fused_top_k_indices && cparams.flash_attn) {
             ggml_tensor * sel = ggml_top_k_indices(ctx0, n_kv, top_k, score, inp_pool->pool_idxs, tail);
+            inp_pool->sel_nodes.push_back(sel);
             res->add_fused_node({LLM_FUSED_OP_TOP_K_INDICES, sel, il});
             cb(sel, "indexer_sel", il);
 

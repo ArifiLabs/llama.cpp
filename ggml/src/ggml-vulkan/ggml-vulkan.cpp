@@ -12597,9 +12597,24 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const ggml_backend_vk_context::qsa_stride_action * stride_act = nullptr;
+    if (is_indices && !ctx->qsa_stride_actions.empty()) {
+        auto it = ctx->qsa_stride_actions.find(dst);
+        if (it != ctx->qsa_stride_actions.end()) {
+            stride_act = &it->second;
+        }
+    }
+
+    const bool stride_reuse = (stride_act != nullptr && stride_act->reuse &&
+                               stride_act->entry != nullptr && stride_act->entry->saved_topk != nullptr &&
+                               stride_act->pool_mask != nullptr);
+    const vk_subbuffer k_buf = stride_reuse
+        ? ggml_vk_subbuffer(ctx, stride_act->entry->saved_topk, 0)
+        : ggml_vk_tensor_subbuffer(ctx, top_k, true);
     const vk_subbuffer m_buf = is_indices ? k_buf : ggml_vk_tensor_subbuffer(ctx, mask, true);
-    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
+    const vk_subbuffer s_buf = stride_reuse
+        ? ggml_vk_tensor_subbuffer(ctx, stride_act->pool_mask, true)
+        : (score ? ggml_vk_tensor_subbuffer(ctx, score, true) : k_buf);
     const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
     const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
@@ -12611,11 +12626,11 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         (uint32_t)(blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv),
         blocks ? (uint32_t)blocks->ne[0] : 0,
         extra  ? (uint32_t)extra->ne[0]  : 0,
-        score  ? 1u : 0u,
+        stride_reuse ? 2u : (score ? 1u : 0u),
         is_indices ? (uint32_t)dst->ne[0] : (dst->type == GGML_TYPE_F16 ? 0xFC00u : 0xFF800000u),
         (uint32_t)dst->ne[1], (uint32_t)dst->ne[2],
-        is_indices ? 0u : (uint32_t)mask->ne[1],
-        is_indices ? 0u : (uint32_t)mask->ne[2],
+        stride_reuse ? stride_act->pick_row : (is_indices ? 0u : (uint32_t)mask->ne[1]),
+        stride_reuse ? stride_act->n_recent : (is_indices ? 0u : (uint32_t)mask->ne[2]),
         is_indices ? 0u : (uint32_t)mask->ne[3],
         is_indices ? 0u : ggml_vk_nb_elem(mask, 1),
         is_indices ? 0u : ggml_vk_nb_elem(mask, 2),
@@ -12627,9 +12642,23 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
     if (is_indices) {
         pc.m_offset = 0;
     }
+    if (stride_reuse) {
+        pc.k_offset = 0;
+        pc.s_offset = (uint32_t)(get_misalign_bytes(ctx, stride_act->pool_mask) / sizeof(ggml_fp16_t));
+    }
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+
+    if (stride_act != nullptr && !stride_reuse &&
+        stride_act->entry != nullptr && stride_act->entry->saved_topk != nullptr) {
+        const uint64_t copy_bytes = (uint64_t)top_k->ne[0] * (uint64_t)top_k->ne[1] * sizeof(int32_t);
+        const uint64_t src_off    = k_buf.offset + get_misalign_bytes(ctx, top_k);
+        if (copy_bytes > 0 && copy_bytes <= stride_act->entry->saved_topk->size) {
+            subctx->s->buffer->buf.copyBuffer(k_buf.buffer->buffer, stride_act->entry->saved_topk->buffer,
+                { vk::BufferCopy{ src_off, 0, copy_bytes } });
+        }
+    }
 }
 
 static void ggml_vk_mul_mat_hc_pre_gated(
@@ -14478,6 +14507,44 @@ static vk_photon_bank * ggml_vk_photon_get_bank(
     }
     std::lock_guard<std::mutex> lk(ctx->device->photon_mutex);
     return &ctx->device->photon_banks.at(key);
+}
+
+static void ggml_vk_qsa_stride_free_buffer(const vk_buffer & dev_buf) {
+    if (!dev_buf || !dev_buf->device) {
+        return;
+    }
+    auto & dev = dev_buf->device;
+    std::lock_guard<std::mutex> lk(dev->qsa_stride_mutex);
+    if (dev->qsa_stride_entries.empty()) {
+        return;
+    }
+    const vk_buffer_struct * raw = dev_buf.get();
+    for (auto it = dev->qsa_stride_entries.begin(); it != dev->qsa_stride_entries.end(); ) {
+        if (it->first.first == raw) {
+            if (it->second.saved_topk) ggml_vk_destroy_buffer(it->second.saved_topk);
+            it = dev->qsa_stride_entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void ggml_vk_qsa_stride_inval_buffer(const vk_buffer & dev_buf) {
+    if (!dev_buf || !dev_buf->device) {
+        return;
+    }
+    auto & dev = dev_buf->device;
+    std::lock_guard<std::mutex> lk(dev->qsa_stride_mutex);
+    if (dev->qsa_stride_entries.empty()) {
+        return;
+    }
+    const vk_buffer_struct * raw = dev_buf.get();
+    for (auto & kv : dev->qsa_stride_entries) {
+        if (kv.first.first == raw) {
+            kv.second.valid = false;
+            kv.second.step = 0;
+        }
+    }
 }
 
 static void ggml_vk_photon_free_buffer(const vk_buffer & dev_buf) {
@@ -23686,6 +23753,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     if (pf & ggml_backend_vk_context::VK_PREPASS_SKIP_ANY) {
         return false;
     }
+    if (!ctx->qsa_stride_skip_nodes.empty() && ctx->qsa_stride_skip_nodes.count(node)) {
+        return false;
+    }
 
     VK_LOG_DEBUG("ggml_vk_build_graph(" << node << ", " << ggml_op_name(node->op) << ")");
     ctx->semaphore_idx = 0;
@@ -24751,6 +24821,7 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     ggml_vk_photon_free_buffer(ctx->dev_buffer);
+    ggml_vk_qsa_stride_free_buffer(ctx->dev_buffer);
     ggml_vk_kv_tail_free_buffer(ctx->dev_buffer);
     ggml_vk_bitplane_free_buffer(ctx->dev_buffer);
     ggml_vk_destroy_buffer(ctx->dev_buffer);
@@ -25247,6 +25318,7 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
 
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
+    ggml_vk_qsa_stride_inval_buffer(ctx->dev_buffer);
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
 }
 
@@ -25363,6 +25435,7 @@ bool ggml_backend_vk_buffer_sleep(ggml_backend_buffer_t buffer, size_t * freed_b
 
     const size_t sz = buf_ctx->dev_buffer->size;
     ggml_vk_photon_free_buffer(buf_ctx->dev_buffer);
+    ggml_vk_qsa_stride_free_buffer(buf_ctx->dev_buffer);
     ggml_vk_kv_tail_free_buffer(buf_ctx->dev_buffer);
     ggml_vk_bitplane_free_buffer(buf_ctx->dev_buffer);
     ggml_vk_destroy_buffer(buf_ctx->dev_buffer);
@@ -30631,6 +30704,207 @@ static void ggml_vk_fwht_signed_prepass(ggml_backend_vk_context * ctx, ggml_cgra
 
 // Single-scan 8-slot LRU reused-graph prepass cache + op-presence bitmask + L1-resident O(1) prepass_node_flags[i].
 // Reused decode/verify/drafter graphs hit the cache with zero heap allocations and skip all prepasses.
+static void ggml_vk_qsa_stride_prepass(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->qsa_stride_triplets.clear();
+    if (!cgraph || cgraph->n_nodes <= 0) {
+        return;
+    }
+
+    // Count exact consumer uses for LIGHTNING_INDEXER and TOP_K nodes so we never skip
+    // a score or top_k tensor that any other node (e.g. dfly capture or DeepSeek cand_blk) reads.
+    std::unordered_map<const ggml_tensor *, int> use_count;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (!n) continue;
+        if (n->op == GGML_OP_LIGHTNING_INDEXER || n->op == GGML_OP_TOP_K) {
+            use_count[n] = 0;
+        }
+    }
+    if (use_count.empty()) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (!n) continue;
+        // Count distinct consumer nodes (ggml_top_k_indices aliases top_k in both src[0] and src[1]).
+        const ggml_tensor * seen[GGML_MAX_SRC + 1];
+        int n_seen = 0;
+        auto mark_use = [&](const ggml_tensor * t) {
+            if (!t) return;
+            for (int k = 0; k < n_seen; ++k) {
+                if (seen[k] == t) return;
+            }
+            seen[n_seen++] = t;
+            auto it = use_count.find(t);
+            if (it != use_count.end()) {
+                it->second++;
+            }
+        };
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            mark_use(n->src[s]);
+        }
+        mark_use(n->view_src);
+    }
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * sel = cgraph->nodes[i];
+        if (!sel || sel->op != GGML_OP_TOP_K_MASK || sel->type != GGML_TYPE_I32) {
+            continue;
+        }
+        const ggml_tensor * topk = sel->src[1];
+        const ggml_tensor * li   = sel->src[2];
+        if (!topk || topk->op != GGML_OP_TOP_K || !li || li->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        if (topk->src[0] != li || !ggml_is_contiguous(topk)) {
+            continue;
+        }
+        if ((li->flags & GGML_TENSOR_FLAG_OUTPUT) || (topk->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        if (use_count[li] != 2 || use_count[topk] != 1) {
+            continue;
+        }
+        const ggml_tensor * q = li->src[0];
+        const ggml_tensor * k = li->src[1];
+        const ggml_tensor * m = li->src[3];
+        if (!q || !k || !m || m->type != GGML_TYPE_F16 || !ggml_is_contiguous(m) ||
+            m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2] || q->ne[3] != 1 || sel->ne[2] != 1 || sel->ne[3] != 1) {
+            continue;
+        }
+        // Require k to be a view into a persistent KV/pool storage tensor (never transient scratch)
+        const ggml_tensor * k_root = k;
+        while (k_root->view_src != nullptr) {
+            k_root = k_root->view_src;
+        }
+        if (k_root->op != GGML_OP_NONE || k_root->buffer == nullptr) {
+            continue;
+        }
+        ctx->qsa_stride_triplets.push_back({ li, topk, sel });
+    }
+}
+
+static void ggml_vk_qsa_stride_prepare(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph) {
+    ctx->qsa_stride_skip_nodes.clear();
+    ctx->qsa_stride_actions.clear();
+
+    static const int qsa_stride_val = [] {
+        const char * s = getenv("GGML_ARIFI_QSA_STRIDE");
+        return (s != nullptr && *s != '\0') ? atoi(s) : 2;
+    }();
+    static const uint32_t qsa_stride_min_pool = [] {
+        const char * s = getenv("GGML_ARIFI_QSA_STRIDE_MIN_POOL");
+        return (s != nullptr && *s != '\0') ? (uint32_t)std::max(1, atoi(s)) : 16384u;
+    }();
+    static const uint32_t qsa_stride_recent = [] {
+        const char * s = getenv("GGML_ARIFI_QSA_STRIDE_RECENT");
+        return (s != nullptr && *s != '\0') ? (uint32_t)std::max(0, atoi(s)) : 4u;
+    }();
+    if (qsa_stride_val <= 1 || ctx->device->disable_fusion) {
+        return;
+    }
+
+    // Any prefill graph containing LIGHTNING_INDEXER with n_tokens > 16 invalidates all cached decode strides.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n && n->op == GGML_OP_LIGHTNING_INDEXER && n->src[0] && n->src[0]->ne[2] > 16) {
+            std::lock_guard<std::mutex> lk(ctx->device->qsa_stride_mutex);
+            for (auto & kv : ctx->device->qsa_stride_entries) {
+                kv.second.valid = false;
+                kv.second.step = 0;
+            }
+            return;
+        }
+    }
+
+    if (ctx->qsa_stride_triplets.empty()) {
+        return;
+    }
+
+    const uint32_t stride = (uint32_t)qsa_stride_val;
+    for (const auto & t : ctx->qsa_stride_triplets) {
+        const ggml_tensor * li   = t.li_node;
+        const ggml_tensor * topk = t.topk_node;
+        const ggml_tensor * sel  = t.sel_node;
+        const ggml_tensor * q    = li->src[0];
+        const ggml_tensor * k    = li->src[1];
+        const ggml_tensor * m    = li->src[3];
+
+        const uint32_t n_pool   = (uint32_t)k->ne[2];
+        const uint32_t n_tokens = (uint32_t)q->ne[2];
+        const uint32_t n_top    = (uint32_t)topk->ne[0];
+        const uint32_t n_kv     = (uint32_t)ggml_get_op_params_i32(sel, 0);
+        const int32_t  meta     = ggml_get_op_params_i32(sel, 1);
+        const int32_t  pos0     = ggml_get_op_params_i32(sel, 2);
+
+        const vk_subbuffer k_sub = ggml_vk_tensor_subbuffer(ctx, k, true);
+        if (!k_sub.buffer) {
+            continue;
+        }
+        const auto key = std::make_pair<const vk_buffer_struct *, uint64_t>(k_sub.buffer.get(), k_sub.offset + get_misalign_bytes(ctx, k));
+
+        vk_qsa_stride_entry * entry = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(ctx->device->qsa_stride_mutex);
+            entry = &ctx->device->qsa_stride_entries[key];
+        }
+
+        const bool eligible = (meta & 1) != 0 && pos0 >= 0 &&
+                              n_tokens >= 1u && n_tokens <= 16u &&
+                              n_pool >= qsa_stride_min_pool &&
+                              n_top > 0u && (get_misalign_bytes(ctx, m) % sizeof(ggml_fp16_t)) == 0;
+        if (!eligible) {
+            entry->valid = false;
+            entry->step = 0;
+            continue;
+        }
+
+        const int32_t seq_id = meta >> 1;
+        const bool can_reuse =
+            entry->valid &&
+            entry->saved_topk != nullptr &&
+            entry->saved_seq_id == seq_id &&
+            entry->saved_n_top == n_top &&
+            entry->saved_n_pool == n_pool &&
+            entry->saved_n_kv == n_kv &&
+            pos0 > entry->saved_pos0 &&
+            pos0 <= entry->saved_pos0 + (int32_t)entry->saved_n_tokens &&
+            (entry->step % stride) != 0u;
+
+        if (can_reuse) {
+            static std::atomic<bool> logged_stride { false };
+            if (!logged_stride.exchange(true, std::memory_order_relaxed)) {
+                fprintf(stderr, "ggml_vulkan: QSA StrideKV active (stride=%u, min_pool=%u, recent=%u, n_pool=%u, n_tok=%u, layers=%zu)\n",
+                        stride, qsa_stride_min_pool, qsa_stride_recent, n_pool, n_tokens, ctx->qsa_stride_triplets.size());
+            }
+            const uint32_t pick_row = (uint32_t)(pos0 - entry->saved_pos0 - 1);
+            ctx->qsa_stride_skip_nodes.insert(li);
+            ctx->qsa_stride_skip_nodes.insert(topk);
+            ctx->qsa_stride_actions[sel] = { true, entry, pick_row, qsa_stride_recent, m };
+            entry->step++;
+        } else {
+            const uint32_t want_elems = n_top * std::max<uint32_t>(n_tokens, 16u);
+            if (!entry->saved_topk || entry->cap_elems < want_elems) {
+                vk_buffer new_buf = ggml_vk_create_buffer_device(ctx->device, (size_t)want_elems * sizeof(int32_t));
+                if (entry->saved_topk) {
+                    ggml_vk_destroy_buffer(entry->saved_topk);
+                }
+                entry->saved_topk = std::move(new_buf);
+                entry->cap_elems = want_elems;
+            }
+            ctx->qsa_stride_actions[sel] = { false, entry, 0u, qsa_stride_recent, m };
+            entry->saved_seq_id   = seq_id;
+            entry->saved_pos0     = pos0;
+            entry->saved_n_top    = n_top;
+            entry->saved_n_pool   = n_pool;
+            entry->saved_n_kv     = n_kv;
+            entry->saved_n_tokens = n_tokens;
+            entry->valid          = true;
+            entry->step           = 1u;
+        }
+    }
+}
+
 static void ggml_vk_swap_prepass_slot(ggml_backend_vk_context * ctx, ggml_backend_vk_context::prepass_cache_slot & s) {
     ctx->gdn_bank.swap(s.gdn_bank);
     ctx->gdn_prologue.swap(s.gdn_prologue);
@@ -30642,6 +30916,7 @@ static void ggml_vk_swap_prepass_slot(ggml_backend_vk_context * ctx, ggml_backen
     ctx->dflash2_conv.swap(s.dflash2_conv);
     ctx->moe_wsum_shexp.swap(s.moe_wsum_shexp);
     ctx->fwht_signed.swap(s.fwht_signed);
+    ctx->qsa_stride_triplets.swap(s.qsa_stride_triplets);
     ctx->prepass_node_flags.swap(s.node_flags);
     ctx->prepass_cache_ptrs.swap(s.ptrs);
     std::swap(ctx->prepass_cache_h1, s.h1);
@@ -30673,6 +30948,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         clear_if(ctx->dflash2_conv,    ctx->dflash2_conv_skip);
         clear_if(ctx->moe_wsum_shexp,  ctx->moe_wsum_shexp_skip);
         clear_if(ctx->fwht_signed,     ctx->fwht_signed_skip);
+        if (!ctx->qsa_stride_triplets.empty()) ctx->qsa_stride_triplets.clear();
         ctx->prepass_node_flags.clear();
         ctx->prepass_any_active = false;
         ctx->prepass_has_block_fused_tail = false;
@@ -30700,6 +30976,8 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         OP_BIT_VIEW     = 1u << 10,
         OP_BIT_MUL_MAT  = 1u << 11,
         OP_BIT_NORM     = 1u << 12,
+        OP_BIT_LI       = 1u << 13,
+        OP_BIT_TOP_K_M  = 1u << 14,
     };
 
     ggml_tensor * const * nodes = cgraph->nodes;
@@ -30732,6 +31010,8 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
                 }
                 break;
             case GGML_OP_NORM:            op_mask |= OP_BIT_NORM;     break;
+            case GGML_OP_LIGHTNING_INDEXER: op_mask |= OP_BIT_LI;     break;
+            case GGML_OP_TOP_K_MASK:      op_mask |= OP_BIT_TOP_K_M;  break;
             case GGML_OP_MUL:
                 op_mask |= OP_BIT_MUL;
                 if (!has_rms_gated_cand && n->src[0] && n->src[1]) {
@@ -30762,10 +31042,11 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     const bool want_rms_mul_q8 = ggml_vk_rms_mul_q8_mode() > 0 &&
                                  (((op_mask & (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) == (OP_BIT_RMS_NORM | OP_BIT_MUL | OP_BIT_MUL_MAT)) ||
                                   (arifi_norm_affine_opt_env() && (op_mask & (OP_BIT_NORM | OP_BIT_MUL_MAT)) == (OP_BIT_NORM | OP_BIT_MUL_MAT)));
+    const bool want_qsa_stride = (op_mask & (OP_BIT_LI | OP_BIT_TOP_K_M)) == (OP_BIT_LI | OP_BIT_TOP_K_M);
 
-    if (prepass_cache_on && !(want_gdn_bank || want_ssm_cc || want_rms_g || want_gdn_pro || want_ssm_hist || want_df2 || want_moe_sh || want_fwht_s || want_rms_mul_q8)) {
+    if (prepass_cache_on && !(want_gdn_bank || want_ssm_cc || want_rms_g || want_gdn_pro || want_ssm_hist || want_df2 || want_moe_sh || want_fwht_s || want_rms_mul_q8 || want_qsa_stride)) {
         // Save live valid cache entry into standby if needed before clearing live, so e.g. tiny aux graphs don't clobber cached GDN/DFlash2 graphs
-        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty())) {
+        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty() || !ctx->qsa_stride_triplets.empty())) {
             if (!ctx->prepass_standby) {
                 ctx->prepass_standby = std::make_unique<std::array<ggml_backend_vk_context::prepass_cache_slot, 7>>();
             }
@@ -30877,7 +31158,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
             }
         }
         // Full cache miss: save current valid live state into LRU standby slot before overwriting live
-        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty())) {
+        if (ctx->prepass_cache_valid && (ctx->prepass_any_active || !ctx->rms_norm_mul_q8.empty() || !ctx->norm_affine_q8.empty() || !ctx->qsa_stride_triplets.empty())) {
             if (!ctx->prepass_standby) {
                 ctx->prepass_standby = std::make_unique<std::array<ggml_backend_vk_context::prepass_cache_slot, 7>>();
             }
@@ -30904,6 +31185,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);
         ggml_vk_fwht_signed_prepass(ctx, cgraph);
         ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph);
+        ggml_vk_qsa_stride_prepass(ctx, cgraph);
     } else {
         if (want_gdn_bank)   { ggml_vk_gdn_bank_prepass(ctx, cgraph);        } else { clear_if(ctx->gdn_bank, ctx->gdn_bank_skip); }
         if (want_ssm_cc)     { ggml_vk_ssm_conv_concat_prepass(ctx, cgraph); } else { clear_if(ctx->ssm_conv_concat, ctx->ssm_conv_concat_skip); }
@@ -30914,6 +31196,7 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
         if (want_moe_sh)     { ggml_vk_moe_wsum_shexp_prepass(ctx, cgraph);  } else { clear_if(ctx->moe_wsum_shexp, ctx->moe_wsum_shexp_skip); }
         if (want_fwht_s)     { ggml_vk_fwht_signed_prepass(ctx, cgraph);     } else { clear_if(ctx->fwht_signed, ctx->fwht_signed_skip); }
         if (want_rms_mul_q8) { ggml_vk_rms_norm_mul_q8_prepass(ctx, cgraph); } else { if (!ctx->rms_norm_mul_q8.empty()) ctx->rms_norm_mul_q8.clear(); if (!ctx->norm_affine_q8.empty()) ctx->norm_affine_q8.clear(); }
+        if (want_qsa_stride) { ggml_vk_qsa_stride_prepass(ctx, cgraph);      } else { if (!ctx->qsa_stride_triplets.empty()) ctx->qsa_stride_triplets.clear(); }
     }
 
     const bool any_gdn_bank = !ctx->gdn_bank.empty() || !ctx->gdn_bank_skip.empty();
@@ -31045,12 +31328,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials_offset_calculation = false;
 
     ggml_vk_run_prepasses(ctx, cgraph);
+    ggml_vk_qsa_stride_prepare(ctx, cgraph);
 
     int last_node = cgraph->n_nodes - 1;
 
     // If the last op in the cgraph isn't backend GPU, the command buffer doesn't get closed properly
     while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) ||
-                             (ctx->prepass_any_active && (ctx->prepass_node_flags[last_node] & ggml_backend_vk_context::VK_PREPASS_SKIP_ANY)))) {
+                             (ctx->prepass_any_active && (ctx->prepass_node_flags[last_node] & ggml_backend_vk_context::VK_PREPASS_SKIP_ANY)) ||
+                             (!ctx->qsa_stride_skip_nodes.empty() && ctx->qsa_stride_skip_nodes.count(cgraph->nodes[last_node])))) {
         last_node -= 1;
     }
 
@@ -31219,7 +31504,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         {
             const ggml_tensor * cur_node = cgraph->nodes[i];
-            auto node_flops = ggml_vk_get_node_flops(cur_node);
+            const bool skipped_stride = !ctx->qsa_stride_skip_nodes.empty() && ctx->qsa_stride_skip_nodes.count(cur_node) != 0;
+            auto node_flops = skipped_stride ? 0ULL : ggml_vk_get_node_flops(cur_node);
             total_flops += node_flops;
             uint64_t sched_flops = node_flops;
             bool node_is_heavy_prefill = (node_flops >= 32'000'000'000ULL);
@@ -34549,6 +34835,13 @@ vk_device_struct::~vk_device_struct() {
             if (kv.second.s_meta)  ggml_vk_destroy_buffer(kv.second.s_meta);
         }
         photon_banks.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(qsa_stride_mutex);
+        for (auto & kv : qsa_stride_entries) {
+            if (kv.second.saved_topk) ggml_vk_destroy_buffer(kv.second.saved_topk);
+        }
+        qsa_stride_entries.clear();
     }
     {
         std::lock_guard<std::mutex> lk(bp_cache.mtx);

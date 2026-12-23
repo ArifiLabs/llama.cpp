@@ -46,10 +46,18 @@ layout(binding = 4, std430) readonly  buffer E { int  data_e[]; };
 layout(binding = 5, std430) writeonly buffer D { int  data_d[]; };
 
 shared uint s_sg_tot[32];
+shared uint s_nv;
 
 // score > -inf (IEEE-754 float32 bits)
 bool is_live(const uint s) {
     return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+// F16 mask finite check (0.0 -> visible, -inf -> invisible) unpacked from uint32 words
+bool is_mask_vis(const uint elem_idx) {
+    const uint w = data_s[elem_idx >> 1u];
+    const uint h = (w >> ((elem_idx & 1u) << 4u)) & 0xFFFFu;
+    return (h & 0x7C00u) != 0x7C00u;
 }
 
 uint wg_prefix_sum(const uint val, out uint total_out) {
@@ -87,6 +95,118 @@ void main() {
 
     uint out_base = 0u;
 
+    if (has_score == 2u) {
+        // StrideKV reuse mode: binding 1 (K) holds saved_topk [n_top, saved_n_tokens] (pick row = m1),
+        // binding 2 (S) holds F16 pool_mask [n_pick, n_tokens] (s_offset in F16 elements),
+        // m2 = count of newest visible pools to force-include before saved historical picks.
+        const uint s_row = s_offset + row * n_pick;
+        if (tid == 0u) {
+            uint lo = 0u;
+            uint hi = n_pick;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1u;
+                if (is_mask_vis(s_row + mid)) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            s_nv = lo;
+        }
+        barrier();
+
+        const uint nv = s_nv;
+        const uint n_rec = min(m2, nv);
+        const uint rec_lo = nv - n_rec;
+        const uint max_pool_cells = min(n_sel, n_top * max(n_blk, 1u));
+
+        // 1a. Force-include newest visible pools [rec_lo .. nv - 1] (disjoint from < rec_lo below)
+        for (uint i0 = 0u; i0 < n_rec; i0 += BLOCK_SIZE) {
+            const uint i = i0 + tid;
+            int  p   = -1;
+            uint cnt = 0u;
+            if (i < n_rec) {
+                p = int(rec_lo + i);
+                if (n_blk == 0u) {
+                    cnt = (uint(p) < n_kv) ? 1u : 0u;
+                } else {
+                    const uint b_base = b_offset + uint(p) * n_blk;
+                    for (uint k = 0u; k < n_blk; ++k) {
+                        const int c = data_b[b_base + k];
+                        if (c >= 0 && uint(c) < n_kv) {
+                            cnt += 1u;
+                        }
+                    }
+                }
+            }
+
+            uint chunk_tot = 0u;
+            const uint off = wg_prefix_sum(cnt, chunk_tot);
+            if (cnt > 0u) {
+                uint pos = out_base + off;
+                if (n_blk == 0u) {
+                    if (pos < max_pool_cells) {
+                        data_d[d_row + pos] = p;
+                    }
+                } else {
+                    const uint b_base = b_offset + uint(p) * n_blk;
+                    for (uint k = 0u; k < n_blk; ++k) {
+                        const int c = data_b[b_base + k];
+                        if (c >= 0 && uint(c) < n_kv && pos < max_pool_cells) {
+                            data_d[d_row + pos] = c;
+                            pos += 1u;
+                        }
+                    }
+                }
+            }
+            out_base = min(out_base + chunk_tot, max_pool_cells);
+        }
+
+        // 1b. Emit saved historical top-k picks strictly below rec_lo (100% causal & duplicate-free)
+        const uint k_row = k_offset + m1 * n_top;
+        for (uint i0 = 0u; i0 < n_top && out_base < max_pool_cells; i0 += BLOCK_SIZE) {
+            const uint i = i0 + tid;
+            int  p   = -1;
+            uint cnt = 0u;
+            if (i < n_top) {
+                p = data_k[k_row + i];
+                if (p >= 0 && uint(p) < rec_lo) {
+                    if (n_blk == 0u) {
+                        cnt = (uint(p) < n_kv) ? 1u : 0u;
+                    } else {
+                        const uint b_base = b_offset + uint(p) * n_blk;
+                        for (uint k = 0u; k < n_blk; ++k) {
+                            const int c = data_b[b_base + k];
+                            if (c >= 0 && uint(c) < n_kv) {
+                                cnt += 1u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint chunk_tot = 0u;
+            const uint off = wg_prefix_sum(cnt, chunk_tot);
+            if (cnt > 0u) {
+                uint pos = out_base + off;
+                if (n_blk == 0u) {
+                    if (pos < max_pool_cells) {
+                        data_d[d_row + pos] = p;
+                    }
+                } else {
+                    const uint b_base = b_offset + uint(p) * n_blk;
+                    for (uint k = 0u; k < n_blk; ++k) {
+                        const int c = data_b[b_base + k];
+                        if (c >= 0 && uint(c) < n_kv && pos < max_pool_cells) {
+                            data_d[d_row + pos] = c;
+                            pos += 1u;
+                        }
+                    }
+                }
+            }
+            out_base = min(out_base + chunk_tot, max_pool_cells);
+        }
+    } else {
     // 1. Compact live pool/cell picks directly to data_d
     for (uint i0 = 0u; i0 < n_top; i0 += BLOCK_SIZE) {
         const uint i = i0 + tid;
@@ -133,6 +253,7 @@ void main() {
             }
         }
         out_base += chunk_tot;
+    }
     }
 
     // 2. Compact live extra/tail cells right after pool picks (deduplicating padded repeats like Hy4 tail_idxs)
