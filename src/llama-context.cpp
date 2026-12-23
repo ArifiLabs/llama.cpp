@@ -3720,6 +3720,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 256u*model.loop_extra_layers() + 512u;
     }
 
+    // Muse-Glimmer optional NoPE QSA indexer adds ~24 ops per global layer
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER && model.hparams.indexer_head_size > 0) {
+        res += 32u*model.hparams.n_layer();
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;

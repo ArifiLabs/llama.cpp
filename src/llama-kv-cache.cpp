@@ -2869,36 +2869,51 @@ void llama_kv_cache::set_input_kpool_incr(ggml_tensor * pool_idxs, ggml_tensor *
         }
     }
 
-    std::vector<int32_t> pool_idxs_data(kpool*n_pool, 0);
-    std::copy(idxs.begin(), idxs.end(), pool_idxs_data.begin());
+    if (pool_idxs && pool_idxs->buffer) {
+        std::vector<int32_t> pool_idxs_data(kpool*n_pool, 0);
+        std::copy(idxs.begin(), idxs.end(), pool_idxs_data.begin());
+        ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
+    }
 
-    std::vector<ggml_fp16_t> pool_mask_data(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
-    std::vector<int32_t>     tail_idxs_data(kpool*n_tokens, 0);
+    if ((pool_mask && pool_mask->buffer) || (tail_idxs && tail_idxs->buffer)) {
+        std::vector<ggml_fp16_t> pool_mask_data(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+        std::vector<int32_t>     tail_idxs_data(kpool*n_tokens, 0);
 
-    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        const llama_seq_id seq_id = ubatch->seq_id[i][0];
-        const uint32_t     s      = ubatch->seq_idx[seq_id];
-        const int32_t      r      = rank[s][sinfo.idxs[0][i]];
-        GGML_ASSERT(r >= 0);
-        const int32_t      group  = r/kpool;
+        const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const uint32_t     s      = ubatch->seq_idx[seq_id];
+            const int32_t      r      = rank[s][sinfo.idxs[0][i]];
+            GGML_ASSERT(r >= 0);
+            const int32_t      group  = r/kpool;
 
-        for (int32_t g = 0; g < group; ++g) {
-            pool_mask_data[i*n_pool + seq_pools[s][g]] = zero;
+            for (int32_t g = 0; g < group; ++g) {
+                pool_mask_data[i*n_pool + seq_pools[s][g]] = zero;
+            }
+
+            for (int32_t m = 0; m < (int32_t) kpool; ++m) {
+                const int32_t rm = group*(int32_t) kpool + m;
+                tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
+            }
         }
 
-        for (int32_t m = 0; m < (int32_t) kpool; ++m) {
-            const int32_t rm = group*(int32_t) kpool + m;
-            tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
+        if (pool_mask && pool_mask->buffer) {
+            ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
+        }
+        if (tail_idxs && tail_idxs->buffer) {
+            ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
         }
     }
 
-    ggml_backend_tensor_set(pool_idxs,      pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
-    ggml_backend_tensor_set(pool_mask,      pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
-    ggml_backend_tensor_set(tail_idxs,      tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
-    ggml_backend_tensor_set(new_pool_idxs,  new_idxs_data.data(),  0, ggml_nbytes(new_pool_idxs));
-    ggml_backend_tensor_set(new_pool_pos,   new_pos_data.data(),   0, ggml_nbytes(new_pool_pos));
-    ggml_backend_tensor_set(new_pool_slots, new_slots_data.data(), 0, ggml_nbytes(new_pool_slots));
+    if (new_pool_idxs && new_pool_idxs->buffer) {
+        ggml_backend_tensor_set(new_pool_idxs,  new_idxs_data.data(),  0, ggml_nbytes(new_pool_idxs));
+    }
+    if (new_pool_pos && new_pool_pos->buffer) {
+        ggml_backend_tensor_set(new_pool_pos,   new_pos_data.data(),   0, ggml_nbytes(new_pool_pos));
+    }
+    if (new_pool_slots && new_pool_slots->buffer) {
+        ggml_backend_tensor_set(new_pool_slots, new_slots_data.data(), 0, ggml_nbytes(new_pool_slots));
+    }
 }
 
 bool llama_kv_cache::has_cell_ext() const {

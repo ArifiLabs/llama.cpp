@@ -97,14 +97,28 @@ public:
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
+    llama_kv_cache * get_idx () const;
+    llama_kv_cache * get_pool() const;
+
+    bool has_kpool_cache() const { return kv_pool != nullptr; }
+    llama_kv_cache::kpool_cache_state & kpool_cache_mut() const { return kpool_cache; }
 
 private:
     const bool unified;
     const bool swa_full;
     const uint32_t n_swa_cap;
+    const uint32_t n_seq_max_save;
+
+    llama_hparams hparams_idx;
+    llama_hparams hparams_pool;
+    uint32_t kpool_size = 0;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+    std::unique_ptr<llama_kv_cache> kv_idx;
+    std::unique_ptr<llama_kv_cache> kv_pool;
+
+    mutable llama_kv_cache::kpool_cache_state kpool_cache;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
@@ -129,6 +143,14 @@ public:
             llama_kv_cache_iswa * kv,
             slot_info_vec_t sinfos_base,
             slot_info_vec_t sinfos_swa,
+            std::vector<llama_ubatch> ubatches) :
+        llama_kv_cache_iswa_context(kv, std::move(sinfos_base), std::move(sinfos_swa), {}, std::move(ubatches)) {}
+
+    llama_kv_cache_iswa_context(
+            llama_kv_cache_iswa * kv,
+            slot_info_vec_t sinfos_base,
+            slot_info_vec_t sinfos_swa,
+            slot_info_vec_t sinfos_idx,
             std::vector<llama_ubatch> ubatches);
 
     virtual ~llama_kv_cache_iswa_context();
@@ -149,9 +171,18 @@ public:
 
     const llama_kv_cache_context * get_base() const;
     const llama_kv_cache_context * get_swa()  const;
+    const llama_kv_cache_context * get_idx()  const;
+
+    bool          has_kpool_cache() const;
+    ggml_tensor * get_k_pool_raw(int32_t il) const;
+    uint32_t      get_kpool_dummy_slot() const;
+    uint32_t      count_kpool_dirty(const llama_ubatch & ubatch, uint32_t kpool) const;
+    void          set_input_kpool_incr(ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                          ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_slots,
+                          const llama_ubatch * ubatch, uint32_t kpool) const;
 
 private:
-    //llama_kv_cache_iswa * kv;
+    llama_kv_cache_iswa * kv_owner = nullptr;
 
     // the index of the next ubatch to process
     size_t i_next = 0;
@@ -160,6 +191,7 @@ private:
 
     const llama_memory_context_ptr ctx_base;
     const llama_memory_context_ptr ctx_swa;
+    const llama_memory_context_ptr ctx_idx;
 
     const llama_memory_status status;
 };

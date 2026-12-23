@@ -1224,8 +1224,13 @@ struct llama_model_muse_glimmer : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    class llm_graph_input_pool;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        llm_graph_input_pool * build_inp_pool(const llama_kv_cache_iswa_context * mctx_iswa, uint32_t top_k_eff, bool use_qsa_sel);
+        ggml_tensor * build_qsa_sel(const llama_kv_cache_iswa_context * mctx_iswa, llm_graph_input_pool * inp_pool, ggml_tensor * attn_inp, int il);
+        ggml_tensor * build_attn_qsa(llm_graph_input_attn_kv_iswa * inp, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * sel, int64_t n_sel, float kq_scale, int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
