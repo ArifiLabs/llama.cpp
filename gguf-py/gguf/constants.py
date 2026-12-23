@@ -7569,6 +7569,9 @@ class GGMLQuantizationType(IntEnum):
     Q8_0_ROCMFPX      = 103
     Q3_0_ROCMFPX      = 104
     Q2_0_ROCMFPX      = 107
+    # ArifiLabs variable-bitrate trellis / fused-transform formats
+    FTQ               = 202
+    EXL3              = 203
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7643,6 +7646,8 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q3_0_ROCMFPX_AGENT         = 113
     MOSTLY_Q6_0_ROCMFPX_AGENT         = 114
     MOSTLY_Q8_0_ROCMFPX_AGENT         = 115
+    MOSTLY_FTQ                        = 202
+    MOSTLY_EXL3                       = 203
     MOSTLY_Q6_0_ROCMFPX_LEAN          = 116
     MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN    = 117
 
@@ -7845,6 +7850,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_0_ROCMFPX:      (32, 32 + 1),
     GGMLQuantizationType.Q3_0_ROCMFPX:      (32, 12 + 2),
     GGMLQuantizationType.Q2_0_ROCMFPX:      (32, 8 + 2),
+    GGMLQuantizationType.FTQ:               (1, 1),
+    GGMLQuantizationType.EXL3:              (1, 1),
 }
 
 

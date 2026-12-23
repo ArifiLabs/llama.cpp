@@ -11152,6 +11152,19 @@ static bool arifi_mm_cm1_gu_env() {
     return enabled;
 }
 
+// Global use count of tensor t across the full unsplit cgraph (returns -1 if unavailable).
+// Guards dead-F32 elision (q8_only / elide_dead_xn) against split graphs and cb_eval views.
+static inline int32_t ggml_vk_global_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    if (!cgraph || !t || cgraph->use_counts == nullptr || cgraph->visited_hash_set.size == 0) {
+        return -1;
+    }
+    const size_t h = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (h == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, h)) {
+        return -1;
+    }
+    return cgraph->use_counts[h];
+}
+
 static bool arifi_hc_pre_fuse_env() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_ARIFI_HC_PRE_FUSE");
@@ -12923,7 +12936,9 @@ static void ggml_vk_dsv4_hc_post_rms_norm(
                         break;
                     }
                 }
-                elide_dead_xn = !other_ref;
+                const int32_t g_mul = ggml_vk_global_use_count(cgraph, mul);
+                const int32_t g_n0  = ggml_vk_global_use_count(cgraph, next_0);
+                elide_dead_xn = !other_ref && g_mul == 1 && g_n0 == 1;
             }
         }
     }
@@ -30651,7 +30666,9 @@ static void ggml_vk_rms_norm_gated_prepass(ggml_backend_vk_context * ctx, ggml_c
                                     if (m != next_mm) s1_refs += 100;
                                 }
                             }
-                            if (out_refs == 1 && (s1 == c.mul_out || s1_refs == 1)) {
+                            const int32_t g_out = ggml_vk_global_use_count(cgraph, c.mul_out);
+                            const int32_t g_s1  = (s1 == c.mul_out) ? g_out : ggml_vk_global_use_count(cgraph, s1);
+                            if (out_refs == 1 && g_out == 1 && (s1 == c.mul_out || (s1_refs == 1 && g_s1 == 1))) {
                                 q8_only = true;
                             }
                         }
@@ -30957,12 +30974,14 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
             break;
         }
         if (q8_hits >= 1) {
+            const int32_t g_refs = ggml_vk_global_use_count(cgraph, c.mul);
             const bool q8_only = (mode >= 2) &&
                                  !c.has_view &&
                                  (c.mul->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                                  c.mul->view_src == nullptr &&
                                  !ranges_overlap(c.src0, c.mul) &&
-                                 (q8_hits == c.total_refs);
+                                 (q8_hits == c.total_refs) &&
+                                 (g_refs == q8_hits);
             ctx->rms_norm_mul_q8.emplace(c.mul, q8_only);
         }
     }
@@ -31103,12 +31122,15 @@ static void ggml_vk_rms_norm_mul_q8_prepass(ggml_backend_vk_context * ctx, ggml_
             }
             if (q8_hits >= 1) {
                 const bool has_view = use_alias ? c.alias_has_view : c.dst_has_other_view;
+                const int32_t g_refs = ggml_vk_global_use_count(cgraph, target);
                 const bool q8_only = (mode >= 2) &&
                                      !has_view &&
                                      (c.dst->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                     (target->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                                      c.dst->view_src == nullptr &&
                                      !ranges_overlap(c.src0, c.dst) &&
-                                     (q8_hits == target_refs);
+                                     (q8_hits == target_refs) &&
+                                     (g_refs == q8_hits);
                 ctx->norm_affine_q8.emplace(c.dst, ggml_backend_vk_context::norm_affine_q8_entry { q8_only, target });
             }
         }

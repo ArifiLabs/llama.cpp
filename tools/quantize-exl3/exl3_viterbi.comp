@@ -1,0 +1,337 @@
+#version 450
+
+// Clean-room MITNC-1.0 Vulkan Compute Exact 16-Bit Circular Tail-Biting Pull-Viterbi Quantizer!
+// Processes 1 full 16x16 EXL3 tile (256 weights) per workgroup across all supported rates
+// 3.0..8.0 bpw (rate_x2 in {6, 7, 8, 10, 12, 16}).
+// Fuses per-step min-cost tracking into the main transition loop (eliminates extra VRAM read pass)
+// and computes exact codebook values on the fly matching ggml_exl3_codebook_f32 bit-for-bit.
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer W_IN   { float w_in[];       }; // [n_tiles * 256]
+layout(binding = 1) writeonly buffer P_OUT  { uint  packed_out[]; }; // [n_tiles * 4 * rate_x2]
+layout(binding = 2) writeonly buffer Q_OUT  { float q_out[];      }; // [n_tiles * 256]
+layout(binding = 3)           buffer BP_BUF { uint  bp_buf[];     }; // [n_tiles * 255 * bp_stride_u32]
+layout(binding = 4)           buffer NXTBUF { float nxt_buf[];    }; // [n_tiles * 8192]
+
+layout(push_constant) uniform parameter {
+    uint n_tiles;
+    uint rate_x2;
+    uint codebook;       // 2 = MUL1 (EXL3-KFC), 3 = MUL24_INT8 (EXL3-INT8)
+    uint bp_stride_u32;  // S_max / 4
+} p;
+
+// 18 KiB total LDS:
+// - sh_cur[4096]: up to 4096 exact FP32 costs (4..8bpw), or 8192 normalized FP16 pairs (3.0/3.5bpw)
+// - sh_red[256] + sh_sym[256]: reduction & backtracked symbols
+shared uint  sh_cur[4096];
+shared float sh_red[256];
+shared uint  sh_sym[256];
+shared uint  sh_s_init;
+
+uint step_bt(uint t, uint rx2) {
+    return (((t + 1u) * rx2) >> 1) - ((t * rx2) >> 1);
+}
+
+float exl3_cb(uint s) {
+    s &= 0xFFFFu;
+    if (p.codebook == 3u) {
+#ifdef GL_EXT_integer_dot_product
+        uint bs = dotPacked4x8EXT(s * 0x00DCD12Du, 0x01010101u);
+#else
+        uint x  = s * 0x00DCD12Du;
+        uint bs = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+#endif
+        int  q  = (int(bs) - 509) >> 2;
+        return float(q) * (4.0 * 887.0 / 131072.0);
+    } else {
+#ifdef GL_EXT_integer_dot_product
+        uint bs = dotPacked4x8EXT(s * 0x83DCD12Du, 0x01010101u);
+#else
+        uint x  = s * 0x83DCD12Du;
+        uint bs = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+#endif
+        float sv = unpackHalf2x16(0x6400u + bs).x;
+        // Exact non-fused mul + add matching ggml_exl3_codebook_f32 bit-for-bit!
+        float v  = sv * unpackHalf2x16(0x1eeeu).x + unpackHalf2x16(0xc931u).x;
+        return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
+    }
+}
+
+float load_cur(uint idx, bool is_fp16) {
+    if (is_fp16) {
+        vec2 pair = unpackHalf2x16(sh_cur[idx >> 1]);
+        return ((idx & 1u) == 0u) ? pair.x : pair.y;
+    }
+    return uintBitsToFloat(sh_cur[idx]);
+}
+
+void run_step(
+    uint  tid,
+    float wt,
+    uint  bt,
+    uint  bt_next,
+    uint  nxt_base,
+    bool  write_bp,
+    uint  bp_step_off,
+    uint  force_mask,
+    uint  force_val) {
+    uint K_out     = 16u - bt_next;
+    uint S_in      = 1u << (16u - bt);
+    uint S_out     = 1u << K_out;
+    uint P         = 1u << bt_next;
+    uint stride_in = S_out >> bt;
+    bool cur_fp16  = (S_in > 4096u);
+    uint n_quads   = S_out >> 2;
+
+    float lmin = 1e30;
+    for (uint q = tid; q < n_quads; q += 256u) {
+        uint s0 = q << 2;
+        uint u  = s0 >> bt; // constant across all 4 consecutive states since bt >= 3 (n_a >= 8)
+
+        float b0 = 1e30, b1 = 1e30, b2 = 1e30, b3 = 1e30;
+        uint  p0 = 0u,   p1 = 0u,   p2 = 0u,   p3 = 0u;
+
+        for (uint pp = 0u; pp < P; ++pp) {
+            float c_in = load_cur(pp * stride_in + u, cur_fp16);
+            uint  st_base = (pp << K_out) | s0;
+
+            float d0 = exl3_cb(st_base + 0u) - wt;
+            float c0 = fma(d0, d0, c_in);
+            if (c0 < b0) { b0 = c0; p0 = pp; }
+
+            float d1 = exl3_cb(st_base + 1u) - wt;
+            float c1 = fma(d1, d1, c_in);
+            if (c1 < b1) { b1 = c1; p1 = pp; }
+
+            float d2 = exl3_cb(st_base + 2u) - wt;
+            float c2 = fma(d2, d2, c_in);
+            if (c2 < b2) { b2 = c2; p2 = pp; }
+
+            float d3 = exl3_cb(st_base + 3u) - wt;
+            float c3 = fma(d3, d3, c_in);
+            if (c3 < b3) { b3 = c3; p3 = pp; }
+        }
+
+        if (force_mask != 0u) {
+            if (((s0 + 0u) & force_mask) != force_val) b0 = 1e30;
+            if (((s0 + 1u) & force_mask) != force_val) b1 = 1e30;
+            if (((s0 + 2u) & force_mask) != force_val) b2 = 1e30;
+            if (((s0 + 3u) & force_mask) != force_val) b3 = 1e30;
+        }
+
+        lmin = min(lmin, min(min(b0, b1), min(b2, b3)));
+
+        nxt_buf[nxt_base + s0 + 0u] = b0;
+        nxt_buf[nxt_base + s0 + 1u] = b1;
+        nxt_buf[nxt_base + s0 + 2u] = b2;
+        nxt_buf[nxt_base + s0 + 3u] = b3;
+
+        if (write_bp) {
+            bp_buf[bp_step_off + q] = (p0 & 0xFFu)
+                                    | ((p1 & 0xFFu) << 8)
+                                    | ((p2 & 0xFFu) << 16)
+                                    | ((p3 & 0xFFu) << 24);
+        }
+    }
+
+    // Fast subgroup min reduction across all 256 threads (1 barrier instead of 8!)
+#ifdef GL_KHR_shader_subgroup_arithmetic
+    float sg_min = subgroupMin(lmin);
+    if (subgroupElect()) {
+        sh_red[gl_SubgroupID] = sg_min;
+    }
+    barrier();
+    float cmin = sh_red[0];
+    for (uint sgi = 1u; sgi < gl_NumSubgroups; ++sgi) {
+        cmin = min(cmin, sh_red[sgi]);
+    }
+#else
+    sh_red[tid] = lmin;
+    barrier();
+    for (uint d = 128u; d > 0u; d >>= 1) {
+        if (tid < d) sh_red[tid] = min(sh_red[tid], sh_red[tid + d]);
+        barrier();
+    }
+    float cmin = sh_red[0];
+#endif
+    if (cmin > 1e20) cmin = 0.0;
+
+    // Pack normalized nxt_buf -> sh_cur (FP16 pairs for 8192, exact FP32 for <= 4096)
+    if (S_out > 4096u) {
+        uint pairs = S_out >> 1;
+        for (uint k = tid; k < pairs; k += 256u) {
+            float v0 = min(nxt_buf[nxt_base + 2u * k + 0u] - cmin, 60000.0);
+            float v1 = min(nxt_buf[nxt_base + 2u * k + 1u] - cmin, 60000.0);
+            sh_cur[k] = packHalf2x16(vec2(v0, v1));
+        }
+    } else {
+        for (uint s = tid; s < S_out; s += 256u) {
+            float v = min(nxt_buf[nxt_base + s] - cmin, 1e25);
+            sh_cur[s] = floatBitsToUint(v);
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint tile_idx = gl_WorkGroupID.x;
+    if (tile_idx >= p.n_tiles) return;
+
+    uint tid       = gl_LocalInvocationID.x;
+    uint rx2       = p.rate_x2;
+    uint nbits     = 128u * rx2;
+    uint nwords    = 4u * rx2;
+    uint w_base    = tile_idx * 256u;
+    uint nxt_base  = tile_idx * 8192u;
+    uint bp_tile   = tile_idx * 255u * p.bp_stride_u32;
+
+    // Pass 1 (tail warmup t = 240..255): find globally optimal wrap-around state s_init
+    {
+        uint bt_240 = step_bt(240u, rx2);
+        uint S_240  = 1u << (16u - bt_240);
+        uint n_u32  = (S_240 > 4096u) ? (S_240 >> 1) : S_240;
+        for (uint k = tid; k < n_u32; k += 256u) {
+            sh_cur[k] = 0u;
+        }
+        barrier();
+
+        for (uint t = 240u; t < 255u; ++t) {
+            uint bt      = step_bt(t, rx2);
+            uint bt_next = step_bt(t + 1u, rx2);
+            run_step(tid, w_in[w_base + t], bt, bt_next, nxt_base, false, 0u, 0u, 0u);
+        }
+
+        uint  bt_255   = step_bt(255u, rx2);
+        bool  cur_fp16 = ((1u << (16u - bt_255)) > 4096u);
+        float wt_255   = w_in[w_base + 255u];
+        float best_c   = 1e30;
+        uint  best_s   = 0u;
+        for (uint s = tid; s < 65536u; s += 256u) {
+            float d = exl3_cb(s) - wt_255;
+            float c = fma(d, d, load_cur(s >> bt_255, cur_fp16));
+            if (c < best_c) {
+                best_c = c;
+                best_s = s;
+            }
+        }
+        sh_red[tid] = best_c;
+        sh_sym[tid] = best_s;
+        barrier();
+        for (uint d = 128u; d > 0u; d >>= 1) {
+            if (tid < d) {
+                if (sh_red[tid + d] < sh_red[tid]) {
+                    sh_red[tid] = sh_red[tid + d];
+                    sh_sym[tid] = sh_sym[tid + d];
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) sh_s_init = sh_sym[0];
+        barrier();
+    }
+
+    uint s_init = sh_s_init;
+
+    // Pass 2 (exact circular tail-biting Viterbi t = 0..254 with s_255 == s_init)
+    {
+        uint bt_0   = step_bt(0u, rx2);
+        uint S_in_0 = 1u << (16u - bt_0);
+        uint s_in_0 = s_init & (S_in_0 - 1u);
+        if (S_in_0 > 4096u) {
+            uint inf_pair = packHalf2x16(vec2(60000.0, 60000.0));
+            uint pairs    = S_in_0 >> 1;
+            for (uint k = tid; k < pairs; k += 256u) sh_cur[k] = inf_pair;
+            barrier();
+            if (tid == 0u) {
+                vec2 p0 = vec2(((s_in_0 & 1u) == 0u) ? 0.0 : 60000.0,
+                               ((s_in_0 & 1u) == 1u) ? 0.0 : 60000.0);
+                sh_cur[s_in_0 >> 1] = packHalf2x16(p0);
+            }
+        } else {
+            uint inf_u = floatBitsToUint(1e25);
+            for (uint s = tid; s < S_in_0; s += 256u) sh_cur[s] = inf_u;
+            barrier();
+            if (tid == 0u) sh_cur[s_in_0] = 0u;
+        }
+        barrier();
+    }
+
+    for (uint t = 0u; t < 255u; ++t) {
+        uint beg_b   = (t * rx2) >> 1;
+        uint end_b   = ((t + 1u) * rx2) >> 1;
+        uint bt      = end_b - beg_b;
+        uint bt_next = step_bt(t + 1u, rx2);
+        uint fmask   = 0u;
+        uint fval    = 0u;
+        if (end_b > nbits - 16u) {
+            for (uint k = 0u; k < bt; ++k) {
+                uint pos = beg_b + k;
+                if (pos >= nbits - 16u) {
+                    uint bit_in_sym  = bt - 1u - k;
+                    uint bit_in_init = nbits - 1u - pos;
+                    fmask |= (1u << bit_in_sym);
+                    if (((s_init >> bit_in_init) & 1u) != 0u) fval |= (1u << bit_in_sym);
+                }
+            }
+        }
+        run_step(tid, w_in[w_base + t], bt, bt_next, nxt_base,
+                 true, bp_tile + t * p.bp_stride_u32, fmask, fval);
+    }
+
+    // Backtrack from s_255 == s_init & emit exact bitpacked trellis + q_out
+    if (tid == 0u) {
+        uint bt_255 = step_bt(255u, rx2);
+        sh_sym[255] = s_init & ((1u << bt_255) - 1u);
+        uint s_out  = s_init >> bt_255;
+        for (int t = 254; t >= 0; --t) {
+            uint bt      = step_bt(uint(t), rx2);
+            uint bt_next = step_bt(uint(t) + 1u, rx2);
+            uint K_out   = 16u - bt_next;
+            uint word    = bp_buf[bp_tile + uint(t) * p.bp_stride_u32 + (s_out >> 2)];
+            uint p_out   = (word >> ((s_out & 3u) * 8u)) & 0xFFu;
+            uint s_t     = (p_out << K_out) | s_out;
+            sh_sym[t]    = s_t & ((1u << bt) - 1u);
+            s_out        = s_t >> bt;
+        }
+
+        uint p_base = tile_idx * nwords;
+        for (uint w = 0u; w < nwords; ++w) packed_out[p_base + w] = 0u;
+        uint cur_bit = 0u, acc_w = 0u, cur_wi = 0u;
+        for (uint t = 0u; t < 256u; ++t) {
+            uint end_b = ((t + 1u) * rx2) >> 1;
+            uint bt    = end_b - cur_bit;
+            uint val   = sh_sym[t];
+            uint wi    = cur_bit >> 5;
+            uint off   = cur_bit & 31u;
+            if (wi != cur_wi) {
+                packed_out[p_base + cur_wi] = acc_w;
+                cur_wi = wi;
+                acc_w  = 0u;
+            }
+            if (off + bt <= 32u) {
+                acc_w |= (val << (32u - off - bt));
+            } else {
+                uint hi_bits = 32u - off;
+                uint lo_bits = bt - hi_bits;
+                acc_w |= (val >> lo_bits);
+                packed_out[p_base + cur_wi] = acc_w;
+                cur_wi = wi + 1u;
+                acc_w  = (val << (32u - lo_bits));
+            }
+            cur_bit = end_b;
+        }
+        packed_out[p_base + cur_wi] = acc_w;
+
+        uint st = s_init;
+        for (uint t = 0u; t < 256u; ++t) {
+            uint bt = step_bt(t, rx2);
+            st = ((st << bt) | sh_sym[t]) & 0xFFFFu;
+            q_out[w_base + t] = exl3_cb(st);
+        }
+    }
+}

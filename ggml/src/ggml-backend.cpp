@@ -2539,7 +2539,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
 
+                // When an eval callback (e.g. llama-imatrix) observes node t, it may read t and its
+                // direct inputs t->src[s] from device memory after compute. Temporarily mark them
+                // GGML_TENSOR_FLAG_OUTPUT so backend fusions never elide writing those buffers.
+                int32_t saved_t_flags = t->flags;
+                int32_t saved_src_flags[GGML_MAX_SRC] = {};
+                if (need) {
+                    t->flags |= GGML_TENSOR_FLAG_OUTPUT;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (t->src[s] != NULL) {
+                            saved_src_flags[s] = t->src[s]->flags;
+                            t->src[s]->flags |= GGML_TENSOR_FLAG_OUTPUT;
+                        }
+                    }
+                }
+
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+
+                if (need) {
+                    t->flags = saved_t_flags;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (t->src[s] != NULL) {
+                            t->src[s]->flags = saved_src_flags[s];
+                        }
+                    }
+                }
+
                 if (ec != GGML_STATUS_SUCCESS) {
                     return ec;
                 }

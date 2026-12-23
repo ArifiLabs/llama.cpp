@@ -358,8 +358,13 @@ class GGUFReader:
                 n_elems *= int(dim)
             np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-            n_bytes = n_elems * type_size // block_size
             data_offs = start_offs + int(offset_tensor[0])
+            if ggml_type == GGMLQuantizationType.EXL3 and data_offs + 80 <= self.data.nbytes:
+                n_bytes = int(np.frombuffer(self.data[data_offs + 72 : data_offs + 80], dtype='<u8')[0])
+            elif ggml_type == GGMLQuantizationType.FTQ:
+                n_bytes = min(n_elems * type_size // block_size, self.data.nbytes - data_offs)
+            else:
+                n_bytes = n_elems * type_size // block_size
             if data_offs + n_bytes > self.data.nbytes:
                 raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')
             item_type: npt.DTypeLike
@@ -384,6 +389,10 @@ class GGUFReader:
             elif ggml_type == GGMLQuantizationType.I64:
                 item_count = n_elems
                 item_type = np.int64
+            elif ggml_type in (GGMLQuantizationType.EXL3, GGMLQuantizationType.FTQ):
+                item_count = n_bytes
+                item_type = np.uint8
+                np_dims = (n_bytes,)
             else:
                 item_count = n_bytes
                 item_type = np.uint8
