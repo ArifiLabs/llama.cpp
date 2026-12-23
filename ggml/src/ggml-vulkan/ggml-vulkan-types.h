@@ -1535,9 +1535,15 @@ struct vk_device_struct {
     // Fused EXL3 MoE GATE_UP_SWIGLU: id_gu_spec[cb_idx][cap][mode: 0=dir, 1=dir_wide(WY=4), 2=grp8, 3=grp8_wide(WY=4), 4=grp16]
     vk_pipeline pipeline_exl3_id_gu[5];
     vk_pipeline pipeline_exl3_id_gu_spec[2][3][5];
-    // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) on-the-fly EXL3 GEMM (0=BN16 verify, 1=BN64, 2=BN128 prefill)
+    // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) on-the-fly EXL3 GEMM (0=BN16 verify, 1=BN64, 2=BN32)
     vk_pipeline pipeline_exl3_mm_cm1[3];
     vk_pipeline pipeline_exl3_mm_cm1_spec[2][8][3];
+    // Native KHR_cooperative_matrix (16x16x16/32 INT8->INT32 WMMA) on-the-fly EXL3-INT8 GEMM (0=BN16, 1=BN64, 2=BN32)
+    vk_pipeline pipeline_exl3_mm_cm1_i8[3];
+    vk_pipeline pipeline_exl3_mm_cm1_i8_spec[8][3];
+    // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) indirect compact active-tile MoE prefill (0=BN16, 1=BN32)
+    vk_pipeline pipeline_exl3_id_cm1[2];
+    vk_pipeline pipeline_exl3_id_cm1_spec[2][3][2];
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;

@@ -1867,6 +1867,10 @@ struct vk_op_ftq_moe_bucket_push_constants {
     uint32_t n_ids;
     uint32_t n_tokens;
     uint32_t ids_nb1;
+    uint32_t chunk_size;
+    uint32_t blocks_m0;
+    uint32_t blocks_m1;
+    uint32_t cmd_off;
 };
 static_assert(sizeof(vk_op_ftq_moe_bucket_push_constants) <= 128, "ftq_moe_bucket pc > 128B");
 

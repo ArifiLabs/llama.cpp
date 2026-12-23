@@ -91,12 +91,14 @@ shared uint  sh_pool[SH_POOL_U32];
 shared float sh_had[2][128];
 
 float exl3_dec_mul1_f32(uint s, float k_inv, float c_raw) {
-    uint u = dotPacked4x8EXT(s * 0x83DCD12Du, 0x01010101u);
+    uint s16 = s & 0xFFFFu;
+    uint h   = (s16 * 0x00DCD12Du) + ((s16 * 0x83u) << 24);
+    uint u   = dotPacked4x8EXT(h, 0x01010101u);
     return fma(float(u), k_inv, c_raw);
 }
 
 float exl3_dec_mul24_q_f32(uint s) {
-    uint b = dotPacked4x8EXT(s * 0x00DCD12Du, 0x01010101u);
+    uint b = dotPacked4x8EXT((s & 0xFFFFu) * 0x00DCD12Du, 0x01010101u);
     int  q = (int(b) - 509) >> 2;
     return float(q); // exact integer [-127, 127] in FP16; EXL3_INT8_GRID_STEP folded into epilogue sv!
 }

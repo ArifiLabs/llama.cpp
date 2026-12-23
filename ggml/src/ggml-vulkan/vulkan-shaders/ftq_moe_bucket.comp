@@ -10,6 +10,10 @@ layout(binding = 0) readonly buffer IDS { int data_ids[]; };
 // Output buffer layout (all uint32):
 // [0 .. 2*n_experts - 1]: (offset, count) per expert
 // [2*n_experts .. 2*n_experts + n_pairs - 1]: packed (tok << 16) | slot
+// When chunk_size > 0 (EXL3 v6B-4 compact active-tile indirect dispatch):
+// [cmd_off + 0 .. cmd_off + 2]: VkDispatchIndirectCommand { blocks_m0, n_tiles, 1 }
+// [cmd_off + 3 .. cmd_off + 5]: VkDispatchIndirectCommand { blocks_m1, n_tiles, 1 }
+// [cmd_off + 6 .. cmd_off + 6 + n_tiles - 1]: packed (eid & 0xFFFF) | (chk_idx << 16)
 layout(binding = 1) buffer BUCKET { uint data_bucket[]; };
 
 layout(push_constant) uniform parameter {
@@ -17,6 +21,10 @@ layout(push_constant) uniform parameter {
     uint n_ids;      // n_expert_used
     uint n_tokens;
     uint ids_nb1;    // stride in int32 elements between tokens
+    uint chunk_size; // 0 = legacy FTQ; 8 or 16 = EXL3 compact active-tile list + indirect cmds
+    uint blocks_m0;  // primary n_blocks (e.g. gate+up)
+    uint blocks_m1;  // secondary cached n_blocks (e.g. down), or 0
+    uint cmd_off;    // aligned uint32 offset of indirect cmds & tile list
 } p;
 
 shared uint sh_cnt[1024];
@@ -42,15 +50,32 @@ void main() {
     }
     barrier();
 
-    // Exclusive prefix sum over sh_cnt[0..n_exp-1] (single thread for <=1024 takes <1 us)
+    // Exclusive prefix sum over sh_cnt[0..n_exp-1] + compact active-tile emission (<2 us for <=1024 experts)
     if (tid == 0u) {
         uint acc = 0u;
+        uint n_tiles = 0u;
+        uint tile_base = p.cmd_off + 6u;
         for (uint e = 0u; e < n_exp; ++e) {
             uint c = sh_cnt[e];
             sh_cur[e] = acc;
             data_bucket[2u * e + 0u] = acc;
             data_bucket[2u * e + 1u] = c;
             acc += c;
+            if (p.chunk_size > 0u && c > 0u) {
+                uint nt = (c + p.chunk_size - 1u) / p.chunk_size;
+                for (uint k = 0u; k < nt; ++k) {
+                    data_bucket[tile_base + n_tiles] = (e & 0xFFFFu) | (k << 16);
+                    n_tiles += 1u;
+                }
+            }
+        }
+        if (p.chunk_size > 0u) {
+            data_bucket[p.cmd_off + 0u] = p.blocks_m0;
+            data_bucket[p.cmd_off + 1u] = n_tiles;
+            data_bucket[p.cmd_off + 2u] = 1u;
+            data_bucket[p.cmd_off + 3u] = p.blocks_m1;
+            data_bucket[p.cmd_off + 4u] = n_tiles;
+            data_bucket[p.cmd_off + 5u] = 1u;
         }
     }
     barrier();

@@ -79,25 +79,24 @@ int exl3_pack4_i8_mul24(uint s0, uint s1, uint s2, uint s3) {
     return int((u0 & 0xFFu) | ((u1 & 0xFFu) << 8) | ((u2 & 0xFFu) << 16) | ((u3 & 0xFFu) << 24));
 }
 
+uint exl3_mul1_hash(uint s) {
+    uint s16 = s & 0xFFFFu;
+    return (s16 * 0x00DCD12Du) + ((s16 * 0x83u) << 24);
+}
+
 void exl3_pack4_mul1(uint s0, uint s1, uint s2, uint s3, out int whi, out int wlo) {
-    uint u0 = dotPacked4x8EXT(s0 * 0x83DCD12Du, 0x01010101u);
-    uint u1 = dotPacked4x8EXT(s1 * 0x83DCD12Du, 0x01010101u);
-    uint u2 = dotPacked4x8EXT(s2 * 0x83DCD12Du, 0x01010101u);
-    uint u3 = dotPacked4x8EXT(s3 * 0x83DCD12Du, 0x01010101u);
+    uint u0 = dotPacked4x8EXT(exl3_mul1_hash(s0), 0x01010101u);
+    uint u1 = dotPacked4x8EXT(exl3_mul1_hash(s1), 0x01010101u);
+    uint u2 = dotPacked4x8EXT(exl3_mul1_hash(s2), 0x01010101u);
+    uint u3 = dotPacked4x8EXT(exl3_mul1_hash(s3), 0x01010101u);
     whi = int(((u0 >> 2) | ((u1 & 0x3FCu) << 6) | ((u2 & 0x3FCu) << 14) | ((u3 & 0x3FCu) << 22)) ^ 0x80808080u);
     wlo = int((u0 & 3u)  | ((u1 & 3u)     << 8) | ((u2 & 3u)     << 16) | ((u3 & 3u)     << 24));
 }
 
 int exl3_dot4_mul1_n1(uint s0, uint s1, uint s2, uint s3, int qw) {
-    uint uq = uint(qw);
-    int q0 = int(( uq        & 0xFFu) * 0x01010101u);
-    int q1 = int(((uq >>  8) & 0xFFu) * 0x01010101u);
-    int q2 = int(((uq >> 16) & 0xFFu) * 0x01010101u);
-    int q3 = int(( uq >> 24         ) * 0x01010101u);
-    return dotPacked4x8EXT(int((s0 * 0x83DCD12Du) ^ 0x80808080u), q0)
-         + dotPacked4x8EXT(int((s1 * 0x83DCD12Du) ^ 0x80808080u), q1)
-         + dotPacked4x8EXT(int((s2 * 0x83DCD12Du) ^ 0x80808080u), q2)
-         + dotPacked4x8EXT(int((s3 * 0x83DCD12Du) ^ 0x80808080u), q3);
+    int whi, wlo;
+    exl3_pack4_mul1(s0, s1, s2, s3, whi, wlo);
+    return (dotPacked4x8EXT(whi, qw) << 2) + dotPacked4x8EXT(wlo, qw);
 }
 
 void exl3_unpack4_l1(uint tb, exl3_burst4_t b, out uint s0, out uint s1, out uint s2, out uint s3) {
@@ -296,16 +295,21 @@ void main() {
     }
 
 #ifdef MODE_GROUPED
-    uint eid = gl_WorkGroupID.y;
+    const uint GRP_N = uint(CHUNK);
+    uint pair_base = 2u * p.n_experts;
+    uint cmd_off   = (pair_base + p.n_ids * p.n_tokens + 3u) & ~3u;
+    uint tdesc     = uint(data_ids[cmd_off + 6u + gl_WorkGroupID.y]);
+    uint eid       = tdesc & 0xFFFFu;
+    uint chk0      = (tdesc >> 16) * GRP_N;
     if (eid >= p.n_experts || eid >= h.n_experts) {
         return;
     }
     uint b_off = uint(data_ids[2u * eid + 0u]);
     uint b_cnt = uint(data_ids[2u * eid + 1u]);
-    if (b_cnt == 0u) {
+    if (chk0 >= b_cnt) {
         return;
     }
-    uint pair_base = 2u * p.n_experts;
+    uint cn = min(GRP_N, b_cnt - chk0);
 #else
     uint slot = gl_WorkGroupID.y;
     uint tok  = gl_WorkGroupID.z;
@@ -345,7 +349,6 @@ void main() {
     uint tc_base0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
 
 #ifdef MODE_GROUPED
-    const uint GRP_N = uint(CHUNK);
 #if defined(USE_DP4A) && !defined(FUSED_HAD_IN)
     if (b_cnt == 1u) {
         uint pk0   = uint(data_ids[pair_base + b_off]);
@@ -493,21 +496,19 @@ void main() {
         }
     }
 #endif
-    for (uint chk0 = 0u; chk0 < b_cnt; chk0 += GRP_N) {
-        uint cn = min(GRP_N, b_cnt - chk0);
-        uint x_offs[CHUNK];
-        [[unroll]] for (uint n = 0u; n < GRP_N; ++n) {
-            if (n < cn) {
-                uint pk = uint(data_ids[pair_base + b_off + chk0 + n]);
-                uint tk = pk >> 16;
-                uint sl = pk & 0xFFFFu;
-                x_offs[n] = (tk * p.n_ids + sl) * p.src1_nb1;
-            } else {
-                x_offs[n] = 0u;
-            }
+    uint x_offs[CHUNK];
+    [[unroll]] for (uint n = 0u; n < GRP_N; ++n) {
+        if (n < cn) {
+            uint pk = uint(data_ids[pair_base + b_off + chk0 + n]);
+            uint tk = pk >> 16;
+            uint sl = pk & 0xFFFFu;
+            x_offs[n] = (tk * p.n_ids + sl) * p.src1_nb1;
+        } else {
+            x_offs[n] = 0u;
         }
-        float acc[CHUNK];
-        [[unroll]] for (uint n = 0u; n < GRP_N; ++n) acc[n] = 0.0;
+    }
+    float acc[CHUNK];
+    [[unroll]] for (uint n = 0u; n < GRP_N; ++n) acc[n] = 0.0;
 #else
         const uint GRP_N = 1u;
         uint cn = 1u;
@@ -983,7 +984,4 @@ void main() {
                 }
             }
         }
-#ifdef MODE_GROUPED
-    }
-#endif
 }

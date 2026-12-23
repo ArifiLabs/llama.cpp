@@ -1341,7 +1341,7 @@ void process_shaders() {
     string_to_spv("exl3_mul_mat_id_gu_dir_wide_shfl",         "exl3_mul_mat_id_gu.comp",  {{"WY", "4"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_id_gu_grp8",                  "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"}});
     string_to_spv("exl3_mul_mat_id_gu_grp8_shfl",             "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
-    string_to_spv("exl3_mul_mat_id_gu_grp8_wide_shfl",        "exl3_mul_mat_id_gu.comp",  {{"WY", "4"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_id_gu_grp8_wide_shfl",        "exl3_mul_mat_id_gu.comp",  {{"WY", "2"}, {"MODE_GROUPED", "1"}, {"CHUNK", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_id_gu_grp16_shfl",            "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "16"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("exl3_mul_mm_cm1_bn16_sg64",                "exl3_mul_mm_cm1.comp",     {{"BN", "16"},  {"SG_SIZE", "64"}}, true, true, false, false);
@@ -1350,6 +1350,16 @@ void process_shaders() {
     string_to_spv("exl3_mul_mm_cm1_bn16_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "16"},  {"SG_SIZE", "32"}}, true, true, false, false);
     string_to_spv("exl3_mul_mm_cm1_bn64_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "64"},  {"SG_SIZE", "32"}}, true, true, false, false);
     string_to_spv("exl3_mul_mm_cm1_bn32_sg32",                "exl3_mul_mm_cm1.comp",     {{"BN", "32"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn16_sg64",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "16"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn64_sg64",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "64"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn32_sg64",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "32"},  {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn16_sg32",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "16"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn64_sg32",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "64"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mm_cm1_i8_bn32_sg32",             "exl3_mul_mm_cm1_i8.comp",  {{"BN", "32"},  {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_bn16_sg64",            "exl3_mul_mat_id_cm1.comp", {{"BN", "16"}, {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_bn32_sg64",            "exl3_mul_mat_id_cm1.comp", {{"BN", "32"}, {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_bn16_sg32",            "exl3_mul_mat_id_cm1.comp", {{"BN", "16"}, {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_bn32_sg32",            "exl3_mul_mat_id_cm1.comp", {{"BN", "32"}, {"SG_SIZE", "32"}}, true, true, false, false);
 #endif
 #endif
     string_to_spv("kv_tail_write_pick",  "kv_tail_write.comp",       {{"PICK_PASS", "1"}});

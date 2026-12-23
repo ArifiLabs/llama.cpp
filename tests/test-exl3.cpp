@@ -563,21 +563,27 @@ int main(int argc, char ** argv) {
 
     // 5. MoE MUL_MAT_ID with PER-EXPERT MIXED-K (EXL3-KFC Qwen4-35B style: 2.0/2.5/3.0/3.5/4.0/5.0 bpw!)
     {
-        std::vector<uint32_t> mixed  = {4u, 5u, 6u, 7u, 8u, 10u, 5u, 7u};
-        std::vector<uint32_t> mixed2 = {5u, 4u, 7u, 6u, 10u, 8u, 7u, 5u};
-        auto b_moe_kfc  = build_exl3_blob(256, 512, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,  501u);
-        auto b_moe_i8   = build_exl3_blob(256, 512, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,  502u);
-        auto b_moe_kfc2 = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,  503u);
-        auto b_moe_kfc3 = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed2, 504u);
-        auto b_moe_i8_2 = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,  505u);
-        auto b_moe_i8_3 = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed2, 506u);
-        for (int n : {1, 2, 5, 7, 8, 16, 32}) {
+        std::vector<uint32_t> mixed     = {4u, 5u, 6u, 7u, 8u, 10u, 5u, 7u};
+        std::vector<uint32_t> mixed2    = {5u, 4u, 7u, 6u, 10u, 8u, 7u, 5u};
+        std::vector<uint32_t> mixed_le8 = {4u, 5u, 6u, 7u, 8u, 6u, 5u, 7u};
+        auto b_moe_kfc   = build_exl3_blob(256, 512, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,     501u);
+        auto b_moe_i8    = build_exl3_blob(256, 512, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,     502u);
+        auto b_moe_kfc8  = build_exl3_blob(256, 512, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed_le8, 507u);
+        auto b_moe_kfc2  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,     503u);
+        auto b_moe_kfc3  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL1,       f_tc   | GGML_EXL3_FLAG_PER_EXPERT_META, mixed2,    504u);
+        auto b_moe_i8_2  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed,     505u);
+        auto b_moe_i8_3  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_MUL24_INT8, f_wmma | GGML_EXL3_FLAG_PER_EXPERT_META, mixed2,    506u);
+        for (int n : {1, 2, 5, 7, 8, 16, 32, 64}) {
             ok &= run_case(cpu, gpu, "MoE EXL3-KFC mixed-K (s1=1)",  b_moe_kfc, 256, 512, 8, 2, n, 1, 1.2e-2f);
             ok &= run_case(cpu, gpu, "MoE EXL3-KFC mixed-K (s1=4)",  b_moe_kfc, 256, 512, 8, 2, n, 4, 1.2e-2f);
             ok &= run_case(cpu, gpu, "MoE EXL3-INT8 mixed-K (s1=1)", b_moe_i8,  256, 512, 8, 2, n, 1, 1.2e-2f);
             ok &= run_case(cpu, gpu, "MoE EXL3-INT8 mixed-K (s1=4)", b_moe_i8,  256, 512, 8, 2, n, 4, 1.2e-2f);
         }
-        for (int n : {1, 2, 7, 16, 32}) {
+        for (int n : {32, 64}) {
+            ok &= run_case(cpu, gpu, "MoE EXL3-KFC le8 CM1 (s1=1)",  b_moe_kfc8, 256, 512, 8, 2, n, 1, 1.2e-2f);
+            ok &= run_case(cpu, gpu, "MoE EXL3-KFC le8 CM1 (s1=4)",  b_moe_kfc8, 256, 512, 8, 2, n, 4, 1.2e-2f);
+        }
+        for (int n : {1, 2, 7, 16, 32, 64}) {
             ok &= run_moe_gu_case(cpu, gpu, "MoE EXL3-KFC FUSED GATE+UP+SwiGLU",  b_moe_kfc2, b_moe_kfc3, 512, 1024, 8, n, 2.0e-2f);
             ok &= run_moe_gu_case(cpu, gpu, "MoE EXL3-INT8 FUSED GATE+UP+SwiGLU", b_moe_i8_2, b_moe_i8_3, 512, 1024, 8, n, 2.0e-2f);
         }

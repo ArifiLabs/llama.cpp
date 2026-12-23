@@ -6671,6 +6671,72 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                  sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {cb_spec, r_spec}, 1, true, true, device->subgroup_size);
                     }
                 }
+                const size_t id_cm1_bn16_len   = sg64 ? exl3_mul_mat_id_cm1_bn16_sg64_cm1_len   : exl3_mul_mat_id_cm1_bn16_sg32_cm1_len;
+                const void * id_cm1_bn16_data  = sg64 ? exl3_mul_mat_id_cm1_bn16_sg64_cm1_data  : exl3_mul_mat_id_cm1_bn16_sg32_cm1_data;
+                const size_t id_cm1_bn32_len   = sg64 ? exl3_mul_mat_id_cm1_bn32_sg64_cm1_len   : exl3_mul_mat_id_cm1_bn32_sg32_cm1_len;
+                const void * id_cm1_bn32_data  = sg64 ? exl3_mul_mat_id_cm1_bn32_sg64_cm1_data  : exl3_mul_mat_id_cm1_bn32_sg32_cm1_data;
+                ggml_vk_create_pipeline(device, device->pipeline_exl3_id_cm1[0],
+                                        sg64 ? "exl3_id_cm1_bn16_sg64" : "exl3_id_cm1_bn16_sg32",
+                                        id_cm1_bn16_len, id_cm1_bn16_data, "main", 4,
+                                        sizeof(vk_op_exl3_mul_mat_id_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
+                ggml_vk_create_pipeline(device, device->pipeline_exl3_id_cm1[1],
+                                        sg64 ? "exl3_id_cm1_bn32_sg64" : "exl3_id_cm1_bn32_sg32",
+                                        id_cm1_bn32_len, id_cm1_bn32_data, "main", 4,
+                                        sizeof(vk_op_exl3_mul_mat_id_push_constants), {1, 1, 1}, {}, 1, true, true, device->subgroup_size);
+                for (int cbi = 0; cbi < 2; ++cbi) {
+                    const uint32_t cb_spec = k_exl3_cbs[cbi];
+                    for (uint32_t capi = 0; capi < 3u; ++capi) {
+                        const std::string tag = "_c" + std::to_string(cb_spec) + "_p" + std::to_string(capi);
+                        ggml_vk_create_pipeline2(device, device->pipeline_exl3_id_cm1_spec[cbi][capi][0],
+                                                 "exl3_id_cm1_bn16" + tag, id_cm1_bn16_len, id_cm1_bn16_data, "main", 4,
+                                                 sizeof(vk_op_exl3_mul_mat_id_push_constants), {1, 1, 1}, {cb_spec, capi}, 1, true, true, device->subgroup_size);
+                        ggml_vk_create_pipeline2(device, device->pipeline_exl3_id_cm1_spec[cbi][capi][1],
+                                                 "exl3_id_cm1_bn32" + tag, id_cm1_bn32_len, id_cm1_bn32_data, "main", 4,
+                                                 sizeof(vk_op_exl3_mul_mat_id_push_constants), {1, 1, 1}, {cb_spec, capi}, 1, true, true, device->subgroup_size);
+                    }
+                }
+            }
+            const bool exl3_rdna_cm1_i8 =
+                device->architecture == vk_device_architecture::AMD_RDNA3 ||
+                device->architecture == vk_device_architecture::AMD_RDNA4;
+            if (device->coopmat_int_support && exl3_rdna_cm1_i8 &&
+                device->coopmat_int_m == 16u && device->coopmat_int_n == 16u &&
+                (device->coopmat_int_k == 16u || device->coopmat_int_k == 32u) &&
+                device->subgroup_shuffle && (device->subgroup_size == 32u || device->subgroup_size == 64u) &&
+                device->properties.limits.maxComputeSharedMemorySize >= 16384u) {
+                const bool sg64 = (device->subgroup_size == 64u);
+                const uint32_t tk = device->coopmat_int_k;
+                const size_t i8_bn16_len   = sg64 ? exl3_mul_mm_cm1_i8_bn16_sg64_cm1_len   : exl3_mul_mm_cm1_i8_bn16_sg32_cm1_len;
+                const void * i8_bn16_data  = sg64 ? exl3_mul_mm_cm1_i8_bn16_sg64_cm1_data  : exl3_mul_mm_cm1_i8_bn16_sg32_cm1_data;
+                const size_t i8_bn64_len   = sg64 ? exl3_mul_mm_cm1_i8_bn64_sg64_cm1_len   : exl3_mul_mm_cm1_i8_bn64_sg32_cm1_len;
+                const void * i8_bn64_data  = sg64 ? exl3_mul_mm_cm1_i8_bn64_sg64_cm1_data  : exl3_mul_mm_cm1_i8_bn64_sg32_cm1_data;
+                const size_t i8_bn32_len   = sg64 ? exl3_mul_mm_cm1_i8_bn32_sg64_cm1_len   : exl3_mul_mm_cm1_i8_bn32_sg32_cm1_len;
+                const void * i8_bn32_data  = sg64 ? exl3_mul_mm_cm1_i8_bn32_sg64_cm1_data  : exl3_mul_mm_cm1_i8_bn32_sg32_cm1_data;
+                ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8[0],
+                                         sg64 ? "exl3_mm_cm1_i8_bn16_sg64" : "exl3_mm_cm1_i8_bn16_sg32",
+                                         i8_bn16_len, i8_bn16_data, "main", 3,
+                                         sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {0u, tk}, 1, true, true, device->subgroup_size);
+                ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8[1],
+                                         sg64 ? "exl3_mm_cm1_i8_bn64_sg64" : "exl3_mm_cm1_i8_bn64_sg32",
+                                         i8_bn64_len, i8_bn64_data, "main", 3,
+                                         sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {0u, tk}, 1, true, true, device->subgroup_size);
+                ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8[2],
+                                         sg64 ? "exl3_mm_cm1_i8_bn32_sg64" : "exl3_mm_cm1_i8_bn32_sg32",
+                                         i8_bn32_len, i8_bn32_data, "main", 3,
+                                         sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {0u, tk}, 1, true, true, device->subgroup_size);
+                for (int ri = 0; ri < 8; ++ri) {
+                    const uint32_t r_spec = k_exl3_rates[ri];
+                    const std::string tag = "_r" + std::to_string(r_spec);
+                    ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8_spec[ri][0],
+                                             "exl3_mm_cm1_i8_bn16" + tag, i8_bn16_len, i8_bn16_data, "main", 3,
+                                             sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {r_spec, tk}, 1, true, true, device->subgroup_size);
+                    ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8_spec[ri][1],
+                                             "exl3_mm_cm1_i8_bn64" + tag, i8_bn64_len, i8_bn64_data, "main", 3,
+                                             sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {r_spec, tk}, 1, true, true, device->subgroup_size);
+                    ggml_vk_create_pipeline2(device, device->pipeline_exl3_mm_cm1_i8_spec[ri][2],
+                                             "exl3_mm_cm1_i8_bn32" + tag, i8_bn32_len, i8_bn32_data, "main", 3,
+                                             sizeof(vk_op_exl3_mul_mat_vec_push_constants), {1, 1, 1}, {r_spec, tk}, 1, true, true, device->subgroup_size);
+                }
             }
 #endif
         }
@@ -13570,7 +13636,7 @@ static void ggml_vk_ftq_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
                 if (ctx->prealloc_split_k_need_sync) {
                     ggml_vk_sync_buffers(ctx, subctx);
                 }
-                const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, pc.ids_nb1 };
+                const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, pc.ids_nb1, 0u, 0u, 0u, 0u };
                 ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_ftq_moe_bucket, 1);
                 ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ftq_moe_bucket,
                     { ids_sub, bkt_sub }, bpc, { 1u, 1u, 1u });
@@ -13605,7 +13671,7 @@ static void ggml_vk_ftq_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & s
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
-            const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, pc.ids_nb1 };
+            const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, pc.ids_nb1, 0u, 0u, 0u, 0u };
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_ftq_moe_bucket, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ftq_moe_bucket,
                 { ids_sub, bkt_sub }, bpc, { 1u, 1u, 1u });
@@ -13718,49 +13784,64 @@ static void ggml_vk_exl3_mul_mat(ggml_backend_vk_context * ctx, vk_context & sub
     const int cb_idx   = ggml_vk_exl3_cb_idx(codebook, ex_flags);
     const int rate_idx = ((ex_flags & GGML_EXL3_FLAG_PER_EXPERT_META) == 0u) ? ggml_vk_exl3_rate_idx(rate_x2) : -1;
 
-    // v6B-2 Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) on-the-fly EXL3 GEMM!
-    // ZERO F16 weight DRAM round-trip, aliased <=16 KiB LDS (8 waves/CU), fused output Hadamard-128*svh:
-    //   - BN=16/BK=32 (+ split_k): N=7..16 (MUL1) or N=9..16 (MUL24_INT8, keeping fast 1-DP4A n8 for DFlash2 n=8!)
-    //   - BN=64/BK=32:             N=17..64 (zero bank conflicts, 256-thread dual-tile decode)
-    //   - BN=128/BK=16:            N>=65    (2x weight/decode reuse on pp128..pp512!)
-    const uint32_t cm1_min_n = (codebook == GGML_EXL3_CB_MUL24_INT8) ? 9u : 7u;
-    const bool use_cm1 = (N >= cm1_min_n) &&
+    // v6B-4 Native KHR_cooperative_matrix (INT8->INT32 WMMA for EXL3-INT8 on RDNA3/4; FP16->FP32 WMMA portable):
+    //   - EXL3-INT8 on RDNA3/3.5/4: 10.6 TOPS INT8 WMMA (2x FP16) + Q8_1_x4 activations (half DRAM BW) + <=10.25 KiB LDS!
+    //   - EXL3-KFC / NVIDIA / Intel / prec==F32: portable 16x16x16 FP16->FP32 WMMA (<=16 KiB aliased LDS)!
+    static const bool exl3_cm1_i8_env = []() {
+        const char * e = getenv("GGML_ARIFI_EXL3_CM1_I8");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    const uint32_t cm1_min_n = (codebook == GGML_EXL3_CB_MUL24_INT8) ? 9u : 5u;
+    const bool use_cm1_i8 = exl3_cm1_i8_env && (N > 16u) &&
+        codebook == GGML_EXL3_CB_MUL24_INT8 &&
+        (ex_flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u &&
+        ggml_vk_src1_prec_allows_q8(dst) &&
+        ctx->device->pipeline_exl3_had128_q8   != nullptr &&
+        ctx->device->pipeline_exl3_mm_cm1_i8[1] != nullptr &&
+        ctx->device->pipeline_exl3_mm_cm1_i8[2] != nullptr;
+    const bool use_cm1 = use_cm1_i8 || ((N >= cm1_min_n) &&
         ctx->device->pipeline_exl3_had128_f16 != nullptr &&
         ctx->device->pipeline_exl3_mm_cm1[0]  != nullptr &&
-        ctx->device->pipeline_exl3_mm_cm1[1]  != nullptr;
+        ctx->device->pipeline_exl3_mm_cm1[1]  != nullptr);
     if (use_cm1) {
-        const uint64_t f16_y_sz = (uint64_t) n_rows * pad_cols * sizeof(ggml_fp16_t);
-        if (ctx->prealloc_size_y < f16_y_sz) {
-            ctx->prealloc_size_y = f16_y_sz;
+        const uint64_t prep_y_sz = use_cm1_i8
+            ? ((uint64_t) n_rows * n_b128 * 144u)
+            : ((uint64_t) n_rows * pad_cols * sizeof(ggml_fp16_t));
+        if (ctx->prealloc_size_y < prep_y_sz) {
+            ctx->prealloc_size_y = prep_y_sz;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         if (ctx->prealloc_y_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
-        const vk_subbuffer y_sub { ctx->prealloc_y, 0, f16_y_sz };
+        const vk_subbuffer y_sub { ctx->prealloc_y, 0, prep_y_sz };
+        vk_pipeline prep_pl = use_cm1_i8 ? ctx->device->pipeline_exl3_had128_q8 : ctx->device->pipeline_exl3_had128_f16;
         const vk_op_exl3_had128_push_constants hpc = {
             K, pad_cols,
             (uint32_t) (src1->nb[1] / sizeof(float)), (uint32_t) (src1->nb[2] / sizeof(float)),
-            pad_cols, n_rows, 0u, 0u, 1u, 1u, 1u, N * r2
+            use_cm1_i8 ? n_b128 : pad_cols, n_rows, 0u, 0u, 1u, 1u, 1u, N * r2
         };
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_exl3_had128_f16, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_exl3_had128_f16,
+        ggml_pipeline_request_descriptor_sets(ctx, prep_pl, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, prep_pl,
             { s0_sub, s1_raw, y_sub, s0_sub }, hpc, { n_b128, n_rows, 1u });
         ggml_vk_sync_buffers(ctx, subctx);
         ctx->prealloc_y_need_sync = true;
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used   = nullptr;
 
+        // Measured on 890M: BN=64 WG=256 (2 WGs/CU = 135.86 t/s, +24.4%) beats BN=128 WG=512 (1 WG/CU = 126.42 t/s).
         const int bn_idx = (N > 32u)
-            ? 1 : ((N > 16u && ctx->device->pipeline_exl3_mm_cm1[2] != nullptr) ? 2 : 0);
-        vk_pipeline pl = (cb_idx >= 0 && rate_idx >= 0)
-            ? ctx->device->pipeline_exl3_mm_cm1_spec[cb_idx][rate_idx][bn_idx]
-            : nullptr;
-        if (pl == nullptr) {
-            pl = ctx->device->pipeline_exl3_mm_cm1[bn_idx];
+            ? 1 : ((N > 16u && (use_cm1_i8 ? ctx->device->pipeline_exl3_mm_cm1_i8[2] != nullptr : ctx->device->pipeline_exl3_mm_cm1[2] != nullptr)) ? 2 : 0);
+        vk_pipeline pl = nullptr;
+        if (use_cm1_i8) {
+            pl = (rate_idx >= 0) ? ctx->device->pipeline_exl3_mm_cm1_i8_spec[rate_idx][bn_idx] : nullptr;
+            if (pl == nullptr) pl = ctx->device->pipeline_exl3_mm_cm1_i8[bn_idx];
+        } else {
+            pl = (cb_idx >= 0 && rate_idx >= 0) ? ctx->device->pipeline_exl3_mm_cm1_spec[cb_idx][rate_idx][bn_idx] : nullptr;
+            if (pl == nullptr) pl = ctx->device->pipeline_exl3_mm_cm1[bn_idx];
         }
 
-        const uint32_t b_nb1_v2 = pad_cols / 2u;
+        const uint32_t b_nb1_v2 = use_cm1_i8 ? n_b128 : (pad_cols / 2u);
         const uint32_t b_nb2_v2 = N * b_nb1_v2;
 
         uint32_t split_k = 1u;
@@ -13814,7 +13895,7 @@ static void ggml_vk_exl3_mul_mat(ggml_backend_vk_context * ctx, vk_context & sub
             };
             ggml_pipeline_request_descriptor_sets(ctx, pl, 1);
             if (bn_idx > 0) {
-                const uint32_t bn_w = (bn_idx == 2) ? 32u : 64u;
+                const uint32_t bn_w = (bn_idx == 3) ? 128u : ((bn_idx == 2) ? 32u : 64u);
                 const uint32_t n_ntiles = CEIL_DIV(N, bn_w);
                 ggml_vk_dispatch_pipeline(ctx, subctx, pl, { s0_sub, y_sub, dst_raw }, pc, { n_blocks, n_ntiles, ne12 });
             } else {
@@ -14093,53 +14174,97 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
             ctx->prealloc_size_y = y_sz;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
-        const uint64_t bkt_bytes = use_grouped ? ((uint64_t) (2u * n_experts + n_ids * n_tokens) * sizeof(uint32_t)) : 0u;
+        const bool use_grp16_gu  = use_grouped && (n_tokens > 16u) && (ctx->device->pipeline_exl3_id_gu[4] != nullptr);
+        const uint32_t chunk_sz  = use_grp16_gu ? 16u : 8u;
+        const uint32_t cmd_off   = (2u * n_experts + n_ids * n_tokens + 3u) & ~3u;
+        const uint64_t bkt_bytes = use_grouped ? ((uint64_t) (cmd_off + 6u + n_ids * n_tokens) * sizeof(uint32_t)) : 0u;
         if (use_grouped && ctx->prealloc_size_split_k < bkt_bytes) {
             ctx->prealloc_size_split_k = bkt_bytes;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         const bool bucket_hit = use_grouped &&
             ctx->expert_count_cache.valid &&
-            ctx->expert_count_cache.bn == 0xF700u &&
+            ctx->expert_count_cache.target_node == dst &&
+            ctx->expert_count_cache.bn == (0xF700u | chunk_sz) &&
             ctx->expert_count_cache.ids_tensor == ids &&
             ctx->expert_count_cache.ids_buf == ids_sub.buffer->buffer &&
             ctx->expert_count_cache.ids_off == ids_sub.offset &&
             ctx->expert_count_cache.nei0 == n_ids &&
             ctx->expert_count_cache.nei1 == n_tokens &&
-            ctx->expert_count_cache.n_as == n_experts;
+            ctx->expert_count_cache.n_as == n_experts &&
+            ctx->expert_count_cache.blocks_m_alt == n_blocks;
         const bool need_bucket = use_grouped && !bucket_hit;
+        uint32_t dispatch_ind_off = cmd_off;
+        if (bucket_hit) {
+            dispatch_ind_off = ctx->expert_count_cache.indirect_alt_offset;
+            ctx->expert_count_cache.valid = false;
+        }
 
         if (ctx->prealloc_y_need_sync || (need_bucket && ctx->prealloc_split_k_need_sync)) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
         const vk_subbuffer y_g_sub { ctx->prealloc_y, 0,        y_one };
         const vk_subbuffer y_u_sub { ctx->prealloc_y, y_up_off, y_one };
+        vk_pipeline had_pl = ctx->device->pipeline_exl3_had128_q8;
         const vk_op_exl3_had128_push_constants hpc = {
             K, pad_cols,
             (uint32_t) (src1->nb[1] / sizeof(float)), (uint32_t) (src1->nb[2] / sizeof(float)),
             n_b128, n_rows, 0u, 1u,
             n_ids, (uint32_t) (ids->nb[1] / sizeof(int32_t)), (uint32_t) src1->ne[1], 0u
         };
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_exl3_had128_q8, 2);
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_exl3_had128_q8,
+        ggml_pipeline_request_descriptor_sets(ctx, had_pl, 2);
+        ggml_vk_dispatch_pipeline(ctx, subctx, had_pl,
             { s0_g_sub, s1_sub, y_g_sub, ids_sub }, hpc, { n_b128, n_rows, 1u });
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_exl3_had128_q8,
+        ggml_vk_dispatch_pipeline(ctx, subctx, had_pl,
             { s0_u_sub, s1_sub, y_u_sub, ids_sub }, hpc, { n_b128, n_rows, 1u });
 
         const uint32_t ids_nb1 = (uint32_t) (ids->nb[1] / sizeof(int32_t));
         if (need_bucket) {
+            uint32_t blocks_m1 = 0u;
+            const ggml_tensor * target_down = nullptr;
+            const int look_beg = node_idx + 3;
+            const int look_end = std::min(cgraph->n_nodes, look_beg + 6);
+            for (int k = look_beg; k < look_end; ++k) {
+                const ggml_tensor * nxt = cgraph->nodes[k];
+                if (nxt == ids || (ids->view_src != nullptr && nxt->view_src == ids->view_src)) break;
+                if (nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids &&
+                    nxt->src[0]->type == GGML_TYPE_EXL3 && nxt->src[0]->ne[2] == (int64_t) n_experts) {
+                    blocks_m1 = CEIL_DIV((uint32_t) nxt->src[0]->ne[1], 128u);
+                    target_down = nxt;
+                    break;
+                }
+            }
             const vk_subbuffer bkt_sub { ctx->prealloc_split_k, 0, bkt_bytes };
-            const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, ids_nb1 };
+            const vk_op_ftq_moe_bucket_push_constants bpc = {
+                n_experts, n_ids, n_tokens, ids_nb1, chunk_sz, n_blocks, blocks_m1, cmd_off
+            };
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_ftq_moe_bucket, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ftq_moe_bucket,
                 { ids_sub, bkt_sub }, bpc, { 1u, 1u, 1u });
-            ctx->expert_count_cache = {
-                true, nullptr, ids, ids_sub.buffer->buffer, ids_sub.offset,
-                n_ids, n_tokens, n_experts, 0xF700u, 0u, 0u, 0u
-            };
+            if (blocks_m1 != 0u && target_down != nullptr) {
+                ctx->expert_count_cache = {
+                    true, target_down, ids, ids_sub.buffer->buffer, ids_sub.offset,
+                    n_ids, n_tokens, n_experts, 0xF700u | chunk_sz, cmd_off, cmd_off + 3u, blocks_m1
+                };
+            } else {
+                ctx->expert_count_cache.valid = false;
+            }
+            // Single combined barrier: covers shader reads of prealloc_y/bkt_sub AND DrawIndirect reads of both indirect cmds!
+            ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+            subctx->s->buffer->buf.pipelineBarrier(
+                subctx->p->q->stage_flags,
+                subctx->p->q->stage_flags | vk::PipelineStageFlagBits::eDrawIndirect,
+                {},
+                { {
+                    { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite },
+                    { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eIndirectCommandRead }
+                } },
+                {},
+                {}
+            );
+        } else {
+            ggml_vk_sync_buffers(ctx, subctx);
         }
-
-        ggml_vk_sync_buffers(ctx, subctx);
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used   = nullptr;
 
@@ -14151,29 +14276,30 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
             ggml_vk_glu_clamp_limit(glu)
         };
 
-        int mode = 0;
-        std::array<uint32_t, 3> grid = { n_blocks, n_ids, n_tokens };
         vk_subbuffer idx_sub = ids_sub;
+        int mode = 0;
         if (!use_grouped) {
             const bool use_wide = (n_blocks * n_ids * n_tokens <= 64u) && (n_b128 >= 8u) &&
                 ctx->device->pipeline_exl3_id_gu[1] != nullptr;
             mode = use_wide ? 1 : 0;
         } else {
             idx_sub = { ctx->prealloc_split_k, 0, bkt_bytes };
-            grid    = { n_blocks, n_experts, 1u };
-            if (n_tokens > 16u && ctx->device->pipeline_exl3_id_gu[4] != nullptr) {
-                mode = 4; // CHUNK=16, WY=1 (prefill 2x weight reuse, zero branch!)
-            } else {
-                mode = 2; // CHUNK=8, WY=1 (high CU residency across 256 experts, exact 0.0000 PPL!)
-            }
+            // WY=1 (mode 2) saturates all 16 CUs on Qwen4 pp6/pp8 without WY=2 LDS/barrier overhead.
+            mode = use_grp16_gu ? 4 : 2;
         }
         vk_pipeline pl = (cb_idx >= 0) ? ctx->device->pipeline_exl3_id_gu_spec[cb_idx][cap_idx][mode] : nullptr;
         if (pl == nullptr) {
             pl = ctx->device->pipeline_exl3_id_gu[mode];
         }
         ggml_pipeline_request_descriptor_sets(ctx, pl, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pl,
-            { s0_g_sub, y_g_sub, idx_sub, dst_sub, s0_u_sub, y_u_sub }, pc, grid);
+        if (!use_grouped) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pl,
+                { s0_g_sub, y_g_sub, idx_sub, dst_sub, s0_u_sub, y_u_sub }, pc, { n_blocks, n_ids, n_tokens });
+        } else {
+            ggml_vk_dispatch_pipeline_indirect(ctx, subctx, pl,
+                { s0_g_sub, y_g_sub, idx_sub, dst_sub, s0_u_sub, y_u_sub }, pc,
+                ctx->prealloc_split_k->buffer, (vk::DeviceSize) dispatch_ind_off * sizeof(uint32_t));
+        }
         ctx->prealloc_y_need_sync = true;
         if (use_grouped) {
             ctx->prealloc_split_k_need_sync = true;
@@ -14253,38 +14379,61 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
         }
     }
 
-    const uint64_t y_sz = use_dp4a
-        ? ((uint64_t) n_rows * n_b128 * 144u)
-        : ((uint64_t) n_rows * pad_cols * sizeof(float));
+    const uint64_t total_routes = (uint64_t) n_tokens * n_ids;
+    const bool use_cm1_moe = use_grouped && (n_tokens >= 32u) &&
+        (total_routes >= 4ull * n_experts) &&
+        ctx->device->pipeline_exl3_had128_f16 != nullptr &&
+        ctx->device->pipeline_exl3_id_cm1[0]  != nullptr;
+    const bool use_cm1_moe_bn32 = use_cm1_moe && (n_tokens >= 64u) &&
+        (total_routes >= 12ull * n_experts) &&
+        ctx->device->pipeline_exl3_id_cm1[1]  != nullptr;
+
+    const uint64_t y_sz = use_cm1_moe
+        ? ((uint64_t) n_rows * pad_cols * sizeof(ggml_fp16_t))
+        : (use_dp4a
+            ? ((uint64_t) n_rows * n_b128 * 144u)
+            : ((uint64_t) n_rows * pad_cols * sizeof(float)));
     if (ctx->prealloc_size_y < y_sz) {
         ctx->prealloc_size_y = y_sz;
         ggml_vk_preallocate_buffers(ctx, subctx);
     }
-    const uint64_t bkt_bytes = use_grouped ? ((uint64_t) (2u * n_experts + n_ids * n_tokens) * sizeof(uint32_t)) : 0u;
+    const bool use_grp16     = use_grouped && !use_cm1_moe && (use_dp4a && (n_tokens > 16u) && (ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp16 != nullptr));
+    const uint32_t chunk_sz  = use_cm1_moe ? (use_cm1_moe_bn32 ? 32u : 16u) : (use_grp16 ? 16u : 8u);
+    const uint32_t cmd_off   = (2u * n_experts + n_ids * n_tokens + 3u) & ~3u;
+    const uint64_t bkt_bytes = use_grouped ? ((uint64_t) (cmd_off + 6u + n_ids * n_tokens) * sizeof(uint32_t)) : 0u;
     if (use_grouped && ctx->prealloc_size_split_k < bkt_bytes) {
         ctx->prealloc_size_split_k = bkt_bytes;
         ggml_vk_preallocate_buffers(ctx, subctx);
     }
     const bool bucket_hit = use_grouped &&
         ctx->expert_count_cache.valid &&
-        ctx->expert_count_cache.bn == 0xF700u &&
+        ctx->expert_count_cache.target_node == dst &&
+        ctx->expert_count_cache.bn == (0xF700u | chunk_sz) &&
         ctx->expert_count_cache.ids_tensor == ids &&
         ctx->expert_count_cache.ids_buf == ids_sub.buffer->buffer &&
         ctx->expert_count_cache.ids_off == ids_sub.offset &&
         ctx->expert_count_cache.nei0 == n_ids &&
         ctx->expert_count_cache.nei1 == n_tokens &&
-        ctx->expert_count_cache.n_as == n_experts;
+        ctx->expert_count_cache.n_as == n_experts &&
+        ctx->expert_count_cache.blocks_m_alt == n_blocks;
     const bool need_bucket = use_grouped && !bucket_hit;
+    uint32_t dispatch_ind_off = cmd_off;
+    if (bucket_hit) {
+        dispatch_ind_off = ctx->expert_count_cache.indirect_alt_offset;
+        ctx->expert_count_cache.valid = false;
+    }
 
     if (ctx->prealloc_y_need_sync || (need_bucket && ctx->prealloc_split_k_need_sync)) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
     const vk_subbuffer y_sub { ctx->prealloc_y, 0, y_sz };
-    vk_pipeline had_pl = use_dp4a ? ctx->device->pipeline_exl3_had128_q8 : ctx->device->pipeline_exl3_had128;
+    vk_pipeline had_pl = use_cm1_moe
+        ? ctx->device->pipeline_exl3_had128_f16
+        : (use_dp4a ? ctx->device->pipeline_exl3_had128_q8 : ctx->device->pipeline_exl3_had128);
     const vk_op_exl3_had128_push_constants hpc = {
         K, pad_cols,
         (uint32_t) (src1->nb[1] / sizeof(float)), (uint32_t) (src1->nb[2] / sizeof(float)),
-        use_dp4a ? n_b128 : pad_cols, n_rows, 0u, 1u,
+        use_cm1_moe ? pad_cols : (use_dp4a ? n_b128 : pad_cols), n_rows, 0u, 1u,
         n_ids, (uint32_t) (ids->nb[1] / sizeof(int32_t)), (uint32_t) src1->ne[1], 0u
     };
     ggml_pipeline_request_descriptor_sets(ctx, had_pl, 1);
@@ -14293,7 +14442,7 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
 
     const vk_op_exl3_mul_mat_id_push_constants pc = {
         M, pad_cols, n_experts, n_ids, n_tokens,
-        use_dp4a ? n_b128 : pad_cols,
+        use_cm1_moe ? (pad_cols / 2u) : (use_dp4a ? n_b128 : pad_cols),
         0u, 0u,
         (uint32_t) (ids->nb[1] / sizeof(int32_t)),
         (uint32_t) (dst->nb[1] / sizeof(float)),
@@ -14301,19 +14450,51 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
     };
 
     if (need_bucket) {
-        // Overlap independent prealloc_split_k bucket build with prealloc_y had128 before ONE shared barrier!
+        // Overlap independent prealloc_split_k compact active-tile bucket build with prealloc_y had128 before ONE shared barrier!
+        uint32_t blocks_m1 = 0u;
+        const ggml_tensor * target_nxt = nullptr;
+        const int look_beg = node_idx + 1;
+        const int look_end = std::min(cgraph->n_nodes, look_beg + 6);
+        for (int k = look_beg; k < look_end; ++k) {
+            const ggml_tensor * nxt = cgraph->nodes[k];
+            if (nxt == ids || (ids->view_src != nullptr && nxt->view_src == ids->view_src)) break;
+            if (nxt->op == GGML_OP_MUL_MAT_ID && nxt->src[2] == ids &&
+                nxt->src[0]->type == GGML_TYPE_EXL3 && nxt->src[0]->ne[2] == (int64_t) n_experts) {
+                blocks_m1 = CEIL_DIV((uint32_t) nxt->src[0]->ne[1], 128u);
+                target_nxt = nxt;
+                break;
+            }
+        }
         const vk_subbuffer bkt_sub { ctx->prealloc_split_k, 0, bkt_bytes };
-        const vk_op_ftq_moe_bucket_push_constants bpc = { n_experts, n_ids, n_tokens, pc.ids_nb1 };
+        const vk_op_ftq_moe_bucket_push_constants bpc = {
+            n_experts, n_ids, n_tokens, pc.ids_nb1, chunk_sz, n_blocks, blocks_m1, cmd_off
+        };
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_ftq_moe_bucket, 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_ftq_moe_bucket,
             { ids_sub, bkt_sub }, bpc, { 1u, 1u, 1u });
-        ctx->expert_count_cache = {
-            true, nullptr, ids, ids_sub.buffer->buffer, ids_sub.offset,
-            n_ids, n_tokens, n_experts, 0xF700u, 0u, 0u, 0u
-        };
+        if (blocks_m1 != 0u && target_nxt != nullptr) {
+            ctx->expert_count_cache = {
+                true, target_nxt, ids, ids_sub.buffer->buffer, ids_sub.offset,
+                n_ids, n_tokens, n_experts, 0xF700u | chunk_sz, cmd_off, cmd_off + 3u, blocks_m1
+            };
+        } else {
+            ctx->expert_count_cache.valid = false;
+        }
+        ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+        subctx->s->buffer->buf.pipelineBarrier(
+            subctx->p->q->stage_flags,
+            subctx->p->q->stage_flags | vk::PipelineStageFlagBits::eDrawIndirect,
+            {},
+            { {
+                { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite },
+                { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eIndirectCommandRead }
+            } },
+            {},
+            {}
+        );
+    } else {
+        ggml_vk_sync_buffers(ctx, subctx);
     }
-
-    ggml_vk_sync_buffers(ctx, subctx);
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used   = nullptr;
 
@@ -14335,18 +14516,25 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
         ctx->prealloc_y_need_sync = true;
     } else {
         const vk_subbuffer bkt_sub { ctx->prealloc_split_k, 0, bkt_bytes };
-        const bool use_grp16 = use_dp4a && (n_tokens > 16u) && (ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp16 != nullptr);
-        vk_pipeline pl = (use_dp4a && cb_idx >= 0)
-            ? ctx->device->pipeline_exl3_id_spec[cb_idx][cap_idx][use_grp16 ? 5 : 4]
-            : nullptr;
-        if (pl == nullptr) {
-            pl = use_dp4a
-                ? (use_grp16 ? ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp16 : ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp)
-                : ctx->device->pipeline_exl3_mul_mat_id_grp;
+        vk_pipeline pl = nullptr;
+        if (use_cm1_moe) {
+            const int id_bn_idx = use_cm1_moe_bn32 ? 1 : 0;
+            pl = (cb_idx >= 0) ? ctx->device->pipeline_exl3_id_cm1_spec[cb_idx][cap_idx][id_bn_idx] : nullptr;
+            if (pl == nullptr) pl = ctx->device->pipeline_exl3_id_cm1[id_bn_idx];
+        } else {
+            pl = (use_dp4a && cb_idx >= 0)
+                ? ctx->device->pipeline_exl3_id_spec[cb_idx][cap_idx][use_grp16 ? 5 : 4]
+                : nullptr;
+            if (pl == nullptr) {
+                pl = use_dp4a
+                    ? (use_grp16 ? ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp16 : ctx->device->pipeline_exl3_mul_mat_id_dp4a_grp)
+                    : ctx->device->pipeline_exl3_mul_mat_id_grp;
+            }
         }
         ggml_pipeline_request_descriptor_sets(ctx, pl, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pl,
-            { s0_sub, y_sub, bkt_sub, dst_sub }, pc, { n_blocks, n_experts, 1u });
+        ggml_vk_dispatch_pipeline_indirect(ctx, subctx, pl,
+            { s0_sub, y_sub, bkt_sub, dst_sub }, pc,
+            ctx->prealloc_split_k->buffer, (vk::DeviceSize) dispatch_ind_off * sizeof(uint32_t));
         ctx->prealloc_y_need_sync       = true;
         ctx->prealloc_split_k_need_sync = true;
     }
@@ -24029,7 +24217,10 @@ static int ggml_vk_match_moe_weighted_sum_shape(const struct ggml_cgraph * cgrap
     const int64_t ne0 = mul->ne[0];
     const int64_t K   = mul->ne[1];
     const int64_t T   = mul->ne[2];
-    if (ne0 <= 0 || K < 2 || K > 16 || T < ggml_vk_moe_wsum_min_t()) {
+    const bool x_is_exl3_ftq = (x->op == GGML_OP_MUL_MAT_ID && x->src[0] != nullptr &&
+        (x->src[0]->type == GGML_TYPE_EXL3 || x->src[0]->type == GGML_TYPE_FTQ));
+    const int64_t eff_min_t = x_is_exl3_ftq ? 1 : ggml_vk_moe_wsum_min_t();
+    if (ne0 <= 0 || K < 2 || K > 16 || T < eff_min_t) {
         return 0;
     }
     if (x->nb[0] != sizeof(float) || x->ne[1] != K || x->ne[2] != T || x->ne[3] != 1) {
@@ -24336,6 +24527,16 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             const bool unif    = (flg & GGML_EXL3_FLAG_PER_EXPERT_META) == 0u;
             return (w->op_params[5] == 1) || (unif && ggml_vk_exl3_rate_idx(rx2) >= 0);
         };
+        // Physics avg_n gate: once avg active tokens/expert >= 4 (pp128+ on 256-exp, pp32+ on 8-exp),
+        // native KHR_cooperative_matrix MoE (exl3_mul_mat_id_cm1 BN=16/32) beats scalar DP4A fused gate+up by 2.5x;
+        // below that (decode, verify pp6/pp8/pp16, and pp64 on 256-exp), fused DP4A gate+up+SwiGLU wins!
+        const uint64_t total_routes = (uint64_t) gate_node->src[2]->ne[1] * (uint64_t) gate_node->src[2]->ne[0];
+        if (ctx->device->pipeline_exl3_id_cm1[0] != nullptr &&
+            ctx->device->pipeline_exl3_had128_f16 != nullptr &&
+            gate_node->src[2]->ne[1] >= 32 && gate_w->ne[2] <= 1024 &&
+            total_routes >= 4ull * (uint64_t) gate_w->ne[2]) {
+            return 0;
+        }
         const bool allow_q8 = ctx->device->integer_dot_signed &&
             ggml_vk_src1_prec_allows_q8(gate_node) && ggml_vk_src1_prec_allows_q8(up_node);
         if (allow_q8 && cb_g >= 0 && cb_g == cb_u &&
@@ -32794,8 +32995,15 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
                         has_rms_gated_cand = true;
                     }
                 }
-                if (!has_moe_wsum_cand && n->ne[3] == 1 && n->ne[1] >= 2 && n->ne[1] <= 16 && n->ne[2] >= moe_min_t) {
-                    has_moe_wsum_cand = true;
+                if (!has_moe_wsum_cand && n->ne[3] == 1 && n->ne[1] >= 2 && n->ne[1] <= 16) {
+                    const bool src_exl3_ftq =
+                        (n->src[0] && n->src[0]->op == GGML_OP_MUL_MAT_ID && n->src[0]->src[0] &&
+                         (n->src[0]->src[0]->type == GGML_TYPE_EXL3 || n->src[0]->src[0]->type == GGML_TYPE_FTQ)) ||
+                        (n->src[1] && n->src[1]->op == GGML_OP_MUL_MAT_ID && n->src[1]->src[0] &&
+                         (n->src[1]->src[0]->type == GGML_TYPE_EXL3 || n->src[1]->src[0]->type == GGML_TYPE_FTQ));
+                    if (n->ne[2] >= moe_min_t || src_exl3_ftq) {
+                        has_moe_wsum_cand = true;
+                    }
                 }
                 break;
             default: break;
@@ -34408,8 +34616,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 continue;
             }
             const int sp = ggml_vk_match_moe_weighted_sum_shape(graph, idx);
-            // Leave n_tokens == 1 MUL immediately after MUL_MAT_ID untouched so MUL_MAT_ID_MUL can fuse on decode
-            if (sp > 1 && !(graph->nodes[idx]->ne[2] == 1 && idx > 0 && graph->nodes[idx - 1]->op == GGML_OP_MUL_MAT_ID)) {
+            // Leave n_tokens == 1 MUL immediately after standard MUL_MAT_ID untouched so MUL_MAT_ID_MUL can fuse on decode;
+            // EXL3/FTQ do not fuse MUL_MAT_ID_MUL, so fuse MUL+VIEW+ADD via moe_weighted_sum at T>=1!
+            const bool prev_is_exl3_ftq = (idx > 0 && graph->nodes[idx - 1]->op == GGML_OP_MUL_MAT_ID &&
+                graph->nodes[idx - 1]->src[0] != nullptr &&
+                (graph->nodes[idx - 1]->src[0]->type == GGML_TYPE_EXL3 || graph->nodes[idx - 1]->src[0]->type == GGML_TYPE_FTQ));
+            if (sp > 1 && !(graph->nodes[idx]->ne[2] == 1 && idx > 0 && graph->nodes[idx - 1]->op == GGML_OP_MUL_MAT_ID && !prev_is_exl3_ftq)) {
                 bool clash = false;
                 for (int k = 0; k < sp; ++k) {
                     if (ink_member[idx + k]) { clash = true; break; }
