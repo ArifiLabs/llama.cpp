@@ -86,9 +86,11 @@ struct arifi_token_sam {
         states[ROOT] = state_t{};
         edges.resize(1u);
         edges[0] = edge_t{};
-        // Keep hash table allocation if reasonable; shrink if previously huge (> 256K slots)
+        // Keep hash table allocation if reasonable; shrink cleanly if previously huge (> 256K slots)
         if (ht.size() > (1u << 18)) {
-            ht_rehash(4096u);
+            std::vector<ht_slot>(4096u).swap(ht);
+            ht_mask = 4095u;
+            ht_size = 0u;
         } else {
             std::fill(ht.begin(), ht.end(), ht_slot{ 0u, 0u });
             ht_size = 0u;
