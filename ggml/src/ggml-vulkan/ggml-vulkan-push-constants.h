@@ -362,6 +362,7 @@ struct vk_op_count_experts_push_constants {
     uint32_t batch_stride_dst;
     uint32_t blocks_m;
     uint32_t indirect_offset;
+    uint32_t blocks_m_alt;
 };
 
 struct vk_op_glu_push_constants {

@@ -28,6 +28,7 @@ layout (push_constant) uniform parameter
     uint32_t batch_stride_dst;
     uint32_t blocks_m;
     uint32_t indirect_offset;
+    uint32_t blocks_m_alt;
 } p;
 
 #define BLOCK_SIZE 256
@@ -185,6 +186,11 @@ void main() {
             data_d[p.indirect_offset + 0u] = p.blocks_m;
             data_d[p.indirect_offset + 1u] = total_tiles;
             data_d[p.indirect_offset + 2u] = 1u;
+        }
+        if (p.blocks_m_alt != 0u) {
+            data_d[p.indirect_offset + 3u] = p.blocks_m_alt;
+            data_d[p.indirect_offset + 4u] = total_tiles;
+            data_d[p.indirect_offset + 5u] = 1u;
         }
     }
 

@@ -240,30 +240,12 @@ void main() {
         // Fused 9-op GDN prologue (port of CUDA #33868, wave32 + wave64 via reduce_partial):
         //   q = scale(rms_norm(q_raw, eps), qk_scale), k = scale(rms_norm(k_raw, eps), qk_scale),
         //   g = exp(softplus(alpha + dt[h]) * a[h]), beta = sigmoid(beta_raw).
-        // Reuses unused REPLAY==0 bindings (data_pk = dt, data_pv = a) and push constants
-        // (spk1=eps, spk2=qk_scale, spk3=q_off, spv1=k_off, spv2=alpha_off, spv3=beta_off, spg1=dt_off, spg2=a_off).
+        // ArifiLabs v1.3.1 (zero-q_reg algebraic factorization):
+        //   Pass 1 loads k_raw only, computing k_ss and dot(s*g, k_raw) together (2 back-to-back reductions).
+        //   Pass 2 updates s_shard and streams q_raw on the fly (eliminating q_reg[ROWS_PER_LANE] VGPRs),
+        //   computing q_ss and dot(s_new, q_raw) together (2 back-to-back reductions).
         const FLOAT_TYPE beta_raw_val = FLOAT_TYPE(data_beta[spv3 + gb_off]);
         const FLOAT_TYPE beta_val = FLOAT_TYPE(1.0) / (FLOAT_TYPE(1.0) + exp(-beta_raw_val));
-
-        FLOAT_TYPE k_reg[ROWS_PER_LANE];
-        FLOAT_TYPE q_reg[ROWS_PER_LANE];
-        FLOAT_TYPE k_ss = FLOAT_TYPE(0.0);
-        FLOAT_TYPE q_ss = FLOAT_TYPE(0.0);
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            const uint i = row_index(r, lane);
-            const FLOAT_TYPE kv = FLOAT_TYPE(data_k[spv1 + k_off + i]);
-            const FLOAT_TYPE qv = FLOAT_TYPE(data_q[spk3 + q_off + i]);
-            k_reg[r] = kv;
-            q_reg[r] = qv;
-            k_ss += kv * kv;
-            q_ss += qv * qv;
-        }
-        const FLOAT_TYPE scale_k = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
-        const FLOAT_TYPE scale_q = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            k_reg[r] *= scale_k;
-            q_reg[r] *= scale_q;
-        }
 
         const FLOAT_TYPE alpha_val = FLOAT_TYPE(data_g[spv2 + gb_off]) + pro_dt_h;
         const FLOAT_TYPE g_log = ((alpha_val > FLOAT_TYPE(20.0)) ? alpha_val : log(FLOAT_TYPE(1.0) + exp(alpha_val))) * pro_a_h;
@@ -271,54 +253,80 @@ void main() {
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
 
-        FLOAT_TYPE kv_shard = 0.0;
+        FLOAT_TYPE k_reg[ROWS_PER_LANE];
+        FLOAT_TYPE k_ss = FLOAT_TYPE(0.0);
+        FLOAT_TYPE kv_shard = FLOAT_TYPE(0.0);
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            const uint i = row_index(r, lane);
+            const FLOAT_TYPE kv = FLOAT_TYPE(data_k[spv1 + k_off + i]);
+            k_reg[r] = kv;
+            k_ss = fma(kv, kv, k_ss);
             s_shard[r] *= g_val;
-            kv_shard += s_shard[r] * k_reg[r];
+            kv_shard = fma(s_shard[r], kv, kv_shard);
+        }
+        const FLOAT_TYPE k_ss_sum = reduce_partial(k_ss);
+        const FLOAT_TYPE kv_raw   = reduce_partial(kv_shard);
+        const FLOAT_TYPE scale_k  = inversesqrt(k_ss_sum / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
+
+        const FLOAT_TYPE delta_k  = (v_val - kv_raw * scale_k) * beta_val * scale_k;
+
+        FLOAT_TYPE q_ss = FLOAT_TYPE(0.0);
+        FLOAT_TYPE attn_partial = FLOAT_TYPE(0.0);
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            const uint i = row_index(r, lane);
+            s_shard[r] = fma(k_reg[r], delta_k, s_shard[r]);
+            const FLOAT_TYPE qv = FLOAT_TYPE(data_q[spk3 + q_off + i]);
+            q_ss = fma(qv, qv, q_ss);
+            attn_partial = fma(s_shard[r], qv, attn_partial);
+        }
+        const FLOAT_TYPE q_ss_sum = reduce_partial(q_ss);
+        const FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+        const FLOAT_TYPE scale_q  = inversesqrt(q_ss_sum / FLOAT_TYPE(S_V) + pro_eps) * pro_qk_scale;
+
+        if (lane == 0) {
+            data_dst[attn_off + col] = attn_col * (scale_q * scale);
         }
 #else
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
-
-        FLOAT_TYPE k_reg[ROWS_PER_LANE];
-        FLOAT_TYPE q_reg[ROWS_PER_LANE];
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            const uint i = row_index(r, lane);
-            k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
-            q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
-        }
-
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
 
-        FLOAT_TYPE kv_shard = 0.0;
+        FLOAT_TYPE k_reg[ROWS_PER_LANE];
+        FLOAT_TYPE kv_shard = FLOAT_TYPE(0.0);
         if (KDA == 0) {
             const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                const uint i = row_index(r, lane);
+                const FLOAT_TYPE kv = FLOAT_TYPE(data_k[k_off + i]);
+                k_reg[r] = kv;
                 s_shard[r] *= g_val;
-                kv_shard += s_shard[r] * k_reg[r];
+                kv_shard = fma(s_shard[r], kv, kv_shard);
             }
         } else {
             const uint g_base = gb_off * S_V;
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 const uint i = row_index(r, lane);
+                const FLOAT_TYPE kv = FLOAT_TYPE(data_k[k_off + i]);
+                k_reg[r] = kv;
                 s_shard[r] *= exp(FLOAT_TYPE(data_g[g_base + i]));
-                kv_shard += s_shard[r] * k_reg[r];
+                kv_shard = fma(s_shard[r], kv, kv_shard);
             }
         }
-#endif
         FLOAT_TYPE kv_col = reduce_partial(kv_shard);
 
         FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
 
-        FLOAT_TYPE attn_partial = 0.0;
+        FLOAT_TYPE attn_partial = FLOAT_TYPE(0.0);
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            const uint i = row_index(r, lane);
             s_shard[r] = fma(k_reg[r], delta_col, s_shard[r]);
-            attn_partial += s_shard[r] * q_reg[r];
+            attn_partial = fma(s_shard[r], FLOAT_TYPE(data_q[q_off + i]), attn_partial);
         }
         FLOAT_TYPE attn_col = reduce_partial(attn_partial);
 
         if (lane == 0) {
             data_dst[attn_off + col] = attn_col * scale;
         }
+#endif
 
         attn_off += S_V * H;
 

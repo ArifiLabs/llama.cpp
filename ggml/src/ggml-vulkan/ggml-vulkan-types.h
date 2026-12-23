@@ -1802,6 +1802,24 @@ struct ggml_backend_vk_context {
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
+    // ArifiLabs v1.3.1: Cache most recent count_experts layout in prealloc_split_k across MoE gate_up -> down
+    // when both share identical non-negative routing ids and tile size BN (eliminates redundant single-CU
+    // count_experts dispatch + Compute->DrawIndirect GPU front-end drain on every MoE layer).
+    struct vk_expert_count_cache_t {
+        bool                valid {};
+        const ggml_tensor * target_node {};
+        const ggml_tensor * ids_tensor {};
+        vk::Buffer          ids_buf {};
+        uint64_t            ids_off {};
+        uint32_t            nei0 {};
+        uint32_t            nei1 {};
+        uint32_t            n_as {};
+        uint32_t            bn {};
+        uint64_t            row_ids_offset {};
+        uint64_t            indirect_alt_offset {};
+        uint32_t            blocks_m_alt {};
+    } expert_count_cache {};
+
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
