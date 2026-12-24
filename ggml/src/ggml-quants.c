@@ -4239,6 +4239,79 @@ static int iq3_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, co
     return grid_index;
 }
 
+// Clean-room #35058 Wiener + Energy-Preserving Row VP Scaling for IQ3_XXS / IQ3_S (imatrix path only).
+// Replaces fixed fudge multipliers (1.0125f / 1.033f) with closed-form per-block Wiener d* + row VP energy match.
+static void iq3_apply_wiener_vp_row(
+        bool is_iq3_s,
+        const float * GGML_RESTRICT x,
+        void * GGML_RESTRICT vy,
+        int64_t nbl,
+        const float * GGML_RESTRICT quant_weights) {
+    if (!quant_weights || nbl <= 0) {
+        return;
+    }
+    float stack_d[128];
+    float * d_wiener = (nbl <= 128) ? stack_d : (float *) malloc((size_t) nbl * sizeof(float));
+    if (!d_wiener) {
+        return;
+    }
+    float dq[QK_K];
+    double row_wx2 = 0.0;
+    double row_wq2 = 0.0;
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        const float * xbl = x + ibl * QK_K;
+        const float * qwb = quant_weights + ibl * QK_K;
+        float d0 = 0.0f;
+        if (is_iq3_s) {
+            block_iq3_s * yb = (block_iq3_s *) vy + ibl;
+            d0 = GGML_FP16_TO_FP32(yb->d);
+            if (d0 == 0.0f) {
+                d_wiener[ibl] = 0.0f;
+                continue;
+            }
+            dequantize_row_iq3_s(yb, dq, QK_K);
+        } else {
+            block_iq3_xxs * yb = (block_iq3_xxs *) vy + ibl;
+            d0 = GGML_FP16_TO_FP32(yb->d);
+            if (d0 == 0.0f) {
+                d_wiener[ibl] = 0.0f;
+                continue;
+            }
+            dequantize_row_iq3_xxs(yb, dq, QK_K);
+        }
+        double s_wxq = 0.0, s_wq2 = 0.0, s_wx2 = 0.0;
+        for (int i = 0; i < QK_K; ++i) {
+            const double w = (double) qwb[i];
+            const double xi = (double) xbl[i];
+            const double qi = (double) dq[i];
+            s_wxq += w * xi * qi;
+            s_wq2 += w * qi * qi;
+            s_wx2 += w * xi * xi;
+        }
+        double sb = (s_wq2 > 1e-18 && s_wxq > 0.0) ? (s_wxq / s_wq2) : 1.0;
+        if (sb < 0.5) sb = 0.5;
+        if (sb > 2.0) sb = 2.0;
+        d_wiener[ibl] = (float) ((double) d0 * sb);
+        row_wx2 += s_wx2;
+        row_wq2 += sb * sb * s_wq2;
+    }
+    double r_vp = (row_wq2 > 1e-18 && row_wx2 > 0.0) ? sqrt(row_wx2 / row_wq2) : 1.0;
+    if (r_vp < 0.95) r_vp = 0.95;
+    if (r_vp > 1.15) r_vp = 1.15;
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        if (d_wiener[ibl] == 0.0f) continue;
+        const ggml_fp16_t df = GGML_FP32_TO_FP16((float) ((double) d_wiener[ibl] * r_vp));
+        if (is_iq3_s) {
+            ((block_iq3_s *) vy)[ibl].d = df;
+        } else {
+            ((block_iq3_xxs *) vy)[ibl].d = df;
+        }
+    }
+    if (d_wiener != stack_d) {
+        free(d_wiener);
+    }
+}
+
 static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n,
         const float * GGML_RESTRICT quant_weights) {
 
@@ -4438,7 +4511,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
         }
 
         float d = max_scale/31;
-        dh[0] = GGML_FP32_TO_FP16(d * 1.0125f);  // small improvement via this fudge factor
+        dh[0] = GGML_FP32_TO_FP16(quant_weights ? d : (d * 1.0125f));
         float id = 1/d;
         for (int ib = 0; ib < QK_K/32; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -4450,6 +4523,9 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
         dh += block_size/sizeof(ggml_fp16_t);
         qs += block_size;
 
+    }
+    if (quant_weights && grid_size == 256) {
+        iq3_apply_wiener_vp_row(false, x, vy, nbl, quant_weights);
     }
 }
 
@@ -4640,7 +4716,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d * 1.033f);
+        y[ibl].d = GGML_FP32_TO_FP16(quant_weights ? d : (d * 1.033f));
         float id = 1/d;
         for (int ib = 0; ib < QK_K/block_size; ib += 2) {
             int l1 = nearest_int(0.5f*(id*scales[ib+0]-1));
@@ -4650,6 +4726,9 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             y[ibl].scales[ib/2] = l1 | (l2 << 4);
         }
 
+    }
+    if (quant_weights) {
+        iq3_apply_wiener_vp_row(true, x, vy, nbl, quant_weights);
     }
 }
 

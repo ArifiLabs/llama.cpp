@@ -77,10 +77,11 @@ static exl3_simd_level detect_simd_level() {
 constexpr uint32_t GGUF_MAGIC_U32 = 0x46554747u; // "GGUF"
 
 enum quant_preset {
-    PRESET_LLM_INT8 = 0,
-    PRESET_LLM_KFC  = 1,
-    PRESET_VOICE    = 2,
-    PRESET_LLM_FITQ = 3,
+    PRESET_LLM_INT8  = 0,
+    PRESET_LLM_KFC   = 1,
+    PRESET_VOICE     = 2,
+    PRESET_LLM_FITQ  = 3,
+    PRESET_LLM_FITQ2 = 4,
 };
 
 struct quant_config {
@@ -100,6 +101,9 @@ struct quant_config {
     bool         exact      = true; // 100% globally optimal 16-bit Pull-Viterbi (default!)
     int          gpu_mode   = -1;   // -1 = auto (dGPU=GPU, UMA iGPU+LDLQ+AVX2=lock-free CPU), 1 = --gpu, 0 = --cpu
     bool         mixed_bpw  = false; // boost sensitive attn_v / attn_output / ssm_out / first&last ffn_down
+    bool         auto_sens  = false; // sensitivity-guided greedy Lagrangian mixed-bit allocator
+    bool         lat_aware  = false; // arXiv:2612.31117 Vulkan RDNA3/3.5 kernel-latency weighting
+    bool         collect_hout = false; // collect output-activation energy during --calibrate for sensitivity weighting
     uint32_t     beam_bits  = 0;    // 0 = exact; 8..11 = fast approximate bucketed mode
     uint32_t     fitq_keep  = 0;    // 0 = per-code default FITQ beam width; >0 = override (e.g. 64, 128, 256)
     float        alpha_ovr  = 0.0f; // 0 = per-rate optimal pre-scale
@@ -154,8 +158,13 @@ static inline void had128_norm(float * x) {
     }
 }
 
-static uint32_t parse_bpw_to_rx2(double bpw) {
+static uint32_t parse_bpw_to_rx2(double bpw, bool is_fitq2 = false) {
     const int rx2 = (int) std::llround(bpw * 2.0);
+    if (is_fitq2) {
+        if (rx2 >= 1 && rx2 <= 12) return (uint32_t) rx2;
+        fprintf(stderr, "Unsupported FITQ2 --bpw %.2f (supported rates: 0.5..6.0 in 0.5 steps)\n", bpw);
+        std::exit(1);
+    }
     switch (rx2) {
         case 4: case 5: case 6: case 7: case 8: case 10: case 12: case 16:
             return (uint32_t) rx2;
@@ -873,9 +882,12 @@ static void quantize_matrix_exl3(
     double             * out_rel_l2,
     uint32_t             fitq_keep = 0u) {
     const bool is_fitq      = ggml_exl3_is_fitq(tbl.codebook);
-    const uint32_t eff_cb   = is_fitq
-        ? ((rate_x2 <= 6u) ? GGML_EXL3_CB_FITQ_SYAV : GGML_EXL3_CB_FITQ_SPLIT)
-        : tbl.codebook;
+    const bool is_fitq2     = (tbl.codebook == GGML_EXL3_CB_FITQ2);
+    const uint32_t eff_cb   = is_fitq2
+        ? GGML_EXL3_CB_FITQ2
+        : (is_fitq
+            ? ((rate_x2 <= 6u) ? GGML_EXL3_CB_FITQ_SYAV : GGML_EXL3_CB_FITQ_SPLIT)
+            : tbl.codebook);
     const uint32_t pad_rows = (M + 127u) & ~127u;
     const uint32_t pad_cols = (K + 127u) & ~127u;
     const uint32_t nt       = pad_rows >> 4;
@@ -923,7 +935,7 @@ static void quantize_matrix_exl3(
     ggml_fp16_t * suh_base = has_suh ? reinterpret_cast<ggml_fp16_t *>(blob.data() + suh_off) : nullptr;
     ggml_fp16_t * svh_base = reinterpret_cast<ggml_fp16_t *>(blob.data() + svh_off);
     if (is_fitq) {
-        const float fitq_unit = fitq_enc::get_params(rate_x2).unit;
+        const float fitq_unit = fitq_enc::get_params(rate_x2, is_fitq2).unit;
         float * rsc_base = reinterpret_cast<float *>(blob.data() + svh_off + svh_sz);
         for (uint64_t i = 0; i < (uint64_t) n_experts * pad_rows; ++i) {
             rsc_base[i] = fitq_unit;
@@ -1059,7 +1071,7 @@ static void quantize_matrix_exl3(
                                     w_seq[t] = alpha * blk_w_work[(size_t) (r0 + tbl.pos_n[t]) * pad_cols + (c0 + tbl.pos_k[t])];
                                 }
                                 uint32_t * tile_out = tr_e + ((uint64_t) (nb * 8u + tl) * kt + (uint32_t) kti) * twords;
-                                if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, simd_i, fsc, tile_out, q_seq);
+                                if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, simd_i, fsc, tile_out, q_seq, is_fitq2);
                                 else if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc, tile_out, q_seq);
                                 else                encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc, tile_out, q_seq);
                                 for (uint32_t t = 0; t < 256u; ++t) {
@@ -1543,7 +1555,7 @@ static void quantize_matrix_exl3(
                     for (uint32_t t = 0; t < 256u; ++t) {
                         w_seq[t] = blk_w[(size_t) (tl * 16u + tbl.pos_n[t]) * pad_cols + (kti * 16u + tbl.pos_k[t])];
                     }
-                    if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc_pool[wid], tile_out, q_seq);
+                    if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc_pool[wid], tile_out, q_seq, is_fitq2);
                     else if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc_pool[wid], tile_out, q_seq);
                     else                encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc_pool[wid], tile_out, q_seq);
                     for (uint32_t t = 0; t < 256u; ++t) {
@@ -1679,7 +1691,7 @@ static void quantize_matrix_exl3(
                         w_seq[t] = blk_w[(size_t) rr * pad_cols + cc];
                     }
                     if (is_fitq) {
-                        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc, row_tiles + (uint64_t) kti * twords, q_seq);
+                        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc, row_tiles + (uint64_t) kti * twords, q_seq, is_fitq2);
                     } else if (use_exact) {
                         encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc, row_tiles + (uint64_t) kti * twords, q_seq);
                     } else {
@@ -2022,8 +2034,13 @@ struct hessian_store {
         uint64_t           n_samples = 0;
         std::vector<float> H; // [K * K] symmetric
     };
+    struct hout_t {
+        double   sum2 = 0.0;
+        uint64_t count = 0;
+    };
     std::vector<group_t>                         groups;
     std::unordered_map<std::string, size_t>      name_to_gid;
+    std::unordered_map<std::string, hout_t>      hout_stats; // per-tensor output activation energy (--hout)
 
     const float * get(const std::string & name, uint32_t expected_K) const {
         auto it = name_to_gid.find(name);
@@ -2032,6 +2049,12 @@ struct hessian_store {
         if (g.K != expected_K || g.n_samples == 0 || g.H.size() != (size_t) expected_K * expected_K) return nullptr;
         return g.H.data();
     }
+
+    double get_hout_rms(const std::string & name) const {
+        auto it = hout_stats.find(name);
+        if (it == hout_stats.end() || it->second.count == 0) return -1.0;
+        return std::sqrt(it->second.sum2 / (double) it->second.count);
+    }
 };
 
 struct hessian_collector_ctx {
@@ -2039,6 +2062,8 @@ struct hessian_collector_ctx {
     std::unordered_map<std::string, uint32_t>       wanted;     // tensor_name -> K
     std::unordered_map<const void *, size_t>        pass_seen;  // src1->data -> gid (dedup within each chunk!)
     std::vector<float>                              x_tmp;
+    std::vector<float>                              y_tmp;
+    bool                                            collect_hout = false;
     int                                             simd_level = 0;
     int                                             n_threads  = 1;
 };
@@ -2062,6 +2087,23 @@ static bool collect_hessian_cb(struct ggml_tensor * t, bool ask, void * user_dat
 
     if (ask) {
         return true;
+    }
+
+    // Optional --hout: collect output activation energy E[||Y||^2 / nelem] per tensor (even when input src1 is shared!)
+    if (hc->collect_hout && t->type == GGML_TYPE_F32 && t->data != nullptr && ggml_is_contiguous(t)) {
+        const uint64_t n_out = (uint64_t) ggml_nelements(t);
+        if (n_out > 0 && n_out <= (64ull << 20)) {
+            hc->y_tmp.resize((size_t) n_out);
+            ggml_backend_tensor_get(t, hc->y_tmp.data(), 0, (size_t) n_out * sizeof(float));
+            double s2 = 0.0;
+            for (uint64_t i = 0; i < n_out; ++i) {
+                const double v = (double) hc->y_tmp[(size_t) i];
+                if (std::isfinite(v)) s2 += v * v;
+            }
+            auto & hs = hc->store.hout_stats[wname];
+            hs.sum2  += s2;
+            hs.count += n_out;
+        }
     }
 
     const uint32_t K = wit->second;
@@ -2117,9 +2159,10 @@ static hessian_store collect_hessians_gpu(
     const std::unordered_map<std::string, uint32_t> & wanted_tensors,
     int simd_level) {
     hessian_collector_ctx hc;
-    hc.wanted     = wanted_tensors;
-    hc.simd_level = simd_level;
-    hc.n_threads  = cfg.n_threads;
+    hc.wanted       = wanted_tensors;
+    hc.collect_hout = cfg.collect_hout;
+    hc.simd_level   = simd_level;
+    hc.n_threads    = cfg.n_threads;
 
     std::ifstream tf(cfg.calib_path, std::ios::binary);
     if (!tf) {
@@ -2198,8 +2241,9 @@ static hessian_store collect_hessians_gpu(
         }
     }
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("Hessian calibration DONE in %.1fs: %zu unique Hessians (%.1f MiB) -> %zu tensors\n",
-        el, hc.store.groups.size(), total_mb, hc.store.name_to_gid.size());
+    printf("Hessian calibration DONE in %.1fs: %zu unique Hessians (%.1f MiB) -> %zu tensors%s\n",
+        el, hc.store.groups.size(), total_mb, hc.store.name_to_gid.size(),
+        cfg.collect_hout ? (" (hout=" + std::to_string(hc.store.hout_stats.size()) + " tensors)").c_str() : "");
     fflush(stdout);
     return std::move(hc.store);
 }
@@ -2526,6 +2570,142 @@ static int run_selftest(uint32_t beam_bits, float alpha_ovr, bool use_gpu_req, i
             m_ok ? "PASS" : "FAIL", M, K, rel, est_rel, cos_sim, ((double) M * K / 1e6) / std::max(mdt, 1e-6));
     }
 
+    // Verify ALL 12 FITQ 2.0 code types (fq0p5..fq6) + 1024x1024 fq3 & fq4 EX31 round-trips + Block-16 LDLQ!
+    {
+        const char * f2_names[12] = {
+            "fq0p5", "fq1  ", "fq1p5", "fq2  ", "fq2p5", "fq3  ",
+            "fq3p5", "fq4  ", "fq4p5", "fq5  ", "fq5p5", "fq6  "
+        };
+        fitq_enc::encoder_scratch fsc;
+        for (uint32_t rx2 = 1u; rx2 <= 12u; ++rx2) {
+            const auto cp = fitq_enc::get_params_v2(rx2);
+            uint64_t rng = 0xF200123456789ull + rx2 * 37u;
+            double mse_sum = 0.0, ref_sum = 0.0;
+            int mismatches = 0;
+            const int n_tiles = 32;
+            std::vector<uint32_t> packed(4u * rx2);
+            float w_raw[256], q_seq[256];
+            uint8_t q_dec[256];
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                for (int i = 0; i < 256; ++i) {
+                    double u1 = std::max(1e-7, (double) splitmix32(rng) / 4294967296.0);
+                    double u2 = (double) splitmix32(rng) / 4294967296.0;
+                    w_raw[i] = (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+                }
+                fitq_enc::encode_tile_fitq(w_raw, rx2, 0u, (int) simd, fsc, packed.data(), q_seq, true);
+                if (!ggml_fitq2_decode_tile_u8(packed.data(), rx2, q_dec)) ++mismatches;
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < 256; ++i) {
+                    const float dec = ((float) q_dec[i] - cp.centre) * cp.unit;
+                    if (std::fabs(dec - q_seq[i]) > 1e-6f) ++mismatches;
+                    num += (double) w_raw[i] * (double) dec;
+                    den += (double) dec * (double) dec;
+                }
+                const double s_opt = num / (den + 1e-18);
+                for (int i = 0; i < 256; ++i) {
+                    const double d = s_opt * (double) q_seq[i] - (double) w_raw[i];
+                    mse_sum += d * d;
+                    ref_sum += (double) w_raw[i] * (double) w_raw[i];
+                }
+            }
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const double snr = 10.0 * std::log10(ref_sum / (mse_sum + 1e-18));
+            const double shannon = 6.0206 * (0.5 * rx2);
+            const double tol = (rx2 <= 3u) ? 2.5 : 3.2;
+            const bool pass = (mismatches == 0) && (snr >= shannon - tol);
+            ok &= pass;
+            printf("[%s] FITQ2-%s %.1fbpw | CPU=%.2f dB err=%d (%.0f t/s 1T, keep=%u)\n",
+                pass ? "PASS" : "FAIL", f2_names[rx2 - 1u], 0.5 * rx2, snr, mismatches,
+                (double) n_tiles / std::max(dt, 1e-6), cp.def_keep);
+        }
+
+        // Full matrix FITQ2-fq3 (3.0bpw) & FITQ2-fq4 (4.0bpw) EX31 round-trips
+        exl3_tables f2tbl;
+        f2tbl.init(GGML_EXL3_CB_FITQ2, false);
+        const uint32_t M = 1024u, K = 1024u;
+        std::vector<float> W((size_t) M * K);
+        uint64_t rng = 0xF200CAFEBABEull;
+        for (size_t i = 0; i < W.size(); ++i) {
+            double u1 = std::max(1e-7, (double) splitmix32(rng) / 4294967296.0);
+            double u2 = (double) splitmix32(rng) / 4294967296.0;
+            W[i] = (float) (0.04 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        }
+        for (uint32_t rx2 : {6u, 8u}) {
+            std::vector<uint8_t> blob;
+            double est_rel = 0.0;
+            const auto mt0 = std::chrono::steady_clock::now();
+            quantize_matrix_exl3(W.data(), M, K, 1, rx2, f2tbl, 0u, 0.0f, n_threads, 200ull + rx2,
+                                 nullptr, nullptr, nullptr, blob, &est_rel, 0u);
+            const double mdt = std::chrono::duration<double>(std::chrono::steady_clock::now() - mt0).count();
+            std::vector<float> Wd((size_t) M * K);
+            bool dec_ok = ggml_exl3_dequant_f32(blob.data(), blob.size(), 0u, Wd.data(), M, true);
+            double e2 = 0.0, r2 = 0.0, dot = 0.0, d2 = 0.0;
+            for (size_t i = 0; i < W.size(); ++i) {
+                double a = W[i], b = Wd[i];
+                e2 += (a - b) * (a - b); r2 += a * a; d2 += b * b; dot += a * b;
+            }
+            double rel = std::sqrt(e2 / (r2 + 1e-18));
+            double cos_sim = dot / (std::sqrt(r2 * d2) + 1e-18);
+            const double min_cos = (rx2 == 6u) ? 0.986 : 0.996;
+            bool m_ok = dec_ok && (std::fabs(rel - est_rel) < 1e-4) && (cos_sim > min_cos);
+            ok &= m_ok;
+            printf("[%s] FITQ2-fq%u %.1fbpw [%ux%u] EX31 round-trip | rel_l2=%.5f (est=%.5f) cos=%.6f | %.2f Mw/s (CPU)\n",
+                m_ok ? "PASS" : "FAIL", rx2 / 2u, 0.5 * rx2, M, K, rel, est_rel, cos_sim,
+                ((double) M * K / 1e6) / std::max(mdt, 1e-6));
+        }
+
+        // Block-16 LDLQ verification on FITQ2-fq3!
+        const uint32_t LM = 256, LK = 512, LN = 256, LRANK = 32;
+        std::vector<float> LW((size_t) LM * LK), U((size_t) LN * LRANK), V((size_t) LRANK * LK), X((size_t) LN * LK, 0.0f);
+        uint64_t lrng = 0xF2123456789ABCDEull;
+        auto randn = [&]() -> float {
+            double u1 = std::max(1e-7, (double) splitmix32(lrng) / 4294967296.0);
+            double u2 = (double) splitmix32(lrng) / 4294967296.0;
+            return (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        };
+        for (auto & v : LW) v = 0.04f * randn();
+        for (auto & v : U)  v = randn();
+        for (auto & v : V)  v = randn() / std::sqrt((float) LRANK);
+        for (uint32_t n = 0; n < LN; ++n) {
+            for (uint32_t k = 0; k < LK; ++k) {
+                float s = 0.02f * randn();
+                for (uint32_t r = 0; r < LRANK; ++r) s += U[(size_t) n * LRANK + r] * V[(size_t) r * LK + k];
+                X[(size_t) n * LK + k] = s;
+            }
+        }
+        std::vector<float> H((size_t) LK * LK, 0.0f);
+        exl3_ldlq::accumulate_syrk_lower(X.data(), LN, LK, H.data(), (int) simd, n_threads);
+        exl3_ldlq::symmetrize_and_scale_hessian(H.data(), LK, 1.0 / (double) LN);
+        auto eval_act_err = [&](const std::vector<uint8_t> & b) -> double {
+            std::vector<float> Wd((size_t) LM * LK);
+            ggml_exl3_dequant_f32(b.data(), b.size(), 0, Wd.data(), LM, true);
+            double ee = 0.0, rr = 0.0;
+            for (uint32_t m = 0; m < LM; ++m) {
+                for (uint32_t n = 0; n < LN; ++n) {
+                    double y0 = 0.0, y1 = 0.0;
+                    for (uint32_t k = 0; k < LK; ++k) {
+                        const double xnk = X[(size_t) n * LK + k];
+                        y0 += (double) LW[(size_t) m * LK + k] * xnk;
+                        y1 += (double) Wd[(size_t) m * LK + k] * xnk;
+                    }
+                    ee += (y0 - y1) * (y0 - y1);
+                    rr += y0 * y0;
+                }
+            }
+            return std::sqrt(ee / (rr + 1e-18));
+        };
+        std::vector<uint8_t> b_rtn, b_ldlq;
+        quantize_matrix_exl3(LW.data(), LM, LK, 1, 6u, f2tbl, 0u, 0.0f, n_threads, 88ull, nullptr, nullptr, nullptr, b_rtn, nullptr, 0u);
+        quantize_matrix_exl3(LW.data(), LM, LK, 1, 6u, f2tbl, 0u, 0.0f, n_threads, 88ull, nullptr, H.data(), nullptr, b_ldlq, nullptr, 0u);
+        const double err_rtn  = eval_act_err(b_rtn);
+        const double err_ldlq = eval_act_err(b_ldlq);
+        const bool l_ok = (err_ldlq < err_rtn * 0.72);
+        ok &= l_ok;
+        printf("[%s] FITQ2-fq3 Block-16 LDLQ [256x512, rank-32 X] | RTN=%.4f -> LDLQ=%.4f (%.2fx lower act error!)\n",
+            l_ok ? "PASS" : "FAIL", err_rtn, err_ldlq, err_rtn / std::max(err_ldlq, 1e-9));
+    }
+
     printf("\nSELFTEST: %s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }
@@ -2568,27 +2748,271 @@ struct src_tensor_desc {
     uint64_t      dst_rel_off;
 };
 
+// Parse layer index from "blk.<L>...." (returns -1 if non-layer tensor)
+static int parse_blk_index(const std::string & name) {
+    if (name.rfind("blk.", 0) != 0) return -1;
+    size_t pos = 4;
+    int val = 0;
+    bool any = false;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        val = val * 10 + (name[pos] - '0');
+        any = true;
+        ++pos;
+    }
+    return any ? val : -1;
+}
+
+// Vulkan RDNA3/3.5 per-bit latency penalty table (arXiv:2612.31117):
+// Hoisted integer rates (fq2, fq3, fq4, fq5, fq6) hit full-speed coalesced Vulkan DP4A kernels;
+// unhoisted fractional rates (fq2p5, fq3p5, fq4p5, fq5p5) carry extra unpack/dispatch overhead.
+static double vulkan_rdna_latency_weight(uint32_t codebook, uint32_t rx2) {
+    if (codebook == GGML_EXL3_CB_FITQ2) {
+        switch (rx2) {
+            case  1u: return 1.15; // fq0p5 (v16_lin)
+            case  2u: return 1.10; // fq1   (u4_v8)
+            case  3u: return 1.25; // fq1p5 (12-bit coarse)
+            case  4u: return 1.00; // fq2   (8-bit coarse, fast!)
+            case  5u: return 1.16; // fq2p5 (10-bit unaligned coarse)
+            case  6u: return 0.94; // fq3   (hoisted Vulkan fast path!)
+            case  7u: return 1.14; // fq3p5 (6-bit L=24 coarse)
+            case  8u: return 0.98; // fq4   (8-bit coarse + 2-bit fine, fast!)
+            case  9u: return 1.16; // fq4p5 (10-bit coarse)
+            case 10u: return 1.02; // fq5   (8-bit coarse + 3-bit fine)
+            case 11u: return 1.16; // fq5p5 (6-bit coarse)
+            case 12u: return 1.04; // fq6   (8-bit coarse + 4-bit fine)
+            default:  return 1.05;
+        }
+    }
+    // EXL3 / FITQ v1: even integer rates align cleanly to 32-bit/128-bit loads
+    return (rx2 & 1u) ? 1.12 : 1.00;
+}
+
+// Sensitivity-guided greedy Lagrangian mixed-bit allocator (--auto-sensitivity + optional --latency-aware & --hout)
+static void allocate_auto_sensitivity_rates(
+    std::vector<src_tensor_desc> & descs,
+    const quant_config & cfg,
+    const hessian_store & hstore,
+    const std::unordered_map<std::string, std::vector<float>> & imat) {
+    const bool is_fitq  = ggml_exl3_is_fitq(cfg.codebook);
+    const bool is_fitq2 = (cfg.codebook == GGML_EXL3_CB_FITQ2);
+
+    // Build candidate rate ladder
+    // With --latency-aware on FITQ2 (arXiv:2612.31117), restrict strictly to fast hoisted integer rates
+    // (fq2/fq3/fq4/fq5/fq6, plus fq1 only when target < 2.5 bpw) to eliminate slow unhoisted fractional paths!
+    std::vector<uint32_t> ladder;
+    if (is_fitq2) {
+        const uint32_t rmin = (cfg.rate_x2 >= 6u) ? 4u : std::max<uint32_t>(2u, cfg.rate_x2 - 2u);
+        const uint32_t rmax = std::min<uint32_t>(12u, cfg.rate_x2 + 4u);
+        for (uint32_t r = rmin; r <= rmax; ++r) {
+            if (cfg.lat_aware && (r & 1u) != 0u && r != cfg.rate_x2) continue;
+            ladder.push_back(r);
+        }
+    } else {
+        const uint32_t all_r[] = {4u, 5u, 6u, 7u, 8u, 10u, 12u};
+        const uint32_t rmin = std::max<uint32_t>(4u, cfg.rate_x2 > 2u ? cfg.rate_x2 - 2u : 4u);
+        const uint32_t rmax = std::min<uint32_t>(12u, cfg.rate_x2 + 4u);
+        for (uint32_t r : all_r) {
+            if (cfg.lat_aware && (r & 1u) != 0u && r != cfg.rate_x2) continue;
+            if (r >= rmin && r <= rmax) ladder.push_back(r);
+        }
+    }
+    if (ladder.size() < 2u) return;
+
+    int max_blk = -1;
+    std::vector<size_t> cand_idx;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const auto & d = descs[i];
+        if (d.action != ACT_EXL3) continue;
+        // Keep lm_head at its dedicated head_rx2
+        if (d.name == "output.weight" || d.name == "lm_head.weight") continue;
+        cand_idx.push_back(i);
+        max_blk = std::max(max_blk, parse_blk_index(d.name));
+    }
+    if (cand_idx.empty()) return;
+
+    // Collect scale-invariant calibration signals (Hessian anisotropy/kurtosis + hout output energy)
+    // Scale-invariant kurtosis avoids penalizing post-SiLU layers (e.g. ffn_down) that naturally have smaller input RMS.
+    std::vector<double> h_vals, hout_vals;
+    std::vector<double> raw_h(cand_idx.size(), -1.0);
+    std::vector<double> raw_hout(cand_idx.size(), -1.0);
+    for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+        const auto & d = descs[cand_idx[ci]];
+        const uint32_t K = (uint32_t) d.ne[0];
+        if (const float * H = hstore.get(d.name, K)) {
+            double diag_sum = 0.0, diag_max = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                const double dv = std::max(0.0, (double) H[(size_t) k * K + k]);
+                diag_sum += dv;
+                if (dv > diag_max) diag_max = dv;
+            }
+            const double mean_d = diag_sum / std::max<uint32_t>(1u, K);
+            const double kurt = (mean_d > 1e-12) ? std::pow(diag_max / mean_d, 0.25) : 1.0;
+            raw_h[ci] = std::clamp(kurt, 1.0, 3.0);
+            h_vals.push_back(raw_h[ci]);
+        } else if (imat.count(d.name)) {
+            const auto & rms = imat.at(d.name);
+            double s = 0.0, mx = 0.0;
+            for (float v : rms) { s += v; if (v > mx) mx = v; }
+            const double mean_r = s / std::max<size_t>(1u, rms.size());
+            const double kurt = (mean_r > 1e-12) ? std::pow(mx / mean_r, 0.30) : 1.0;
+            raw_h[ci] = std::clamp(kurt, 1.0, 3.0);
+            h_vals.push_back(raw_h[ci]);
+        }
+        const double hr = hstore.get_hout_rms(d.name);
+        if (hr > 0.0) {
+            raw_hout[ci] = hr;
+            hout_vals.push_back(hr);
+        }
+    }
+    auto median_of = [](std::vector<double> v) -> double {
+        if (v.empty()) return 1.0;
+        std::sort(v.begin(), v.end());
+        return std::max(1e-9, v[v.size() / 2]);
+    };
+    const double med_h    = median_of(h_vals);
+    const double med_hout = median_of(hout_vals);
+
+    // Compute per-tensor structural + calibrated sensitivity score S_i
+    std::vector<double> sens(cand_idx.size(), 1.0);
+    std::vector<double> nweights(cand_idx.size(), 0.0);
+    std::vector<size_t> level(cand_idx.size(), 0u); // index into ladder
+    double total_weights = 0.0;
+    double cur_bit_budget = 0.0;
+
+    for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+        const auto & d = descs[cand_idx[ci]];
+        const double nw = (double) d.ne[0] * (double) d.ne[1] * (double) d.ne[2];
+        nweights[ci] = nw;
+        total_weights += nw;
+    }
+
+    for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+        const auto & d = descs[cand_idx[ci]];
+        const double nw = nweights[ci];
+
+        double s = 1.0;
+        const bool is_moe = (d.ne[2] > 1) || (d.name.find("_exps") != std::string::npos);
+        if (contains_any(d.name, {"attn_v.", "attn_output.", "ssm_out.", "attn_o.", "shortconv.out_proj", "out_proj"})) s *= 2.60;
+        else if (contains_any(d.name, {"attn_qkv.", "attn_q.", "attn_k.", "ssm_in.", "shortconv.in_proj"})) s *= 1.50;
+        else if (contains_any(d.name, {"ffn_down_shexp", "shexp"})) s *= 1.75;
+        else if (contains_any(d.name, {"ffn_down"})) s *= (is_moe ? 1.25 : 1.70);
+        else if (contains_any(d.name, {"ffn_gate", "ffn_up"})) s *= (is_moe ? 0.78 : 1.00);
+
+        // Protect small high-leverage projections (< 0.5% of total weights) from starving
+        if (nw < 0.005 * total_weights) s *= 1.35;
+
+        const int blk = parse_blk_index(d.name);
+        if (blk >= 0) {
+            if (blk <= 1 || (max_blk >= 4 && blk == max_blk)) s *= 1.75;
+            else if (blk == 2 || (max_blk >= 6 && blk == max_blk - 1)) s *= 1.20;
+        }
+        if (raw_h[ci] > 0.0) {
+            s *= std::clamp(raw_h[ci] / med_h, 0.80, 1.85);
+        }
+        if (raw_hout[ci] > 0.0) {
+            s *= std::clamp(std::sqrt(raw_hout[ci] / med_hout), 0.80, 1.80);
+        }
+        sens[ci] = s;
+        cur_bit_budget += nw * (0.5 * (double) ladder[0]);
+    }
+
+    const double target_bits = total_weights * (0.5 * (double) cfg.rate_x2);
+    // Trellis rate-distortion curve D(rx2) ~ 2^(-0.92 * rx2)
+    auto dist_fn = [](uint32_t rx2) -> double {
+        return std::pow(2.0, -0.92 * (double) rx2);
+    };
+
+    // Greedy Lagrangian steepest-descent: repeatedly promote the tensor with max (delta_error / delta_cost)
+    while (cur_bit_budget < target_bits) {
+        int best_ci = -1;
+        size_t best_next_lvl = 0;
+        double best_ratio = -1.0;
+
+        for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+            const size_t lv = level[ci];
+            if (lv + 1u >= ladder.size()) continue;
+            // Allow jumping 1 or 2 ladder steps (so --latency-aware can leap cleanly over a slow fractional rate!)
+            const size_t max_jump = std::min(ladder.size() - 1u, lv + (cfg.lat_aware ? 2u : 1u));
+            for (size_t nl = lv + 1u; nl <= max_jump; ++nl) {
+                const uint32_t r0 = ladder[lv];
+                const uint32_t r1 = ladder[nl];
+                const double dbits = nweights[ci] * 0.5 * (double) (r1 - r0);
+                // Avoid wildly overshooting budget on huge tensors if a smaller valid step exists
+                if (cur_bit_budget + dbits > target_bits + 0.04 * total_weights && best_ci >= 0) continue;
+                const double d_err = sens[ci] * nweights[ci] * (dist_fn(r0) - dist_fn(r1));
+                double cost = dbits;
+                if (cfg.lat_aware) {
+                    const double lat_w = vulkan_rdna_latency_weight(cfg.codebook, r1);
+                    cost *= lat_w;
+                }
+                const double ratio = d_err / std::max(cost, 1e-12);
+                if (ratio > best_ratio) {
+                    best_ratio = ratio;
+                    best_ci = (int) ci;
+                    best_next_lvl = nl;
+                }
+            }
+        }
+        if (best_ci < 0) break;
+        const uint32_t r_old = ladder[level[best_ci]];
+        const uint32_t r_new = ladder[best_next_lvl];
+        const double dbits = nweights[best_ci] * 0.5 * (double) (r_new - r_old);
+        if (cur_bit_budget + dbits > target_bits + 0.05 * total_weights &&
+            std::fabs(cur_bit_budget - target_bits) < std::fabs(cur_bit_budget + dbits - target_bits)) {
+            break;
+        }
+        level[best_ci] = best_next_lvl;
+        cur_bit_budget += dbits;
+    }
+
+    // Apply allocated rates & recompute exact dst_nbytes
+    std::unordered_map<uint32_t, double> hist_w;
+    std::unordered_map<uint32_t, size_t> hist_n;
+    for (size_t ci = 0; ci < cand_idx.size(); ++ci) {
+        auto & d = descs[cand_idx[ci]];
+        d.rx2 = ladder[level[ci]];
+        d.dst_nbytes = calc_exl3_blob_bytes((uint32_t) d.ne[1], (uint32_t) d.ne[0], (uint32_t) d.ne[2], d.rx2, is_fitq);
+        hist_w[d.rx2] += nweights[ci];
+        hist_n[d.rx2] += 1u;
+    }
+    printf("Auto-sensitivity allocator (%s%s%s): target=%.2f bpw -> achieved=%.3f bpw across %zu tensors:\n",
+        cfg.lat_aware ? "Vulkan-RDNA3-latency-aware" : "RD-optimal",
+        !hstore.groups.empty() ? "+Hessian" : (!imat.empty() ? "+imatrix" : "+prior"),
+        !hstore.hout_stats.empty() ? "+hout" : "",
+        0.5 * cfg.rate_x2, cur_bit_budget / std::max(total_weights, 1.0), cand_idx.size());
+    for (uint32_t r : ladder) {
+        if (hist_n[r] > 0) {
+            printf("    %.1f bpw: %3zu tensors (%5.1f%% of weights)\n",
+                0.5 * r, hist_n[r], 100.0 * hist_w[r] / std::max(total_weights, 1.0));
+        }
+    }
+    fflush(stdout);
+}
+
 static void print_usage(const char * argv0) {
-    printf("ArifiLabs llama-quantize-exl3 (Clean-Room MITNC-1.0 Local $0 GPU Block-16 LDLQ EXL3 Quantizer)\n"
+    printf("ArifiLabs llama-quantize-exl3 (Clean-Room MITNC-1.0 Local $0 GPU Block-16 LDLQ EXL3/FITQ2 Quantizer)\n"
            "Usage: %s [options] <input.gguf> <output.gguf>\n"
            "Options:\n"
-           "  --bpw <float>         Target bitrate: 2.0, 2.5, 3.0 (default), 3.5, 4.0, 5.0, 6.0, 8.0\n"
+           "  --bpw <float>         Target bitrate: 2.0..8.0 (EXL3/FITQ1) or 0.5..6.0 in 0.5 steps (FITQ2)\n"
            "  --head-bpw <float>    LM head bitrate (default: max(bpw+1, 5.0))\n"
            "  --head-q8             Keep output.weight (lm_head) at Q8_0 instead of EXL3\n"
-           "  --codebook <int8|kfc|fitq> int8 = EXL3-INT8 MUL24+WMMA (default), kfc = EXL3-KFC MUL1+TC, fitq = FITQ v1.0 (t2..t6)\n"
-           "  --preset <name>       llm-int8 (default) | llm-kfc | llm-fitq | voice (locks audio/vocoder/heads at Q8_0)\n"
-           "  --keep <N>            FITQ beam width override (default: per-code optimal 32..128)\n"
-           "  --mixed               Boost sensitive attn_v / attn_output / ssm_out layers by +1.0 bpw\n"
+           "  --codebook <name>     int8 (default) | kfc | fitq (v1.0 t2..t6) | fitq2 (v2.0 fq0p5..fq6)\n"
+           "  --preset <name>       llm-int8 (default) | llm-kfc | llm-fitq | llm-fitq2 | voice\n"
+           "  --keep <N>            FITQ beam width override (default: per-code optimal 128..512)\n"
+           "  --mixed               Static boost of sensitive attn_v / attn_output / ssm_out layers (+1.0 bpw)\n"
+           "  --auto-sensitivity    Greedy Lagrangian mixed-bit allocator using Hessian/hout/prior sensitivity\n"
+           "  --latency-aware       Combine --auto-sensitivity with arXiv:2612.31117 Vulkan RDNA3/3.5 latency table\n"
+           "  --hout                Collect per-tensor output-activation energy during --calibrate\n"
            "  --calibrate <file>    Collect exact KxK input Hessians via GPU forward pass for Block-16 LDLQ!\n"
            "  --calib-chunks <N>    Calibration 512-token chunks (default: 16 = 8192 tokens)\n"
            "  --calib-ngl <N>       GPU layers during calibration pass (default: 99)\n"
            "  --imatrix <file.gguf> Optional GGUF imatrix fallback when --calibrate is not used\n"
-           "  --gpu / --cpu         Force Vulkan GPU or lock-free CPU SIMD Viterbi (default: auto — dGPU uses GPU, UMA APU LDLQ uses lock-free AVX-512/AVX2)\n"
+           "  --gpu / --cpu         Force Vulkan GPU or lock-free CPU SIMD Viterbi (default: auto)\n"
            "  --exact               100%% globally optimal 16-bit Pull-Viterbi (default!)\n"
            "  --beam <8..11>        Fast approximate bucketed CPU Viterbi\n"
            "  --alpha <float>       Override pre-trellis Gaussian scale (default: auto per-rate optimal)\n"
            "  -t, --threads <N>     CPU worker threads (default: all hardware threads)\n"
-           "  --selftest            Run CPU+GPU circular trellis, SNR & Block-16 LDLQ self-test and exit\n", argv0);
+           "  --selftest            Run CPU+GPU circular trellis, FITQ1/2, SNR & Block-16 LDLQ self-test and exit\n", argv0);
 }
 
 } // namespace
@@ -2596,31 +3020,37 @@ static void print_usage(const char * argv0) {
 int main(int argc, char ** argv) {
     quant_config cfg;
     cfg.n_threads = std::max(1, (int) std::thread::hardware_concurrency());
-    bool head_bpw_set = false;
-    bool cb_set       = false;
+    double bpw_arg      = 3.0;
+    double head_bpw_arg = -1.0;
+    bool head_bpw_set   = false;
+    bool cb_set         = false;
 
     std::vector<std::string> pos_args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
-        else if (a == "--selftest") { cfg.selftest = true; }
-        else if (a == "--head-q8")  { cfg.head_q8 = true; }
-        else if (a == "--mixed")    { cfg.mixed_bpw = true; }
-        else if (a == "--exact")    { cfg.exact = true; cfg.beam_bits = 0u; }
-        else if (a == "--gpu")      { cfg.gpu_mode = 1; }
-        else if (a == "--cpu")      { cfg.gpu_mode = 0; }
+        else if (a == "--selftest")         { cfg.selftest = true; }
+        else if (a == "--head-q8")          { cfg.head_q8 = true; }
+        else if (a == "--mixed")            { cfg.mixed_bpw = true; }
+        else if (a == "--auto-sensitivity") { cfg.auto_sens = true; }
+        else if (a == "--latency-aware")    { cfg.lat_aware = true; cfg.auto_sens = true; }
+        else if (a == "--hout")             { cfg.collect_hout = true; }
+        else if (a == "--exact")            { cfg.exact = true; cfg.beam_bits = 0u; }
+        else if (a == "--gpu")              { cfg.gpu_mode = 1; }
+        else if (a == "--cpu")              { cfg.gpu_mode = 0; }
         else if (a == "--calibrate" && i + 1 < argc) { cfg.calib_path = argv[++i]; }
         else if (a == "--calib-chunks" && i + 1 < argc) { cfg.calib_chunks = std::max(1, std::atoi(argv[++i])); }
         else if (a == "--calib-ngl" && i + 1 < argc) { cfg.calib_ngl = std::atoi(argv[++i]); }
-        else if (a == "--bpw" && i + 1 < argc) { cfg.rate_x2 = parse_bpw_to_rx2(std::atof(argv[++i])); }
-        else if (a == "--head-bpw" && i + 1 < argc) { cfg.head_rx2 = parse_bpw_to_rx2(std::atof(argv[++i])); head_bpw_set = true; }
+        else if (a == "--bpw" && i + 1 < argc) { bpw_arg = std::atof(argv[++i]); }
+        else if (a == "--head-bpw" && i + 1 < argc) { head_bpw_arg = std::atof(argv[++i]); head_bpw_set = true; }
         else if (a == "--alpha" && i + 1 < argc) { cfg.alpha_ovr = (float) std::atof(argv[++i]); }
         else if (a == "--codebook" && i + 1 < argc) {
             std::string c = argv[++i]; cb_set = true;
             if (c == "int8") { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; }
             else if (c == "kfc") { cfg.codebook = GGML_EXL3_CB_MUL1; cfg.tile_wmma = false; }
             else if (c == "fitq") { cfg.codebook = GGML_EXL3_CB_FITQ_SYAV; cfg.tile_wmma = false; }
-            else { fprintf(stderr, "Unknown codebook '%s' (use int8, kfc, or fitq)\n", c.c_str()); return 1; }
+            else if (c == "fitq2") { cfg.codebook = GGML_EXL3_CB_FITQ2; cfg.tile_wmma = false; }
+            else { fprintf(stderr, "Unknown codebook '%s' (use int8, kfc, fitq, or fitq2)\n", c.c_str()); return 1; }
         }
         else if (a == "--keep" && i + 1 < argc) { cfg.fitq_keep = (uint32_t) std::max(4, std::atoi(argv[++i])); }
         else if (a == "--preset" && i + 1 < argc) {
@@ -2628,6 +3058,7 @@ int main(int argc, char ** argv) {
             if (p == "llm-int8") { cfg.preset = PRESET_LLM_INT8; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; } }
             else if (p == "llm-kfc") { cfg.preset = PRESET_LLM_KFC; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL1; cfg.tile_wmma = false; } }
             else if (p == "llm-fitq") { cfg.preset = PRESET_LLM_FITQ; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_FITQ_SYAV; cfg.tile_wmma = false; } }
+            else if (p == "llm-fitq2") { cfg.preset = PRESET_LLM_FITQ2; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_FITQ2; cfg.tile_wmma = false; } }
             else if (p == "voice") { cfg.preset = PRESET_VOICE; cfg.head_q8 = true; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; } }
             else { fprintf(stderr, "Unknown preset '%s'\n", p.c_str()); return 1; }
         }
@@ -2651,16 +3082,19 @@ int main(int argc, char ** argv) {
     }
     cfg.in_path  = pos_args[0];
     cfg.out_path = pos_args[1];
-    const bool is_fitq = ggml_exl3_is_fitq(cfg.codebook);
+    const bool is_fitq  = ggml_exl3_is_fitq(cfg.codebook);
+    const bool is_fitq2 = (cfg.codebook == GGML_EXL3_CB_FITQ2);
+    cfg.rate_x2 = parse_bpw_to_rx2(bpw_arg, is_fitq2);
+    if (head_bpw_set) cfg.head_rx2 = parse_bpw_to_rx2(head_bpw_arg, is_fitq2);
     if (is_fitq && cfg.rate_x2 > 12u) {
-        fprintf(stderr, "FITQ supports rates up to 6.0 bpw (t2..t6). Use --bpw <= 6.0.\n");
+        fprintf(stderr, "FITQ supports rates up to 6.0 bpw. Use --bpw <= 6.0.\n");
         return 1;
     }
     if (!head_bpw_set) {
         const uint32_t max_head = is_fitq ? 12u : 16u;
         cfg.head_rx2 = std::max<uint32_t>(10u, std::min<uint32_t>(max_head, cfg.rate_x2 + 2u));
-        if (cfg.head_rx2 == 9u) cfg.head_rx2 = 10u;
-        if (cfg.head_rx2 == 11u) cfg.head_rx2 = 12u;
+        if (!is_fitq2 && cfg.head_rx2 == 9u) cfg.head_rx2 = 10u;
+        if (!is_fitq2 && cfg.head_rx2 == 11u) cfg.head_rx2 = 12u;
         if (cfg.head_rx2 == 13u || cfg.head_rx2 == 14u || cfg.head_rx2 == 15u) cfg.head_rx2 = 16u;
     } else if (is_fitq && cfg.head_rx2 > 12u) {
         cfg.head_rx2 = 12u;
@@ -2727,6 +3161,9 @@ int main(int argc, char ** argv) {
         }
         hstore = collect_hessians_gpu(cfg, wanted, (int) tbl.simd);
     }
+    if (cfg.auto_sens) {
+        allocate_auto_sensitivity_rates(descs, cfg, hstore, imat);
+    }
 
     exl3_vk::viterbi_gpu gpu;
     bool gpu_ready = (cfg.gpu_mode != 0) && gpu.init();
@@ -2751,12 +3188,19 @@ int main(int argc, char ** argv) {
     }
     if (!had_ftype) out_kvs.push_back(make_kv_u32("general.file_type", 203u));
     out_kvs.push_back(make_kv_str("quantize.exl3.codebook",
-        is_fitq ? "FITQ_V1" : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "MUL24_INT8" : "MUL1")));
+        is_fitq2 ? "FITQ_V2" : (is_fitq ? "FITQ_V1" : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "MUL24_INT8" : "MUL1"))));
     out_kvs.push_back(make_kv_f32("quantize.exl3.bpw", 0.5f * (float) cfg.rate_x2));
     out_kvs.push_back(make_kv_str("quantize.exl3.preset",
-        cfg.preset == PRESET_VOICE ? "voice" : (cfg.preset == PRESET_LLM_FITQ ? "llm-fitq" : (cfg.preset == PRESET_LLM_KFC ? "llm-kfc" : "llm-int8"))));
+        cfg.preset == PRESET_VOICE ? "voice"
+            : (cfg.preset == PRESET_LLM_FITQ2 ? "llm-fitq2"
+            : (cfg.preset == PRESET_LLM_FITQ ? "llm-fitq"
+            : (cfg.preset == PRESET_LLM_KFC ? "llm-kfc" : "llm-int8")))));
+    if (cfg.auto_sens) {
+        out_kvs.push_back(make_kv_str("quantize.exl3.allocator",
+            cfg.lat_aware ? "auto-sensitivity+vulkan-latency" : "auto-sensitivity"));
+    }
     out_kvs.push_back(make_kv_u32("quantize.exl3.beam_buckets",
-        is_fitq ? (cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2).def_keep)
+        is_fitq ? (cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2, is_fitq2).def_keep)
                 : (cfg.beam_bits ? (1u << cfg.beam_bits) : 65536u)));
 
     // Compute exact relative offsets in output data section
@@ -2773,14 +3217,16 @@ int main(int argc, char ** argv) {
     printf("ArifiLabs llama-quantize-exl3: %zu shard(s), %zu tensors (EXL3=%zu, Q8_0=%zu, Copy=%zu)\n",
         shards.size(), descs.size(), n_exl3, n_q8, n_copy);
     printf("  Codebook=%s  BPW=%.1f%s  Head=%s  Viterbi=%s (%s)  LDLQ=%s  Threads=%d\n",
-        is_fitq ? "FITQ v1.0 (SyAv/Split)"
-                : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "EXL3-INT8 (MUL24+WMMA)" : "EXL3-KFC (MUL1+TC)"),
-        0.5 * cfg.rate_x2, cfg.mixed_bpw ? "+mixed" : "",
+        is_fitq2 ? "FITQ 2.0 (fq0p5..fq6)"
+                 : (is_fitq ? "FITQ v1.0 (SyAv/Split)"
+                 : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "EXL3-INT8 (MUL24+WMMA)" : "EXL3-KFC (MUL1+TC)")),
+        0.5 * cfg.rate_x2,
+        cfg.auto_sens ? (cfg.lat_aware ? "+auto-sens+lat" : "+auto-sens") : (cfg.mixed_bpw ? "+mixed" : ""),
         cfg.head_q8 ? "Q8_0" : (std::to_string(0.5 * cfg.head_rx2).substr(0, 3) + "bpw").c_str(),
-        is_fitq ? ("FITQ-beam=" + std::to_string(cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2).def_keep)).c_str()
+        is_fitq ? ("FITQ-beam=" + std::to_string(cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2, is_fitq2).def_keep)).c_str()
                 : (cfg.beam_bits ? ("beam=" + std::to_string(1u << cfg.beam_bits)).c_str() : "EXACT-16bit"),
         (!is_fitq && gpu_ready) ? gpu.dev_name : (tbl.simd == SIMD_AVX512 ? "AVX-512F" : (tbl.simd == SIMD_AVX2 ? "AVX2+FMA" : "Scalar")),
-        hstore.groups.empty() ? "OFF" : "Block-16",
+        hstore.groups.empty() ? "OFF" : (cfg.collect_hout ? "Block-16+hout" : "Block-16"),
         cfg.n_threads);
     printf("  Size: %.2f GiB -> %.2f GiB (%.2fx smaller)\n",
         (double) total_src_bytes / (1024.0 * 1024.0 * 1024.0),
