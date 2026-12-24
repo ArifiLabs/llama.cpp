@@ -2243,11 +2243,48 @@ bool llama_context::set_adapter_ablate(
     return res;
 }
 
+namespace {
+struct arifi_step_prof_t {
+    bool     enabled = false;
+    uint64_t calls   = 0;
+    uint64_t rebuild = 0;
+    uint64_t logits_n = 0;
+    int64_t  us_apply   = 0;
+    int64_t  us_build   = 0;
+    int64_t  us_alloc   = 0;
+    int64_t  us_inputs  = 0;
+    int64_t  us_compute = 0;
+    int64_t  us_logits  = 0;
+    int64_t  us_sync    = 0;
+    arifi_step_prof_t() {
+        const char * e = getenv("GGML_ARIFI_STEP_PROF");
+        enabled = (e != nullptr && e[0] == '1');
+    }
+    void dump(const char * tag) {
+        if (!enabled || calls == 0) return;
+        fprintf(stderr,
+            "[ARIFI_STEP_PROF:%s] calls=%llu rebuild=%llu logits_n=%llu | apply=%.2fms build=%.2fms alloc=%.2fms inp=%.2fms compute=%.2fms logits=%.2fms sync=%.2fms\n",
+            tag, (unsigned long long) calls, (unsigned long long) rebuild, (unsigned long long) logits_n,
+            us_apply / 1000.0, us_build / 1000.0, us_alloc / 1000.0, us_inputs / 1000.0,
+            us_compute / 1000.0, us_logits / 1000.0, us_sync / 1000.0);
+        fflush(stderr);
+    }
+    ~arifi_step_prof_t() { dump("exit"); }
+};
+static arifi_step_prof_t g_arifi_step_prof;
+} // namespace
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const int64_t sp_t0 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+    const int64_t sp_t1 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
+    if (g_arifi_step_prof.enabled) {
+        g_arifi_step_prof.calls++;
+        g_arifi_step_prof.us_apply += (sp_t1 - sp_t0);
     }
 
     if (vsc_enabled) {
@@ -2275,11 +2312,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
-
+        const int64_t sp_b0 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
         gf = model.build_graph(gparams);
-
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t sp_b1 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2292,21 +2327,36 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (g_arifi_step_prof.enabled) {
+            const int64_t sp_a1 = ggml_time_us();
+            g_arifi_step_prof.rebuild++;
+            g_arifi_step_prof.us_build += (sp_b1 - sp_b0);
+            g_arifi_step_prof.us_alloc += (sp_a1 - sp_b1);
+        }
 
         gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const int64_t sp_i0 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (g_arifi_step_prof.enabled) {
+            g_arifi_step_prof.us_inputs += (ggml_time_us() - sp_i0);
+        }
     }
 
+    const int64_t sp_c0 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (g_arifi_step_prof.enabled) {
+        g_arifi_step_prof.us_compute += (ggml_time_us() - sp_c0);
+        if ((g_arifi_step_prof.calls % 250u) == 0u) {
+            g_arifi_step_prof.dump("tick");
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3049,6 +3099,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            const int64_t sp_l0 = g_arifi_step_prof.enabled ? ggml_time_us() : 0;
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3084,6 +3135,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     }
                 } else {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
+                }
+                if (g_arifi_step_prof.enabled) {
+                    g_arifi_step_prof.logits_n += (uint64_t) n_outputs;
+                    g_arifi_step_prof.us_logits += (ggml_time_us() - sp_l0);
                 }
 
                 // LoopCD-Logits (Maxrio9/TensorFold c0b2c27bc): margin-adaptive contrastive logits with

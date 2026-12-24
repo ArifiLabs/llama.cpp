@@ -375,6 +375,21 @@ struct arifi_vk_host_prof_t {
     bool     enabled     = false;
     uint64_t n_graphs    = 0;
     uint64_t n_submits   = 0;
+    uint64_t s_node      = 0;
+    uint64_t s_flop      = 0;
+    uint64_t s_almost    = 0;
+    uint64_t s_last      = 0;
+    uint64_t s_ev        = 0;
+    uint64_t s_xfer      = 0;
+    uint64_t s_sync      = 0;
+    uint64_t sr[7]       = {}; // 0=other,1=bk_sync,2=prealloc,3=photon,4=set_a,5=get_a,6=graph_ev
+    uint64_t s_sync_out  = 0;
+    uint64_t s_sync_in   = 0;
+    uint64_t s_sync_empty= 0;
+    uint64_t u_pin = 0, u_ring = 0, u_sync = 0;
+    uint64_t d_pin = 0, d_ring = 0, d_sync = 0;
+    uint64_t ev_sync_hit = 0, ev_sync_wait = 0, ev_wait_hit = 0;
+    uint64_t cpy_ring = 0, cpy_pin = 0, ul_ring = 0;
     uint64_t n_opt       = 0;
     uint64_t n_ev_rec    = 0;
     uint64_t n_ev_create = 0;
@@ -394,12 +409,23 @@ struct arifi_vk_host_prof_t {
     void dump(const char * tag) {
         if (!enabled || n_graphs == 0) return;
         fprintf(stderr,
-            "[ARIFI_VK_HOST_PROF:%s] graphs=%llu submits=%llu opt=%llu ev_rec=%llu(new=%llu) ev_wait=%llu ev_sync=%llu | "
+            "[ARIFI_VK_HOST_PROF:%s] graphs=%llu submits=%llu(node=%llu,flop=%llu,alm=%llu,last=%llu,ev=%llu,xfer=%llu,sync=%llu) opt=%llu ev_rec=%llu(new=%llu) ev_wait=%llu(hit=%llu) ev_sync=%llu(hit=%llu,wait=%llu) | "
+            "sr=[oth=%llu,bk=%llu,pre=%llu,ph=%llu,sa=%llu,ga=%llu,ge=%llu](in=%llu,out=%llu,emp=%llu) cpy=[r=%llu,p=%llu] ul=[r=%llu,p=%llu,s=%llu] dl=[p=%llu,s=%llu] | "
             "opt=%.2fms pre=%.2fms graph_rec=%.2fms(incl_sub=%.2fms) wait=%.2fms ev_rec=%.2fms ev_sync=%.2fms\n",
             tag,
-            (unsigned long long) n_graphs, (unsigned long long) n_submits, (unsigned long long) n_opt,
+            (unsigned long long) n_graphs, (unsigned long long) n_submits,
+            (unsigned long long) s_node, (unsigned long long) s_flop, (unsigned long long) s_almost,
+            (unsigned long long) s_last, (unsigned long long) s_ev, (unsigned long long) s_xfer, (unsigned long long) s_sync,
+            (unsigned long long) n_opt,
             (unsigned long long) n_ev_rec, (unsigned long long) n_ev_create,
-            (unsigned long long) n_ev_wait, (unsigned long long) n_ev_sync,
+            (unsigned long long) n_ev_wait, (unsigned long long) ev_wait_hit, (unsigned long long) n_ev_sync,
+            (unsigned long long) ev_sync_hit, (unsigned long long) ev_sync_wait,
+            (unsigned long long) sr[0], (unsigned long long) sr[1], (unsigned long long) sr[2], (unsigned long long) sr[3],
+            (unsigned long long) sr[4], (unsigned long long) sr[5], (unsigned long long) sr[6],
+            (unsigned long long) s_sync_in, (unsigned long long) s_sync_out, (unsigned long long) s_sync_empty,
+            (unsigned long long) cpy_ring, (unsigned long long) cpy_pin,
+            (unsigned long long) ul_ring, (unsigned long long) u_pin, (unsigned long long) u_sync,
+            (unsigned long long) d_pin, (unsigned long long) d_sync,
             us_opt / 1000.0, us_prepass / 1000.0, us_graph / 1000.0, us_submit / 1000.0,
             us_wait / 1000.0, us_ev_rec / 1000.0, us_ev_sync / 1000.0);
         fflush(stderr);
@@ -10542,6 +10568,7 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
 
     ggml_vk_submit(cpy_ctx, {});
+    if (g_arifi_host_prof.enabled) g_arifi_host_prof.s_xfer++;
     ctx->transfer_ctx.reset();
     return true;
 }
@@ -16690,6 +16717,8 @@ static uint32_t ggml_vk_photon_kv_unit_bytes(ggml_type t) {
     }
 }
 
+static void ggml_vk_synchronize_tagged(ggml_backend_vk_context * ctx, int reason);
+
 static void ggml_vk_photon_sync_if_rebind(ggml_backend_vk_context * ctx, vk_context & subctx) {
     if (subctx) {
         // Let ggml_vk_synchronize handle end + in_memcpys/memsets flush BEFORE submit + fence wait +
@@ -16697,7 +16726,7 @@ static void ggml_vk_photon_sync_if_rebind(ggml_backend_vk_context * ctx, vk_cont
         if (ctx->compute_ctx.expired()) {
             ctx->compute_ctx = subctx;
         }
-        ggml_vk_synchronize(ctx);
+        ggml_vk_synchronize_tagged(ctx, 3);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
         ctx->compute_ctx = subctx;
@@ -26179,6 +26208,15 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     GGML_ABORT("fatal error");
 #endif
 
+    const bool need_alloc =
+        (ctx->prealloc_x == nullptr || (ctx->prealloc_size_x > 0 && ctx->prealloc_x->size < ctx->prealloc_size_x)) ||
+        (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) ||
+        (ctx->prealloc_split_k == nullptr || (ctx->prealloc_size_split_k > 0 && ctx->prealloc_split_k->size < ctx->prealloc_size_split_k)) ||
+        (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials));
+    if (!need_alloc) {
+        return;
+    }
+
     if (subctx) {
         // Submit and wait for any pending work before reallocating the buffers.
         // Delegate end + in_memcpys/memsets flush + submit + wait + cmd_buf release to ggml_vk_synchronize
@@ -26186,7 +26224,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         if (ctx->compute_ctx.expired()) {
             ctx->compute_ctx = subctx;
         }
-        ggml_vk_synchronize(ctx);
+        ggml_vk_synchronize_tagged(ctx, 2);
         GGML_ASSERT(ctx->compute_ctx.expired());
         ggml_vk_ctx_begin(ctx->device, subctx);
         ctx->compute_ctx = subctx;
@@ -28388,10 +28426,55 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
     }
 
+    // ArifiLabs v1.3.1 (RQ-01): Snapshot small contiguous host uploads (<= 64 KiB, e.g. inp_tokens/pos/mask)
+    // immediately into our 4 MiB host-coherent ring so ggml_backend_sched can skip the pre-compute blocking
+    // ggml_backend_synchronize(split_backend) WDDM stall (~250 stalls/250 graphs eliminated!).
+    static const bool small_ul_set_on = [] {
+        const char * e = getenv("GGML_ARIFI_VK_SMALL_UPLOAD");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    static constexpr size_t small_ul_set_max = 64 * 1024;
+    static constexpr size_t small_ul_set_cap = 4 * 1024 * 1024;
+    if (small_ul_set_on && n_copies == 1 && size <= small_ul_set_max && size == stride_data && size == stride_tensor) {
+        if (ctx->small_upload_buf == nullptr) {
+            ctx->small_upload_buf = ggml_vk_create_buffer_check(ctx->device, small_ul_set_cap,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            ctx->small_upload_off = 0;
+        }
+        const size_t aligned_sz = (size + 63u) & ~size_t(63u);
+        if (ctx->small_upload_buf != nullptr && ctx->small_upload_off + aligned_sz > ctx->small_upload_buf->size) {
+            ggml_vk_synchronize_tagged(ctx, 4);
+            cpy_ctx = ctx->device->async_use_transfer_queue ? ggml_vk_get_transfer_ctx(ctx) : ggml_vk_get_compute_ctx(ctx);
+        }
+        if (ctx->small_upload_buf != nullptr && ctx->small_upload_off + aligned_sz <= ctx->small_upload_buf->size) {
+            const size_t off = ctx->small_upload_off;
+            memcpy((uint8_t *)ctx->small_upload_buf->ptr + off, data, size);
+            if (off == 0) {
+                ggml_vk_sync_buffers(nullptr, cpy_ctx);
+            }
+            cpy_ctx->s->buffer->buf.copyBuffer(ctx->small_upload_buf->buffer, buf->buffer,
+                { vk::BufferCopy{ off, dst_offset, size } });
+            ggml_vk_sync_buffers(nullptr, cpy_ctx);
+            ctx->small_upload_off += aligned_sz;
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.ul_ring++;
+            return;
+        }
+        // Fallback if small_upload_buf allocation failed: ensure synchronous snapshot before return.
+        bool ret_fb = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+        if (ret_fb) {
+            ggml_vk_synchronize_tagged(ctx, 4);
+            return;
+        }
+    }
+
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
-    if (!ret) {
+    if (ret) {
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.u_pin++;
+    } else {
         const size_t staging_size = size * n_copies;
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.u_sync++;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
 
@@ -28418,7 +28501,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
                 deferred_memcpy((uint8_t *)ctx->sync_staging->ptr + i * size, (const uint8_t *)data + i * stride_data, size, &cpy_ctx->in_memcpys);
             }
         }
-        ggml_vk_synchronize(ctx);
+        ggml_vk_synchronize_tagged(ctx, 4);
     }
 }
 
@@ -28446,8 +28529,11 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
     auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
     bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
 
-    if (!ret) {
+    if (ret) {
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.d_pin++;
+    } else {
         const size_t staging_size = size * n_copies;
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.d_sync++;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, compute_ctx);
 
@@ -28474,7 +28560,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
                 deferred_memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)ctx->sync_staging->ptr + i * size, size, &compute_ctx->out_memcpys);
             }
         }
-        ggml_vk_synchronize(ctx);
+        ggml_vk_synchronize_tagged(ctx, 5);
     }
 }
 
@@ -28519,44 +28605,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (ggml_backend_buffer_is_host(src->buffer)) {
         const size_t sz = ggml_nbytes(src);
         const bool src_backend_synchronous = backend_src->iface.synchronize == nullptr;
-        vk_buffer pinned_buf = nullptr;
-        size_t pinned_offset = 0;
-        ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
-        if (pinned_buf == nullptr) {
-            // hq145 rc21: Async small host->device upload ring on compute_ctx for non-pinned CPU tensors (<= 64 KiB,
-            // e.g. MoE-pool remapped_slots 32 B 42x/tok). Eliminates 42 blocking transfer_queue vkQueueSubmit +
-            // vkWaitForFences WDDM roundtrips per token. Standard Vulkan 1.0 core, hardware-agnostic, bit-identical.
-            // Opt-out: GGML_ARIFI_VK_SMALL_UPLOAD=0.
-            static const bool small_upload_on = [] {
-                const char * e = getenv("GGML_ARIFI_VK_SMALL_UPLOAD");
-                return !(e != nullptr && e[0] == '0');
-            }();
-            static constexpr size_t small_upload_max = 64 * 1024;
-            static constexpr size_t small_upload_cap = 256 * 1024;
-            if (small_upload_on && src_backend_synchronous && sz <= small_upload_max) {
-                if (ctx->small_upload_buf == nullptr) {
-                    ctx->small_upload_buf = ggml_vk_create_buffer_check(ctx->device, small_upload_cap,
-                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-                    ctx->small_upload_off = 0;
-                }
-                const size_t aligned_sz = (sz + 63u) & ~size_t(63u);
-                if (ctx->small_upload_buf != nullptr && ctx->small_upload_off + aligned_sz <= ctx->small_upload_buf->size) {
-                    const size_t off = ctx->small_upload_off;
-                    memcpy((uint8_t *)ctx->small_upload_buf->ptr + off, src->data, sz);
-                    vk_context cpy_ctx = ggml_vk_get_compute_ctx(ctx);
-                    ggml_vk_sync_buffers(nullptr, cpy_ctx);
-                    cpy_ctx->s->buffer->buf.copyBuffer(ctx->small_upload_buf->buffer, dst_buf->buffer,
-                        { vk::BufferCopy{ off, vk_tensor_offset(dst) + dst->view_offs, sz } });
-                    ggml_vk_sync_buffers(nullptr, cpy_ctx);
-                    ctx->small_upload_off += aligned_sz;
-                    return true;
-                }
-            }
-            return false;
-        }
 
-        // If the backend is idle, use a CPU copy to avoid GPU synchronization overhead.
+        // If the backend is idle and destination is host-coherent, use a direct CPU copy (0 GPU overhead).
         static constexpr size_t max_cpu_copy_size = 128 * 1024;
         const bool transfer_idle = !ctx->device->async_use_transfer_queue ||
                                    ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
@@ -28566,9 +28616,51 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             (dst_buf->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==
             (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
 
-        if ((backend_src == backend_dst || src_backend_synchronous) && backend_idle && dst_host_coherent && ggml_nbytes(src) <= max_cpu_copy_size) {
-            ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src->data, ggml_nbytes(src));
+        if ((backend_src == backend_dst || src_backend_synchronous) && backend_idle && dst_host_coherent && sz <= max_cpu_copy_size) {
+            ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src->data, sz);
             return true;
+        }
+
+        // ArifiLabs v1.3.1 (RQ-01 + hq145 rc21): Async host->device upload ring on compute_ctx for ALL
+        // synchronous CPU tensors <= 512 KiB (pinned OR unpinned). Immediately snapshots src->data into
+        // our persistent 4 MiB host-coherent ring so subsequent splits/ubatches can never race src->data,
+        // and batches all per-split copies into the first compute cmdbuf with ZERO blocking WDDM submits.
+        // Opt-out: GGML_ARIFI_VK_SMALL_UPLOAD=0.
+        static const bool small_upload_on = [] {
+            const char * e = getenv("GGML_ARIFI_VK_SMALL_UPLOAD");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        static constexpr size_t small_upload_max = 512 * 1024;
+        static constexpr size_t small_upload_cap = 4 * 1024 * 1024;
+        if (small_upload_on && src_backend_synchronous && sz <= small_upload_max) {
+            if (ctx->small_upload_buf == nullptr) {
+                ctx->small_upload_buf = ggml_vk_create_buffer_check(ctx->device, small_upload_cap,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+                ctx->small_upload_off = 0;
+            }
+            const size_t aligned_sz = (sz + 63u) & ~size_t(63u);
+            if (ctx->small_upload_buf != nullptr && ctx->small_upload_off + aligned_sz <= ctx->small_upload_buf->size) {
+                const size_t off = ctx->small_upload_off;
+                memcpy((uint8_t *)ctx->small_upload_buf->ptr + off, src->data, sz);
+                vk_context cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+                if (off == 0) {
+                    ggml_vk_sync_buffers(nullptr, cpy_ctx);
+                }
+                cpy_ctx->s->buffer->buf.copyBuffer(ctx->small_upload_buf->buffer, dst_buf->buffer,
+                    { vk::BufferCopy{ off, vk_tensor_offset(dst) + dst->view_offs, sz } });
+                ggml_vk_sync_buffers(nullptr, cpy_ctx);
+                ctx->small_upload_off += aligned_sz;
+                if (g_arifi_host_prof.enabled) g_arifi_host_prof.cpy_ring++;
+                return true;
+            }
+        }
+
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
+        if (pinned_buf == nullptr) {
+            return false;
         }
 
         vk_context cpy_ctx;
@@ -28578,15 +28670,16 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
         }
 
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.cpy_pin++;
         return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
                                           vk_tensor_offset(dst) + dst->view_offs,
-                                          src->data, ggml_nbytes(src));
+                                          src->data, sz);
     }
 
     return false;
 }
 
-void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+static void ggml_vk_synchronize_tagged(ggml_backend_vk_context * ctx, int reason) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
     bool do_transfer = !ctx->compute_ctx.expired();
@@ -28615,6 +28708,13 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memset(mset.dst, mset.val, mset.n);
         }
 
+        if (g_arifi_host_prof.enabled) {
+            g_arifi_host_prof.sr[(reason >= 0 && reason < 7) ? reason : 0]++;
+            if (!compute_ctx->in_memcpys.empty()) g_arifi_host_prof.s_sync_in++;
+            if (!compute_ctx->out_memcpys.empty()) g_arifi_host_prof.s_sync_out++;
+            if (compute_ctx->in_memcpys.empty() && compute_ctx->out_memcpys.empty()) g_arifi_host_prof.s_sync_empty++;
+        }
+
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(compute_ctx, ctx->fence);
             VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "synchronize waitForFences", ctx->device);
@@ -28623,9 +28723,11 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         } else if (!need_transfer_wait) {
             // Fuse fence signal directly onto the compute_ctx submit to avoid a redundant empty vkQueueSubmit({}, fence).
             ggml_vk_submit(compute_ctx, ctx->fence);
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.s_sync++;
             fence_submitted = true;
         } else {
             ggml_vk_submit(compute_ctx, {});
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.s_sync++;
         }
         ctx->submit_pending = true;
     }
@@ -28676,11 +28778,15 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     ctx->small_upload_off = 0;
 }
 
+void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+    ggml_vk_synchronize_tagged(ctx, 0);
+}
+
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
-    ggml_vk_synchronize(ctx);
+    ggml_vk_synchronize_tagged(ctx, 1);
 
     ggml_vk_graph_cleanup(ctx);
 }
@@ -34148,6 +34254,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 flush_ctx->exit_tensor_idx = -1;
                 ctx->compute_ctx.reset();
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
+                if (g_arifi_host_prof.enabled) g_arifi_host_prof.s_flop++;
                 submit_after(submit_node_idx, i - 1);
                 if (ctx->device->device_lost) {
                     ctx->compute_ctx.reset();
@@ -34671,12 +34778,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // Signal the almost_ready fence when a graph is mostly complete (< 20% remaining) so the CPU sleeps during
         // waitForFences instead of burning package power spinning.
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
-                      (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
-                      (i + ctx->num_additional_fused_ops >= last_node) ||
-                      (almost_ready && !ctx->almost_ready_fence_pending);
+        const bool trig_node   = (submitted_nodes >= ctx->device->max_nodes_per_submit);
+        const bool trig_flop   = (flops_per_submit != 0 && batch_flops >= flops_per_submit);
+        const bool trig_last   = (i + ctx->num_additional_fused_ops >= last_node);
+        const bool trig_almost = (almost_ready && !ctx->almost_ready_fence_pending);
+        bool submit = trig_node || trig_flop || trig_last || trig_almost;
 
-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, trig_last, almost_ready, submit);
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -34714,6 +34822,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         if (submit && enqueued) {
+            if (g_arifi_host_prof.enabled) {
+                if (trig_last)        g_arifi_host_prof.s_last++;
+                else if (trig_almost) g_arifi_host_prof.s_almost++;
+                else if (trig_flop)   g_arifi_host_prof.s_flop++;
+                else if (trig_node)   g_arifi_host_prof.s_node++;
+            }
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
         }
         i += ctx->num_additional_fused_ops;
@@ -35869,6 +35983,7 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     ggml_vk_ctx_end(compute_ctx);
 
     ggml_vk_submit(compute_ctx, {});
+    if (g_arifi_host_prof.enabled) g_arifi_host_prof.s_ev++;
     ctx->submit_pending = true;
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
@@ -35881,13 +35996,17 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_wait(backend=" << backend << ", event=" << event << ")");
-    if (g_arifi_host_prof.enabled) g_arifi_host_prof.n_ev_wait++;
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
-
     if (vkev->has_event) {
+        const uint64_t cur_val = ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s);
+        if (cur_val >= vkev->tl_semaphore.value) {
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.ev_wait_hit++;
+            return;
+        }
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.n_ev_wait++;
+        vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
         // Wait for latest event
         ggml_vk_wait_events(compute_ctx, { vkev->event });
 
@@ -37120,8 +37239,14 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
     if (vkev->has_event) {
         vk::Semaphore sem = vkev->tl_semaphore.s;
         uint64_t val = vkev->tl_semaphore.value;
-        vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
-        VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        const uint64_t cur_val = device->device.getSemaphoreCounterValue(sem);
+        if (cur_val < val) {
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.ev_sync_wait++;
+            vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
+            VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+        } else {
+            if (g_arifi_host_prof.enabled) g_arifi_host_prof.ev_sync_hit++;
+        }
 
         // Reset and move submitted events
         for (auto& ev_entry : vkev->events_submitted) {

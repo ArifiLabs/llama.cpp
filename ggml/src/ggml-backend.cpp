@@ -1378,6 +1378,7 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    bool small_upload_buffered[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2298,7 +2299,7 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input,
-                                          bool * user_inputs_synced, bool * user_inputs_pending) {
+                                          bool * user_inputs_synced, bool * user_inputs_pending, bool * split_inputs_synced) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
@@ -2337,14 +2338,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             if (!*user_inputs_synced) {
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-                } else {
+                } else if (!split_inputs_synced || !*split_inputs_synced) {
                     ggml_backend_synchronize(split_backend);
+                    if (split_inputs_synced) {
+                        *split_inputs_synced = true;
+                    }
                 }
                 *user_inputs_synced = true;
             }
             if (split_backend->iface.set_tensor_async && input->buffer && ggml_backend_buffer_is_host(input->buffer)) {
-                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-                *user_inputs_pending = true;
+                const size_t nbytes = ggml_nbytes(input);
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
+                if (!(sched->small_upload_buffered[split_backend_id] && nbytes <= 65536)) {
+                    *user_inputs_pending = true;
+                }
             } else {
                 ggml_backend_tensor_copy(input, input_cpy);
             }
@@ -2360,11 +2367,26 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
-    // wait for the split backend to finish using the input before overwriting it
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
-        ggml_backend_synchronize(split_backend);
+    // wait ONCE per split for the split backend to finish using previous split's input copies before overwriting them.
+    // Calling ggml_backend_synchronize(split_backend) on every input inside the loop flushed input k-1's async copy
+    // as a blocking WDDM submit+fence round-trip on input k (~20 serial WDDM stalls per Qwen4 decode step!).
+    // Opt-out: GGML_ARIFI_SCHED_ONCE_SYNC=0.
+    static const bool once_sync_on = [] {
+        const char * s = getenv("GGML_ARIFI_SCHED_ONCE_SYNC");
+        return !(s && s[0] == '0');
+    }();
+    if (!once_sync_on || !split_inputs_synced || !*split_inputs_synced) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(split_backend);
+            if (user_inputs_synced) {
+                *user_inputs_synced = true;
+            }
+        }
+        if (split_inputs_synced) {
+            *split_inputs_synced = true;
+        }
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
@@ -2374,7 +2396,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
-    if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+    if (split_backend->iface.cpy_tensor_async && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+        // Large (> 512 KiB) non-weight CPU host tensors bypass Vulkan's small_upload_buf snapshot ring;
+        // sync once after this split's input loop so multi-ubatch or later CPU splits cannot race input->data.
+        if (sched->small_upload_buffered[split_backend_id] &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            input->buffer && ggml_backend_buffer_is_host(input->buffer) &&
+            !ggml_backend_sched_is_host_weight(input) &&
+            ggml_nbytes(input) > 512 * 1024) {
+            return true;
+        }
+        return false;
+    }
+    {
         // hq145 rc21: When copying device -> host for a CPU split (e.g. MoE-pool selected_ids 32 B 42x/tok),
         // queue get_tensor_async on the source backend before synchronizing once instead of synchronizing twice
         // (once on compute_queue + a second blocking transfer_queue submit/fence inside ggml_backend_tensor_copy).
@@ -2491,11 +2525,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool user_inputs_synced  = false;
         bool user_inputs_pending = false;
+        bool split_inputs_synced = false;
         bool host_read_pending   = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending);
+                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending, &split_inputs_synced);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2509,7 +2544,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending);
+                ggml_backend_sched_copy_input(sched, split, input, &user_inputs_synced, &user_inputs_pending, &split_inputs_synced);
             }
         }
         if (user_inputs_pending) {
@@ -2652,6 +2687,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        const char * bname = ggml_backend_name(backends[b]);
+        const char * e_su  = getenv("GGML_ARIFI_VK_SMALL_UPLOAD");
+        const bool   su_on = !(e_su != NULL && e_su[0] == '0');
+        sched->small_upload_buffered[b] = su_on && bname != NULL && strncmp(bname, "Vulkan", 6) == 0 &&
+                                          backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
