@@ -1,4 +1,4 @@
-name: ArifiLabs Release (Windows + Linux Vulkan)
+name: ArifiLabs Release (Windows + Linux Vulkan + macOS Metal Portable)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g. v1.0.0-b12898)'
+        description: 'Release tag name (e.g. v1.3.1-b13300)'
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows x64 Vulkan ZIP
+    name: Build Windows x64 Vulkan Portable ZIP
     runs-on: windows-2025
     env:
       VULKAN_VERSION: 1.4.357.0
@@ -45,10 +45,13 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_VULKAN=ON `
             -DGGML_NATIVE=OFF `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
             -DLLAMA_BUILD_BORINGSSL=ON `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize llama-df11 -j
+          cmake --build build-win --target llama-server llama-cli llama-bench llama-quantize llama-quantize-exl3 llama-df11 -j
 
       - name: Package Windows ZIP
         shell: pwsh
@@ -56,14 +59,16 @@ jobs:
           $tag = if ("${{ inputs.tag_name }}") { "${{ inputs.tag_name }}" } else { "${{ github.ref_name }}" }
           $stage = "stage-win"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/llama-df11.exe, build-win/bin/*.dll $stage/
+          Copy-Item build-win/bin/llama-server.exe, build-win/bin/llama-cli.exe, build-win/bin/llama-bench.exe, build-win/bin/llama-quantize.exe, build-win/bin/llama-quantize-exl3.exe, build-win/bin/llama-df11.exe, build-win/bin/*.dll $stage/
           Copy-Item README.md, LICENSE $stage/
-          # Verify packaged binaries have zero missing external runtime DLLs (e.g. libssl-3-x64.dll)
+          # Verify packaged binaries have zero missing external runtime DLLs and auto-load CPU/Vulkan plugins
           $savedPath = $env:PATH
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           try {
             & "$stage\llama-server.exe" --version
             if ($LASTEXITCODE -ne 0) { throw "Smoke test failed: llama-server.exe --version exited $LASTEXITCODE" }
+            & "$stage\llama-server.exe" --list-devices
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test failed: llama-server.exe --list-devices exited $LASTEXITCODE" }
           } finally {
             $env:PATH = $savedPath
           }
@@ -79,7 +84,7 @@ jobs:
             arifilabs-llama.cpp-*-win-x64-vulkan.zip.sha256
 
   build-linux:
-    name: Build Linux x64 Vulkan tar.gz
+    name: Build Linux x64 Vulkan Portable tar.gz
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -103,20 +108,27 @@ jobs:
           source ./vulkan_sdk/setup-env.sh
           cmake -S . -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_VULKAN=ON \
             -DGGML_NATIVE=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize llama-df11 -j$(nproc)
+          cmake --build build-linux --target llama-server llama-cli llama-bench llama-quantize llama-quantize-exl3 llama-df11 -j$(nproc)
 
       - name: Package Linux tar.gz
         run: |
           TAG="${{ inputs.tag_name || github.ref_name }}"
           STAGE="stage-linux"
           mkdir -p "$STAGE"
-          cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize build-linux/bin/llama-df11 "$STAGE/"
+          cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize build-linux/bin/llama-quantize-exl3 build-linux/bin/llama-df11 "$STAGE/"
           cp build-linux/bin/*.so* "$STAGE/" 2>/dev/null || true
           cp README.md LICENSE "$STAGE/"
+          env -u LD_LIBRARY_PATH "$STAGE/llama-server" --version
+          env -u LD_LIBRARY_PATH "$STAGE/llama-server" --list-devices
           TAR="arifilabs-llama.cpp-${TAG}-linux-x64-vulkan.tar.gz"
           tar -czf "$TAR" -C "$STAGE" .
           sha256sum "$TAR" > "${TAR}.sha256"
@@ -128,9 +140,55 @@ jobs:
             arifilabs-llama.cpp-*-linux-x64-vulkan.tar.gz
             arifilabs-llama.cpp-*-linux-x64-vulkan.tar.gz.sha256
 
+  build-macos-arm64:
+    name: Build macOS ARM64 Metal + KleidiAI tar.gz
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: brew install cmake ninja
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='@executable_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_METAL=ON \
+            -DGGML_NATIVE=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CPU_KLEIDIAI=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build-macos --target llama-server llama-cli llama-bench llama-quantize llama-quantize-exl3 llama-df11 -j$(sysctl -n hw.ncpu)
+
+      - name: Package macOS tar.gz
+        run: |
+          TAG="${{ inputs.tag_name || github.ref_name }}"
+          STAGE="stage-macos"
+          mkdir -p "$STAGE"
+          cp build-macos/bin/llama-server build-macos/bin/llama-cli build-macos/bin/llama-bench build-macos/bin/llama-quantize build-macos/bin/llama-quantize-exl3 build-macos/bin/llama-df11 "$STAGE/"
+          cp build-macos/bin/*.dylib "$STAGE/" 2>/dev/null || true
+          cp README.md LICENSE "$STAGE/"
+          "$STAGE/llama-server" --version
+          "$STAGE/llama-server" --list-devices
+          TAR="arifilabs-llama.cpp-${TAG}-macos-arm64-metal.tar.gz"
+          tar -czf "$TAR" -C "$STAGE" .
+          sha256sum "$TAR" > "${TAR}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            arifilabs-llama.cpp-*-macos-arm64-metal.tar.gz
+            arifilabs-llama.cpp-*-macos-arm64-metal.tar.gz.sha256
+
   publish:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-macos-arm64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

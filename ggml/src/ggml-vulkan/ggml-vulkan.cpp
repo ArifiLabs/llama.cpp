@@ -1036,12 +1036,16 @@ static bool arifi_f32_mv_opt_env() {
 
 // hq145 Wave 5: MUL_MAT_ID small-N tile (BM=64, BN=32, BK=32, WM=32, WN=32, BS=128) when avg_n <= 32.
 // Default ON = 1 (bit-identical); opt-out: GGML_ARIFI_MMID_BN32=0.
-static bool arifi_mmid_bn32_env() {
-    static const bool on = [] {
+static bool arifi_mmid_bn32_env(uint32_t vendor_id) {
+    static const int env_val = [] {
         const char * e = getenv("GGML_ARIFI_MMID_BN32");
-        return !(e != nullptr && e[0] == '0');
+        if (e == nullptr || *e == '\0') { return -1; }
+        return (e[0] == '0') ? 0 : 1;
     }();
-    return on;
+    if (env_val >= 0) {
+        return env_val != 0;
+    }
+    return vendor_id == VK_VENDOR_ID_AMD;
 }
 
 // Wave 5C: FP16-WMMA MUL_MAT_ID medium tile upgrade BM=64->128, BN=64, BK=32, BS=256 (2x B reuse, 2x fewer WGs/LUT inits).
@@ -1232,8 +1236,8 @@ static uint32_t moe_packed_effective_maxn(const vk_device & device, uint64_t n_p
         return e != nullptr && *e;
     }();
     uint32_t maxn = moe_packed_maxn_env();
-    if (!env_explicit && !device->coopmat2 && n_per_tok > 0 && n_experts > 0) {
-        const uint64_t cap = (device->vendor_id == VK_VENDOR_ID_NVIDIA) ? 32u : 64u;
+    if (!env_explicit && !device->coopmat2 && device->vendor_id == VK_VENDOR_ID_AMD && n_per_tok > 0 && n_experts > 0) {
+        const uint64_t cap = 64u;
         const uint32_t density_cap = (uint32_t) std::min<uint64_t>(cap, (2u * n_experts) / n_per_tok);
         if (density_cap > maxn) {
             maxn = density_cap;
@@ -3601,7 +3605,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 
-    const bool mmid_bn32  = arifi_mmid_bn32_env();
+    const bool mmid_bn32  = arifi_mmid_bn32_env(device->vendor_id);
     const bool mmid_bm128 = arifi_mmid_bm128_env();
     {
         static bool mmid_bn32_once = false;
@@ -4147,10 +4151,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (key.mul_mat_id && !key.fused_gu && !tc.empty()) {
                 // ArifiLabs v1.2.5: cap unfused MUL_MAT_ID large tile at 64x128 BS=256 (matching tc_mmq_cm1_int_k)
                 // to eliminate RDNA3/3.5 BS=512 128-VGPR hardware ceiling spill on 128x128 tiles.
-                static const bool mmid_l_bs256 = [] {
+                // Scoped to AMD by default so Intel/NVIDIA keep their native tile config (override via GGML_ARIFI_MMID_L_BS256=0|1).
+                static const int mmid_l_bs256_env = [] {
                     const char * e = getenv("GGML_ARIFI_MMID_L_BS256");
-                    return !(e != nullptr && e[0] == '0');
+                    if (e == nullptr || *e == '\0') { return -1; }
+                    return (e[0] == '0') ? 0 : 1;
                 }();
+                const bool mmid_l_bs256 = (mmid_l_bs256_env >= 0) ? (mmid_l_bs256_env != 0) : (device->vendor_id == VK_VENDOR_ID_AMD);
                 if (mmid_l_bs256) {
                     for (auto & cfg : tc) {
                         if (cfg.warptile.size() <= WARP_SIZE_IDX || cfg.warptile[0] <= 256u) { continue; }
@@ -9256,12 +9263,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->mmvq_mode = 1;
         }
 
-        // arifi lane-235 / R48b (row 30): MMVQ A-side decode hoist, default ON on all GPUs
-        // (zero chip/vendor gating; bit-identical by construction; opt-out GGML_ARIFI_MMVQ_A_HOIST=0).
+        // arifi lane-235 / R48b (row 30): MMVQ A-side decode hoist, default ON on AMD RDNA (OFF on Intel/NVIDIA
+        // to avoid unverified non-AMD register pressure; opt-in/out GGML_ARIFI_MMVQ_A_HOIST=0|1).
         // IQ1_S / IQ1_M default OFF on register-footprint grounds (opt-in GGML_ARIFI_MMVQ_A_HOIST_IQ1=1).
         {
-            const char * hoist_src = "default";
-            device->mmvq_a_hoist = 1u;
+            const bool is_amd_dev = (device->vendor_id == VK_VENDOR_ID_AMD);
+            const char * hoist_src = is_amd_dev ? "default (AMD)" : "default (non-AMD)";
+            device->mmvq_a_hoist = is_amd_dev ? 1u : 0u;
             if (const char * s = getenv("GGML_ARIFI_MMVQ_A_HOIST"); s != nullptr && (s[0] == '0' || s[0] == '1')) {
                 device->mmvq_a_hoist = (uint32_t) (s[0] == '1');
                 hoist_src = "GGML_ARIFI_MMVQ_A_HOIST";
@@ -9291,13 +9299,13 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         // arifi lane-296 N12 (row 38): coopmat1 int8 MMQ min-n width gate + auto f16-B width gate.
-        // Capability-gated on coopmat_int_support && !coopmat2 (zero chip/vendor gating).
-        // Opt-out: GGML_ARIFI_CM1_INT_MIN_N=0 restores upstream behavior.
+        // Scoped to AMD coopmat1-int8 (non-coopmat2) by default so Intel DPAS / NVIDIA keep upstream min_n=0.
+        // Override on any GPU: GGML_ARIFI_CM1_INT_MIN_N=<n>.
         {
-            const bool cm1_int_cap = device->coopmat_int_support && !device->coopmat2;
+            const bool cm1_int_cap = (device->vendor_id == VK_VENDOR_ID_AMD) && device->coopmat_int_support && !device->coopmat2;
             device->cm1_int_min_n = cm1_int_cap ? 48u : 0u;
             device->cm1_int_smalln_down = false;
-            const char * cm1_src = cm1_int_cap ? "capability (coopmat1-int8)" : "default";
+            const char * cm1_src = cm1_int_cap ? "capability (AMD coopmat1-int8)" : "default";
             if (const char * mn = getenv("GGML_ARIFI_CM1_INT_MIN_N"); mn != nullptr && *mn) {
                 device->cm1_int_min_n = (uint32_t) std::max(0, atoi(mn));
                 device->cm1_int_smalln_down = false;
@@ -15438,7 +15446,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         return !(e != nullptr && e[0] == '0');
     }();
     uint32_t sel_n = (uint32_t)nei1;
-    if (arifi_mmid_bn32_env() && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
+    if (arifi_mmid_bn32_env(ctx->device->vendor_id) && ctx->device->coopmat_support && !ctx->device->coopmat2 &&
         !qx_needs_dequant && ggml_is_quantized(src0->type)) {
         if (fused_gu && quantize_y && mmid_gu_wide) {
             if (avg_n >= 13u) {
@@ -26261,6 +26269,9 @@ static bool ggml_vk_add_rms_rows_ok(ggml_backend_vk_context * ctx, const ggml_cg
 }
 
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
+    if (ctx->device->device_lost) {
+        return false;
+    }
     ggml_tensor * node = cgraph->nodes[node_idx];
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
         return false;
@@ -27163,9 +27174,16 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
     GGML_UNUSED(cgraph);
     GGML_UNUSED(tensor);
 
+    if (ctx->device->device_lost) {
+        return;
+    }
+
     VK_LOG_DEBUG("ggml_vk_compute_forward(" << tensor << ", name=" << tensor->name << ", op=" << ggml_op_name(tensor->op) << ", type=" << tensor->type << ", ne0=" << tensor->ne[0] << ", ne1=" << tensor->ne[1] << ", ne2=" << tensor->ne[2] << ", ne3=" << tensor->ne[3] << ", nb0=" << tensor->nb[0] << ", nb1=" << tensor->nb[1] << ", nb2=" << tensor->nb[2] << ", nb3=" << tensor->nb[3] << ", view_src=" << tensor->view_src << ", view_offs=" << tensor->view_offs << ")");
 
     vk_context subctx = ctx->tensor_ctxs[tensor_idx].lock();
+    if (!subctx) {
+        return;
+    }
 
     // Only run if ctx hasn't been submitted yet
     if (!subctx->seqs.empty()) {
@@ -27182,15 +27200,27 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             memset(mset.dst, mset.val, mset.n);
         }
 
-        if (ctx->device->serialize_submissions) {
-            ggml_vk_submit(subctx, ctx->fence);
-        } else if (almost_ready && !ctx->almost_ready_fence_pending) {
-            ggml_vk_submit(subctx, ctx->almost_ready_fence);
-            ctx->almost_ready_fence_pending = true;
-        } else {
-            ggml_vk_submit(subctx, {});
+        try {
+            if (ctx->device->serialize_submissions) {
+                ggml_vk_submit(subctx, ctx->fence);
+            } else if (almost_ready && !ctx->almost_ready_fence_pending) {
+                ggml_vk_submit(subctx, ctx->almost_ready_fence);
+                ctx->almost_ready_fence_pending = true;
+            } else {
+                ggml_vk_submit(subctx, {});
+            }
+            ctx->submit_pending = true;
+        } catch (const vk::DeviceLostError &) {
+            if (ggml_vk_set_device_lost(ctx->device)) {
+                ggml_vk_print_device_fault_info(ctx->device);
+                GGML_LOG_ERROR("ggml_vulkan: device lost on %s during submit (node %d: %s)\n",
+                        ctx->device->name.c_str(), tensor_idx, tensor->name);
+                fflush(stderr);
+            }
+            subctx->seqs.clear();
+            ctx->submit_pending = false;
+            return;
         }
-        ctx->submit_pending = true;
 
 #ifdef GGML_VULKAN_CHECK_RESULTS
         ggml_vk_synchronize(ctx);
@@ -33998,7 +34028,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
                 }
             } catch (vk::DeviceLostError &) {
-                if (!ctx->device->device_lost.exchange(true)) {
+                if (ggml_vk_set_device_lost(ctx->device)) {
                     ggml_vk_print_device_fault_info(ctx->device);
                     GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
                             ctx->device->name.c_str(), start, end);
@@ -34006,14 +34036,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     fflush(stderr);
                 }
             }
-            ctx->device->device.resetFences({ ctx->fence });
+            if (!ctx->device->device_lost) {
+                ctx->device->device.resetFences({ ctx->fence });
+            }
             ctx->submit_pending = false;
             ctx->device->diag_cgraph = cgraph;
             ctx->device->diag_prev_start = start;
             ctx->device->diag_prev_end = end;
         }
 #ifdef _WIN32
-        else if (wddm_pace_flops > 0 && batch_has_heavy_prefill && !ctx->almost_ready_fence_pending) {
+        else if (!ctx->device->device_lost && wddm_pace_flops > 0 && batch_has_heavy_prefill && !ctx->almost_ready_fence_pending) {
             win_inflight_flops += batch_flops;
             if (win_inflight_flops >= wddm_pace_flops) {
                 try {
@@ -34024,14 +34056,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during WDDM TDR pace drain");
                     }
                 } catch (vk::DeviceLostError &) {
-                    ggml_vk_print_device_fault_info(ctx->device);
-                    GGML_LOG_ERROR("ggml_vulkan: device lost on %s during WDDM TDR pace drain (nodes %d to %d):\n",
-                            ctx->device->name.c_str(), start, end);
-                    ggml_vk_print_node_list(cgraph, start, end);
-                    fflush(stderr);
-                    throw;
+                    if (ggml_vk_set_device_lost(ctx->device)) {
+                        ggml_vk_print_device_fault_info(ctx->device);
+                        GGML_LOG_ERROR("ggml_vulkan: device lost on %s during WDDM TDR pace drain (nodes %d to %d):\n",
+                                ctx->device->name.c_str(), start, end);
+                        ggml_vk_print_node_list(cgraph, start, end);
+                        fflush(stderr);
+                    }
+                    ctx->submit_pending = false;
+                    win_inflight_flops = 0;
+                    batch_has_heavy_prefill = false;
+                    return;
                 }
-                ctx->device->device.resetFences({ ctx->fence });
+                if (!ctx->device->device_lost) {
+                    ctx->device->device.resetFences({ ctx->fence });
+                }
                 ctx->submit_pending = false;
                 win_inflight_flops = 0;
             }
@@ -34048,6 +34087,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     };
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (ctx->device->device_lost) {
+            ctx->compute_ctx.reset();
+            return GGML_STATUS_FAILED;
+        }
         if (first_node_in_batch) {
             submit_node_idx = i;
         }
@@ -34106,6 +34149,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->compute_ctx.reset();
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
                 submit_after(submit_node_idx, i - 1);
+                if (ctx->device->device_lost) {
+                    ctx->compute_ctx.reset();
+                    return GGML_STATUS_FAILED;
+                }
                 submit_node_idx = i;
             }
 
@@ -34672,9 +34719,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
+        if (ctx->device->device_lost) {
+            ctx->compute_ctx.reset();
+            return GGML_STATUS_FAILED;
+        }
     }
 
     ctx->last_total_flops = total_flops;
+
+    if (ctx->device->device_lost) {
+        ctx->compute_ctx.reset();
+        return GGML_STATUS_FAILED;
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait

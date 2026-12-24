@@ -19,14 +19,20 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define ARIFI_DF11_X86_64 1
+#define ARIFI_DF11_ARM64  0
 #include <immintrin.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__GNUC__) || defined(__clang__)
 #include <cpuid.h>
 #endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define ARIFI_DF11_X86_64 0
+#define ARIFI_DF11_ARM64  1
+#include <arm_neon.h>
 #else
 #define ARIFI_DF11_X86_64 0
+#define ARIFI_DF11_ARM64  0
 #endif
 
 namespace arifi_df11 {
@@ -35,12 +41,14 @@ enum simd_isa : int {
     ISA_SCALAR = 0,
     ISA_AVX2   = 1,
     ISA_AVX512 = 2,
+    ISA_NEON   = 3,
 };
 
 inline const char * simd_isa_name(simd_isa isa) {
     switch (isa) {
         case ISA_AVX512: return "AVX-512";
         case ISA_AVX2:   return "AVX2";
+        case ISA_NEON:   return "NEON";
         default:         return "SCALAR";
     }
 }
@@ -178,6 +186,15 @@ static inline void decode_tail_f32(
 
 #if ARIFI_DF11_X86_64
 
+#if defined(ARIFI_DF11_HAS_SPLIT_TU) && defined(_MSC_VER) && !defined(__clang__)
+// Split-TU MSVC path: compiled in dedicated /arch:AVX2 and /arch:AVX512 translation units so
+// zero VEX/EVEX instructions leak into baseline TUs while full AVX-512 EVEX codegen is enabled.
+void decode_row_bf16_avx2(const uint16_t * lut, const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens);
+void decode_row_f32_avx2(const uint16_t * lut, const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale, bool u8_slens);
+void decode_row_bf16_avx512(const uint16_t * lut, const uint8_t * row_ptr, size_t row_len, uint16_t * dst_bf16, bool u8_slens);
+void decode_row_f32_avx512(const uint16_t * lut, const uint8_t * row_ptr, size_t row_len, float * dst_f32, float scale, bool u8_slens);
+#else
+
 #if defined(__GNUC__) || defined(__clang__)
 #define ARIFI_DF11_TARGET_AVX2   __attribute__((noinline, target("avx2")))
 #define ARIFI_DF11_TARGET_AVX512 __attribute__((noinline, target("avx512f,avx512bw,avx512vl")))
@@ -186,7 +203,12 @@ static inline void decode_tail_f32(
 #define ARIFI_DF11_TARGET_AVX512 __declspec(noinline)
 #endif
 
+#if !defined(ARIFI_DF11_ONLY_AVX512)
+#if defined(ARIFI_DF11_BUILD_AVX2_TU)
+void decode_row_bf16_avx2(
+#else
 static ARIFI_DF11_TARGET_AVX2 void decode_row_bf16_avx2(
+#endif
     const uint16_t * lut,
     const uint8_t  * row_ptr,
     size_t           row_len,
@@ -230,7 +252,11 @@ static ARIFI_DF11_TARGET_AVX2 void decode_row_bf16_avx2(
     }
 }
 
+#if defined(ARIFI_DF11_BUILD_AVX2_TU)
+void decode_row_f32_avx2(
+#else
 static ARIFI_DF11_TARGET_AVX2 void decode_row_f32_avx2(
+#endif
     const uint16_t * lut,
     const uint8_t  * row_ptr,
     size_t           row_len,
@@ -293,8 +319,14 @@ static ARIFI_DF11_TARGET_AVX2 void decode_row_f32_avx2(
         decode_tail_f32(lut, sm, i, row_len, dst_f32, scale, do_scale, ps, bits);
     }
 }
+#endif // !defined(ARIFI_DF11_ONLY_AVX512)
 
+#if !defined(ARIFI_DF11_ONLY_AVX2)
+#if defined(ARIFI_DF11_BUILD_AVX512_TU)
+void decode_row_bf16_avx512(
+#else
 static ARIFI_DF11_TARGET_AVX512 void decode_row_bf16_avx512(
+#endif
     const uint16_t * lut,
     const uint8_t  * row_ptr,
     size_t           row_len,
@@ -340,7 +372,11 @@ static ARIFI_DF11_TARGET_AVX512 void decode_row_bf16_avx512(
     }
 }
 
+#if defined(ARIFI_DF11_BUILD_AVX512_TU)
+void decode_row_f32_avx512(
+#else
 static ARIFI_DF11_TARGET_AVX512 void decode_row_f32_avx512(
+#endif
     const uint16_t * lut,
     const uint8_t  * row_ptr,
     size_t           row_len,
@@ -391,6 +427,8 @@ static ARIFI_DF11_TARGET_AVX512 void decode_row_f32_avx512(
         decode_tail_f32(lut, sm, i, row_len, dst_f32, scale, do_scale, ps, bits);
     }
 }
+#endif // !defined(ARIFI_DF11_ONLY_AVX2)
+#endif // ARIFI_DF11_HAS_SPLIT_TU && _MSC_VER && !__clang__
 
 static inline bool is_amd_zen4() {
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -483,12 +521,149 @@ static inline simd_isa select_x86_active_isa(simd_isa max_isa) {
 
 #endif // ARIFI_DF11_X86_64
 
+#if ARIFI_DF11_ARM64
+
+static inline uint8x16_t decode_16_exps_neon(
+    const uint16_t * lut,
+    const uint8_t *& p0, uint32_t & bit0,
+    const uint8_t *& p1, uint32_t & bit1,
+    const uint8_t *& p2, uint32_t & bit2,
+    const uint8_t *& p3, uint32_t & bit3
+) {
+    uint32_t s0, s1, s2, s3;
+    ARIFI_DF11_DECODE_STREAM4(lut, p0, bit0, s0);
+    ARIFI_DF11_DECODE_STREAM4(lut, p1, bit1, s1);
+    ARIFI_DF11_DECODE_STREAM4(lut, p2, bit2, s2);
+    ARIFI_DF11_DECODE_STREAM4(lut, p3, bit3, s3);
+    const uint32x4_t raw = { s0, s1, s2, s3 };
+    static const uint8_t k_tr[16] = { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
+    return vqtbl1q_u8(vreinterpretq_u8_u32(raw), vld1q_u8(k_tr));
+}
+
+static inline void decode_row_bf16_neon(
+    const uint16_t * lut,
+    const uint8_t  * row_ptr,
+    size_t           row_len,
+    uint16_t       * dst_bf16,
+    bool             u8_slens
+) {
+    const uint8_t * sm = row_ptr;
+    const uint8_t * p0, * p1, * p2, * p3;
+    parse_streams(row_ptr, row_len, u8_slens, p0, p1, p2, p3);
+    uint32_t bit0 = 0, bit1 = 0, bit2 = 0, bit3 = 0;
+
+    const uint16x8_t v_m80 = vdupq_n_u16(0x0080u);
+    const uint16x8_t v_m7f = vdupq_n_u16(0x007Fu);
+
+    const size_t n_blocks = row_len >> 4;
+    const uint8_t * sm_cur = sm;
+    uint16_t * dst_cur = dst_bf16;
+    for (size_t blk = 0; blk < n_blocks; ++blk, sm_cur += 16, dst_cur += 16) {
+        const uint8x16_t v_exp8 = decode_16_exps_neon(lut, p0, bit0, p1, bit1, p2, bit2, p3, bit3);
+        const uint8x16_t v_sm8  = vld1q_u8(sm_cur);
+
+        const uint16x8_t sm_lo  = vmovl_u8(vget_low_u8(v_sm8));
+        const uint16x8_t exp_lo = vmovl_u8(vget_low_u8(v_exp8));
+        const uint16x8_t out_lo = vorrq_u16(
+            vorrq_u16(vshlq_n_u16(vandq_u16(sm_lo, v_m80), 8), vshlq_n_u16(exp_lo, 7)),
+            vandq_u16(sm_lo, v_m7f));
+
+        const uint16x8_t sm_hi  = vmovl_u8(vget_high_u8(v_sm8));
+        const uint16x8_t exp_hi = vmovl_u8(vget_high_u8(v_exp8));
+        const uint16x8_t out_hi = vorrq_u16(
+            vorrq_u16(vshlq_n_u16(vandq_u16(sm_hi, v_m80), 8), vshlq_n_u16(exp_hi, 7)),
+            vandq_u16(sm_hi, v_m7f));
+
+        vst1q_u16(dst_cur + 0, out_lo);
+        vst1q_u16(dst_cur + 8, out_hi);
+    }
+
+    const size_t i = n_blocks << 4;
+    if (i < row_len) {
+        const uint8_t * ps[4] = { p0, p1, p2, p3 };
+        uint32_t bits[4]      = { bit0, bit1, bit2, bit3 };
+        decode_tail_bf16(lut, sm, i, row_len, dst_bf16, ps, bits);
+    }
+}
+
+static inline void decode_row_f32_neon(
+    const uint16_t * lut,
+    const uint8_t  * row_ptr,
+    size_t           row_len,
+    float          * dst_f32,
+    float            scale,
+    bool             u8_slens
+) {
+    const uint8_t * sm = row_ptr;
+    const uint8_t * p0, * p1, * p2, * p3;
+    parse_streams(row_ptr, row_len, u8_slens, p0, p1, p2, p3);
+    uint32_t bit0 = 0, bit1 = 0, bit2 = 0, bit3 = 0;
+
+    const uint16x8_t v_m80    = vdupq_n_u16(0x0080u);
+    const uint16x8_t v_m7f    = vdupq_n_u16(0x007Fu);
+    const bool       do_scale = (scale != 1.0f);
+
+    const size_t n_blocks = row_len >> 4;
+    const uint8_t * sm_cur = sm;
+    float * dst_cur = dst_f32;
+    for (size_t blk = 0; blk < n_blocks; ++blk, sm_cur += 16, dst_cur += 16) {
+        const uint8x16_t v_exp8 = decode_16_exps_neon(lut, p0, bit0, p1, bit1, p2, bit2, p3, bit3);
+        const uint8x16_t v_sm8  = vld1q_u8(sm_cur);
+
+        const uint16x8_t sm_lo  = vmovl_u8(vget_low_u8(v_sm8));
+        const uint16x8_t exp_lo = vmovl_u8(vget_low_u8(v_exp8));
+        const uint16x8_t b_lo   = vorrq_u16(
+            vorrq_u16(vshlq_n_u16(vandq_u16(sm_lo, v_m80), 8), vshlq_n_u16(exp_lo, 7)),
+            vandq_u16(sm_lo, v_m7f));
+
+        const uint16x8_t sm_hi  = vmovl_u8(vget_high_u8(v_sm8));
+        const uint16x8_t exp_hi = vmovl_u8(vget_high_u8(v_exp8));
+        const uint16x8_t b_hi   = vorrq_u16(
+            vorrq_u16(vshlq_n_u16(vandq_u16(sm_hi, v_m80), 8), vshlq_n_u16(exp_hi, 7)),
+            vandq_u16(sm_hi, v_m7f));
+
+        float32x4_t f0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(b_lo)),  16));
+        float32x4_t f1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(b_lo)), 16));
+        float32x4_t f2 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(b_hi)),  16));
+        float32x4_t f3 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(b_hi)), 16));
+        if (do_scale) {
+            f0 = vmulq_n_f32(f0, scale);
+            f1 = vmulq_n_f32(f1, scale);
+            f2 = vmulq_n_f32(f2, scale);
+            f3 = vmulq_n_f32(f3, scale);
+        }
+        vst1q_f32(dst_cur +  0, f0);
+        vst1q_f32(dst_cur +  4, f1);
+        vst1q_f32(dst_cur +  8, f2);
+        vst1q_f32(dst_cur + 12, f3);
+    }
+
+    const size_t i = n_blocks << 4;
+    if (i < row_len) {
+        const uint8_t * ps[4] = { p0, p1, p2, p3 };
+        uint32_t bits[4]      = { bit0, bit1, bit2, bit3 };
+        decode_tail_f32(lut, sm, i, row_len, dst_f32, scale, do_scale, ps, bits);
+    }
+}
+
+static inline simd_isa select_arm64_active_isa() {
+    if (const char * env = std::getenv("ARIFI_DF11_ISA"); env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "scalar") == 0) { return ISA_SCALAR; }
+        if (std::strcmp(env, "neon")   == 0) { return ISA_NEON; }
+    }
+    return ISA_NEON;
+}
+
+#endif // ARIFI_DF11_ARM64
+
 } // namespace detail
 
 inline simd_isa max_supported_isa() {
 #if ARIFI_DF11_X86_64
     static const simd_isa cached = detail::detect_x86_max_isa();
     return cached;
+#elif ARIFI_DF11_ARM64
+    return ISA_NEON;
 #else
     return ISA_SCALAR;
 #endif
@@ -498,13 +673,26 @@ inline simd_isa active_isa() {
 #if ARIFI_DF11_X86_64
     static const simd_isa cached = detail::select_x86_active_isa(max_supported_isa());
     return cached;
+#elif ARIFI_DF11_ARM64
+    static const simd_isa cached = detail::select_arm64_active_isa();
+    return cached;
 #else
     return ISA_SCALAR;
 #endif
 }
 
 inline bool isa_supported(simd_isa isa) {
-    return (int) isa <= (int) max_supported_isa();
+    if (isa == ISA_SCALAR) { return true; }
+#if ARIFI_DF11_X86_64
+    if (isa == ISA_AVX2 || isa == ISA_AVX512) {
+        return (int) isa <= (int) max_supported_isa();
+    }
+    return false;
+#elif ARIFI_DF11_ARM64
+    return isa == ISA_NEON;
+#else
+    return false;
+#endif
 }
 
 } // namespace arifi_df11

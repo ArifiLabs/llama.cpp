@@ -48,6 +48,7 @@ static bool test_roundtrip(const char * label, const std::vector<uint16_t> & src
     test_isas.push_back(arifi_df11::ISA_SCALAR);
     if (arifi_df11::isa_supported(arifi_df11::ISA_AVX2))   test_isas.push_back(arifi_df11::ISA_AVX2);
     if (arifi_df11::isa_supported(arifi_df11::ISA_AVX512)) test_isas.push_back(arifi_df11::ISA_AVX512);
+    if (arifi_df11::isa_supported(arifi_df11::ISA_NEON))   test_isas.push_back(arifi_df11::ISA_NEON);
 
     std::vector<uint16_t> dec_bf16_buf(row_len + 3);
     std::vector<float>    dec_f32_buf(row_len + 3);

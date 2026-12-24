@@ -334,8 +334,13 @@ struct codec {
             detail::decode_row_bf16_avx512(dec_lut.data(), row_ptr, row_len, dst_bf16, u8_slens);
             return;
         }
-        if (isa >= ISA_AVX2 && isa_supported(ISA_AVX2)) {
+        if (isa == ISA_AVX2 && isa_supported(ISA_AVX2)) {
             detail::decode_row_bf16_avx2(dec_lut.data(), row_ptr, row_len, dst_bf16, u8_slens);
+            return;
+        }
+#elif ARIFI_DF11_ARM64
+        if (isa == ISA_NEON && isa_supported(ISA_NEON)) {
+            detail::decode_row_bf16_neon(dec_lut.data(), row_ptr, row_len, dst_bf16, u8_slens);
             return;
         }
 #else
@@ -441,8 +446,13 @@ struct codec {
             detail::decode_row_f32_avx512(dec_lut.data(), row_ptr, row_len, dst_f32, scale, u8_slens);
             return;
         }
-        if (isa >= ISA_AVX2 && isa_supported(ISA_AVX2)) {
+        if (isa == ISA_AVX2 && isa_supported(ISA_AVX2)) {
             detail::decode_row_f32_avx2(dec_lut.data(), row_ptr, row_len, dst_f32, scale, u8_slens);
+            return;
+        }
+#elif ARIFI_DF11_ARM64
+        if (isa == ISA_NEON && isa_supported(ISA_NEON)) {
+            detail::decode_row_f32_neon(dec_lut.data(), row_ptr, row_len, dst_f32, scale, u8_slens);
             return;
         }
 #else

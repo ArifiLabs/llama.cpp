@@ -75,6 +75,24 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# MSVC split-TU DF11 SIMD dispatch (x64 only, non-Clang): keeps baseline TUs clean of VEX/EVEX
+# while compiling AVX2 (/arch:AVX2) and AVX-512 (/arch:AVX512) in dedicated translation units.
+if (MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|X86_64)$")
+    add_library(arifi-df11-simd STATIC
+        arifi/df11_simd_avx2.cpp
+        arifi/df11_simd_avx512.cpp
+    )
+    target_compile_features(arifi-df11-simd PRIVATE cxx_std_17)
+    set_source_files_properties(arifi/df11_simd_avx2.cpp PROPERTIES
+        COMPILE_OPTIONS "/arch:AVX2"
+        SKIP_UNITY_BUILD_INCLUSION ON)
+    set_source_files_properties(arifi/df11_simd_avx512.cpp PROPERTIES
+        COMPILE_OPTIONS "/arch:AVX512"
+        SKIP_UNITY_BUILD_INCLUSION ON)
+    target_compile_definitions(arifi-df11-simd INTERFACE ARIFI_DF11_HAS_SPLIT_TU=1)
+    target_link_libraries(llama PRIVATE arifi-df11-simd)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

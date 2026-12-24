@@ -87,12 +87,23 @@ struct cpuid_x86 {
     bool AMX_FP16(void) { return f_7_1_eax[21]; }
     bool AMX_BF16(void) { return f_7_edx[22]; }
 
+    // OS XSAVE / XCR0 state checks (Intel SDM Vol. 2A XGETBV):
+    //   bits [2:1]   (0x06)    = XMM + YMM state enabled by OS (required for AVX, AVX2, FMA, F16C, AVX-VNNI)
+    //   bits [7:5]   (0xE0)    = opmask + ZMM_Hi256 + Hi16_ZMM (0xE6 combined, required for AVX-512)
+    //   bits [18:17] (0x60000) = XTILECFG + XTILEDATA (required for AMX)
+    bool os_ymm(void) const { return os_xsave && ((xcr0 & 0x06ull) == 0x06ull); }
+    bool os_zmm(void) const { return os_xsave && ((xcr0 & 0xE6ull) == 0xE6ull); }
+    bool os_amx(void) const { return os_xsave && ((xcr0 & 0x60000ull) == 0x60000ull); }
+
 #ifdef _MSC_VER
     static void cpuid(int cpu_info[4], int eax) {
         __cpuid(cpu_info, eax);
     }
     static void cpuidex(int cpu_info[4], int eax, int ecx) {
         __cpuidex(cpu_info, eax, ecx);
+    }
+    static uint64_t xgetbv0() {
+        return _xgetbv(0);
     }
 #else
     static void cpuid(int cpu_info[4], int eax) {
@@ -106,6 +117,14 @@ struct cpuid_x86 {
             "cpuid"
             : "=a"(cpu_info[0]), "=b"(cpu_info[1]), "=c"(cpu_info[2]), "=d"(cpu_info[3])
             : "a"(eax), "c"(ecx));
+    }
+    static uint64_t xgetbv0() {
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__(
+            ".byte 0x0f, 0x01, 0xd0" // xgetbv (raw encoding avoids requiring -mxsave on baseline TU)
+            : "=a"(lo), "=d"(hi)
+            : "c"(0));
+        return (uint64_t(hi) << 32) | uint64_t(lo);
     }
 #endif
 
@@ -139,6 +158,10 @@ struct cpuid_x86 {
         if (n_ids >= 1) {
             f_1_ecx = data[1][2];
             f_1_edx = data[1][3];
+            if (OSXSAVE()) {
+                os_xsave = true;
+                xcr0 = xgetbv0();
+            }
         }
 
         // load bitset with flags for function 0x00000007
@@ -179,6 +202,8 @@ struct cpuid_x86 {
 
     bool is_intel = false;
     bool is_amd = false;
+    bool os_xsave = false;
+    uint64_t xcr0 = 0;
     std::string vendor;
     std::string brand;
     std::bitset<32> f_1_ecx;
@@ -261,17 +286,15 @@ void test_x86_is() {
 #endif
 
 static int ggml_backend_cpu_x86_score() {
-    // FIXME: this does not check for OS support
-
     int score = 1;
     cpuid_x86 is;
 
 #ifdef GGML_FMA
-    if (!is.FMA()) { return 0; }
+    if (!is.FMA() || !is.os_ymm()) { return 0; }
     score += 1;
 #endif
 #ifdef GGML_F16C
-    if (!is.F16C()) { return 0; }
+    if (!is.F16C() || !is.os_ymm()) { return 0; }
     score += 1<<1;
 #endif
 #ifdef GGML_SSE42
@@ -283,18 +306,19 @@ static int ggml_backend_cpu_x86_score() {
     score += 1<<3;
 #endif
 #ifdef GGML_AVX
-    if (!is.AVX()) { return 0; }
+    if (!is.AVX() || !is.os_ymm()) { return 0; }
     score += 1<<4;
 #endif
 #ifdef GGML_AVX2
-    if (!is.AVX2()) { return 0; }
+    if (!is.AVX2() || !is.os_ymm()) { return 0; }
     score += 1<<5;
 #endif
 #ifdef GGML_AVX_VNNI
-    if (!is.AVX_VNNI()) { return 0; }
+    if (!is.AVX_VNNI() || !is.os_ymm()) { return 0; }
     score += 1<<6;
 #endif
 #ifdef GGML_AVX512
+    if (!is.os_zmm()) { return 0; }
     if (!is.AVX512F()) { return 0; }
     if (!is.AVX512CD()) { return 0; }
     if (!is.AVX512VL()) { return 0; }
@@ -303,19 +327,19 @@ static int ggml_backend_cpu_x86_score() {
     score += 1<<7;
 #endif
 #ifdef GGML_AVX512_VBMI
-    if (!is.AVX512_VBMI()) { return 0; }
+    if (!is.AVX512_VBMI() || !is.os_zmm()) { return 0; }
     score += 1<<8;
 #endif
 #ifdef GGML_AVX512_BF16
-    if (!is.AVX512_BF16()) { return 0; }
+    if (!is.AVX512_BF16() || !is.os_zmm()) { return 0; }
     score += 1<<9;
 #endif
 #ifdef GGML_AVX512_VNNI
-    if (!is.AVX512_VNNI()) { return 0; }
+    if (!is.AVX512_VNNI() || !is.os_zmm()) { return 0; }
     score += 1<<10;
 #endif
 #ifdef GGML_AMX_INT8
-    if (!is.AMX_INT8()) { return 0; }
+    if (!is.AMX_TILE() || !is.AMX_INT8() || !is.os_amx()) { return 0; }
     score += 1<<11;
 #endif
 
