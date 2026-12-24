@@ -188,10 +188,11 @@
     {
       "id": "nested-moe-and-nvme-pool",
       "area": "L3 Memory & Offload",
-      "user_promise": "Stream 220B-763B MoEs off NVMe with SLRU + async L+1 lookahead + 1536 MiB WDDM host-RAM floor, and slice prefix experts zero-copy via --max-experts.",
+      "user_promise": "Stream 220B-763B MoEs off NVMe with SLRU + async L+1 lookahead + 1536 MiB WDDM host-RAM floor, slice prefix experts zero-copy via --max-experts, and apply shape-matched --slim-trunk quantized overlays without re-writing MoE experts.",
       "requirements": {
         "wddm_stage_margin_mib_min": 1536,
-        "nested_moe_flag": "--max-experts"
+        "nested_moe_flag": "--max-experts",
+        "slim_trunk_flag": "--slim-trunk"
       },
       "owner_files": [
         "src/llama-moe-pool.cpp",
@@ -207,6 +208,13 @@
           "target": "llama-server",
           "args": ["--help"],
           "expect_regex": "--max-experts"
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "llama-server",
+          "args": ["--help"],
+          "expect_regex": "--slim-trunk"
         }
       ]
     },
@@ -276,6 +284,11 @@
           "mode": "quick",
           "kind": "builtin",
           "target": "claude_trailers"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "dl_api_hygiene"
         },
         {
           "mode": "quick",

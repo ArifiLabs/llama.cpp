@@ -802,6 +802,7 @@ llama_model_loader::llama_model_loader(
 
             bool allow_override_tensor = false;
             bool is_mtp_shard = false;
+            bool is_tensor_overlay = false;
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                 if (kid < 0) {
@@ -821,7 +822,7 @@ llama_model_loader::llama_model_loader(
                 }
                 n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
             } else {
-                // an external PLE table or MTP sidecar replaces matching tensors in the base model
+                // an external PLE table, MTP sidecar, or shape-matched slim-trunk tensor overlay replaces matching tensors in the base model
                 uint32_t sidecar_nextn = 0;
                 uint32_t sidecar_blk_cnt = 0;
                 is_mtp_shard = detect_mtp_sidecar(ctx_gguf.get(), sidecar_nextn, sidecar_blk_cnt);
@@ -829,12 +830,24 @@ llama_model_loader::llama_model_loader(
                     extra_nextn_layers = std::max(extra_nextn_layers, sidecar_nextn);
                     extra_block_count  = std::max(extra_block_count,  sidecar_blk_cnt);
                 }
-                allow_override_tensor = is_ple_only(ctx_gguf.get()) || is_mtp_shard;
+                const bool ple_only = is_ple_only(ctx_gguf.get());
+                if (!ple_only && !is_mtp_shard && gguf_get_n_tensors(ctx_gguf.get()) > 0) {
+                    bool all_match = true;
+                    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                        auto it = weights_map.find(cur->name);
+                        if (it == weights_map.end() || it->second.idx >= n_backbone_files || !ggml_are_same_shape(cur, it->second.tensor)) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                    is_tensor_overlay = all_match;
+                }
+                allow_override_tensor = ple_only || is_mtp_shard || is_tensor_overlay;
                 const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
                 LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s%s\n", __func__, fname_split,
-                    is_mtp_shard ? " (MTP sidecar overlay)" : "",
+                    is_mtp_shard ? " (MTP sidecar overlay)" : (is_tensor_overlay ? " (slim-trunk tensor overlay)" : ""),
                     numbered ? " (declared split numbering ignored)" : "");
             }
 
@@ -846,6 +859,8 @@ llama_model_loader::llama_model_loader(
 
             // skipped splits are not in files, so idx != file index
             const uint16_t file_idx = files.size() - 1;
+            size_t n_overridden = 0;
+            int64_t saved_bytes = 0;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
@@ -858,14 +873,26 @@ llama_model_loader::llama_model_loader(
                     if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
-                    LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
+                    if (!is_tensor_overlay) {
+                        LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
+                    }
+                    const size_t old_bytes = ggml_nbytes(it->second.tensor);
+                    const size_t new_bytes = ggml_nbytes(cur);
+                    saved_bytes += (int64_t) old_bytes - (int64_t) new_bytes;
+                    n_overridden++;
                     n_elements -= ggml_nelements(it->second.tensor);
-                    n_bytes    -= ggml_nbytes(it->second.tensor);
+                    n_bytes    -= old_bytes;
                     weights_map.erase(it);
                 }
                 n_elements += ggml_nelements(cur);
                 n_bytes    += ggml_nbytes(cur);
                 weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
+            }
+            if (is_tensor_overlay && n_overridden > 0) {
+                LLAMA_LOG_INFO("%s: slim-trunk/overlay '%s' overrode %zu tensors (net %.2f MiB %s)\n",
+                    __func__, fname_split, n_overridden,
+                    std::fabs((double) saved_bytes) / (1024.0 * 1024.0),
+                    saved_bytes >= 0 ? "saved" : "added");
             }
             if (is_mtp_shard && !extra_mtp_meta) {
                 extra_mtp_meta = std::move(ctx_gguf);

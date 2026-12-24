@@ -2989,6 +2989,57 @@ static void allocate_auto_sensitivity_rates(
     fflush(stdout);
 }
 
+// Mechanized invariant check for --auto-sensitivity + --latency-aware (RQ-07 regression guard):
+// (1) --latency-aware on FITQ2 must assign 0% of tensors to unhoisted fractional rates (fq2p5/fq3p5/fq4p5/fq5p5).
+// (2) Scale-invariance: ffn_down with 10x smaller input RMS must never be downgraded below ffn_gate.
+static bool test_allocator_invariants() {
+    quant_config cfg;
+    cfg.codebook  = GGML_EXL3_CB_FITQ2;
+    cfg.rate_x2   = 6u; // 3.0 bpw
+    cfg.auto_sens = true;
+    cfg.lat_aware = true;
+    std::vector<src_tensor_desc> descs;
+    hessian_store hstore;
+    std::unordered_map<std::string, std::vector<float>> imat;
+    auto add_t = [&](const std::string & name, int64_t K, int64_t M, float h_diag_scale, float hout_val) {
+        src_tensor_desc d = {};
+        d.name = name; d.action = ACT_EXL3; d.n_dims = 2;
+        d.ne[0] = K; d.ne[1] = M; d.ne[2] = 1; d.ne[3] = 1;
+        d.rx2 = 6u; d.dst_type = GGML_TYPE_EXL3;
+        descs.push_back(d);
+        size_t gid = hstore.groups.size();
+        hstore.groups.emplace_back();
+        hstore.groups[gid].K = (uint32_t) K;
+        hstore.groups[gid].n_samples = 16;
+        hstore.groups[gid].H.assign((size_t) K * K, 0.0f);
+        for (int64_t k = 0; k < K; ++k) hstore.groups[gid].H[(size_t) k * K + k] = h_diag_scale;
+        hstore.name_to_gid[name] = gid;
+        hstore.hout_stats[name] = { (double) hout_val * hout_val * 16.0, 16u };
+    };
+    for (int b = 0; b < 4; ++b) {
+        add_t("blk." + std::to_string(b) + ".attn_v.weight",   256, 256, 1.0f, 1.0f);
+        add_t("blk." + std::to_string(b) + ".ffn_gate.weight", 256, 512, 1.0f, 1.0f);
+        add_t("blk." + std::to_string(b) + ".ffn_up.weight",   256, 512, 1.0f, 1.0f);
+        // Deliberately give ffn_down 100x smaller H diagonal (10x smaller input RMS, mimicking post-SiLU):
+        add_t("blk." + std::to_string(b) + ".ffn_down.weight", 512, 256, 0.01f, 1.0f);
+    }
+    allocate_auto_sensitivity_rates(descs, cfg, hstore, imat);
+    bool no_unhoisted = true;
+    bool down_ge_gate = true;
+    uint32_t b2_gate = 0, b2_down = 0, b2_v = 0;
+    for (const auto & d : descs) {
+        if ((d.rx2 & 1u) != 0u) no_unhoisted = false;
+        if (d.name == "blk.2.ffn_gate.weight") b2_gate = d.rx2;
+        if (d.name == "blk.2.ffn_down.weight") b2_down = d.rx2;
+        if (d.name == "blk.2.attn_v.weight")   b2_v    = d.rx2;
+    }
+    if (b2_down < b2_gate || b2_v < b2_gate) down_ge_gate = false;
+    const bool ok = no_unhoisted && down_ge_gate;
+    printf("[%s] FITQ2 latency-aware allocator invariants | no_unhoisted=%d b2(gate=%.1f down=%.1f v=%.1f)\n",
+        ok ? "PASS" : "FAIL", (int) no_unhoisted, 0.5 * b2_gate, 0.5 * b2_down, 0.5 * b2_v);
+    return ok;
+}
+
 static void print_usage(const char * argv0) {
     printf("ArifiLabs llama-quantize-exl3 (Clean-Room MITNC-1.0 Local $0 GPU Block-16 LDLQ EXL3/FITQ2 Quantizer)\n"
            "Usage: %s [options] <input.gguf> <output.gguf>\n"
@@ -3074,7 +3125,9 @@ int main(int argc, char ** argv) {
     }
 
     if (cfg.selftest) {
-        return run_selftest(cfg.beam_bits, cfg.alpha_ovr, cfg.gpu_mode != 0, cfg.n_threads);
+        const int rc = run_selftest(cfg.beam_bits, cfg.alpha_ovr, cfg.gpu_mode != 0, cfg.n_threads);
+        const bool inv_ok = test_allocator_invariants();
+        return (rc == 0 && inv_ok) ? 0 : 1;
     }
     if (pos_args.size() != 2) {
         print_usage(argv[0]);

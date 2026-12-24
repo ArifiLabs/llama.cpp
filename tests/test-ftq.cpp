@@ -4,7 +4,6 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "gguf.h"
 
 #include <cmath>
@@ -150,7 +149,12 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "Missing CPU or GPU backend\n");
         return 1;
     }
-    ggml_backend_cpu_set_n_threads(cpu, 8);
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu))) {
+        using set_n_threads_fn = void (*)(ggml_backend_t, int);
+        if (auto * fn = (set_n_threads_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_n_threads")) {
+            fn(cpu, 8);
+        }
+    }
     printf("Testing CPU (%s) vs GPU (%s)\n", ggml_backend_name(cpu), ggml_backend_name(gpu));
 
     ggml_context * meta = nullptr;

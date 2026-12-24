@@ -124,6 +124,53 @@ def check_claude_trailers() -> tuple[bool, str]:
     return True, "0 Claude trailers in last 15 commits"
 
 
+def check_dl_api_hygiene() -> tuple[bool, str]:
+    """Postmortem-to-Gate Ratchet (SER7 Linux BUILD_SHARED_LIBS + GGML_BACKEND_DL catch):
+    1. Every public C declaration in custom ggml/src/ggml-{exl3,ftq,backend-moe-cache}.h MUST carry GGML_API.
+    2. Custom tests (test-exl3, test-ftq, test-df11) MUST NOT call static ggml_backend_{vk,cpu}_* init/setter APIs directly.
+    """
+    issues: list[str] = []
+    headers = [
+        "ggml/src/ggml-exl3.h",
+        "ggml/src/ggml-ftq.h",
+        "ggml/src/ggml-backend-moe-cache.h",
+    ]
+    decl_rx = re.compile(r"^\s*(?:const\s+)?(?:bool|void|float|double|int|size_t|uint\d+_t|int\d+_t|struct\s+\w+\s*\*?|ggml_\w+)\s*\*?\s+(ggml_\w+)\s*\(")
+    for rel in headers:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            issues.append(f"missing {rel}")
+            continue
+        for lineno, raw in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            s = raw.strip()
+            if not s or s.startswith(("//", "/*", "*", "#", "static ", "typedef ", "GGML_API ")):
+                continue
+            m = decl_rx.match(s)
+            if m:
+                issues.append(f"{rel}:{lineno} missing GGML_API on {m.group(1)}")
+
+    dl_tests = [
+        "tests/test-exl3.cpp",
+        "tests/test-ftq.cpp",
+        "tests/test-df11.cpp",
+    ]
+    bad_call_rx = re.compile(r"\b(ggml_backend_vk_init|ggml_backend_cpu_init|ggml_backend_cpu_set_n_threads)\s*\(")
+    for rel in dl_tests:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for lineno, raw in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if raw.lstrip().startswith("//"):
+                continue
+            m = bad_call_rx.search(raw)
+            if m:
+                issues.append(f"{rel}:{lineno} direct static backend call {m.group(1)}() breaks GGML_BACKEND_DL=ON")
+
+    if issues:
+        return False, "; ".join(issues[:6])
+    return True, f"3 headers GGML_API-clean + {len(dl_tests)} custom tests DL-clean"
+
+
 def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     rq_path = PARENT_ROOT / "bench-ledger" / "catalog" / "rd-queue.json"
     notes: list[str] = []
@@ -209,6 +256,8 @@ def main() -> int:
                     ok, msg = check_docs_drift(spec)
                 elif tgt == "claude_trailers":
                     ok, msg = check_claude_trailers()
+                elif tgt == "dl_api_hygiene":
+                    ok, msg = check_dl_api_hygiene()
                 elif tgt == "parent_ledger_and_site":
                     ok, msg = check_parent_ledger_and_site(full)
                 else:

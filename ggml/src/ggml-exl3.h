@@ -100,33 +100,33 @@ typedef struct ggml_exl3_header {
     uint64_t blob_bytes;
 } ggml_exl3_header;
 
-bool ggml_exl3_rate_x2_valid(uint32_t rate_x2);
+GGML_API bool ggml_exl3_rate_x2_valid(uint32_t rate_x2);
 
-bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_header * out);
+GGML_API bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_header * out);
 
 // Decode one codebook 16-bit state to FP32.
-float ggml_exl3_codebook_f32(uint32_t state, uint32_t codebook);
+GGML_API float ggml_exl3_codebook_f32(uint32_t state, uint32_t codebook);
 
 // FITQ (§6.1-§6.7) normative C99 reference helpers:
-bool  ggml_fitq_rate_x2_valid(uint32_t rate_x2);
-float ggml_fitq_centre_f32(uint32_t rate_x2);
-bool  ggml_fitq_check_ring_pad_bits(const uint32_t * words, uint32_t nvals, uint32_t rate_x2);
-bool  ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t rate_x2, uint8_t * out_q);
+GGML_API bool  ggml_fitq_rate_x2_valid(uint32_t rate_x2);
+GGML_API float ggml_fitq_centre_f32(uint32_t rate_x2);
+GGML_API bool  ggml_fitq_check_ring_pad_bits(const uint32_t * words, uint32_t nvals, uint32_t rate_x2);
+GGML_API bool  ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t rate_x2, uint8_t * out_q);
 
 // FITQ 2.0 (fq0p5..fq6, rate_x2 in 1..12) normative C99 reference helpers:
-bool  ggml_fitq2_rate_x2_valid(uint32_t rate_x2);
-float ggml_fitq2_centre_f32(uint32_t rate_x2);
-bool  ggml_fitq2_decode_tile_u8(const uint32_t * words, uint32_t rate_x2, uint8_t * out_q);
+GGML_API bool  ggml_fitq2_rate_x2_valid(uint32_t rate_x2);
+GGML_API float ggml_fitq2_centre_f32(uint32_t rate_x2);
+GGML_API bool  ggml_fitq2_decode_tile_u8(const uint32_t * words, uint32_t rate_x2, uint8_t * out_q);
 
 // In-place b-point Sylvester Walsh-Hadamard transform (unscaled; b is a power of two >= 1).
-void ggml_exl3_had_f32(float * x, uint32_t b);
+GGML_API void ggml_exl3_had_f32(float * x, uint32_t b);
 
 // In-place 128-point Sylvester Walsh-Hadamard transform (unscaled; caller multiplies by GGML_EXL3_HAD_SCALE).
-void ggml_exl3_had128_f32(float * x);
+GGML_API void ggml_exl3_had128_f32(float * x);
 
 // Dequantize one expert/matrix (expert_idx = 0 for 2D) into row-major F32 [rows_out, cols] in trellis domain
 // (or full unrotated domain when apply_had_and_scales is true).
-bool ggml_exl3_dequant_f32(
+GGML_API bool ggml_exl3_dequant_f32(
     const void * blob,
     size_t       blob_bytes,
     uint32_t     expert_idx,
@@ -135,7 +135,7 @@ bool ggml_exl3_dequant_f32(
     bool         apply_had_and_scales);
 
 // Multi-threaded CPU GET_ROWS for EXL3 embeddings/output tables (decodes only the touched 128-row blocks).
-void ggml_exl3_get_rows_f32(
+GGML_API void ggml_exl3_get_rows_f32(
     const void    * src0_blob,
     size_t          src0_bytes,
     const int32_t * ids,
@@ -146,7 +146,7 @@ void ggml_exl3_get_rows_f32(
     int             nth);
 
 // Multi-threaded CPU reference MUL_MAT: dst[N, M] = x[N, K] * W^T
-void ggml_exl3_mul_mat_f32(
+GGML_API void ggml_exl3_mul_mat_f32(
     const void * src0_blob,
     size_t       src0_bytes,
     const float * src1,
@@ -164,7 +164,7 @@ void ggml_exl3_mul_mat_f32(
     int          nth);
 
 // Multi-threaded CPU reference MUL_MAT_ID (MoE, supports uniform and per-expert mixed-K):
-void ggml_exl3_mul_mat_id_f32(
+GGML_API void ggml_exl3_mul_mat_id_f32(
     const void    * src0_blob,
     size_t          src0_bytes,
     const float   * src1,

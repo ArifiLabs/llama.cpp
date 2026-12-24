@@ -4,9 +4,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "../ggml/src/ggml-exl3.h"
-#include "ggml-vulkan.h"
 #include "gguf.h"
 
 #include <chrono>
@@ -821,15 +819,25 @@ int main(int argc, char ** argv) {
     if (argc == 4 && strcmp(argv[1], "--audit-gguf-all") == 0) {
         return audit_gguf_weights(argv[2], argv[3], true);
     }
+    ggml_backend_load_all();
+    auto init_gpu_backend = []() -> ggml_backend_t {
+        if (ggml_backend_dev_t dev = ggml_backend_dev_by_name("Vulkan0")) {
+            return ggml_backend_dev_init(dev, nullptr);
+        }
+        if (ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr)) {
+            return b;
+        }
+        return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
+    };
     if (argc == 2 && strcmp(argv[1], "--bench-fitq") == 0) {
-        ggml_backend_t gpu = ggml_backend_vk_init(0);
+        ggml_backend_t gpu = init_gpu_backend();
         if (!gpu) return 1;
         int rc = bench_fitq_vs_exl3(gpu);
         ggml_backend_free(gpu);
         return rc;
     }
-    ggml_backend_t cpu = ggml_backend_cpu_init();
-    ggml_backend_t gpu = ggml_backend_vk_init(0);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t gpu = init_gpu_backend();
     if (!cpu || !gpu) {
         fprintf(stderr, "Failed to init CPU/Vulkan backends\n");
         return 1;

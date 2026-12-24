@@ -3343,9 +3343,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
     add_opt(common_arg(
-        {"--ple", "--shard"}, "FNAME,...",
-        "extra GGUF shards for the model, comma separated; may be given more than once\n"
-        "paths may live anywhere, including on different drives; --ple is an alias for --shard",
+        {"--ple", "--shard", "--slim-trunk"}, "FNAME,...",
+        "extra GGUF shards or slim-trunk tensor-overlay sidecars, comma separated; may be given more than once\n"
+        "paths may live anywhere, including on different drives; --ple and --slim-trunk are aliases for --shard",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
                 params.model.shards.push_back(item);

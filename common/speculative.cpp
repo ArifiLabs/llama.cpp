@@ -2607,6 +2607,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 std::strcmp(arch, "qwen4exp") == 0) {
                 draft_conf = 0.35;
                 auto_conf  = false; // qwen4exp is already calibrated at 0.35 (89.7 peak, 41.3 @ 64K)
+            } else if (model_tgt && std::strcmp(arch, "nemochonk") == 0) {
+                // NemoChonk-95B has 512 experts (10 active/tok = +0.78 GB/draft token); tighter 0.45 floor beats 0.35 (+7.6..8.3%)
+                draft_conf = 0.45;
+                floor_c    = 0.40;
+                init_c     = 0.45;
+                max_c      = 0.55;
             } else if (llama_model_dflash_is_dspine(model_dft)) {
                 draft_conf = 0.35;
                 auto_conf  = false;
