@@ -2,4 +2,5 @@
 # ArifiLabs llama.cpp pre-push Spec-as-Code ship gate
 set -eu
 ROOT="$(git rev-parse --show-toplevel)"
-exec python3 "$ROOT/tools/ship_gate.py" --quick
+PY="$(command -v python3 2>/dev/null || command -v python)"
+exec "$PY" "$ROOT/tools/ship_gate.py" --quick

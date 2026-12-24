@@ -303,6 +303,11 @@
         {
           "mode": "quick",
           "kind": "builtin",
+          "target": "python_lint_and_tools"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
           "target": "parent_ledger_and_site"
         }
       ]

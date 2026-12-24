@@ -13,10 +13,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -214,6 +216,45 @@ def check_strings_hygiene() -> tuple[bool, str]:
     return True, f"{prod_json.name} clean (0 local-path/loopback leaks)"
 
 
+def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
+    """StashMail/X1 audit gate: ruff lint on ship_gate + parent scripts, plus tool_versions_audit on --full."""
+    notes: list[str] = []
+    ruff_exe = shutil.which("ruff")
+    if ruff_exe:
+        targets = [str(SRC_ROOT / "tools" / "ship_gate.py")]
+        for rel in ("scripts/truth_brief.py", "scripts/tool_versions_audit.py", "scripts/make_slim_trunk.py"):
+            p = PARENT_ROOT / rel
+            if p.exists():
+                targets.append(str(p))
+        p = subprocess.run(
+            [ruff_exe, "check", "--select", "E9,F63,F7,F82", "--quiet"] + targets,
+            capture_output=True, text=True, errors="replace", timeout=30,
+        )
+        if p.returncode != 0:
+            return False, f"ruff fatal syntax/name errors: {(p.stdout + p.stderr).strip()[:240]}"
+        notes.append(f"ruff({len(targets)} files) OK")
+    gl_exe = shutil.which("gitleaks") or str(pathlib.Path.home() / "AppData/Local/Microsoft/WinGet/Links/gitleaks.exe")
+    if pathlib.Path(gl_exe).exists():
+        p = subprocess.run(
+            [gl_exe, "git", "--log-opts=-n5", "--no-banner", "--redact", str(SRC_ROOT)],
+            capture_output=True, text=True, errors="replace", timeout=30,
+        )
+        if p.returncode != 0:
+            return False, f"gitleaks detected secret in last 5 commits: {(p.stdout + p.stderr).strip()[-240:]}"
+        notes.append("gitleaks(-n5) OK")
+    if full:
+        audit = PARENT_ROOT / "scripts" / "tool_versions_audit.py"
+        if audit.exists():
+            p = subprocess.run(
+                [sys.executable, str(audit), "--strict"],
+                capture_output=True, text=True, errors="replace", timeout=30,
+            )
+            if p.returncode != 0:
+                return False, f"tool_versions_audit failed: {(p.stdout + p.stderr).strip()[-240:]}"
+            notes.append("tool-audit OK")
+    return True, ", ".join(notes) if notes else "ruff not installed"
+
+
 def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     rq_path = PARENT_ROOT / "bench-ledger" / "catalog" / "rd-queue.json"
     notes: list[str] = []
@@ -285,56 +326,80 @@ def main() -> int:
     results: list[tuple[str, bool, float, str]] = []
     print(f"=== ARIFILABS LLAMA.CPP SHIP GATE ({mode_lbl}) | bin={bin_dir} ===", flush=True)
 
+    # Collect checks, partitioning GPU/heavy bin checks (serial for GPU isolation) from fast builtins (parallel).
+    tasks: list[tuple[str, dict[str, Any]]] = []
     for cap in spec.get("capabilities", []):
         for chk in cap.get("checks", []):
             cmode = chk.get("mode", "quick")
             if not full and cmode != "quick":
                 continue
-            cname = f"{cap['id']}:{chk['target']}"
-            ts = time.time()
-            kind = chk.get("kind", "bin")
-            if kind == "builtin":
-                tgt = chk["target"]
-                if tgt == "owner_files":
-                    ok, msg = check_owner_files(spec)
-                elif tgt == "docs_drift":
-                    ok, msg = check_docs_drift(spec)
-                elif tgt == "claude_trailers":
-                    ok, msg = check_claude_trailers()
-                elif tgt == "dl_api_hygiene":
-                    ok, msg = check_dl_api_hygiene()
-                elif tgt == "tidy_hygiene":
-                    ok, msg = check_tidy_hygiene()
-                elif tgt == "strings_hygiene":
-                    ok, msg = check_strings_hygiene()
-                elif tgt == "parent_ledger_and_site":
-                    ok, msg = check_parent_ledger_and_site(full)
+            tasks.append((f"{cap['id']}:{chk['target']}", chk))
+
+    def run_one(cname: str, chk: dict[str, Any]) -> tuple[str, bool, float, str]:
+        ts = time.time()
+        kind = chk.get("kind", "bin")
+        timeout_s = int(chk.get("timeout_s", 300 if full else 120))
+        if kind == "builtin":
+            tgt = chk["target"]
+            if tgt == "owner_files":
+                ok, msg = check_owner_files(spec)
+            elif tgt == "docs_drift":
+                ok, msg = check_docs_drift(spec)
+            elif tgt == "claude_trailers":
+                ok, msg = check_claude_trailers()
+            elif tgt == "dl_api_hygiene":
+                ok, msg = check_dl_api_hygiene()
+            elif tgt == "tidy_hygiene":
+                ok, msg = check_tidy_hygiene()
+            elif tgt == "strings_hygiene":
+                ok, msg = check_strings_hygiene()
+            elif tgt == "python_lint_and_tools":
+                ok, msg = check_python_lint_and_tools(full)
+            elif tgt == "parent_ledger_and_site":
+                ok, msg = check_parent_ledger_and_site(full)
+            else:
+                ok, msg = False, f"unknown builtin {tgt}"
+        elif kind == "bin":
+            if bin_dir is None:
+                ok, msg = False, "build bin dir not found (set ARIFI_BUILD_BIN)"
+            else:
+                exe = resolve_bin(bin_dir, chk["target"])
+                if not exe.exists():
+                    ok, msg = False, f"binary missing: {exe}"
                 else:
-                    ok, msg = False, f"unknown builtin {tgt}"
-            elif kind == "bin":
-                if bin_dir is None:
-                    ok, msg = False, "build bin dir not found (set ARIFI_BUILD_BIN)"
-                else:
-                    exe = resolve_bin(bin_dir, chk["target"])
-                    if not exe.exists():
-                        ok, msg = False, f"binary missing: {exe}"
-                    else:
+                    try:
                         p = subprocess.run(
                             [str(exe)] + list(chk.get("args", [])),
                             env=clean_env, capture_output=True, text=True, errors="replace",
-                            cwd=str(SRC_ROOT),
+                            cwd=str(SRC_ROOT), timeout=timeout_s,
                         )
                         out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", p.stdout + "\n" + p.stderr)
                         rx = chk.get("expect_regex") or ""
                         rx_ok = True if not rx else bool(re.search(rx, out, re.IGNORECASE))
                         ok = (p.returncode == 0) and rx_ok
                         msg = "PASS" if ok else f"rc={p.returncode} rx_ok={rx_ok} tail={out.strip()[-200:]}"
-            else:
-                ok, msg = False, f"unsupported check kind {kind}"
-            dt = time.time() - ts
-            results.append((cname, ok, dt, msg))
-            tag = "PASS" if ok else "FAIL"
-            print(f"  [{tag}] {cname:46s} ({dt:5.2f}s) :: {msg}", flush=True)
+                    except subprocess.TimeoutExpired:
+                        ok, msg = False, f"TIMEOUT after {timeout_s}s"
+        else:
+            ok, msg = False, f"unsupported check kind {kind}"
+        return cname, ok, time.time() - ts, msg
+
+    builtin_tasks = [t for t in tasks if t[1].get("kind", "bin") == "builtin"]
+    bin_tasks = [t for t in tasks if t[1].get("kind", "bin") != "builtin"]
+
+    # Run all fast builtin/static checks in parallel while GPU/binary tests run cleanly without contention.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(builtin_tasks)))) as pool:
+        futs = [pool.submit(run_one, cn, ch) for cn, ch in builtin_tasks]
+        for cn, ch in bin_tasks:
+            res = run_one(cn, ch)
+            results.append(res)
+            tag = "PASS" if res[1] else "FAIL"
+            print(f"  [{tag}] {res[0]:46s} ({res[2]:5.2f}s) :: {res[3]}", flush=True)
+        for f in futs:
+            res = f.result()
+            results.append(res)
+            tag = "PASS" if res[1] else "FAIL"
+            print(f"  [{tag}] {res[0]:46s} ({res[2]:5.2f}s) :: {res[3]}", flush=True)
 
     passed = sum(1 for r in results if r[1])
     total = len(results)
