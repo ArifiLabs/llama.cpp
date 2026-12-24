@@ -1360,6 +1360,10 @@ void process_shaders() {
     string_to_spv("exl3_mul_mat_id_cm1_bn32_sg64",            "exl3_mul_mat_id_cm1.comp", {{"BN", "32"}, {"SG_SIZE", "64"}}, true, true, false, false);
     string_to_spv("exl3_mul_mat_id_cm1_bn16_sg32",            "exl3_mul_mat_id_cm1.comp", {{"BN", "16"}, {"SG_SIZE", "32"}}, true, true, false, false);
     string_to_spv("exl3_mul_mat_id_cm1_bn32_sg32",            "exl3_mul_mat_id_cm1.comp", {{"BN", "32"}, {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_i8_bn16_sg64",         "exl3_mul_mat_id_cm1_i8.comp", {{"BN", "16"}, {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_i8_bn32_sg64",         "exl3_mul_mat_id_cm1_i8.comp", {{"BN", "32"}, {"SG_SIZE", "64"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_i8_bn16_sg32",         "exl3_mul_mat_id_cm1_i8.comp", {{"BN", "16"}, {"SG_SIZE", "32"}}, true, true, false, false);
+    string_to_spv("exl3_mul_mat_id_cm1_i8_bn32_sg32",         "exl3_mul_mat_id_cm1_i8.comp", {{"BN", "32"}, {"SG_SIZE", "32"}}, true, true, false, false);
 #endif
 #endif
     string_to_spv("kv_tail_write_pick",  "kv_tail_write.comp",       {{"PICK_PASS", "1"}});
