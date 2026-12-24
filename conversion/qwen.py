@@ -893,18 +893,27 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_nemochonk = False
+        self._nemochonk_sublayer_to_block: list[int] | None = None
         if self.target_model_dir is not None:
-            target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
-            if self._target_is_inkling2:
-                # the target GGUF keeps only the tokenizer rows of the padded vocab
-                target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
-                self.hparams["vocab_size"] = target_hparams["unpadded_vocab_size"]
-                self.hparams["eos_token_id"] = target_hparams["eos_token_id"]
-                # the loop core runs num_passes times, other looping targets need their own visit count
-                self._target_n_visits = target_hparams["num_hidden_layers"]
-                if (loop := target_hparams.get("loop_config")) is not None:
-                    self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
+            is_mistral_target = (self.target_model_dir / "params.json").exists() and not (self.target_model_dir / "config.json").exists()
+            target_hparams = ModelBase.load_hparams(self.target_model_dir, is_mistral_target)
+            if is_mistral_target and "hybrid_layer_pattern" in target_hparams and "gdp" in target_hparams:
+                import re
+                self._target_is_nemochonk = True
+                blocks = re.findall(r"[M*][-E]?", target_hparams["hybrid_layer_pattern"])
+                self._nemochonk_sublayer_to_block = [bid for bid, b in enumerate(blocks) for _ in b] + [len(blocks)]
+            else:
+                self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+                if self._target_is_inkling2:
+                    # the target GGUF keeps only the tokenizer rows of the padded vocab
+                    target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
+                    self.hparams["vocab_size"] = target_hparams["unpadded_vocab_size"]
+                    self.hparams["eos_token_id"] = target_hparams["eos_token_id"]
+                    # the loop core runs num_passes times, other looping targets need their own visit count
+                    self._target_n_visits = target_hparams["num_hidden_layers"]
+                    if (loop := target_hparams.get("loop_config")) is not None:
+                        self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
 
     def set_vocab(self):
         if self.target_model_dir is None:
@@ -916,20 +925,23 @@ class DFlashModel(Qwen3Model):
         original_dir = self.dir_model
         self.dir_model = self.target_model_dir
 
-        # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
+        # Reuse the target model's own vocab handler (e.g. Gemma-4 / Mistral Tekken needs its
         # own tokenizer logic, not the Qwen default).
-        from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
-
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        if self._target_is_nemochonk:
+            self._set_vocab_mistral()
         else:
-            super().set_vocab()
+            from . import get_model_class
+            with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+                target_hparams = json.load(f)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+
+            if target_cls is not type(self):
+                if target_arch == "NemotronHForCausalLM":
+                    setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                super().set_vocab()
 
         self.dir_model = original_dir
 
@@ -974,7 +986,7 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
+        if embedding_scale is None and self.target_model_dir is not None and not self._target_is_nemochonk:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
@@ -988,7 +1000,10 @@ class DFlashModel(Qwen3Model):
             # Inkling ids count loop visits, the last one is the final norm output
             if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
-            extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            if self._target_is_nemochonk and dflash_config.get("tap_mode") == "readout" and self._nemochonk_sublayer_to_block is not None:
+                extract_layer_ids = [self._nemochonk_sublayer_to_block[i] for i in target_layer_ids]
+            else:
+                extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
@@ -1115,7 +1130,7 @@ class DFlashModel(Qwen3Model):
         yield embedding_name, embeddings
 
     def _target_uses_mrope(self) -> bool:
-        if self.target_model_dir is None:
+        if self.target_model_dir is None or self._target_is_nemochonk or not (self.target_model_dir / "config.json").exists():
             return False
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)
