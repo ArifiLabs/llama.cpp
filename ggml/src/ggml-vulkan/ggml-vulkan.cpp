@@ -5879,79 +5879,74 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3],   "dequant_f8_e4m3",   dequant_f8_e4m3_len,   dequant_f8_e4m3_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
 
-    // get_rows
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F32 ], "get_rows_f32",  get_rows_f32_len,  get_rows_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F16 ], "get_rows_f16",  get_rows_f16_len,  get_rows_f16_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_BF16], "get_rows_bf16", get_rows_bf16_len, get_rows_bf16_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q1_0], "get_rows_q1_0", get_rows_q1_0_len, get_rows_q1_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_PTQ1_0], "get_rows_ptq1_0", get_rows_ptq1_0_len, get_rows_ptq1_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_PQ2_0], "get_rows_pq2_0", get_rows_pq2_0_len, get_rows_pq2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q2_0], "get_rows_q2_0", get_rows_q2_0_len, get_rows_q2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q4_0], "get_rows_q4_0", get_rows_q4_0_len, get_rows_q4_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q4_1], "get_rows_q4_1", get_rows_q4_1_len, get_rows_q4_1_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q5_0], "get_rows_q5_0", get_rows_q5_0_len, get_rows_q5_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q5_1], "get_rows_q5_1", get_rows_q5_1_len, get_rows_q5_1_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q8_0], "get_rows_q8_0", get_rows_q8_0_len, get_rows_q8_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q2_K], "get_rows_q2_k", get_rows_q2_k_len, get_rows_q2_k_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q3_K], "get_rows_q3_k", get_rows_q3_k_len, get_rows_q3_k_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q4_K], "get_rows_q4_k", get_rows_q4_k_len, get_rows_q4_k_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q5_K], "get_rows_q5_k", get_rows_q5_k_len, get_rows_q5_k_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q6_K], "get_rows_q6_k", get_rows_q6_k_len, get_rows_q6_k_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ1_0], "get_rows_tq1_0", get_rows_tq1_0_len, get_rows_tq1_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ2_0], "get_rows_tq2_0", get_rows_tq2_0_len, get_rows_tq2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ1_S],   "get_rows_iq1_s",   get_rows_iq1_s_len,   get_rows_iq1_s_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ1_M],   "get_rows_iq1_m",   get_rows_iq1_m_len,   get_rows_iq1_m_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ2_XXS], "get_rows_iq2_xxs", get_rows_iq2_xxs_len, get_rows_iq2_xxs_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ2_XS],  "get_rows_iq2_xs",  get_rows_iq2_xs_len,  get_rows_iq2_xs_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ2_S],   "get_rows_iq2_s",   get_rows_iq2_s_len,   get_rows_iq2_s_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ3_XXS], "get_rows_iq3_xxs", get_rows_iq3_xxs_len, get_rows_iq3_xxs_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ3_S],   "get_rows_iq3_s",   get_rows_iq3_s_len,   get_rows_iq3_s_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ4_XS],  "get_rows_iq4_xs",  get_rows_iq4_xs_len,  get_rows_iq4_xs_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ4_NL],  "get_rows_iq4_nl",  get_rows_iq4_nl_len,  get_rows_iq4_nl_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_IQ2_NL],  "get_rows_iq2_nl",  get_rows_iq2_nl_len,  get_rows_iq2_nl_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_MXFP4],   "get_rows_mxfp4",   get_rows_mxfp4_len,   get_rows_mxfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_NVFP4],   "get_rows_nvfp4",   get_rows_nvfp4_len,   get_rows_nvfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+    // get_rows: each type also gets a 32x16 shape for short rows
+    struct vk_get_rows_shader {
+        ggml_type    type;
+        const char * name;
+        size_t       len;
+        const void * data;
+        size_t       len_f32;  // f32 destination, absent for i32
+        const void * data_f32;
+    };
+    const vk_get_rows_shader get_rows_shaders[] = {
+        { GGML_TYPE_F32,       "f32",       get_rows_f32_len,     get_rows_f32_data,     get_rows_f32_f32_len,     get_rows_f32_f32_data     },
+        { GGML_TYPE_F16,       "f16",       get_rows_f16_len,     get_rows_f16_data,     get_rows_f16_f32_len,     get_rows_f16_f32_data     },
+        { GGML_TYPE_BF16,      "bf16",      get_rows_bf16_len,    get_rows_bf16_data,    get_rows_bf16_f32_len,    get_rows_bf16_f32_data    },
+        { GGML_TYPE_Q1_0,      "q1_0",      get_rows_q1_0_len,    get_rows_q1_0_data,    get_rows_q1_0_f32_len,    get_rows_q1_0_f32_data    },
+        { GGML_TYPE_PTQ1_0,    "ptq1_0",    get_rows_ptq1_0_len,  get_rows_ptq1_0_data,  get_rows_ptq1_0_f32_len,  get_rows_ptq1_0_f32_data  },
+        { GGML_TYPE_PQ2_0,     "pq2_0",     get_rows_pq2_0_len,   get_rows_pq2_0_data,   get_rows_pq2_0_f32_len,   get_rows_pq2_0_f32_data   },
+        { GGML_TYPE_Q2_0,      "q2_0",      get_rows_q2_0_len,    get_rows_q2_0_data,    get_rows_q2_0_f32_len,    get_rows_q2_0_f32_data    },
+        { GGML_TYPE_Q4_0,      "q4_0",      get_rows_q4_0_len,    get_rows_q4_0_data,    get_rows_q4_0_f32_len,    get_rows_q4_0_f32_data    },
+        { GGML_TYPE_Q4_1,      "q4_1",      get_rows_q4_1_len,    get_rows_q4_1_data,    get_rows_q4_1_f32_len,    get_rows_q4_1_f32_data    },
+        { GGML_TYPE_Q5_0,      "q5_0",      get_rows_q5_0_len,    get_rows_q5_0_data,    get_rows_q5_0_f32_len,    get_rows_q5_0_f32_data    },
+        { GGML_TYPE_Q5_1,      "q5_1",      get_rows_q5_1_len,    get_rows_q5_1_data,    get_rows_q5_1_f32_len,    get_rows_q5_1_f32_data    },
+        { GGML_TYPE_Q8_0,      "q8_0",      get_rows_q8_0_len,    get_rows_q8_0_data,    get_rows_q8_0_f32_len,    get_rows_q8_0_f32_data    },
+        { GGML_TYPE_Q2_K,      "q2_k",      get_rows_q2_k_len,    get_rows_q2_k_data,    get_rows_q2_k_f32_len,    get_rows_q2_k_f32_data    },
+        { GGML_TYPE_Q3_K,      "q3_k",      get_rows_q3_k_len,    get_rows_q3_k_data,    get_rows_q3_k_f32_len,    get_rows_q3_k_f32_data    },
+        { GGML_TYPE_Q4_K,      "q4_k",      get_rows_q4_k_len,    get_rows_q4_k_data,    get_rows_q4_k_f32_len,    get_rows_q4_k_f32_data    },
+        { GGML_TYPE_Q5_K,      "q5_k",      get_rows_q5_k_len,    get_rows_q5_k_data,    get_rows_q5_k_f32_len,    get_rows_q5_k_f32_data    },
+        { GGML_TYPE_Q6_K,      "q6_k",      get_rows_q6_k_len,    get_rows_q6_k_data,    get_rows_q6_k_f32_len,    get_rows_q6_k_f32_data    },
+        { GGML_TYPE_TQ1_0,     "tq1_0",     get_rows_tq1_0_len,   get_rows_tq1_0_data,   get_rows_tq1_0_f32_len,   get_rows_tq1_0_f32_data   },
+        { GGML_TYPE_TQ2_0,     "tq2_0",     get_rows_tq2_0_len,   get_rows_tq2_0_data,   get_rows_tq2_0_f32_len,   get_rows_tq2_0_f32_data   },
+        { GGML_TYPE_IQ1_S,     "iq1_s",     get_rows_iq1_s_len,   get_rows_iq1_s_data,   get_rows_iq1_s_f32_len,   get_rows_iq1_s_f32_data   },
+        { GGML_TYPE_IQ1_M,     "iq1_m",     get_rows_iq1_m_len,   get_rows_iq1_m_data,   get_rows_iq1_m_f32_len,   get_rows_iq1_m_f32_data   },
+        { GGML_TYPE_IQ2_XXS,   "iq2_xxs",   get_rows_iq2_xxs_len, get_rows_iq2_xxs_data, get_rows_iq2_xxs_f32_len, get_rows_iq2_xxs_f32_data },
+        { GGML_TYPE_IQ2_XS,    "iq2_xs",    get_rows_iq2_xs_len,  get_rows_iq2_xs_data,  get_rows_iq2_xs_f32_len,  get_rows_iq2_xs_f32_data  },
+        { GGML_TYPE_IQ2_S,     "iq2_s",     get_rows_iq2_s_len,   get_rows_iq2_s_data,   get_rows_iq2_s_f32_len,   get_rows_iq2_s_f32_data   },
+        { GGML_TYPE_IQ3_XXS,   "iq3_xxs",   get_rows_iq3_xxs_len, get_rows_iq3_xxs_data, get_rows_iq3_xxs_f32_len, get_rows_iq3_xxs_f32_data },
+        { GGML_TYPE_IQ3_S,     "iq3_s",     get_rows_iq3_s_len,   get_rows_iq3_s_data,   get_rows_iq3_s_f32_len,   get_rows_iq3_s_f32_data   },
+        { GGML_TYPE_IQ4_XS,    "iq4_xs",    get_rows_iq4_xs_len,  get_rows_iq4_xs_data,  get_rows_iq4_xs_f32_len,  get_rows_iq4_xs_f32_data  },
+        { GGML_TYPE_IQ4_NL,    "iq4_nl",    get_rows_iq4_nl_len,  get_rows_iq4_nl_data,  get_rows_iq4_nl_f32_len,  get_rows_iq4_nl_f32_data  },
+        { GGML_TYPE_IQ2_NL,    "iq2_nl",    get_rows_iq2_nl_len,  get_rows_iq2_nl_data,  get_rows_iq2_nl_f32_len,  get_rows_iq2_nl_f32_data  },
+        { GGML_TYPE_MXFP4,     "mxfp4",     get_rows_mxfp4_len,   get_rows_mxfp4_data,   get_rows_mxfp4_f32_len,   get_rows_mxfp4_f32_data   },
+        { GGML_TYPE_NVFP4,     "nvfp4",     get_rows_nvfp4_len,   get_rows_nvfp4_data,   get_rows_nvfp4_f32_len,   get_rows_nvfp4_f32_data   },
 #ifdef GGML_ARIFI_ROCMFPX_FORMATS
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q4_0_ROCMFP4_FAST], "get_rows_rocmfp4_fast", get_rows_rocmfp4_fast_len, get_rows_rocmfp4_fast_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+        { GGML_TYPE_Q4_0_ROCMFP4_FAST, "rocmfp4_fast", get_rows_rocmfp4_fast_len, get_rows_rocmfp4_fast_data, get_rows_rocmfp4_fast_f32_len, get_rows_rocmfp4_fast_f32_data },
 #endif
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F8_E4M3],   "get_rows_f8_e4m3",   get_rows_f8_e4m3_len,   get_rows_f8_e4m3_data,   "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_I32],     "get_rows_i32",     get_rows_i32_len,     get_rows_i32_data,     "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F32 ], "get_rows_f32_f32",  get_rows_f32_f32_len,  get_rows_f32_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F16 ], "get_rows_f16_f32",  get_rows_f16_f32_len,  get_rows_f16_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_BF16], "get_rows_bf16_f32", get_rows_bf16_f32_len, get_rows_bf16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q1_0], "get_rows_q1_0_f32", get_rows_q1_0_f32_len, get_rows_q1_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_PTQ1_0], "get_rows_ptq1_0_f32", get_rows_ptq1_0_f32_len, get_rows_ptq1_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_PQ2_0], "get_rows_pq2_0_f32", get_rows_pq2_0_f32_len, get_rows_pq2_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q2_0], "get_rows_q2_0_f32", get_rows_q2_0_f32_len, get_rows_q2_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_0], "get_rows_q4_0_f32", get_rows_q4_0_f32_len, get_rows_q4_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_1], "get_rows_q4_1_f32", get_rows_q4_1_f32_len, get_rows_q4_1_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q5_0], "get_rows_q5_0_f32", get_rows_q5_0_f32_len, get_rows_q5_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q5_1], "get_rows_q5_1_f32", get_rows_q5_1_f32_len, get_rows_q5_1_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q8_0], "get_rows_q8_0_f32", get_rows_q8_0_f32_len, get_rows_q8_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q2_K], "get_rows_q2_k_f32", get_rows_q2_k_f32_len, get_rows_q2_k_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q3_K], "get_rows_q3_k_f32", get_rows_q3_k_f32_len, get_rows_q3_k_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_K], "get_rows_q4_k_f32", get_rows_q4_k_f32_len, get_rows_q4_k_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q5_K], "get_rows_q5_k_f32", get_rows_q5_k_f32_len, get_rows_q5_k_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q6_K], "get_rows_q6_k_f32", get_rows_q6_k_f32_len, get_rows_q6_k_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ1_0], "get_rows_tq1_0_f32", get_rows_tq1_0_f32_len, get_rows_tq1_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ2_0], "get_rows_tq2_0_f32", get_rows_tq2_0_f32_len, get_rows_tq2_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ1_S],   "get_rows_iq1_s_f32",   get_rows_iq1_s_f32_len,   get_rows_iq1_s_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ1_M],   "get_rows_iq1_m_f32",   get_rows_iq1_m_f32_len,   get_rows_iq1_m_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ2_XXS], "get_rows_iq2_xxs_f32", get_rows_iq2_xxs_f32_len, get_rows_iq2_xxs_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ2_XS],  "get_rows_iq2_xs_f32",  get_rows_iq2_xs_f32_len,  get_rows_iq2_xs_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ2_S],   "get_rows_iq2_s_f32",   get_rows_iq2_s_f32_len,   get_rows_iq2_s_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ3_XXS], "get_rows_iq3_xxs_f32", get_rows_iq3_xxs_f32_len, get_rows_iq3_xxs_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ3_S],   "get_rows_iq3_s_f32",   get_rows_iq3_s_f32_len,   get_rows_iq3_s_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ4_XS],  "get_rows_iq4_xs_f32",  get_rows_iq4_xs_f32_len,  get_rows_iq4_xs_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ4_NL],  "get_rows_iq4_nl_f32",  get_rows_iq4_nl_f32_len,  get_rows_iq4_nl_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_IQ2_NL],  "get_rows_iq2_nl_f32",  get_rows_iq2_nl_f32_len,  get_rows_iq2_nl_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_MXFP4],   "get_rows_mxfp4_f32",   get_rows_mxfp4_f32_len,   get_rows_mxfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_NVFP4],   "get_rows_nvfp4_f32",   get_rows_nvfp4_f32_len,   get_rows_nvfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-#ifdef GGML_ARIFI_ROCMFPX_FORMATS
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_0_ROCMFP4_FAST], "get_rows_rocmfp4_fast_f32", get_rows_rocmfp4_fast_f32_len, get_rows_rocmfp4_fast_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-#endif
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F8_E4M3],   "get_rows_f8_e4m3_f32",   get_rows_f8_e4m3_f32_len,   get_rows_f8_e4m3_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
+        { GGML_TYPE_F8_E4M3,   "f8_e4m3",   get_rows_f8_e4m3_len, get_rows_f8_e4m3_data, get_rows_f8_e4m3_f32_len, get_rows_f8_e4m3_f32_data },
+        { GGML_TYPE_I32,       "i32",       get_rows_i32_len,     get_rows_i32_data,     0,                        nullptr                   },
+    };
+    for (const vk_get_rows_shader & s : get_rows_shaders) {
+        // get_rows_quant.comp dequantizes two values per invocation, get_rows.comp copies one
+        const bool     float_src = s.type == GGML_TYPE_F32 || s.type == GGML_TYPE_F16 || s.type == GGML_TYPE_BF16 ||
+                                   s.type == GGML_TYPE_F8_E4M3 || s.type == GGML_TYPE_I32;
+        const bool     has_vec4 = s.type == GGML_TYPE_F32 || s.type == GGML_TYPE_F16;
+        for (uint32_t vec4 = 0; vec4 < (has_vec4 ? 2u : 1u); ++vec4) {
+            const uint32_t vals_per_inv = vec4 ? 4 : float_src ? 1 : 2;
+            for (uint32_t short_rows = 0; short_rows < 2; ++short_rows) {
+                const uint32_t    wg_x = short_rows ? 32 : 512;
+                const uint32_t    wg_y = short_rows ? 16 : 1;
+                const std::string name = std::string("get_rows_") + s.name + (short_rows ? "_short" : "") + (vec4 ? "_vec4" : "");
+                ggml_vk_create_pipeline(device, device->pipeline_get_rows[vec4][short_rows][s.type], name.c_str(), s.len, s.data, "main", 3,
+                                        sizeof(vk_op_binary_push_constants), {wg_x * vals_per_inv, wg_y, 1}, {0, wg_x, wg_y, vec4}, 1, true);
+                if (s.data_f32) {
+                    const std::string name_f32 = name + "_f32";
+                    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[vec4][short_rows][s.type], name_f32.c_str(), s.len_f32, s.data_f32, "main", 3,
+                                            sizeof(vk_op_binary_push_constants), {wg_x * vals_per_inv, wg_y, 1}, {0, wg_x, wg_y, vec4}, 1, true);
+                }
+            }
+        }
+    }
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
@@ -7220,6 +7215,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32_wg512, "cross_entropy_loss_f32_wg512", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32, "cross_entropy_loss_back_f32", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_back_f32_wg512, "cross_entropy_loss_back_f32_wg512", cross_entropy_loss_back_f32_len, cross_entropy_loss_back_f32_data, "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F32],     "mul_mat_small_k_f32",     mul_mat_small_k_f32_len,     mul_mat_small_k_f32_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F16],     "mul_mat_small_k_f16",     mul_mat_small_k_f16_len,     mul_mat_small_k_f16_data,     "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_BF16],    "mul_mat_small_k_bf16",    mul_mat_small_k_bf16_len,    mul_mat_small_k_bf16_data,    "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[GGML_TYPE_F8_E4M3], "mul_mat_small_k_f8_e4m3", mul_mat_small_k_f8_e4m3_len, mul_mat_small_k_f8_e4m3_data, "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
     // Intel Windows driver in range [32.0.101.8509, 32.0.101.8860) will crash when using fwht kernels so we gate that here
     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
         !ggml_vk_intel_windows_driver_in_range(device->properties.driverVersion, 101, 8509, 101, 8860);
@@ -12714,6 +12713,52 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
 }
 
+static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
+    return device->architecture == AMD_GCN ? mul_mat_small_k_max_m_gcn : mul_mat_small_k_max_m;
+}
+
+// With K this small, the mat-vec and matmul shaders leave most lanes idle.
+static bool ggml_vk_can_use_mul_mat_small_k(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return ctx->num_additional_fused_ops == 0 &&
+        src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(ctx->device) &&
+        // shapes that mul_mat_vec can take on any device keep their path, and their fused epilogues
+        src1->ne[1] > mul_mat_vec_max_cols &&
+        ctx->device->pipeline_mul_mat_small_k[src0->type] != nullptr &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(dst) && ggml_nelements(dst) <= INT32_MAX;
+}
+
+static void ggml_vk_mul_mat_small_k(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_small_k[src0->type];
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t ts0 = (uint32_t)ggml_type_size(src0->type);
+    const uint32_t ts1 = (uint32_t)ggml_type_size(src1->type);
+    vk_op_mul_mat_small_k_push_constants pc = {
+        (uint32_t)src0->ne[1], (uint32_t)src0->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2], (uint32_t)src1->ne[3],
+        (uint32_t)(src0->nb[0] / ts0), (uint32_t)(src0->nb[1] / ts0), (uint32_t)(src0->nb[2] / ts0), (uint32_t)(src0->nb[3] / ts0),
+        (uint32_t)(src1->nb[0] / ts1), (uint32_t)(src1->nb[1] / ts1), (uint32_t)(src1->nb[2] / ts1), (uint32_t)(src1->nb[3] / ts1),
+        (uint32_t)(get_misalign_bytes(ctx, src0) / ts0), (uint32_t)(get_misalign_bytes(ctx, src1) / ts1), (uint32_t)(get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type)),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        (uint32_t)ggml_nelements(dst),
+    };
+    // fold the batch dims of B into its columns when A does not broadcast, so the shader skips the batch index math
+    if (src0->ne[2] == 1 && src0->ne[3] == 1 && src1->nb[2] == src1->ne[1] * src1->nb[1] && src1->nb[3] == src1->ne[2] * src1->nb[2]) {
+        pc.ne11 *= pc.ne12 * pc.ne13;
+        pc.ne12 = 1;
+        pc.ne13 = 1;
+    }
+    init_pushconst_fastdiv(pc, (uint32_t)(src1->ne[2] / src0->ne[2]), (uint32_t)(src1->ne[3] / src0->ne[3]));
+
+    const uint32_t workgroups = (uint32_t)std::min<uint64_t>(CEIL_DIV((uint64_t)pc.total, 256),
+                                                             ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, src0, true), ggml_vk_tensor_subbuffer(ctx, src1, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
+        pc, { workgroups, 1, 1 });
+}
+
 // MUL(signs) -> RESHAPE -> MUL_MAT(hadamard): apply the sign vector while FWHT loads its row (MIT, PrismML-Eng/llama.cpp).
 static bool ggml_vk_can_fuse_fwht_signed(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { node_idx + 2 })) {
@@ -14686,6 +14731,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
+    // ahead of VEC_TRANSPOSED, which it beats for K this small
+    } else if (ggml_vk_can_use_mul_mat_small_k(ctx, dst)) {
+        ggml_vk_mul_mat_small_k(ctx, subctx, src0, src1, dst);
     // With one output row, B^T*A has the same flat output as A^T*B.
     } else if (ctx->num_additional_fused_ops == 0 &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
@@ -19519,19 +19567,30 @@ static vk_pipeline ggml_vk_conv_halo_pipeline(ggml_backend_vk_context * ctx, con
 static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
     switch (op) {
     case GGML_OP_GET_ROWS:
-        GGML_ASSERT(src1->type == GGML_TYPE_I32);
-        if (src0->type == GGML_TYPE_I32) {
-            // i32 src only supports i32 result
-            GGML_ASSERT(dst->type == GGML_TYPE_I32);
-            return ctx->device->pipeline_get_rows[src0->type];
+        {
+            GGML_ASSERT(src1->type == GGML_TYPE_I32);
+            // vec4 needs every row of src0 and dst to start at a multiple of four values
+            auto vec4_aligned = [&](const ggml_tensor * t) {
+                const size_t vec = 4 * ggml_type_size(t->type);
+                return t->nb[1] % vec == 0 && t->nb[2] % vec == 0 && t->nb[3] % vec == 0 && get_misalign_bytes(ctx, t) % vec == 0;
+            };
+            const uint32_t vec4 = ctx->device->pipeline_get_rows[1][0][src0->type] && src0->ne[0] % 4 == 0 &&
+                                  vec4_aligned(src0) && vec4_aligned(dst) ? 1 : 0;
+            const vk_pipeline & wide = ctx->device->pipeline_get_rows[vec4][0][src0->type];
+            const uint32_t short_rows = wide && src0->ne[0] < wide->wg_denoms[0] ? 1 : 0;
+            if (src0->type == GGML_TYPE_I32) {
+                // i32 src only supports i32 result
+                GGML_ASSERT(dst->type == GGML_TYPE_I32);
+                return ctx->device->pipeline_get_rows[0][short_rows][src0->type];
+            }
+            if (dst->type == GGML_TYPE_F16) {
+                return ctx->device->pipeline_get_rows[vec4][short_rows][src0->type];
+            }
+            if (dst->type == GGML_TYPE_F32) {
+                return ctx->device->pipeline_get_rows_f32[vec4][short_rows][src0->type];
+            }
+            return nullptr;
         }
-        if (dst->type == GGML_TYPE_F16) {
-            return ctx->device->pipeline_get_rows[src0->type];
-        }
-        if (dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_get_rows_f32[src0->type];
-        }
-        return nullptr;
     case GGML_OP_GET_ROWS_BACK:
         if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_get_rows_back_f32;
@@ -28012,6 +28071,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
+        ggml_vk_sync_buffers(nullptr, compute_ctx);
         ggml_vk_buffer_copy_async(compute_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs,
                                    src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs,
                                    ggml_nbytes(src));

@@ -629,6 +629,12 @@ static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_reshape_set_ro
 static constexpr std::initializer_list<ggml_op> rms_norm_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 static constexpr std::initializer_list<ggml_op> rms_norm_rope_reshape_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS };
 
+// small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
+static constexpr int64_t mul_mat_small_k_max_k = 8;
+static constexpr int64_t mul_mat_small_k_max_m = 16;
+// GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
+static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
+
 static constexpr std::initializer_list<ggml_op> rms_norm_rope_pattern { GGML_OP_RMS_NORM, GGML_OP_ROPE };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -1189,8 +1195,9 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
-    vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
-    vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
+    // [vec4][short_rows][type]; short_rows uses 32x16 workgroups when a row is narrower than 512 elements
+    vk_pipeline pipeline_get_rows[2][2][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_get_rows_f32[2][2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_back_f32;
     vk_pipeline pipeline_acc_f32;
     vk_pipeline pipeline_set_f32;
@@ -1313,6 +1320,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
     vk_pipeline pipeline_fwht_signed_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
