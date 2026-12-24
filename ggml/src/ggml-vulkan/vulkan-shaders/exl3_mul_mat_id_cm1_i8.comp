@@ -146,7 +146,11 @@ void exl3_decode_tile16_i8_to_pool(uint tb, uint dst_u32, uint wi_a, uint wi_a_h
                                    uint eff_cb, bool is_mul1_tc, bool fast_r, uint r_a) {
     if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2) {
         uint w0, w1, w2, w3;
-        fitq_row16_i8_cb(eff_cb, tb, r_a, eff_r, SPEC_RATE_CAP, w0, w1, w2, w3);
+        if (eff_cb == EXL3_CB_FITQ2 && eff_r == 6u) {
+            fitq2_row16_r6_i8(tb, r_a, w0, w1, w2, w3);
+        } else {
+            fitq_row16_i8_cb(eff_cb, tb, r_a, eff_r, SPEC_RATE_CAP, w0, w1, w2, w3);
+        }
         sh_pool[dst_u32 + 0u] = w0;
         sh_pool[dst_u32 + 1u] = w1;
         sh_pool[dst_u32 + 2u] = w2;
