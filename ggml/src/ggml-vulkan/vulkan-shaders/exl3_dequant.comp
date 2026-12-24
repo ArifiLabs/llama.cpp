@@ -42,11 +42,11 @@ void main() {
     uint nbits    = 128u * rate_x2;
     uint tile_u32 = exp_tr_u32 + (nti * kt + kti) * nwords;
 
-    if (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT) {
+    if (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT || h.codebook == EXL3_CB_FITQ2) {
         if (tid < 16u) {
             uint w0, w1, w2, w3;
-            fitq_row16_i8(tile_u32, tid, rate_x2, w0, w1, w2, w3);
-            float bias = fitq_i8_bias(rate_x2);
+            fitq_row16_i8_cb(h.codebook, tile_u32, tid, rate_x2, 0u, w0, w1, w2, w3);
+            float bias = fitq_i8_bias_cb(h.codebook, rate_x2);
             float f0, f1, f2, f3;
             uint dst_base = gl_WorkGroupID.z * p.dst_slice + (nti * 16u + tid) * p.dst_stride + kti * 16u;
             fitq_unpack4_f32(w0, bias, f0, f1, f2, f3);

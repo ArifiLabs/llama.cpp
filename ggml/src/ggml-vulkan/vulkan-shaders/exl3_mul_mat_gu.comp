@@ -53,6 +53,7 @@ layout(push_constant) uniform parameter {
 } p;
 
 // Pass 0 (gate) compile-time decoders bound directly to data_src0[]
+#define EXL3_R16_IN_SUBGROUP 1
 #define EXL3_RD(idx) data_src0[(idx)]
 #define EXL3_FN(name) g_##name
 #include "exl3_common.glsl"
@@ -294,8 +295,7 @@ void PFX##run_pass(uint nb, uint b12, uint tid, out float acc[N_MAX], \
     PFX##exl3_get_expert(h, eid, exp_tr_u32, rate_x2_dyn); \
     uint eff_r         = (SPEC_RATE_X2 != 0u) ? SPEC_RATE_X2 : rate_x2_dyn; \
     uint eff_cb        = (SPEC_CB != 0u) ? SPEC_CB : h.codebook; \
-    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT); \
-    bool is_fitq_syav  = (eff_cb == EXL3_CB_FITQ_SYAV) || (is_fitq && eff_r <= 6u); \
+    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2); \
     bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u; \
     bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn)); \
     bool is_mul1_tc    = (SPEC_CB == 2u) ? true : ((SPEC_CB != 0u) ? false : (!is_fitq && !tile_wmma_dyn)); \
@@ -319,29 +319,23 @@ void PFX##run_pass(uint nb, uint b12, uint tid, out float acc[N_MAX], \
     if (N_MAX == 1) { \
         uint n_b32 = h.padded_cols >> 5; \
         if (is_fitq) { \
-            float fbias = fitq_i8_bias(eff_r); \
+            float fbias = fitq_i8_bias_cb(eff_cb, eff_r); \
             for (uint b32 = 0u; b32 < n_b32; ++b32) { \
                 uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
-                uint tb1 = tb0 + nwords; \
-                uint u0, u1, u2, u3, u4, u5, u6, u7; \
-                if (is_fitq_syav) { \
-                    PFX##fitq_syav_row16_i8(tb0, r, eff_r, u0, u1, u2, u3); \
-                    PFX##fitq_syav_row16_i8(tb1, r, eff_r, u4, u5, u6, u7); \
-                } else { \
-                    PFX##fitq_split_row16_i8(tb0, r, eff_r, u0, u1, u2, u3); \
-                    PFX##fitq_split_row16_i8(tb1, r, eff_r, u4, u5, u6, u7); \
-                } \
                 uint bx4 = b_base + (b32 >> 2); \
                 uint bin = b32 & 3u; \
                 uint q0  = bin * 8u; \
+                uint u0, u1, u2, u3; \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3); \
                 int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
                          + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
                          + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
-                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]) \
-                         + dotPacked4x8EXT(int(u4), BBUF[bx4].qs[q0 + 4u]) \
-                         + dotPacked4x8EXT(int(u5), BBUF[bx4].qs[q0 + 5u]) \
-                         + dotPacked4x8EXT(int(u6), BBUF[bx4].qs[q0 + 6u]) \
-                         + dotPacked4x8EXT(int(u7), BBUF[bx4].qs[q0 + 7u]); \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]); \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, eff_r, 0u, u0, u1, u2, u3); \
+                iacc    += dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 4u]) \
+                         + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 5u]) \
+                         + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 6u]) \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 7u]); \
                 vec2 ds = vec2(BBUF[bx4].ds[bin]); \
                 acc[0] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[0])); \
             } \
@@ -398,8 +392,8 @@ void PFX##run_pass(uint nb, uint b12, uint tid, out float acc[N_MAX], \
             } \
         } \
     } else { \
-        PFX##run_pass_multi(h, row_tr_base, b_base, tid, r, eff_r, nwords, nbits, \
-                            is_fitq, is_fitq_syav, is_mul24_wmma, is_mul1_tc, fast_r, \
+        PFX##run_pass_multi(h, row_tr_base, b_base, tid, r, eff_cb, eff_r, nwords, nbits, \
+                            is_fitq, is_mul24_wmma, is_mul1_tc, fast_r, \
                             mul1_k_inv, mul1_c_bias, acc); \
     } \
 }
@@ -407,12 +401,12 @@ void PFX##run_pass(uint nb, uint b12, uint tid, out float acc[N_MAX], \
 #if N_MAX > 1
 #define DEFINE_EXL3_DENSE_GU_MULTI(PFX) \
 void PFX##run_pass_multi(exl3_hdr_t h, uint row_tr_base, uint b_base, uint tid, uint r, \
-                         uint eff_r, uint nwords, uint nbits, \
-                         bool is_fitq, bool is_fitq_syav, bool is_mul24_wmma, bool is_mul1_tc, bool fast_r, \
+                         uint eff_cb, uint eff_r, uint nwords, uint nbits, \
+                         bool is_fitq, bool is_mul24_wmma, bool is_mul1_tc, bool fast_r, \
                          float mul1_k_inv, float mul1_c_bias, inout float acc[N_MAX]) { \
     uint n_b128 = h.padded_cols >> 7; \
     if (is_fitq) { \
-        float fbias = fitq_i8_bias(eff_r); \
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r); \
         for (uint b128 = 0u; b128 < n_b128; ++b128) { \
             uint st = b128 & 1u; \
             PFX##stage_b128_lds(st, b_base, b128, tid); \
@@ -421,13 +415,8 @@ void PFX##run_pass_multi(exl3_hdr_t h, uint row_tr_base, uint b_base, uint tid, 
                 uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
                 uint tb1 = tb0 + nwords; \
                 uint u0, u1, u2, u3, u4, u5, u6, u7; \
-                if (is_fitq_syav) { \
-                    PFX##fitq_syav_row16_i8(tb0, r, eff_r, u0, u1, u2, u3); \
-                    PFX##fitq_syav_row16_i8(tb1, r, eff_r, u4, u5, u6, u7); \
-                } else { \
-                    PFX##fitq_split_row16_i8(tb0, r, eff_r, u0, u1, u2, u3); \
-                    PFX##fitq_split_row16_i8(tb1, r, eff_r, u4, u5, u6, u7); \
-                } \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3); \
+                PFX##fitq_row16_i8_cb(eff_cb, tb1, r, eff_r, 0u, u4, u5, u6, u7); \
                 uint q0 = bin * 8u; \
                 if (p.N <= 2u) { \
                     [[unroll]] for (uint n = 0u; n < 2u; ++n) { \
@@ -614,8 +603,8 @@ void PFX##run_pass_multi(exl3_hdr_t h, uint row_tr_base, uint b_base, uint tid, 
 #else
 #define DEFINE_EXL3_DENSE_GU_MULTI(PFX) \
 void PFX##run_pass_multi(exl3_hdr_t h, uint row_tr_base, uint b_base, uint tid, uint r, \
-                         uint eff_r, uint nwords, uint nbits, \
-                         bool is_fitq, bool is_fitq_syav, bool is_mul24_wmma, bool is_mul1_tc, bool fast_r, \
+                         uint eff_cb, uint eff_r, uint nwords, uint nbits, \
+                         bool is_fitq, bool is_mul24_wmma, bool is_mul1_tc, bool fast_r, \
                          float mul1_k_inv, float mul1_c_bias, inout float acc[N_MAX]) {}
 #endif
 

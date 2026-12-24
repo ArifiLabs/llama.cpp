@@ -47,9 +47,11 @@ layout(push_constant) uniform parameter {
     uint  dst_nb1;   // in floats
     uint  dst_nb2;   // in floats
     float glu_limit; // <= 0 means unclamped SwiGLU; > 0 clamps gate/up
+    uint  b_per_tok; // 1 if prepared B is per-token (uniform expert suh + src1->ne[1]==1), 0 if per-(tok,slot)
 } p;
 
 // Pass 0 (gate) compile-time decoders bound directly to data_src0[]
+#define EXL3_R16_IN_SUBGROUP 1
 #define EXL3_RD(idx) data_src0[(idx)]
 #define EXL3_FN(name) g_##name
 #include "exl3_common.glsl"
@@ -288,8 +290,7 @@ float PFX##eval_n1(uint eid, uint nb, uint tid, uint wy, uint xoff0) { \
     uint exp_tr_u32, rate_x2; \
     PFX##exl3_get_expert(h, eid, exp_tr_u32, rate_x2); \
     uint eff_cb        = (SPEC_CB != 0u) ? SPEC_CB : h.codebook; \
-    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT); \
-    bool is_fitq_syav  = (eff_cb == EXL3_CB_FITQ_SYAV) || (is_fitq && rate_x2 <= 6u); \
+    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2); \
     bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u; \
     bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn)); \
     uint tg     = tid >> 4; \
@@ -309,29 +310,23 @@ float PFX##eval_n1(uint eid, uint nb, uint tid, uint wy, uint xoff0) { \
     uint n_b32 = h.padded_cols >> 5; \
     float acc0 = 0.0; \
     if (is_fitq) { \
-        float fbias = fitq_i8_bias(rate_x2); \
+        float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
         for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
             uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
-            uint tb1 = tb0 + nwords; \
-            uint u0, u1, u2, u3, u4, u5, u6, u7; \
-            if (is_fitq_syav) { \
-                PFX##fitq_syav_row16_i8(tb0, r, rate_x2, u0, u1, u2, u3); \
-                PFX##fitq_syav_row16_i8(tb1, r, rate_x2, u4, u5, u6, u7); \
-            } else { \
-                PFX##fitq_split_row16_i8(tb0, r, rate_x2, u0, u1, u2, u3); \
-                PFX##fitq_split_row16_i8(tb1, r, rate_x2, u4, u5, u6, u7); \
-            } \
             uint bx4 = xoff0 + (b32 >> 2); \
             uint bin = b32 & 3u; \
             uint q0  = bin * 8u; \
+            uint u0, u1, u2, u3; \
+            PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
             int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
                      + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
                      + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
-                     + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]) \
-                     + dotPacked4x8EXT(int(u4), BBUF[bx4].qs[q0 + 4u]) \
-                     + dotPacked4x8EXT(int(u5), BBUF[bx4].qs[q0 + 5u]) \
-                     + dotPacked4x8EXT(int(u6), BBUF[bx4].qs[q0 + 6u]) \
-                     + dotPacked4x8EXT(int(u7), BBUF[bx4].qs[q0 + 7u]); \
+                     + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]); \
+            PFX##fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
+            iacc    += dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 4u]) \
+                     + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 5u]) \
+                     + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 6u]) \
+                     + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 7u]); \
             vec2 ds = vec2(BBUF[bx4].ds[bin]); \
             acc0 = fma(float(iacc), ds.x, fma(fbias, ds.y, acc0)); \
         } \
@@ -400,8 +395,7 @@ DEFINE_EXL3_GU_FUNCS(u_, data_b4)
     uint exp_tr_u32, rate_x2; \
     PFX##exl3_get_expert(h, eid, exp_tr_u32, rate_x2); \
     uint eff_cb        = (SPEC_CB != 0u) ? SPEC_CB : h.codebook; \
-    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT); \
-    bool is_fitq_syav  = (eff_cb == EXL3_CB_FITQ_SYAV) || (is_fitq && rate_x2 <= 6u); \
+    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2); \
     bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u; \
     bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn)); \
     uint kt     = h.padded_cols >> 4; \
@@ -417,18 +411,13 @@ DEFINE_EXL3_GU_FUNCS(u_, data_b4)
     [[unroll]] for (uint n = 0u; n < GRP_N; ++n) acc[n] = 0.0; \
     uint n_b32 = h.padded_cols >> 5; \
     if (is_fitq) { \
-        float fbias = fitq_i8_bias(rate_x2); \
+        float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
         for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
             uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
             uint tb1 = tb0 + nwords; \
             uint u0, u1, u2, u3, u4, u5, u6, u7; \
-            if (is_fitq_syav) { \
-                PFX##fitq_syav_row16_i8(tb0, r, rate_x2, u0, u1, u2, u3); \
-                PFX##fitq_syav_row16_i8(tb1, r, rate_x2, u4, u5, u6, u7); \
-            } else { \
-                PFX##fitq_split_row16_i8(tb0, r, rate_x2, u0, u1, u2, u3); \
-                PFX##fitq_split_row16_i8(tb1, r, rate_x2, u4, u5, u6, u7); \
-            } \
+            PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
+            PFX##fitq_row16_i8_cb(eff_cb, tb1, r, rate_x2, SPEC_RATE_CAP, u4, u5, u6, u7); \
             uint bx4_rel = b32 >> 2; \
             uint bin     = b32 & 3u; \
             uint q0      = bin * 8u; \
@@ -571,7 +560,7 @@ void main() {
         uint pk0   = uint(data_ids[pair_base + b_off]);
         uint tk0   = pk0 >> 16;
         uint sl0   = pk0 & 0xFFFFu;
-        uint xoff0 = (tk0 * p.n_ids + sl0) * p.src1_nb1;
+        uint xoff0 = ((p.b_per_tok != 0u) ? tk0 : (tk0 * p.n_ids + sl0)) * p.src1_nb1;
         uint doff0 = tk0 * p.dst_nb2 + sl0 * p.dst_nb1;
         float g_val = g_eval_n1(eid, nb, tid, wy, xoff0);
         float u_val = u_eval_n1(eid, nb, tid, wy, xoff0);
@@ -593,7 +582,7 @@ void main() {
             uint pk = uint(data_ids[pair_base + b_off + chk0 + n]);
             uint tk = pk >> 16;
             uint sl = pk & 0xFFFFu;
-            x_offs[n] = (tk * p.n_ids + sl) * p.src1_nb1;
+            x_offs[n] = ((p.b_per_tok != 0u) ? tk : (tk * p.n_ids + sl)) * p.src1_nb1;
         } else {
             x_offs[n] = 0u;
         }
@@ -616,7 +605,7 @@ void main() {
         return;
     }
     uint eid  = uint(ei);
-    uint xoff = (tok * p.n_ids + slot) * p.src1_nb1;
+    uint xoff = ((p.b_per_tok != 0u) ? tok : (tok * p.n_ids + slot)) * p.src1_nb1;
     float g_val = g_eval_n1(eid, nb, tid, wy, xoff);
     float u_val = u_eval_n1(eid, nb, tid, wy, xoff);
     if (wy == 0u && gr < p.M) {

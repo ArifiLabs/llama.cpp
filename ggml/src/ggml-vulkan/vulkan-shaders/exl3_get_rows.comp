@@ -63,7 +63,7 @@ void main() {
     const bool has_suh    = (h.flags & EXL3_FLAG_HAS_SUH) != 0u;
     const bool has_svh    = (h.flags & EXL3_FLAG_HAS_SVH) != 0u;
     const bool tile_wmma  = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
-    const bool is_fitq    = (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT);
+    const bool is_fitq    = (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT || h.codebook == EXL3_CB_FITQ2);
 
     uint exp_tr_u32, rate_x2;
     exl3_get_expert(h, 0u, exp_tr_u32, rate_x2);
@@ -92,13 +92,13 @@ void main() {
     const uint tc0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
     const uint c_red = tid & 15u;
     const uint g_red = tid >> 4;
-    const float fbias = is_fitq ? fitq_i8_bias(rate_x2) : 0.0;
+    const float fbias = is_fitq ? fitq_i8_bias_cb(h.codebook, rate_x2) : 0.0;
 
     for (uint kt_loc = 0u; kt_loc < 8u; ++kt_loc) {
         const uint tb = rtb + (b128 * 8u + kt_loc) * nwords;
         if (is_fitq) {
             uint w0, w1, w2, w3;
-            fitq_row16_i8(tb, r, rate_x2, w0, w1, w2, w3);
+            fitq_row16_i8_cb(h.codebook, tb, r, rate_x2, 0u, w0, w1, w2, w3);
             float f0, f1, f2, f3;
             fitq_unpack4_f32(w0, fbias, f0, f1, f2, f3);
             sh_buf[tid][ 0] = f0 * sgn; sh_buf[tid][ 1] = f1 * sgn; sh_buf[tid][ 2] = f2 * sgn; sh_buf[tid][ 3] = f3 * sgn;

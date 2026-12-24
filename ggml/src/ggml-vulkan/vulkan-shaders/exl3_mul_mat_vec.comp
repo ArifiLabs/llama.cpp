@@ -31,7 +31,11 @@
 layout(constant_id = 0) const uint SPEC_CB      = 0u; // 0=dynamic, 2=MUL1/TC, 3=MUL24_INT8/WMMA, 4=FITQ_SYAV, 5=FITQ_SPLIT
 layout(constant_id = 1) const uint SPEC_RATE_X2 = 0u; // 0=dynamic, 4/5/6/7/8/10/12/16=specialized
 
+#ifdef USE_KCOOP
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 128, local_size_y = WY, local_size_z = 1) in;
+#endif
 
 #if defined(USE_DP4A) && !defined(FUSED_HAD_IN)
 #include "types.glsl"
@@ -60,6 +64,7 @@ layout(push_constant) uniform parameter {
     uint split_stride;  // output floats per split slice (0 when split_k == 1)
 } p;
 
+#define EXL3_R16_IN_SUBGROUP 1
 #include "exl3_common.glsl"
 
 shared float sh_had[128];
@@ -314,14 +319,22 @@ void main() {
 
     uint eff_r         = (SPEC_RATE_X2 != 0u) ? SPEC_RATE_X2 : rate_x2_dyn;
     uint eff_cb        = (SPEC_CB != 0u) ? SPEC_CB : h.codebook;
-    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT);
-    bool is_fitq_syav  = (eff_cb == EXL3_CB_FITQ_SYAV) || (is_fitq && eff_r <= 6u);
+    bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2);
+    bool is_fitq_syav  = (eff_cb == EXL3_CB_FITQ_SYAV) || (eff_cb == EXL3_CB_FITQ_SPLIT && eff_r <= 6u);
     bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
     bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn));
     bool is_mul1_tc    = (SPEC_CB == 2u) ? true : ((SPEC_CB != 0u) ? false : (!is_fitq && !tile_wmma_dyn));
 
-    uint tg     = tid >> 4;   // 0..7 tile within 128-row block
-    uint r      = tid & 15u;  // 0..15 row within 16-row tile
+#ifdef USE_KCOOP
+    uint tg     = tid >> 5;        // 0..7 tile within 128-row block
+    uint ht     = (tid >> 4) & 1u; // 0=tb0, 1=tb1 (contiguous 2-tile burst per 32 lanes!)
+    uint r      = tid & 15u;       // 0..15 row within 16-row tile
+    uint row    = (tg << 4) | r;   // 0..127 logical row within 128-row block
+#else
+    uint tg     = tid >> 4;        // 0..7 tile within 128-row block
+    uint r      = tid & 15u;       // 0..15 row within 16-row tile
+    uint row    = tid;
+#endif
     uint kt     = h.padded_cols >> 4;
     uint nwords = 4u * eff_r;
     uint nbits  = 128u * eff_r;
@@ -349,7 +362,7 @@ void main() {
     uint x_base   = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
 
     if (is_fitq) {
-        float fbias = fitq_i8_bias(eff_r);
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
         for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
             exl3_load_had128_q8_lds(b128, x_base, eid, h, tid, wy);
             for (uint bin = wy; bin < 4u; bin += uint(WY)) {
@@ -357,13 +370,8 @@ void main() {
                 uint tb0 = row_tr_base + (b32 * 2u) * nwords;
                 uint tb1 = tb0 + nwords;
                 uint u0, u1, u2, u3, u4, u5, u6, u7;
-                if (is_fitq_syav) {
-                    fitq_syav_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                    fitq_syav_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-                } else {
-                    fitq_split_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                    fitq_split_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-                }
+                fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+                fitq_row16_i8_cb(eff_cb, tb1, r, eff_r, 0u, u4, u5, u6, u7);
                 uint q0 = bin * 8u;
                 int iacc = dotPacked4x8EXT(int(u0), sh_qs[q0 + 0u])
                          + dotPacked4x8EXT(int(u1), sh_qs[q0 + 1u])
@@ -442,7 +450,7 @@ void main() {
     uint b_base   = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
 
     if (is_fitq) {
-        float fbias = fitq_i8_bias(eff_r);
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
         for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
             uint st = (b128 - b128_beg) & 1u;
             exl3_stage_b128_lds(st, b_base, b128, tid);
@@ -451,16 +459,10 @@ void main() {
                 uint tb0 = row_tr_base + (b32 * 2u) * nwords;
                 uint tb1 = tb0 + nwords;
                 uint u0, u1, u2, u3, u4, u5, u6, u7;
-                if (is_fitq_syav) {
-                    fitq_syav_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                    fitq_syav_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-                } else {
-                    fitq_split_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                    fitq_split_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-                }
+                fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+                fitq_row16_i8_cb(eff_cb, tb1, r, eff_r, 0u, u4, u5, u6, u7);
                 uint q0 = bin * 8u;
-                uint n_hi = (p.N <= 2u) ? 2u : ((p.N <= 4u) ? 4u : ((p.N <= 8u) ? 8u : uint(N_MAX)));
-                if (n_hi == 2u) {
+                if (p.N <= 2u) {
                     [[unroll]] for (uint n = 0u; n < 2u; ++n) {
                         int iacc = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
                                  + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
@@ -473,7 +475,7 @@ void main() {
                         vec2 ds = sh_bds[st][n][bin];
                         acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
                     }
-                } else if (n_hi == 4u) {
+                } else if (p.N <= 4u) {
                     [[unroll]] for (uint n = 0u; n < 4u; ++n) {
                         int iacc = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
                                  + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
@@ -649,33 +651,144 @@ void main() {
     uint b32_end = min(n_b32, b32_beg + b32_per);
     uint b_base  = b12 * p.src1_nb2 + p.n_base * p.src1_nb1;
 
+#ifdef USE_KCOOP
     if (is_fitq) {
-        float fbias = fitq_i8_bias(eff_r);
-        for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
-            uint tb0 = row_tr_base + (b32 * 2u) * nwords;
-            uint tb1 = tb0 + nwords;
-            uint u0, u1, u2, u3, u4, u5, u6, u7;
-            if (is_fitq_syav) {
-                fitq_syav_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                fitq_syav_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-            } else {
-                fitq_split_row16_i8(tb0, r, eff_r, u0, u1, u2, u3);
-                fitq_split_row16_i8(tb1, r, eff_r, u4, u5, u6, u7);
-            }
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
+        for (uint b32 = b32_beg; b32 < b32_end; ++b32) {
+            uint tb      = row_tr_base + (b32 * 2u + ht) * nwords;
             uint bx4_rel = b32 >> 2;
             uint bin     = b32 & 3u;
-            uint q0      = bin * 8u;
+            uint q_off   = bin * 8u + ht * 4u;
+            uint u0, u1, u2, u3;
+            fitq_row16_i8_cb(eff_cb, tb, r, eff_r, 0u, u0, u1, u2, u3);
             [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
                 if (n < p.N) {
                     uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
-                    int iacc = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q0 + 0u])
+                    int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
+                                + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
+                                + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
+                                + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
+                    int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                    if (ht == 0u) {
+                        vec2 ds = vec2(data_b[bx4].ds[bin]);
+                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                    }
+                }
+            }
+        }
+    } else if (is_mul24_wmma && fast_r) {
+        uint t_lo = r * 8u;
+        uint e0   = ((t_lo + 1u) * eff_r) >> 1;
+        uint p0   = e0 + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi_lo = p0 >> 5;
+        uint off0  = p0 & 31u;
+        uint wi_hi = exl3_wadd(wi_lo, 2u * eff_r, nwords);
+        for (uint b32 = b32_beg; b32 < b32_end; ++b32) {
+            uint tb      = row_tr_base + (b32 * 2u + ht) * nwords;
+            uint bx4_rel = b32 >> 2;
+            uint bin     = b32 & 3u;
+            uint q_off   = bin * 8u + ht * 4u;
+            int w0, w1, w2, w3;
+            exl3_decode_wmma_half(tb, wi_lo, wi_hi, off0, eff_r, w0, w1, w2, w3);
+            [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                if (n < p.N) {
+                    uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                    int iacc_ht = dotPacked4x8EXT(w0, data_b[bx4].qs[q_off + 0u])
+                                + dotPacked4x8EXT(w1, data_b[bx4].qs[q_off + 1u])
+                                + dotPacked4x8EXT(w2, data_b[bx4].qs[q_off + 2u])
+                                + dotPacked4x8EXT(w3, data_b[bx4].qs[q_off + 3u]);
+                    int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                    if (ht == 0u) {
+                        acc[n] = fma(float(iacc), float(data_b[bx4].ds[bin].x) * EXL3_INT8_GRID_STEP, acc[n]);
+                    }
+                }
+            }
+        }
+    } else if (is_mul1_tc && fast_r) {
+        uint tc_base0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
+        uint e0  = ((tc_base0 + 1u) * eff_r) >> 1;
+        uint p0  = e0 + nbits - 16u;
+        if (p0 >= nbits) p0 -= nbits;
+        uint wi0 = p0 >> 5;
+        uint off = p0 & 31u;
+        for (uint b32 = b32_beg; b32 < b32_end; ++b32) {
+            uint tb      = row_tr_base + (b32 * 2u + ht) * nwords;
+            uint bx4_rel = b32 >> 2;
+            uint bin     = b32 & 3u;
+            uint q_off   = bin * 8u + ht * 4u;
+            uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3;
+            exl3_decode_tc16_ht(tb, wi0, off, eff_r, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e_0, e_1, e_2, e_3);
+#if N_MAX == 1
+            uint bx4 = b_base + bx4_rel;
+            int iacc_ht = exl3_dot4_mul1_n1(a0, a1, c0, c1, data_b[bx4].qs[q_off + 0u])
+                        + exl3_dot4_mul1_n1(d0, d1, e_0, e_1, data_b[bx4].qs[q_off + 1u])
+                        + exl3_dot4_mul1_n1(a2, a3, c2, c3, data_b[bx4].qs[q_off + 2u])
+                        + exl3_dot4_mul1_n1(d2, d3, e_2, e_3, data_b[bx4].qs[q_off + 3u]);
+            int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+            if (ht == 0u) {
+                vec2 ds = vec2(data_b[bx4].ds[bin]);
+                acc[0] = fma(float(iacc), ds.x * mul1_k_inv, fma(mul1_c_raw, ds.y, acc[0]));
+            }
+#else
+            int wh0, wl0, wh1, wl1, wh2, wl2, wh3, wl3;
+            exl3_pack4_mul1(a0, a1, c0, c1, wh0, wl0);
+            exl3_pack4_mul1(d0, d1, e_0, e_1, wh1, wl1);
+            exl3_pack4_mul1(a2, a3, c2, c3, wh2, wl2);
+            exl3_pack4_mul1(d2, d3, e_2, e_3, wh3, wl3);
+            [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                if (n < p.N) {
+                    uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                    int qw0 = data_b[bx4].qs[q_off + 0u];
+                    int qw1 = data_b[bx4].qs[q_off + 1u];
+                    int qw2 = data_b[bx4].qs[q_off + 2u];
+                    int qw3 = data_b[bx4].qs[q_off + 3u];
+                    int hi  = dotPacked4x8EXT(wh0, qw0) + dotPacked4x8EXT(wh1, qw1)
+                            + dotPacked4x8EXT(wh2, qw2) + dotPacked4x8EXT(wh3, qw3);
+                    int lo  = dotPacked4x8EXT(wl0, qw0) + dotPacked4x8EXT(wl1, qw1)
+                            + dotPacked4x8EXT(wl2, qw2) + dotPacked4x8EXT(wl3, qw3);
+                    int iacc_ht = (hi << 2) + lo;
+                    int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                    if (ht == 0u) {
+                        vec2 ds = vec2(data_b[bx4].ds[bin]);
+                        acc[n] = fma(float(iacc), ds.x * mul1_k_inv, fma(mul1_c_bias, ds.y, acc[n]));
+                    }
+                }
+            }
+#endif
+        }
+    }
+#else
+    if (is_fitq) {
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
+        for (uint b32 = b32_beg + wy; b32 < b32_end; b32 += uint(WY)) {
+            uint tb0     = row_tr_base + (b32 * 2u) * nwords;
+            uint bx4_rel = b32 >> 2;
+            uint bin     = b32 & 3u;
+            uint q0      = bin * 8u;
+            uint u0, u1, u2, u3;
+            fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+            int iacc0[N_MAX];
+            [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                if (n < p.N) {
+                    uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                    iacc0[n] = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q0 + 0u])
                              + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q0 + 1u])
                              + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q0 + 2u])
-                             + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q0 + 3u])
-                             + dotPacked4x8EXT(int(u4), data_b[bx4].qs[q0 + 4u])
-                             + dotPacked4x8EXT(int(u5), data_b[bx4].qs[q0 + 5u])
-                             + dotPacked4x8EXT(int(u6), data_b[bx4].qs[q0 + 6u])
-                             + dotPacked4x8EXT(int(u7), data_b[bx4].qs[q0 + 7u]);
+                             + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q0 + 3u]);
+                } else {
+                    iacc0[n] = 0;
+                }
+            }
+            fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, eff_r, 0u, u0, u1, u2, u3);
+            [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                if (n < p.N) {
+                    uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                    int iacc = iacc0[n]
+                             + dotPacked4x8EXT(int(u0), data_b[bx4].qs[q0 + 4u])
+                             + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q0 + 5u])
+                             + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q0 + 6u])
+                             + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q0 + 7u]);
                     vec2 ds = vec2(data_b[bx4].ds[bin]);
                     acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
                 }
@@ -965,6 +1078,7 @@ void main() {
             }
         }
     }
+#endif // USE_KCOOP
     }
 #endif
 #else
@@ -979,8 +1093,8 @@ void main() {
         float wf[16];
         if (is_fitq) {
             uint u0, u1, u2, u3;
-            fitq_row16_i8(tb, r, eff_r, u0, u1, u2, u3);
-            float fbias = fitq_i8_bias(eff_r);
+            fitq_row16_i8_cb(eff_cb, tb, r, eff_r, 0u, u0, u1, u2, u3);
+            float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
             fitq_unpack4_f32(u0, fbias, wf[ 0], wf[ 1], wf[ 2], wf[ 3]);
             fitq_unpack4_f32(u1, fbias, wf[ 4], wf[ 5], wf[ 6], wf[ 7]);
             fitq_unpack4_f32(u2, fbias, wf[ 8], wf[ 9], wf[10], wf[11]);
@@ -1023,7 +1137,7 @@ void main() {
 #endif
 
     // FUSED output Hadamard (rot_out <= 128) + rscale (before H_out) + svh (after H_out) epilogue!
-    uint gr = nb * 128u + tid;
+    uint gr = nb * 128u + row;
     uint rot_out = exl3_rot_out(h.flags);
     float had_out_scale = inversesqrt(float(rot_out));
     float rscale = ((h.flags & EXL3_FLAG_FITQ_ROW_SCALES) != 0u && gr < h.padded_rows)
@@ -1034,6 +1148,49 @@ void main() {
 
     [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
         if (n < p.N) {
+#ifdef USE_KCOOP
+            float v = acc[n] * rscale;
+            if (rot_out > 1u) {
+                for (uint d = 1u; d < rot_out && d < 16u; d <<= 1) {
+                    float b = subgroupShuffleXor(v, d);
+                    v = ((r & d) == 0u) ? (v + b) : (b - v);
+                }
+                uint lds_d_start = 16u;
+                if (rot_out >= 32u && gl_SubgroupSize >= 64u) {
+                    float b = subgroupShuffleXor(v, 32u);
+                    v = ((tg & 1u) == 0u) ? (v + b) : (b - v);
+                    lds_d_start = 32u;
+                }
+                if (rot_out > lds_d_start) {
+                    if (ht == 0u) sh_had[row] = v;
+                    barrier();
+                    for (uint d = lds_d_start; d < (rot_out >> 1); d <<= 1) {
+                        float vtmp = 0.0;
+                        if (ht == 0u) {
+                            float a = sh_had[row];
+                            float b = sh_had[row ^ d];
+                            vtmp = ((row & d) == 0u) ? (a + b) : (b - a);
+                        }
+                        barrier();
+                        if (ht == 0u) sh_had[row] = vtmp;
+                        barrier();
+                    }
+                    if (ht == 0u) {
+                        float a = sh_had[row];
+                        float b = sh_had[row ^ (rot_out >> 1)];
+                        v = ((row & (rot_out >> 1)) == 0u) ? (a + b) : (b - a);
+                    }
+                    barrier();
+                }
+                if (ht == 0u && gr < p.M) {
+                    data_dst[d_base + n * p.dst_nb1 + gr] = v * had_out_scale * sv;
+                }
+            } else {
+                if (ht == 0u && gr < p.M) {
+                    data_dst[d_base + n * p.dst_nb1 + gr] = v * sv;
+                }
+            }
+#else
 #if WY > 1
             sh_red[wy][tid] = acc[n];
             barrier();
@@ -1105,6 +1262,7 @@ void main() {
                 barrier();
 #endif
             }
+#endif // USE_KCOOP
         }
     }
 }

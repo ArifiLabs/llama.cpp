@@ -77,7 +77,18 @@ static inline uint32_t fitq_coarse_q3(uint32_t x, uint32_t phase) {
     return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
 }
 
+static inline uint32_t fitq_coarse_q4(uint32_t x, uint32_t phase) {
+    static const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    static const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+    const uint32_t A = x * K0[phase & 3u];
+    const uint32_t B = x * K1[phase & 3u];
+    return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu) + ((B >> 4) & 0x0F0F0F0Fu);
+}
+
 static inline uint32_t fitq_fine_word(const uint32_t * wf, uint32_t t, uint32_t f_bits) {
+    if (f_bits == 1u) {
+        return (wf[t >> 3] >> (t & 7u)) & 0x01010101u;
+    }
     if (f_bits == 2u) {
         return (wf[t >> 2] >> (2u * (t & 3u))) & 0x03030303u;
     }
@@ -162,6 +173,116 @@ bool ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t r
     return true;
 }
 
+bool ggml_fitq2_rate_x2_valid(uint32_t rate_x2) {
+    return rate_x2 >= 1u && rate_x2 <= 12u;
+}
+
+float ggml_fitq2_centre_f32(uint32_t rate_x2) {
+    switch (rate_x2) {
+        case  1u: return   384.0f / 256.0f; /*   1.5f (fq0p5) */
+        case  2u: return  1920.0f / 256.0f; /*   7.5f (fq1)   */
+        case  3u: return  3840.0f / 256.0f; /*  15.0f (fq1p5) */
+        case  4u:
+        case  5u: return  5760.0f / 256.0f; /*  22.5f (fq2, fq2p5) */
+        case  6u: return  4864.0f / 256.0f; /*  19.0f (fq3)   */
+        case  7u: return  5376.0f / 256.0f; /*  21.0f (fq3p5) */
+        case  8u:
+        case  9u: return  7296.0f / 256.0f; /*  28.5f (fq4, fq4p5) */
+        case 10u: return 29312.0f / 256.0f; /* 114.5f (fq5)   */
+        case 11u: return 24960.0f / 256.0f; /*  97.5f (fq5p5) */
+        case 12u: return 30720.0f / 256.0f; /* 120.0f (fq6)   */
+        default:  return 0.0f;
+    }
+}
+
+bool ggml_fitq2_decode_tile_u8(const uint32_t * words, uint32_t rate_x2, uint8_t * out_q) {
+    static const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    static const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+    if (!words || !out_q || !ggml_fitq2_rate_x2_valid(rate_x2)) {
+        return false;
+    }
+    if (rate_x2 == 1u) {
+        /* fq0p5: V=16, L=32, kS=8, W=4, v16_lin */
+        const int64_t B = 16 * 8;
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            const uint32_t x = fitq_window(words, B, (int64_t) (t + 1u) * 8, 32);
+            const uint32_t a = x * K0[t & 3u];
+            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                const uint32_t r = (a >> (2u * qi)) & 0x03030303u;
+                for (uint32_t ei = 0u; ei < 4u; ++ei) {
+                    out_q[16u * t + 4u * qi + ei] = (uint8_t) ((r >> (8u * ei)) & 0xFFu);
+                }
+            }
+        }
+        return true;
+    }
+    if (rate_x2 == 2u || rate_x2 == 3u) {
+        /* fq1 (u4_v8, kS=8, W=8) & fq1p5 (q2_v8, kS=12, W=12) */
+        const uint32_t kS = (rate_x2 == 2u) ? 8u : 12u;
+        const int64_t  B  = 32 * (int64_t) kS;
+        for (uint32_t t = 0u; t < 32u; ++t) {
+            const uint32_t x = fitq_window(words, B, (int64_t) (t + 1u) * kS, 32);
+            const uint32_t a = x * K0[t & 3u];
+            uint32_t ws[2];
+            if (rate_x2 == 2u) {
+                ws[0] =  a       & 0x0F0F0F0Fu;
+                ws[1] = (a >> 4) & 0x0F0F0F0Fu;
+            } else {
+                const uint32_t b = x * K1[t & 3u];
+                ws[0] = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
+                ws[1] = (b & 0x0F0F0F0Fu) + ((b >> 4) & 0x0F0F0F0Fu);
+            }
+            for (uint32_t qi = 0u; qi < 2u; ++qi) {
+                for (uint32_t ei = 0u; ei < 4u; ++ei) {
+                    out_q[8u * t + 4u * qi + ei] = (uint8_t) ((ws[qi] >> (8u * ei)) & 0xFFu);
+                }
+            }
+        }
+        return true;
+    }
+    /* V=4 codes: fq2..fq6 (rate_x2 = 4..12) */
+    uint32_t kS = 8u, f_bits = 0u, fam = 3u, sc = 1u, delta = 0u;
+    int L = 32;
+    switch (rate_x2) {
+        case  4u: kS =  8u; L = 32; f_bits = 0u; fam = 3u; sc = 1u; delta = 0u; break; /* fq2   */
+        case  5u: kS = 10u; L = 32; f_bits = 0u; fam = 3u; sc = 1u; delta = 0u; break; /* fq2p5 */
+        case  6u: kS =  8u; L = 32; f_bits = 1u; fam = 2u; sc = 1u; delta = 8u; break; /* fq3   */
+        case  7u: kS =  6u; L = 24; f_bits = 2u; fam = 2u; sc = 1u; delta = 4u; break; /* fq3p5 */
+        case  8u: kS =  8u; L = 32; f_bits = 2u; fam = 3u; sc = 1u; delta = 4u; break; /* fq4   */
+        case  9u: kS = 10u; L = 32; f_bits = 2u; fam = 3u; sc = 1u; delta = 4u; break; /* fq4p5 */
+        case 10u: kS =  8u; L = 32; f_bits = 3u; fam = 3u; sc = 4u; delta = 7u; break; /* fq5   */
+        case 11u: kS =  6u; L = 24; f_bits = 4u; fam = 3u; sc = 3u; delta = 4u; break; /* fq5p5 */
+        case 12u: kS =  8u; L = 32; f_bits = 4u; fam = 4u; sc = 3u; delta = 4u; break; /* fq6   */
+        default:  return false;
+    }
+    const int64_t    B_c = 64 * (int64_t) kS;
+    const uint32_t   W_c = (uint32_t) (B_c / 32);
+    const uint32_t * wf  = words + W_c;
+    for (uint32_t t = 0u; t < 64u; ++t) {
+        const uint32_t x  = fitq_window(words, B_c, (int64_t) (t + 1u) * kS, L);
+        const uint32_t cv = (fam == 2u) ? fitq_coarse_q2(x, t)
+                          : (fam == 3u) ? fitq_coarse_q3(x, t)
+                                        : fitq_coarse_q4(x, t);
+        const uint32_t fv = (f_bits > 0u) ? fitq_fine_word(wf, t, f_bits) : 0u;
+        const uint32_t r  = sc * cv + delta * fv;
+        out_q[4u * t + 0u] = (uint8_t) (r & 0xFFu);
+        out_q[4u * t + 1u] = (uint8_t) ((r >>  8) & 0xFFu);
+        out_q[4u * t + 2u] = (uint8_t) ((r >> 16) & 0xFFu);
+        out_q[4u * t + 3u] = (uint8_t) ((r >> 24) & 0xFFu);
+    }
+    return true;
+}
+
+static inline float fitq_any_centre_f32(uint32_t codebook, uint32_t rate_x2) {
+    return (codebook == GGML_EXL3_CB_FITQ2) ? ggml_fitq2_centre_f32(rate_x2) : ggml_fitq_centre_f32(rate_x2);
+}
+
+static inline bool fitq_any_decode_tile_u8(uint32_t codebook, const uint32_t * tile_u32, uint32_t rate_x2, uint8_t * out_q) {
+    return (codebook == GGML_EXL3_CB_FITQ2)
+        ? ggml_fitq2_decode_tile_u8(tile_u32, rate_x2, out_q)
+        : ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, out_q);
+}
+
 static inline const float * exl3_get_rscale_ptr(const uint8_t * base, const ggml_exl3_header * h, uint32_t eid) {
     if ((h->flags & GGML_EXL3_FLAG_FITQ_ROW_SCALES) == 0u) {
         return NULL;
@@ -206,7 +327,7 @@ bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_heade
     if ((out->padded_rows % 128u) != 0u || (out->padded_cols % 128u) != 0u) {
         return false;
     }
-    if (out->codebook > GGML_EXL3_CB_FITQ_SPLIT) {
+    if (out->codebook > GGML_EXL3_CB_FITQ2) {
         return false;
     }
     const bool per_exp = (out->flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u;
@@ -217,6 +338,10 @@ bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_heade
             }
         } else if (out->codebook == GGML_EXL3_CB_FITQ_SPLIT) {
             if (out->rate_x2 != 7u && out->rate_x2 != 8u && out->rate_x2 != 10u && out->rate_x2 != 12u) {
+                return false;
+            }
+        } else if (out->codebook == GGML_EXL3_CB_FITQ2) {
+            if (!ggml_fitq2_rate_x2_valid(out->rate_x2)) {
                 return false;
             }
         } else if (!ggml_exl3_rate_x2_valid(out->rate_x2)) {
@@ -391,7 +516,7 @@ static void exl3_dot_block128(
     memset(y_blk, 0, sizeof(y_blk));
 
     if (is_fitq) {
-        const float centre = ggml_fitq_centre_f32(rate_x2);
+        const float centre = fitq_any_centre_f32(codebook, rate_x2);
         uint8_t q_tile[256];
         for (uint32_t tl = 0; tl < 8u; ++tl) {
             const uint32_t nt_idx = nb * 8u + tl;
@@ -400,7 +525,7 @@ static void exl3_dot_block128(
             for (uint32_t kti = 0; kti < kt; ++kti) {
                 const uint32_t * tile_u32 = row_tiles + (uint64_t) kti * tile_words;
                 const float * x_tile = xh + (size_t) kti * 16u;
-                ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                fitq_any_decode_tile_u8(codebook, tile_u32, rate_x2, q_tile);
                 for (uint32_t r = 0u; r < 16u; ++r) {
                     const uint8_t * qr = q_tile + r * 16u;
                     float sum = 0.0f;
@@ -492,13 +617,13 @@ bool ggml_exl3_dequant_f32(
 
     if (!apply_had_and_scales) {
         if (is_fitq) {
-            const float centre = ggml_fitq_centre_f32(rate_x2);
+            const float centre = fitq_any_centre_f32(h.codebook, rate_x2);
             uint8_t q_tile[256];
             for (uint32_t nti = 0; nti < nt; ++nti) {
                 if (nti * 16u >= lim) break;
                 for (uint32_t kti = 0; kti < kt; ++kti) {
                     const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
-                    ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                    fitq_any_decode_tile_u8(h.codebook, tile_u32, rate_x2, q_tile);
                     for (uint32_t r = 0u; r < 16u; ++r) {
                         const uint32_t gr = nti * 16u + r;
                         if (gr >= lim) continue;
@@ -546,12 +671,12 @@ bool ggml_exl3_dequant_f32(
     double * full = (double *) calloc((size_t) h.padded_rows * h.padded_cols, sizeof(double));
     if (!full) return false;
     if (is_fitq) {
-        const float centre = ggml_fitq_centre_f32(rate_x2);
+        const float centre = fitq_any_centre_f32(h.codebook, rate_x2);
         uint8_t q_tile[256];
         for (uint32_t nti = 0; nti < nt; ++nti) {
             for (uint32_t kti = 0; kti < kt; ++kti) {
                 const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
-                ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                fitq_any_decode_tile_u8(h.codebook, tile_u32, rate_x2, q_tile);
                 for (uint32_t r = 0u; r < 16u; ++r) {
                     const uint32_t gr = nti * 16u + r;
                     const float rs = rscale ? rscale[gr] : 1.0f;
@@ -650,7 +775,7 @@ void ggml_exl3_get_rows_f32(
     }
     const uint32_t kt         = h.padded_cols >> 4;
     const uint32_t tile_words = 4u * rate_x2;
-    const float    centre     = is_fitq ? ggml_fitq_centre_f32(rate_x2) : 0.0f;
+    const float    centre     = is_fitq ? fitq_any_centre_f32(h.codebook, rate_x2) : 0.0f;
 
     // Buffer for 128-row Hadamard block [128, padded_cols]
     float * blk = (float *) malloc((size_t) 128u * h.padded_cols * sizeof(float));
@@ -675,7 +800,7 @@ void ggml_exl3_get_rows_f32(
                 for (uint32_t kti = 0u; kti < kt; ++kti) {
                     const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
                     if (is_fitq) {
-                        ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                        fitq_any_decode_tile_u8(h.codebook, tile_u32, rate_x2, q_tile);
                         for (uint32_t r = 0u; r < 16u; ++r) {
                             const uint32_t lr = tg * 16u + r;
                             const float rs = rscale ? rscale[(size_t) nb * 128u + lr] : 1.0f;

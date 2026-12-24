@@ -1976,6 +1976,7 @@ struct vk_op_exl3_mul_mat_id_gu_push_constants {
     uint32_t dst_nb1;
     uint32_t dst_nb2;
     float    glu_limit;
+    uint32_t b_per_tok;
 };
 static_assert(sizeof(vk_op_exl3_mul_mat_id_gu_push_constants) <= 128, "exl3_mul_mat_id_gu pc > 128B");
 

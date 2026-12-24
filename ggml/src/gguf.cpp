@@ -847,7 +847,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 ti.t.nb[3] = (size_t) hdr.blob_bytes;
                 // Cache EX31 summary in leaf op_params for O(1) backend dispatch:
                 // [0]=padded_rows, [1]=padded_cols, [2]=codebook | (rate_x2<<8) | (flags<<16), [3]=n_experts
-                // [4]=max_rate_x2, [5]=all_rates_in_fast_le10 (1 iff every expert rate is in {4,5,6,7,8,10})
+                // [4]=max_rate_x2, [5]=all_rates_in_fast_le10, [6..7]=64-bit FNV-1a suh hash (0 if !HAS_SUH, odd if HAS_SUH)
+                // [8]=suh_uniform_experts (1 if !HAS_SUH or all experts share byte-identical suh, else 0)
                 uint32_t max_rx2 = hdr.rate_x2;
                 auto is_fast_le10 = [](uint32_t r) {
                     return r == 4u || r == 5u || r == 6u || r == 7u || r == 8u || r == 10u;
@@ -872,13 +873,40 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                         all_fast_le10 = 0u;
                     }
                 }
-                uint32_t meta_u32[6] = {
+                uint64_t suh_hash = 0ull;
+                uint32_t suh_uniform_experts = 1u;
+                if ((hdr.flags & GGML_EXL3_FLAG_HAS_SUH) != 0u) {
+                    const size_t row_bytes = (size_t) hdr.padded_cols * sizeof(ggml_fp16_t);
+                    const size_t suh_bytes = (size_t) hdr.n_experts * row_bytes;
+                    std::vector<uint8_t> suh_buf(suh_bytes);
+                    if (suh_bytes > 0 && gr.seek(ctx->offset + ti.offset + hdr.suh_off) &&
+                        gr.read(suh_buf.data(), suh_bytes)) {
+                        uint64_t h64 = 14695981039346656037ull;
+                        for (size_t bi = 0; bi < suh_bytes; ++bi) {
+                            h64 ^= (uint64_t) suh_buf[bi];
+                            h64 *= 1099511628211ull;
+                        }
+                        suh_hash = h64 | 1ull; // non-zero & odd: distinguishes HAS_SUH from !HAS_SUH (0)
+                        for (uint32_t ei = 1; ei < hdr.n_experts; ++ei) {
+                            if (memcmp(suh_buf.data() + (size_t) ei * row_bytes, suh_buf.data(), row_bytes) != 0) {
+                                suh_uniform_experts = 0u;
+                                break;
+                            }
+                        }
+                    } else {
+                        suh_uniform_experts = 0u;
+                    }
+                }
+                uint32_t meta_u32[9] = {
                     hdr.padded_rows,
                     hdr.padded_cols,
                     (hdr.codebook & 0xFFu) | ((hdr.rate_x2 & 0xFFu) << 8) | ((hdr.flags & 0xFFFFu) << 16),
                     hdr.n_experts,
                     max_rx2,
                     all_fast_le10,
+                    (uint32_t) (suh_hash & 0xFFFFFFFFull),
+                    (uint32_t) (suh_hash >> 32),
+                    suh_uniform_experts,
                 };
                 memcpy(ti.t.op_params, meta_u32, sizeof(meta_u32));
             }

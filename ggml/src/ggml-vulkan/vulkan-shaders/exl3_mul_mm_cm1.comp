@@ -152,14 +152,10 @@ void exl3_tc16_disp(uint tb, uint wi0, uint off, uint eff_r,
 void exl3_decode_tile16_to_pool(uint tb, uint dst_u32, uint wi_a, uint wi_a_hi, uint off_a, uint eff_r,
                                 uint eff_cb, bool is_mul24_wmma, bool is_mul1_tc, bool fast_r, bool tile_wmma_dyn,
                                 uint r_a, uint codebook, float mul1_k_inv, float mul1_c_raw) {
-    if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT) {
+    if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2) {
         uint u0, u1, u2, u3;
-        if (eff_cb == EXL3_CB_FITQ_SYAV || eff_r <= 6u) {
-            fitq_syav_row16_i8(tb, r_a, eff_r, u0, u1, u2, u3);
-        } else {
-            fitq_split_row16_i8(tb, r_a, eff_r, u0, u1, u2, u3);
-        }
-        float fbias = fitq_i8_bias(eff_r);
+        fitq_row16_i8_cb(eff_cb, tb, r_a, eff_r, 0u, u0, u1, u2, u3);
+        float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
         float f0, f1, f2, f3;
         fitq_unpack4_f32(u0, fbias, f0, f1, f2, f3);
         sh_pool[dst_u32 + 0u] = packHalf2x16(vec2(f0, f1));
@@ -277,7 +273,7 @@ void main() {
 
     const uint eff_r         = (SPEC_RATE_X2 != 0u) ? SPEC_RATE_X2 : rate_x2_dyn;
     const uint eff_cb        = (SPEC_CB != 0u) ? SPEC_CB : h.codebook;
-    const bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT);
+    const bool is_fitq       = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2);
     const bool tile_wmma_dyn = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
     const bool is_mul24_wmma = (SPEC_CB == 3u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL24_INT8 && tile_wmma_dyn));
     const bool is_mul1_tc    = (SPEC_CB == 2u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL1 && !tile_wmma_dyn));

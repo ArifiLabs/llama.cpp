@@ -120,8 +120,19 @@ static std::vector<uint8_t> build_exl3_blob(
         float * rp = reinterpret_cast<float *>(blob.data() + rsc_off);
         for (uint64_t e = 0; e < n_experts; ++e) {
             const uint32_t rx2 = exp_rates_x2[e % exp_rates_x2.size()];
-            const float unit = (rx2 == 4u) ? 0.01878815f : (rx2 == 5u) ? 0.02053940f : (rx2 == 6u) ? 0.02089974f
-                             : (rx2 == 7u) ? 0.14546478f : (rx2 == 8u) ? 0.12019884f : (rx2 == 10u) ? 0.03301749f : 0.03677842f;
+            float unit = 0.03677842f;
+            if (codebook == GGML_EXL3_CB_FITQ2) {
+                static const float k_f2_unit[13] = {
+                    0.0f,
+                    0.75292885f, 0.20955482f, 0.15032513f, 0.12524486f,
+                    0.13025466f, 0.14904827f, 0.14546478f, 0.12019884f,
+                    0.12347700f, 0.03301749f, 0.03854005f, 0.03549775f,
+                };
+                unit = (rx2 <= 12u) ? k_f2_unit[rx2] : 0.03549775f;
+            } else {
+                unit = (rx2 == 4u) ? 0.01878815f : (rx2 == 5u) ? 0.02053940f : (rx2 == 6u) ? 0.02089974f
+                     : (rx2 == 7u) ? 0.14546478f : (rx2 == 8u) ? 0.12019884f : (rx2 == 10u) ? 0.03301749f : 0.03677842f;
+            }
             for (uint64_t r = 0; r < pad_rows; ++r) {
                 const float srow = (r < M) ? (0.25f + 0.75f * ((float)(xorshift32(rng) & 1023u) / 1023.0f)) : 0.0f;
                 rp[e * pad_rows + r] = unit * srow;
@@ -302,6 +313,50 @@ static bool run_get_rows_case(
     return pass;
 }
 
+static void fill_exl3_meta(ggml_tensor * w, const std::vector<uint8_t> & b, const ggml_exl3_header & h) {
+    w->nb[0] = 1; w->nb[1] = 1; w->nb[2] = b.size(); w->nb[3] = b.size();
+    uint32_t max_rx2 = h.rate_x2;
+    auto is_le10 = [](uint32_t r) { return r == 4u || r == 5u || r == 6u || r == 7u || r == 8u || r == 10u; };
+    uint32_t all_le10 = is_le10(h.rate_x2) ? 1u : 0u;
+    if ((h.flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u && h.n_experts > 0u) {
+        max_rx2 = 0u; all_le10 = 1u;
+        const auto * em = reinterpret_cast<const ggml_exl3_expert_meta *>(b.data() + h.meta_off);
+        for (uint32_t ei = 0; ei < h.n_experts; ++ei) {
+            if (em[ei].rate_x2 > max_rx2) max_rx2 = em[ei].rate_x2;
+            if (!is_le10(em[ei].rate_x2)) all_le10 = 0u;
+        }
+    }
+    uint64_t suh_hash = 0ull;
+    uint32_t suh_unif = 1u;
+    if ((h.flags & GGML_EXL3_FLAG_HAS_SUH) != 0u) {
+        const size_t row_bytes = (size_t) h.padded_cols * sizeof(ggml_fp16_t);
+        const size_t suh_bytes = (size_t) h.n_experts * row_bytes;
+        if (suh_bytes > 0 && h.suh_off + suh_bytes <= b.size()) {
+            uint64_t h64 = 14695981039346656037ull;
+            for (size_t bi = 0; bi < suh_bytes; ++bi) {
+                h64 ^= (uint64_t) b[h.suh_off + bi];
+                h64 *= 1099511628211ull;
+            }
+            suh_hash = h64 | 1ull;
+            for (uint32_t ei = 1; ei < h.n_experts; ++ei) {
+                if (memcmp(b.data() + h.suh_off + (size_t) ei * row_bytes, b.data() + h.suh_off, row_bytes) != 0) {
+                    suh_unif = 0u;
+                    break;
+                }
+            }
+        } else {
+            suh_unif = 0u;
+        }
+    }
+    uint32_t m[9] = {
+        h.padded_rows, h.padded_cols,
+        (h.codebook & 0xFFu) | ((h.rate_x2 & 0xFFu) << 8) | ((h.flags & 0xFFFFu) << 16),
+        h.n_experts, max_rx2, all_le10,
+        (uint32_t) (suh_hash & 0xFFFFFFFFull), (uint32_t) (suh_hash >> 32), suh_unif
+    };
+    memcpy(w->op_params, m, sizeof(m));
+}
+
 static bool run_dense_gu_case(
     ggml_backend_t cpu, ggml_backend_t gpu,
     const char * label,
@@ -314,15 +369,7 @@ static bool run_dense_gu_case(
         printf("[FAIL] %s: parse_header failed\n", label);
         return false;
     }
-    auto fill_meta = [](ggml_tensor * w, const std::vector<uint8_t> & b, const ggml_exl3_header & h) {
-        w->nb[0] = 1; w->nb[1] = 1; w->nb[2] = b.size(); w->nb[3] = b.size();
-        uint32_t m[4] = {
-            h.padded_rows, h.padded_cols,
-            (h.codebook & 0xFFu) | ((h.rate_x2 & 0xFFu) << 8) | ((h.flags & 0xFFFFu) << 16),
-            h.n_experts
-        };
-        memcpy(w->op_params, m, sizeof(m));
-    };
+    auto fill_meta = fill_exl3_meta;
     std::vector<float> out_cpu, out_gpu;
     for (int is_gpu = 0; is_gpu < 2; ++is_gpu) {
         ggml_backend_t bk = is_gpu ? gpu : cpu;
@@ -382,26 +429,7 @@ static bool run_moe_gu_case(
         printf("[FAIL] %s: parse_header failed\n", label);
         return false;
     }
-    auto fill_meta = [](ggml_tensor * w, const std::vector<uint8_t> & b, const ggml_exl3_header & h) {
-        w->nb[0] = 1; w->nb[1] = 1; w->nb[2] = b.size(); w->nb[3] = b.size();
-        uint32_t max_rx2 = h.rate_x2;
-        auto is_le10 = [](uint32_t r) { return r == 4u || r == 5u || r == 6u || r == 7u || r == 8u || r == 10u; };
-        uint32_t all_le10 = is_le10(h.rate_x2) ? 1u : 0u;
-        if ((h.flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u && h.n_experts > 0u) {
-            max_rx2 = 0u; all_le10 = 1u;
-            const auto * em = reinterpret_cast<const ggml_exl3_expert_meta *>(b.data() + h.meta_off);
-            for (uint32_t ei = 0; ei < h.n_experts; ++ei) {
-                if (em[ei].rate_x2 > max_rx2) max_rx2 = em[ei].rate_x2;
-                if (!is_le10(em[ei].rate_x2)) all_le10 = 0u;
-            }
-        }
-        uint32_t m[6] = {
-            h.padded_rows, h.padded_cols,
-            (h.codebook & 0xFFu) | ((h.rate_x2 & 0xFFu) << 8) | ((h.flags & 0xFFFFu) << 16),
-            h.n_experts, max_rx2, all_le10
-        };
-        memcpy(w->op_params, m, sizeof(m));
-    };
+    auto fill_meta = fill_exl3_meta;
     std::vector<float> out_cpu, out_gpu;
     for (int is_gpu = 0; is_gpu < 2; ++is_gpu) {
         ggml_backend_t bk = is_gpu ? gpu : cpu;
@@ -452,7 +480,7 @@ static bool run_moe_gu_case(
     return pass;
 }
 
-static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
+static int audit_gguf_weights(const char * exl3_path, const char * ref_path, bool all_layers = false) {
     struct gguf_init_params p1 = { true, nullptr };
     struct gguf_context * g1 = gguf_init_from_file(exl3_path, p1);
     struct gguf_context * g2 = gguf_init_from_file(ref_path, p1);
@@ -472,7 +500,8 @@ static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
         const char * name = gguf_get_tensor_name(g1, i);
         const ggml_type t1 = gguf_get_tensor_type(g1, i);
         std::string sname(name);
-        if (sname.rfind("blk.0.", 0) != 0 && sname.rfind("blk.3.", 0) != 0 &&
+        if (!all_layers && sname.rfind("blk.0.", 0) != 0 && sname.rfind("blk.3.", 0) != 0 &&
+            sname.rfind("blk.37.", 0) != 0 &&
             sname != "output.weight" && sname != "token_embd.weight" &&
             sname.rfind("output_hc_", 0) != 0) continue;
         int64_t j = gguf_find_tensor(g2, name);
@@ -532,9 +561,18 @@ static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
             ++bad;
             continue;
         }
-        const uint32_t rows_cmp = (sname.find(".attn_qkv.weight") != std::string::npos || sname.find(".attn_gate.weight") != std::string::npos)
-            ? hdr.rows : std::min<uint32_t>(hdr.rows, 256u);
+        const uint32_t rows_cmp = (all_layers ? std::min<uint32_t>(hdr.rows, 128u)
+            : ((sname.find(".attn_qkv.weight") != std::string::npos || sname.find(".attn_gate.weight") != std::string::npos)
+                ? hdr.rows : std::min<uint32_t>(hdr.rows, 256u)));
         const uint32_t n_exp_cmp = std::min<uint32_t>(hdr.n_experts, 4u);
+        std::vector<uint32_t> cmp_eids;
+        if (all_layers && hdr.n_experts >= 65u) {
+            cmp_eids = {0u, 6u};
+        } else if (hdr.n_experts >= 65u) {
+            cmp_eids = {0u, 6u, 8u, 10u, 64u};
+        } else {
+            for (uint32_t e = 0; e < n_exp_cmp; ++e) cmp_eids.push_back(e);
+        }
         const size_t row_bytes2 = ggml_row_size(t2, hdr.cols);
         const size_t exp_bytes2 = row_bytes2 * hdr.rows;
         const size_t o2_ex = o2 + ref_row_offset * row_bytes2;
@@ -543,7 +581,7 @@ static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
         std::vector<float> w2((size_t) rows_cmp * hdr.cols);
         std::vector<uint8_t> raw2(row_bytes2 * rows_cmp);
         double dot = 0.0, n1_2 = 0.0, n2_2 = 0.0, diff2 = 0.0;
-        for (uint32_t e = 0; e < n_exp_cmp; ++e) {
+        for (uint32_t e : cmp_eids) {
             ggml_exl3_dequant_f32(b1.data(), b1.size(), e, w1.data(), hdr.rows, true);
             f2.seekg((std::streamoff) (o2_ex + (size_t) e * exp_bytes2));
             f2.read(reinterpret_cast<char *>(raw2.data()), (std::streamsize) raw2.size());
@@ -552,18 +590,38 @@ static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
                     traits2->to_float(raw2.data() + r * row_bytes2, w2.data() + (size_t) r * hdr.cols, hdr.cols);
                 }
             }
+            double edot = 0.0, en1 = 0.0, en2 = 0.0;
             for (size_t k = 0; k < (size_t) rows_cmp * hdr.cols; ++k) {
                 double a = w1[k], b = w2[k];
                 dot += a * b; n1_2 += a * a; n2_2 += b * b; diff2 += (a - b) * (a - b);
+                edot += a * b; en1 += a * a; en2 += b * b;
+            }
+            if (hdr.n_experts >= 65u) {
+                uint32_t erx2 = hdr.rate_x2;
+                if ((hdr.flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u) {
+                    const auto * em = reinterpret_cast<const ggml_exl3_expert_meta *>(b1.data() + hdr.meta_off);
+                    erx2 = em[e].rate_x2;
+                }
+                double ecos = edot / (std::sqrt(en1 * en2) + 1e-12);
+                if (ecos < 0.90) {
+                    printf("    [EXP-BAD!] %s e=%u (rx2=%u) cos=%.5f nr=%.4f\n", name, e, erx2, ecos, std::sqrt(en1 / (en2 + 1e-12)));
+                } else {
+                    printf("    [exp] %-30s e=%-3u rx2=%-2u cos=%.5f nr=%.4f\n", name, e, erx2, ecos, std::sqrt(en1 / (en2 + 1e-12)));
+                }
             }
         }
         double cos_sim = dot / (std::sqrt(n1_2 * n2_2) + 1e-12);
         double rel_l2  = std::sqrt(diff2 / (n2_2 + 1e-12));
         bool ok_t = cos_sim > 0.90;
         if (!ok_t) ++bad;
-        printf("  [%s] %-32s [%ux%ux%u] ref=%-6s cos=%.5f rel_l2=%.4f norm_ratio=%.4f\n",
-            ok_t ? " OK " : "BAD!", name, hdr.cols, hdr.rows, hdr.n_experts, ggml_type_name(t2),
-            cos_sim, rel_l2, std::sqrt(n1_2 / (n2_2 + 1e-12)));
+        if (!ok_t || !all_layers) {
+            printf("  [%s] %-32s [%ux%ux%u] ref=%-6s cos=%.5f rel_l2=%.4f norm_ratio=%.4f\n",
+                ok_t ? " OK " : "BAD!", name, hdr.cols, hdr.rows, hdr.n_experts, ggml_type_name(t2),
+                cos_sim, rel_l2, std::sqrt(n1_2 / (n2_2 + 1e-12)));
+        }
+    }
+    if (all_layers) {
+        printf("ALL-LAYERS AUDIT COMPLETE: %d bad tensors out of %lld checked\n", bad, (long long) n1);
     }
     gguf_free(g1);
     gguf_free(g2);
@@ -758,7 +816,10 @@ static int bench_fitq_vs_exl3(ggml_backend_t gpu) {
 
 int main(int argc, char ** argv) {
     if (argc == 4 && strcmp(argv[1], "--audit-gguf") == 0) {
-        return audit_gguf_weights(argv[2], argv[3]);
+        return audit_gguf_weights(argv[2], argv[3], false);
+    }
+    if (argc == 4 && strcmp(argv[1], "--audit-gguf-all") == 0) {
+        return audit_gguf_weights(argv[2], argv[3], true);
     }
     if (argc == 2 && strcmp(argv[1], "--bench-fitq") == 0) {
         ggml_backend_t gpu = ggml_backend_vk_init(0);
@@ -1026,6 +1087,64 @@ int main(int argc, char ** argv) {
             ok &= run_dense_gu_case(cpu, gpu, "Dense EXL3-KFC  FUSED GU [2048x512]",   b_dgu_kfc_g, b_dgu_kfc_u, 2048, 512, n, 2.0e-2f);
             ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ-t3 shared_b FUSED GU",       b_dgu_ft3_g, b_dgu_ft3_u, 2048, 512, n, 2.5e-2f);
             ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ-t3+t4 mixed FUSED GU",       b_dgu_ft3_g, b_dgu_ft4_u, 2048, 512, n, 2.5e-2f);
+        }
+        // 10. Native FITQ 2.0 (fq0p5..fq6, CB=6): ALL 12 rates + Qwen4 mixed MoE + shared-suh Fused GU!
+        {
+            const uint32_t f_f2_128 = f_fitq | ggml_exl3_make_rot_flags(128u, 128u);
+            for (uint32_t rx2 = 1u; rx2 <= 12u; ++rx2) {
+                auto blob = build_exl3_blob(512, 512, 1, GGML_EXL3_CB_FITQ2, f_f2_128, {rx2}, 1000u + rx2);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "FITQ2 fq%.1f [512x512]", 0.5 * rx2);
+                for (int n : {1, 5, 8, 9, 16, 64}) {
+                    ok &= run_case(cpu, gpu, lbl, blob, 512, 512, 1, 0, n, 1, 1.5e-2f);
+                }
+            }
+            // FITQ2 GET_ROWS (fq2, fq3, fq6)
+            for (uint32_t rx2 : {4u, 6u, 12u}) {
+                auto b_gr = build_exl3_blob(448, 512, 1, GGML_EXL3_CB_FITQ2, f_f2_128, {rx2}, 1030u + rx2);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "GET_ROWS FITQ2 fq%.1f [448x512]", 0.5 * rx2);
+                for (int r : {1, 16}) {
+                    ok &= run_get_rows_case(cpu, gpu, lbl, b_gr, 448, 512, r, 2.0e-3f);
+                }
+            }
+            // FITQ2 Mixed MoE matching Qwen4-35B-A3B-FITQ2-3bpw-mixed (all_le8 cap=2) + all-12-rates (cap=0)
+            std::vector<uint32_t> f2_q4_mix  = {4u, 5u, 6u, 7u, 8u, 6u, 5u, 7u};
+            std::vector<uint32_t> f2_all12   = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u};
+            const uint32_t f_f2_moe = f_f2_128 | GGML_EXL3_FLAG_PER_EXPERT_META;
+            auto b_f2m_q4 = build_exl3_blob(256, 512, 8,  GGML_EXL3_CB_FITQ2, f_f2_moe, f2_q4_mix, 1051u);
+            auto b_f2m_12 = build_exl3_blob(256, 512, 12, GGML_EXL3_CB_FITQ2, f_f2_moe, f2_all12,  1052u);
+            for (int n : {1, 2, 7, 16, 32, 64}) {
+                ok &= run_case(cpu, gpu, "MoE FITQ2 Qwen4-le8 (s1=1)", b_f2m_q4, 256, 512, 8,  2, n, 1, 1.5e-2f);
+                ok &= run_case(cpu, gpu, "MoE FITQ2 Qwen4-le8 (s1=4)", b_f2m_q4, 256, 512, 8,  2, n, 4, 1.5e-2f);
+                ok &= run_case(cpu, gpu, "MoE FITQ2 All12 (s1=1)",     b_f2m_12, 256, 512, 12, 2, n, 1, 1.5e-2f);
+            }
+            // Copy gate suh -> up suh to exercise BOTH distinct-suh AND shared-suh (HAS_SUH + matching FNV-1a hash) Fused GU!
+            auto share_suh = [](const std::vector<uint8_t> & src, std::vector<uint8_t> & dst) {
+                ggml_exl3_header hs, hd;
+                if (ggml_exl3_parse_header(src.data(), src.size(), &hs) &&
+                    ggml_exl3_parse_header(dst.data(), dst.size(), &hd) &&
+                    hs.n_experts == hd.n_experts && hs.padded_cols == hd.padded_cols) {
+                    const size_t nbytes = (size_t) hs.n_experts * hs.padded_cols * sizeof(ggml_fp16_t);
+                    memcpy(dst.data() + hd.suh_off, src.data() + hs.suh_off, nbytes);
+                }
+            };
+            auto b_f2m_g  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_FITQ2, f_f2_moe, f2_q4_mix, 1061u);
+            auto b_f2m_ud = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_FITQ2, f_f2_moe, f2_q4_mix, 1062u);
+            auto b_f2m_us = b_f2m_ud;
+            share_suh(b_f2m_g, b_f2m_us);
+            for (int n : {1, 2, 7, 16, 32, 64}) {
+                ok &= run_moe_gu_case(cpu, gpu, "MoE FITQ2 distinct-suh FUSED GU", b_f2m_g, b_f2m_ud, 512, 1024, 8, n, 2.5e-2f);
+                ok &= run_moe_gu_case(cpu, gpu, "MoE FITQ2 shared-suh   FUSED GU", b_f2m_g, b_f2m_us, 512, 1024, 8, n, 2.5e-2f);
+            }
+            auto b_f2d_g  = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_FITQ2, f_f2_128, {12u}, 1071u);
+            auto b_f2d_ud = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_FITQ2, f_f2_128, {12u}, 1072u);
+            auto b_f2d_us = b_f2d_ud;
+            share_suh(b_f2d_g, b_f2d_us);
+            for (int n : {1, 2, 5, 8, 16}) {
+                ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ2-fq6 distinct-suh GU", b_f2d_g, b_f2d_ud, 2048, 512, n, 2.5e-2f);
+                ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ2-fq6 shared-suh   GU", b_f2d_g, b_f2d_us, 2048, 512, n, 2.5e-2f);
+            }
         }
     }
 

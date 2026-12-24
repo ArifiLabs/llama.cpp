@@ -1546,29 +1546,29 @@ struct vk_device_struct {
     vk_pipeline pipeline_exl3_mul_mat_id_dp4a_grp;
     vk_pipeline pipeline_exl3_mul_mat_id_dp4a_grp16;
     // Specialized EXL3/FITQ DP4A pipelines (eliminates rate/codebook VGPR & L0 icache bloat):
-    // cb_idx: 0=MUL1/TC, 1=MUL24/WMMA, 2=FITQ_SYAV (t2..t3), 3=FITQ_SPLIT (t3p5..t6)
-    // vec_spec[cb_idx][rate_idx: 0..7 for {4,5,6,7,8,10,12,16}][mode: 0=n1, 1=n1_wide, 2=n1_fused, 3=n1_wide_fused, 4=n8, 5=n8_wide, 6=n16, 7=n16_wide]
-    vk_pipeline pipeline_exl3_vec_spec[4][8][8];
+    // cb_idx: 0=MUL1/TC, 1=MUL24/WMMA, 2=FITQ_SYAV (t2..t3), 3=FITQ_SPLIT (t3p5..t6), 4=FITQ2 (fq0p5..fq6)
+    // vec_spec[cb_idx][rate_idx: 0..7 for {4,5,6,7,8,10,12,16}][mode: 0=n1, 1=n1_wide, 2=n1_fused, 3=n1_wide_fused, 4=n8, 5=n8_wide, 6=n16, 7=n16_wide, 8=n1_kcoop]
+    vk_pipeline pipeline_exl3_vec_spec[5][8][9];
     // id_spec[cb_idx][cap: 0=all, 1=fast_le10, 2=fast_le8][mode: 0=dir, 1=dir_wide, 2=dir_fused, 3=dir_wide_fused, 4=grp8, 5=grp16]
-    vk_pipeline pipeline_exl3_id_spec[4][3][6];
+    vk_pipeline pipeline_exl3_id_spec[5][3][6];
     // Fused EXL3/FITQ MoE GATE_UP_SWIGLU: id_gu_spec[cb_idx][cap][mode: 0=dir, 1=dir_wide(WY=4), 2=grp8, 3=grp8_wide(WY=4), 4=grp16]
     vk_pipeline pipeline_exl3_id_gu[5];
-    vk_pipeline pipeline_exl3_id_gu_spec[4][3][5];
+    vk_pipeline pipeline_exl3_id_gu_spec[5][3][5];
     // Fused EXL3/FITQ Dense GATE_UP_SWIGLU: gu_spec[cb_idx][rate_idx][mode: 0=n1, 1=n8, 2=n16]
     vk_pipeline pipeline_exl3_gu[3];
-    vk_pipeline pipeline_exl3_gu_spec[4][8][3];
+    vk_pipeline pipeline_exl3_gu_spec[5][8][3];
     // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) on-the-fly EXL3/FITQ GEMM (0=BN16 verify, 1=BN64, 2=BN32)
     vk_pipeline pipeline_exl3_mm_cm1[3];
-    vk_pipeline pipeline_exl3_mm_cm1_spec[4][8][3];
+    vk_pipeline pipeline_exl3_mm_cm1_spec[5][8][3];
     // Native KHR_cooperative_matrix (16x16x16/32 INT8->INT32 WMMA) on-the-fly EXL3/FITQ GEMM ([0]=BN16, [1]=BN64, [2]=BN32)
     vk_pipeline pipeline_exl3_mm_cm1_i8[3];
-    vk_pipeline pipeline_exl3_mm_cm1_i8_spec[4][8][3];
+    vk_pipeline pipeline_exl3_mm_cm1_i8_spec[5][8][3];
     // Native KHR_cooperative_matrix (16x16x16 FP16->FP32 WMMA) indirect compact active-tile MoE prefill (0=BN16, 1=BN32)
     vk_pipeline pipeline_exl3_id_cm1[2];
-    vk_pipeline pipeline_exl3_id_cm1_spec[4][3][2];
+    vk_pipeline pipeline_exl3_id_cm1_spec[5][3][2];
     // Native KHR_cooperative_matrix (16x16x16/32 INT8->INT32 WMMA) 1-barrier ping-pong MoE prefill (0=BN16, 1=BN32)
     vk_pipeline pipeline_exl3_id_cm1_i8[2];
-    vk_pipeline pipeline_exl3_id_cm1_i8_spec[4][3][2];
+    vk_pipeline pipeline_exl3_id_cm1_i8_spec[5][3][2];
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
@@ -1910,6 +1910,19 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_tensor_used {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+    // ArifiLabs v1.3.1: EXL3/FITQ had128 prealloc_y cache metadata (eliminates redundant had128 + barriers
+    // across dense matmuls sharing src1 + suh, e.g. q/k/v, qkv/gate, and shexp gate/up).
+    uint32_t prealloc_y_exl3_K {};
+    uint32_t prealloc_y_exl3_pad_cols {};
+    uint32_t prealloc_y_exl3_n_rows {};
+    uint32_t prealloc_y_exl3_rot_in {};
+    uint32_t prealloc_y_exl3_nb1 {};
+    uint32_t prealloc_y_exl3_nb2 {};
+    uint32_t prealloc_y_exl3_nr2 {};
+    bool     prealloc_y_exl3_has_suh {};
+    int32_t  prealloc_y_exl3_suh_lo {};
+    int32_t  prealloc_y_exl3_suh_hi {};
+    const ggml_tensor * prealloc_y_exl3_src0 {};
 
     // ArifiLabs v1.3.1: Cache most recent count_experts layout in prealloc_split_k across MoE gate_up -> down
     // when both share identical non-negative routing ids and tile size BN (eliminates redundant single-CU

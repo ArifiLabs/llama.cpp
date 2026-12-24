@@ -24,6 +24,7 @@ extern "C" {
 #define GGML_EXL3_CB_MUL24_INT8     3u /* x*0x00DCD12D -> ((bytesum - 509) >> 2) * (4*887/131072) */
 #define GGML_EXL3_CB_FITQ_SYAV      4u /* FITQ §6.2 SyAv V=4 L=32 (t2=rx2:4, t2p5=rx2:5, t3=rx2:6) */
 #define GGML_EXL3_CB_FITQ_SPLIT     5u /* FITQ §6.3 split-trellis V=4 (t3p5=rx2:7, t4=rx2:8, t5=rx2:10, t6=rx2:12; MoE may also mix rx2<=6) */
+#define GGML_EXL3_CB_FITQ2          6u /* FITQ 2.0 (Apache-2.0 TensorFold): fq0p5..fq6 (rx2: 1..12, W = 4*rx2) */
 
 #define GGML_EXL3_FLAG_HAS_SUH         (1u << 0)
 #define GGML_EXL3_FLAG_HAS_SVH         (1u << 1)
@@ -41,7 +42,7 @@ extern "C" {
 #define GGML_EXL3_INT8_GRID_STEP    (4.0f * 887.0f / 131072.0f)
 
 static inline bool ggml_exl3_is_fitq(uint32_t codebook) {
-    return codebook == GGML_EXL3_CB_FITQ_SYAV || codebook == GGML_EXL3_CB_FITQ_SPLIT;
+    return codebook == GGML_EXL3_CB_FITQ_SYAV || codebook == GGML_EXL3_CB_FITQ_SPLIT || codebook == GGML_EXL3_CB_FITQ2;
 }
 
 static inline uint32_t ggml_exl3_rot_in(uint32_t flags) {
@@ -111,6 +112,11 @@ bool  ggml_fitq_rate_x2_valid(uint32_t rate_x2);
 float ggml_fitq_centre_f32(uint32_t rate_x2);
 bool  ggml_fitq_check_ring_pad_bits(const uint32_t * words, uint32_t nvals, uint32_t rate_x2);
 bool  ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t rate_x2, uint8_t * out_q);
+
+// FITQ 2.0 (fq0p5..fq6, rate_x2 in 1..12) normative C99 reference helpers:
+bool  ggml_fitq2_rate_x2_valid(uint32_t rate_x2);
+float ggml_fitq2_centre_f32(uint32_t rate_x2);
+bool  ggml_fitq2_decode_tile_u8(const uint32_t * words, uint32_t rate_x2, uint8_t * out_q);
 
 // In-place b-point Sylvester Walsh-Hadamard transform (unscaled; b is a power of two >= 1).
 void ggml_exl3_had_f32(float * x, uint32_t b);

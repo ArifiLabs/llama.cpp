@@ -144,13 +144,9 @@ void exl3_tc16_disp(uint tb, uint wi0, uint off, uint eff_r,
 
 void exl3_decode_tile16_i8_to_pool(uint tb, uint dst_u32, uint wi_a, uint wi_a_hi, uint off_a, uint eff_r,
                                    uint eff_cb, bool is_mul1_tc, bool fast_r, uint r_a) {
-    if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT) {
+    if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2) {
         uint w0, w1, w2, w3;
-        if (eff_cb == EXL3_CB_FITQ_SYAV || eff_r <= 6u) {
-            fitq_syav_row16_i8(tb, r_a, eff_r, w0, w1, w2, w3);
-        } else {
-            fitq_split_row16_i8(tb, r_a, eff_r, w0, w1, w2, w3);
-        }
+        fitq_row16_i8_cb(eff_cb, tb, r_a, eff_r, SPEC_RATE_CAP, w0, w1, w2, w3);
         sh_pool[dst_u32 + 0u] = w0;
         sh_pool[dst_u32 + 1u] = w1;
         sh_pool[dst_u32 + 2u] = w2;
@@ -239,7 +235,7 @@ void main() {
     if (tid < uint(BN)) {
         uint pk = (tid < cn) ? uint(data_ids[pair_base + b_off + chk0 + tid]) : 0u;
         sh_pk[tid]   = pk;
-        sh_xrow[tid] = ((pk >> 16) * p.n_ids + (pk & 0xFFFFu)) * p.src1_nb1;
+        sh_xrow[tid] = ((p.src1_ne1 == 1u) ? (pk >> 16) : ((pk >> 16) * p.n_ids + (pk & 0xFFFFu))) * p.src1_nb1;
         sh_sx[tid]   = 0.0;
     }
     barrier();
@@ -248,7 +244,7 @@ void main() {
     exl3_get_expert(h, eid, exp_tr_u32, eff_r);
 
     const uint eff_cb     = (SPEC_CB != 0u) ? SPEC_CB : h.codebook;
-    const bool is_fitq    = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT);
+    const bool is_fitq    = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT || eff_cb == EXL3_CB_FITQ2);
     const bool is_mul1_tc = (SPEC_CB == 2u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL1));
     const bool need_sx    = is_mul1_tc || is_fitq;
     const bool fast_r     = (SPEC_RATE_CAP >= 1u) ||
@@ -390,7 +386,7 @@ void main() {
     const uint gr          = nb * 128u + tid_a;
     const uint rot_out     = exl3_rot_out(h.flags);
     const float had_out_sc = inversesqrt(float(rot_out));
-    const float bias_norm  = is_fitq ? fitq_i8_bias(eff_r) : (is_mul1_tc ? EXL3_MUL1_I8_BIAS_NORM : 0.0);
+    const float bias_norm  = is_fitq ? fitq_i8_bias_cb(eff_cb, eff_r) : (is_mul1_tc ? EXL3_MUL1_I8_BIAS_NORM : 0.0);
     const float rscale     = (is_fitq && gr < h.padded_rows) ? exl3_load_rscale(h, eid, gr) : 1.0;
     const float sv_raw     = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
         ? exl3_load_fp16(h.svh_u32, eid * h.padded_rows + gr) : 1.0;
