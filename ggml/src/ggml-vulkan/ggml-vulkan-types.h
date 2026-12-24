@@ -1686,7 +1686,7 @@ struct vk_semaphore {
 
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
-    std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
+    std::vector<std::pair<vk::Event, uint64_t>> events_submitted; // {event, signal_val} — safe to reset when done_val > signal_val (or after event_synchronize)
     vk::Event event;
     bool has_event;
 

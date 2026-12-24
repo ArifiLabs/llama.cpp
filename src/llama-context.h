@@ -447,13 +447,16 @@ private:
     // lane-306 D60 / D89 (default code): keeps one sched + graph results per small multi-row width, so a
     // draft width change (verify 4 -> 3 -> 4) reuses that width's split + allocation instead of re-planning the graph.
     // The live members (sched, gf_res_prev, gf_res_prev_active) always hold the entry of key vsc_live; slot 0 parks main.
+    // ArifiLabs v1.3.1: double VSC bank so DFlash/DFlash2 embd_row KV-inject (keys VSC_MAX_W+1 .. 2*VSC_MAX_W+1)
+    // never evicts same-width token draft() graphs (keys 0..VSC_MAX_W) on every decode step (0% -> 99%+ ctx_dft reuse!).
     static constexpr uint32_t VSC_MAX_W = 16;
+    static constexpr uint32_t VSC_SLOTS = 2 * (VSC_MAX_W + 1);
     struct vsc_entry {
         ggml_backend_sched_ptr              sched;
         std::array<llm_graph_result_ptr, 2> res;
         llm_graph_result *                  active = nullptr;
     };
-    std::array<vsc_entry, VSC_MAX_W + 1> vsc;
+    std::array<vsc_entry, VSC_SLOTS> vsc;
     uint32_t vsc_live      = 0;
     bool     vsc_enabled   = false;
     size_t   vsc_max_nodes = 0;

@@ -2251,8 +2251,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (vsc_enabled) {
-        const bool small = gtype != LLM_GRAPH_TYPE_ENCODER && ubatch.n_tokens >= 2 && ubatch.n_tokens <= VSC_MAX_W;
-        vsc_switch(small ? ubatch.n_tokens : 0);
+        const bool is_inj = (ubatch.embd_row != nullptr);
+        const bool small  = gtype != LLM_GRAPH_TYPE_ENCODER && ubatch.n_tokens >= (is_inj ? 1u : 2u) && ubatch.n_tokens <= VSC_MAX_W;
+        const uint32_t key = (is_inj ? (VSC_MAX_W + 1u) : 0u) + (small ? (uint32_t) ubatch.n_tokens : 0u);
+        vsc_switch(key);
     }
 
     auto * res = get_gf_res_prev();

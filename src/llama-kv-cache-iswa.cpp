@@ -466,7 +466,7 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
     ctx_idx (kv->get_idx () ? kv->get_idx()->init_update(lctx, optimize) : nullptr),
     status(llama_memory_status_combine(
             llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status()),
-            ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_SUCCESS)) {
+            ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_NO_UPDATE)) {
 }
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(

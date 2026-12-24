@@ -370,6 +370,45 @@ static bool vk_instance_initialized = false;
 
 vk_instance_t vk_instance;
 
+namespace {
+struct arifi_vk_host_prof_t {
+    bool     enabled     = false;
+    uint64_t n_graphs    = 0;
+    uint64_t n_submits   = 0;
+    uint64_t n_opt       = 0;
+    uint64_t n_ev_rec    = 0;
+    uint64_t n_ev_create = 0;
+    uint64_t n_ev_wait   = 0;
+    uint64_t n_ev_sync   = 0;
+    int64_t  us_opt      = 0;
+    int64_t  us_prepass  = 0;
+    int64_t  us_graph    = 0;
+    int64_t  us_submit   = 0;
+    int64_t  us_wait     = 0;
+    int64_t  us_ev_rec   = 0;
+    int64_t  us_ev_sync  = 0;
+    arifi_vk_host_prof_t() {
+        const char * e = getenv("GGML_ARIFI_HOST_PROF");
+        enabled = (e != nullptr && e[0] == '1');
+    }
+    void dump(const char * tag) {
+        if (!enabled || n_graphs == 0) return;
+        fprintf(stderr,
+            "[ARIFI_VK_HOST_PROF:%s] graphs=%llu submits=%llu opt=%llu ev_rec=%llu(new=%llu) ev_wait=%llu ev_sync=%llu | "
+            "opt=%.2fms pre=%.2fms graph_rec=%.2fms(incl_sub=%.2fms) wait=%.2fms ev_rec=%.2fms ev_sync=%.2fms\n",
+            tag,
+            (unsigned long long) n_graphs, (unsigned long long) n_submits, (unsigned long long) n_opt,
+            (unsigned long long) n_ev_rec, (unsigned long long) n_ev_create,
+            (unsigned long long) n_ev_wait, (unsigned long long) n_ev_sync,
+            us_opt / 1000.0, us_prepass / 1000.0, us_graph / 1000.0, us_submit / 1000.0,
+            us_wait / 1000.0, us_ev_rec / 1000.0, us_ev_sync / 1000.0);
+        fflush(stderr);
+    }
+    ~arifi_vk_host_prof_t() { dump("exit"); }
+};
+static arifi_vk_host_prof_t g_arifi_host_prof;
+} // namespace
+
 static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context * ctx, const vk_buffer &buf, const VkDeviceSize offset) {
     const VkDeviceSize range = std::min(VkDeviceSize{buf->size - offset},
                                         VkDeviceSize{ctx->device->properties.limits.maxStorageBufferRange});
@@ -1734,7 +1773,12 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
         if (planted.exchange(false)) {
             throw vk::UnknownError("planted submit failure (GGML_VK_TEST_SUBMIT_FAIL)");
         }
+        const int64_t t_sub0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
         ctx->p->q->handle->submit(submit_infos, fence);
+        if (g_arifi_host_prof.enabled) {
+            g_arifi_host_prof.n_submits++;
+            g_arifi_host_prof.us_submit += (ggml_time_us() - t_sub0);
+        }
     } catch (const vk::UnknownError &) {
         // AMD 26.8.1 / 890M: weights in DL|HV|HC were billed to the ~11.8 GiB shared segment and loads died here
         GGML_LOG_ERROR("ggml_vulkan: queue submit failed (ErrorUnknown). On an integrated GPU this can mean the driver charges "
@@ -28506,7 +28550,11 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             ctx->device->compute_queue->handle->submit({}, ctx->fence);
         }
         if (!ctx->device->serialize_submissions) {
+            const int64_t t_w0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
             ggml_vk_wait_for_fence(ctx);
+            if (g_arifi_host_prof.enabled) {
+                g_arifi_host_prof.us_wait += (ggml_time_us() - t_w0);
+            }
         }
         ctx->submit_pending = false;
         if (cmd_buf) {
@@ -33752,7 +33800,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
 
+    const int64_t t_g0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
     ggml_vk_run_prepasses(ctx, cgraph);
+    const int64_t t_p1 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
+    if (g_arifi_host_prof.enabled) {
+        g_arifi_host_prof.us_prepass += (t_p1 - t_g0);
+    }
     ggml_vk_qsa_stride_prepare(ctx, cgraph);
 
     int last_node = cgraph->n_nodes - 1;
@@ -34498,14 +34551,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         // Signal the almost_ready fence when a graph is mostly complete (< 20% remaining) so the CPU sleeps during
-        // waitForFences instead of burning package power spinning. Opt-in single-submit for small subgraphs:
-        // GGML_ARIFI_VK_SMALL_SUBGRAPH_SINGLE_SUBMIT=1.
-        static const bool small_subgraph_single = [] {
-            const char * e = getenv("GGML_ARIFI_VK_SMALL_SUBGRAPH_SINGLE_SUBMIT");
-            return e != nullptr && e[0] == '1';
-        }();
-        bool almost_ready = (!small_subgraph_single || cgraph->n_nodes >= 128) &&
-                            ((cgraph->n_nodes - i) < cgraph->n_nodes / 5);
+        // waitForFences instead of burning package power spinning.
+        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
@@ -34612,6 +34659,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // a graph that built new pipelines saves them once (the rare case; a no-op otherwise)
     ggml_vk_pipeline_cache_save(ctx->device);
 
+    if (g_arifi_host_prof.enabled) {
+        g_arifi_host_prof.n_graphs++;
+        g_arifi_host_prof.us_graph += (ggml_time_us() - t_g0);
+        if ((g_arifi_host_prof.n_graphs % 250u) == 0u) {
+            g_arifi_host_prof.dump("tick");
+        }
+    }
+
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
@@ -34625,6 +34680,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     if (ctx->device->disable_graph_optimize) {
         return;
     }
+    const int64_t t_opt0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
 
     // RMS_NORM_MUL_GATED: keep x, weight, and gate alive through the outer MUL so gallocr does not
     // reuse gate's buffer early (e.g. qkvz slice on Qwen4 or z on Q27) before the fused kernel runs.
@@ -35617,10 +35673,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
     }
+    if (g_arifi_host_prof.enabled) {
+        g_arifi_host_prof.n_opt++;
+        g_arifi_host_prof.us_opt += (ggml_time_us() - t_opt0);
+    }
 }
 
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_record(backend=" << backend << ", event=" << event << ")");
+    const int64_t t_ev0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
@@ -35630,13 +35691,39 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
     if (vkev->has_event) {
-        // Move existing event into submitted
-        vkev->events_submitted.push_back(vkev->event);
+        // Move existing event into submitted along with the timeline semaphore value that signaled it
+        vkev->events_submitted.push_back({ vkev->event, vkev->tl_semaphore.value });
+    }
+
+    // Recycle completed submitted events via non-blocking timeline semaphore check so wait-only events
+    // (e.g. DFlash ev_layer_inp_read/written without event_synchronize) never leak VkEvent handles.
+    // Strict done_val > sig_val guarantees a later event_record on the same FIFO queue has already
+    // completed, so every prior vkCmdWaitEvents on that event is guaranteed retired before resetEvent.
+    if (vkev->events_free.empty() && !vkev->events_submitted.empty()) {
+        const uint64_t done_val = ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s);
+        if (done_val >= vkev->tl_semaphore.value && vkev->cmd_buffer) {
+            if (vkev->cmd_buffer_use_counter == vkev->cmd_buffer->use_counter) {
+                vkev->cmd_buffer->in_use = false;
+                vkev->cmd_buffer->buf.reset();
+            }
+            vkev->cmd_buffer = nullptr;
+        }
+        size_t keep = 0;
+        for (size_t k = 0; k < vkev->events_submitted.size(); ++k) {
+            if (done_val > vkev->events_submitted[k].second) {
+                ctx->device->device.resetEvent(vkev->events_submitted[k].first);
+                vkev->events_free.push_back(vkev->events_submitted[k].first);
+            } else {
+                vkev->events_submitted[keep++] = vkev->events_submitted[k];
+            }
+        }
+        vkev->events_submitted.resize(keep);
     }
 
     // Grab the next event and record it, create one if necessary
     if (vkev->events_free.empty()) {
         vkev->event = ctx->device->device.createEvent({});
+        if (g_arifi_host_prof.enabled) g_arifi_host_prof.n_ev_create++;
     } else {
         vkev->event = vkev->events_free.back();
         vkev->events_free.pop_back();
@@ -35655,10 +35742,15 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     vkev->cmd_buffer = cmd_buf;
     vkev->cmd_buffer_use_counter = cmd_buf->use_counter;
     ctx->compute_ctx.reset();
+    if (g_arifi_host_prof.enabled) {
+        g_arifi_host_prof.n_ev_rec++;
+        g_arifi_host_prof.us_ev_rec += (ggml_time_us() - t_ev0);
+    }
 }
 
 static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_wait(backend=" << backend << ", event=" << event << ")");
+    if (g_arifi_host_prof.enabled) g_arifi_host_prof.n_ev_wait++;
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
@@ -36876,8 +36968,8 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
     for (auto& event : vkev->events_free) {
         device->device.destroyEvent(event);
     }
-    for (auto& event : vkev->events_submitted) {
-        device->device.destroyEvent(event);
+    for (auto& ev_entry : vkev->events_submitted) {
+        device->device.destroyEvent(ev_entry.first);
     }
     if (vkev->has_event) {
         device->device.destroyEvent(vkev->event);
@@ -36888,6 +36980,7 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
 
 static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_device_event_synchronize(backend=" << dev << ", event=" << event << ")");
+    const int64_t t_es0 = g_arifi_host_prof.enabled ? ggml_time_us() : 0;
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     auto device = ggml_vk_get_device(ctx->device);
     vk_event *vkev = (vk_event *)event->context;
@@ -36900,10 +36993,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
 
         // Reset and move submitted events
-        for (auto& event : vkev->events_submitted) {
-            device->device.resetEvent(event);
+        for (auto& ev_entry : vkev->events_submitted) {
+            device->device.resetEvent(ev_entry.first);
+            vkev->events_free.push_back(ev_entry.first);
         }
-        vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
         vkev->events_submitted.clear();
 
         // Finished using current command buffer so we flag for reuse
@@ -36915,6 +37008,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
             }
             vkev->cmd_buffer = nullptr;
         }
+    }
+    if (g_arifi_host_prof.enabled) {
+        g_arifi_host_prof.n_ev_sync++;
+        g_arifi_host_prof.us_ev_sync += (ggml_time_us() - t_es0);
     }
 }
 
