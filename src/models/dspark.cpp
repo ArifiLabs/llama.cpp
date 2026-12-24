@@ -279,13 +279,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
     const size_t base_stride = (size_t) block_drafts * base->nb[1];
 
-    ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
-    prev = ggml_cont_1d(ctx0, prev, n_blocks);
+    ggml_tensor * prev = (n_blocks == 1)
+        ? ggml_view_1d(ctx0, tokens, 1, 0)
+        : ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0), n_blocks);
 
     const int64_t n_embd = g.hparams.n_embd;
 
     // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
     const auto state_rows = [&](int64_t n_rows, int64_t off, int64_t i) {
+        if (n_blocks == 1) {
+            return ggml_view_2d(ctx0, rnn_state, n_rows, 1, (size_t) n_rows * ggml_element_size(rnn_state),
+                    i*rnn_state->nb[1] + off*ggml_element_size(rnn_state));
+        }
         return ggml_cont(ctx0, ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
                 i*rnn_state->nb[1] + off*ggml_element_size(rnn_state)));
     };
@@ -347,7 +352,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
-        cat = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
+        ggml_tensor * base_0 = ggml_view_2d(ctx0, base, n_vocab, n_blocks,
+                n_blocks == 1 ? base->nb[1] : base_stride, 0);
+        cat = (n_blocks > 1) ? ggml_cont(ctx0, base_0) : base_0;
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
@@ -371,14 +378,20 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
 
             ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
-                                                  (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
-            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), ggml_cont(ctx0, hidden_i), 0);
+                                                  n_blocks == 1 ? hidden->nb[1] : (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
+            if (n_blocks > 1) {
+                hidden_i = ggml_cont(ctx0, hidden_i);
+            }
+            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), hidden_i, 0);
             if (f_rnn) {
                 joint = ggml_concat(ctx0, joint, f_rnn, 0);
             }
             joint = ggml_add(ctx0, g.build_lora_mm(model.dspark_joint_proj, joint), model.dspark_joint_proj_b); // [3R, n_blocks]
 
             const auto chunk = [&](int64_t k) {
+                if (n_blocks == 1) {
+                    return ggml_view_2d(ctx0, joint, rank, 1, (size_t) rank * ggml_element_size(joint), k*rank*ggml_element_size(joint));
+                }
                 return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, n_blocks, joint->nb[1], k*rank*ggml_element_size(joint)));
             };
             ggml_tensor * gate = ggml_sigmoid(ctx0, chunk(0));
@@ -417,8 +430,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             ggml_tensor * conf_inp   = res->t_embd; // [n_embd, n_tok]
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
-                                                    (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
-            ggml_tensor * feat = ggml_concat(ctx0, ggml_cont(ctx0, conf_inp_i), markov, 0);
+                                                    n_blocks == 1 ? conf_inp->nb[1] : (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
+            if (n_blocks > 1) {
+                conf_inp_i = ggml_cont(ctx0, conf_inp_i);
+            }
+            ggml_tensor * feat = ggml_concat(ctx0, conf_inp_i, markov, 0);
             ggml_tensor * conf = g.build_lora_mm(model.dspark_conf_proj, feat);
             if (model.dspark_conf_proj_b) {
                 conf = ggml_add(ctx0, conf, model.dspark_conf_proj_b);
@@ -437,22 +453,32 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     }
 
     if (cat_draw) {
-        // position-major like cat; restore ubatch block-major order
-        ggml_tensor * draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
-        draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
-        res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
+        // position-major like cat; restore ubatch block-major order (identity when n_blocks == 1)
+        if (n_blocks == 1) {
+            res->t_h_nextn = cat_draw;
+        } else {
+            ggml_tensor * draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
+            draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
+            res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
+        }
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
 
-    // cat is position-major; restore ubatch block-major order
-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+    // cat is position-major; restore ubatch block-major order (identity when n_blocks == 1: skips 8+ MiB logits copy)
+    ggml_tensor * out = cat;
+    if (n_blocks > 1) {
+        out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
+        out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+        out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+    }
 
     if (has_conf) {
-        ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
-        conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
-        conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
+        ggml_tensor * conf = cat_conf;
+        if (n_blocks > 1) {
+            conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
+            conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
+            conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
+        }
 
         // note: broadcast the [1, n_tok] confidences to n_embd-wide rows to be able to reuse `llama_get_embeddings_nextn`
         conf = ggml_repeat(ctx0, conf, res->t_embd);

@@ -1306,6 +1306,7 @@ void process_shaders() {
 #endif
     // arifi v1.3.1: clean-room MITNC-1.0 native Vulkan EXL3 (GGML_TYPE_EXL3 = 203: EXL3-KFC mul1 + EXL3-INT8 mul24)
     string_to_spv("exl3_get_rows",                       "exl3_get_rows.comp",       {});
+    string_to_spv("exl3_get_rows_shfl",                  "exl3_get_rows.comp",       {{"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_had128",                         "exl3_had128.comp",         {});
     string_to_spv("exl3_had128_shfl",                    "exl3_had128.comp",         {{"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_had128_f16",                     "exl3_had128.comp",         {{"OUTPUT_F16", "1"}});

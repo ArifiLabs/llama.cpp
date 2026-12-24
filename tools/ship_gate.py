@@ -265,14 +265,38 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     rq_path = PARENT_ROOT / "bench-ledger" / "catalog" / "rd-queue.json"
     notes: list[str] = []
     if rq_path.exists():
-        rq = json.loads(rq_path.read_text(encoding="utf-8"))
+        rq_raw = rq_path.read_text(encoding="utf-8")
+        rq = json.loads(rq_raw)
         items = rq.get("items", [])
         valid_st = {"ACTIVE", "QUEUED", "SHIPPED", "WATCHLIST", "DEFERRED", "REJECTED"}
         bad = [i.get("id", "?") for i in items if i.get("status") not in valid_st or not i.get("title")]
         if bad or len(items) < 10:
             return False, f"rd-queue.json invalid (items={len(items)}, bad={bad})"
         n_open = sum(1 for i in items if i.get("status") in ("ACTIVE", "QUEUED"))
-        notes.append(f"rd-queue({len(items)} total, {n_open} open)")
+        # Zero-miss backlog/drop ratchet: every arXiv ID in RD-BACKLOG + x-drops MUST have a disposition in rd-queue.json,
+        # and zero X drops in x-drops-read-later.md may remain unreviewed "(queued by President...".
+        rd_md = PARENT_ROOT / "docs" / "RD-BACKLOG-AND-DROPS.md"
+        xd_md = PARENT_ROOT / "docs" / "research" / "x-drops-read-later.md"
+        if rd_md.exists():
+            arx_re = re.compile(r"arXiv[:\s/]+(\d{4}\.\d{4,5})", re.IGNORECASE)
+            rq_arx = set(arx_re.findall(rq_raw))
+            src_txt = rd_md.read_text(encoding="utf-8", errors="replace")
+            if xd_md.exists():
+                xd_txt = xd_md.read_text(encoding="utf-8", errors="replace")
+                src_txt += "\n" + xd_txt
+                untouched = [ln.strip() for ln in xd_txt.splitlines() if "(queued by President" in ln and "REVIEWED" not in ln]
+                if untouched:
+                    return False, f"x-drops-read-later.md has {len(untouched)} unreviewed X drop(s): {untouched[0][:90]}"
+            missing_arx = sorted(set(arx_re.findall(src_txt)) - rq_arx)
+            if missing_arx:
+                return False, f"{len(missing_arx)} arXiv ID(s) in RD-BACKLOG/x-drops missing from rd-queue.json: {', '.join(missing_arx[:8])}"
+            notes.append(f"rd-queue({len(items)} total, {n_open} open, 0 missed arXiv/X-drops)")
+        else:
+            notes.append(f"rd-queue({len(items)} total, {n_open} open)")
+        ckpt_script = PARENT_ROOT / "scripts" / "kv_checkpoint_bench.py"
+        if not ckpt_script.exists():
+            return False, "scripts/kv_checkpoint_bench.py missing (NVMe KV+RS checkpoint runner)"
+        notes.append("kv-ckpt OK")
 
     db_script = PARENT_ROOT / "scripts" / "arifi_bench_db.py"
     if (PARENT_ROOT / "bench-ledger").exists():

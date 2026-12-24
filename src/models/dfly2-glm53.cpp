@@ -416,7 +416,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
         ggml_set_input(inp_h_prev);
         raw_inp->add_f32(inp_h_prev, is_reserve ? nullptr : dfly_step->h_prev, (size_t) n_embd);
 
-        ggml_tensor * anchor_emb = ggml_cont(ctx0, ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0));
+        ggml_tensor * anchor_emb = ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0);
         ggml_tensor * en = build_norm(anchor_emb, model.dfly_mtp_enorm, nullptr, LLM_NORM_RMS, -1);
         ggml_tensor * hn = build_norm(inp_h_prev, model.dfly_mtp_hnorm, nullptr, LLM_NORM_RMS, -1);
         ggml_tensor * cat = ggml_concat(ctx0, en, hn, 0); // [2*n_embd, 1]
@@ -579,7 +579,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
     // =========================================================================
     const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
 
-    ggml_tensor * e_anchor = ggml_cont(ctx0, ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0));
+    ggml_tensor * e_anchor = ggml_view_2d(ctx0, raw_emb, n_embd, 1, raw_emb->nb[1], 0);
     ggml_tensor * h_norm_all = build_norm(out_h, model.dfly_hc_hnorm, nullptr, LLM_NORM_RMS, -1); // [n_embd, n_tokens]
 
     // Precompute shared context K/V and transposed rel_bias ONCE for all slots 1..n_draft
@@ -601,7 +601,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
     // Optional batched base lm_head + top-K candidate selection (1 batched GEMM instead of n_draft matvecs)
     ggml_tensor * top_cand_ids = nullptr; // [topk_lm, n_draft] I32
     if (topk_lm > 0 && topk_lm < (int32_t) n_vocab) {
-        ggml_tensor * h_tail = ggml_cont(ctx0, ggml_view_2d(ctx0, out_h, n_embd, n_draft, out_h->nb[1], out_h->nb[1]));
+        ggml_tensor * h_tail = ggml_view_2d(ctx0, out_h, n_embd, n_draft, out_h->nb[1], out_h->nb[1]);
         ggml_tensor * base_logits = build_lora_mm(lm_head, h_tail); // [n_vocab_w, n_draft]
         if (!model.d2t && base_logits->ne[0] > n_vocab) {
             base_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, base_logits, n_vocab, n_draft, base_logits->nb[1], 0));
@@ -614,7 +614,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
     // Slot 0: anchor block key blk_k[0]
     ggml_tensor * blk_all = nullptr;
     if (model.dfly_hc_attn_kv_in) {
-        ggml_tensor * h0_norm = ggml_cont(ctx0, ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], 0));
+        ggml_tensor * h0_norm = ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], 0);
         ggml_tensor * inp0    = ggml_concat(ctx0, h0_norm, e_anchor_norm, 0);
         blk_all = build_norm(build_lora_mm(model.dfly_hc_attn_kv_in, inp0), model.dfly_hc_attn_kv_a_norm, nullptr, LLM_NORM_RMS, -1); // [kv_lora, 1]
     }
@@ -624,8 +624,8 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
     ggml_tensor * draft_probs = nullptr;
 
     for (int32_t j = 1; j <= n_draft; ++j) {
-        ggml_tensor * h_j      = ggml_cont(ctx0, ggml_view_2d(ctx0, out_h,      n_embd, 1, out_h->nb[1],      (size_t) j * out_h->nb[1]));
-        ggml_tensor * h_j_norm = ggml_cont(ctx0, ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], (size_t) j * h_norm_all->nb[1]));
+        ggml_tensor * h_j      = ggml_view_2d(ctx0, out_h,      n_embd, 1, out_h->nb[1],      (size_t) j * out_h->nb[1]);
+        ggml_tensor * h_j_norm = ggml_view_2d(ctx0, h_norm_all, n_embd, 1, h_norm_all->nb[1], (size_t) j * h_norm_all->nb[1]);
 
         ggml_tensor * e_j_norm = nullptr;
         if (j == 1) {
@@ -718,7 +718,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
         ggml_tensor * prob_j = nullptr;
         if (top_cand_ids != nullptr) {
             // Fast top-K candidate rerank: gather only `topk_lm` rows of lm_head -> dot with h_corr -> GPU argmax (+ optional top-1 prob)
-            ggml_tensor * cand_ids   = ggml_cont(ctx0, ggml_view_1d(ctx0, top_cand_ids, topk_lm, (size_t) (j - 1) * top_cand_ids->nb[1]));
+            ggml_tensor * cand_ids   = ggml_view_1d(ctx0, top_cand_ids, topk_lm, (size_t) (j - 1) * top_cand_ids->nb[1]);
             ggml_tensor * w_sub      = ggml_get_rows(ctx0, lm_head, cand_ids); // [n_embd, topk_lm] F32
             ggml_tensor * sub_logits = ggml_mul_mat(ctx0, w_sub, h_corr);      // [topk_lm, 1] F32
             ggml_tensor * best_local = ggml_argmax(ctx0, sub_logits);          // [1] I32
@@ -731,7 +731,7 @@ llama_model_dflash::graph_dfly2_glm53::graph_dfly2_glm53(const llm_graph_params 
         } else {
             ggml_tensor * logits = build_lora_mm(lm_head, h_corr); // [n_vocab_w, 1]
             if (!model.d2t && logits->ne[0] > n_vocab) {
-                logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, n_vocab, 1, logits->nb[1], 0));
+                logits = ggml_view_2d(ctx0, logits, n_vocab, 1, (size_t) n_vocab * ggml_element_size(logits), 0);
             }
             tok_j = ggml_argmax(ctx0, logits); // [1] I32
             if (need_probs) {

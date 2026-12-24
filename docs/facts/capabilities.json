@@ -222,6 +222,37 @@
           "target": "llama-server",
           "args": ["--help"],
           "expect_regex": "--slim-trunk"
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "llama-server",
+          "args": ["--help"],
+          "expect_regex": "--cache-disk-dir"
+        }
+      ]
+    },
+    {
+      "id": "nvme-kv-rs-checkpoints-and-akvc",
+      "area": "L3/L5 Persistent NVMe KV & Recurrent State",
+      "user_promise": "Persist full KV + recurrent-state (GDN/Mamba) + speculative checkpoints to NVMe via crash-safe async FIFO --cache-disk-dir (.akvc) and 5-second llama_state_seq_save_file/load_file checkpoints (scripts/kv_checkpoint_bench.py + abba_bench.py --ckpt) so 32K-1M benches and multi-turn agents never re-prefill from scratch.",
+      "requirements": {
+        "async_fifo_disk_save": true,
+        "fingerprint_64bit_isolation": true,
+        "recurrent_state_included": true
+      },
+      "owner_files": [
+        "tools/server/server-context.cpp",
+        "src/llama-context.cpp",
+        "common/arg.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "llama-server",
+          "args": ["--help"],
+          "expect_regex": "--cache-disk-dir"
         }
       ]
     },

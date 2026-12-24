@@ -5400,6 +5400,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                             create_cs(ce, 1, 4u, 1u);
                             create_cs(ce, 2, 4u, 1u);
                         }
+                        // ArifiLabs v1.3.1: Q4_K/Q5_K/IQ4_XS width 4 long-K (kc=2, k>8192) single-SG rows=1 kills VGPR spill (-13..-29% on k=17408/25600).
+                        if ((ce.type == GGML_TYPE_Q4_K || ce.type == GGML_TYPE_Q5_K || ce.type == GGML_TYPE_IQ4_XS) && i == 3 && is_rdna3_or_4) {
+                            create_cs(ce, 2, 4u, 1u);
+                        }
                         // Row 81: Q4_K width 5 (c=5, 4 rows when k <= 8192, 2 rows when k > 8192).
                         if (ce.type == GGML_TYPE_Q4_K && i == 4) {
                             create_cs(ce, 0, 5u, 4u);
@@ -6442,9 +6446,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool exl3_wide =
             device->properties.limits.maxComputeWorkGroupInvocations >= 512u &&
             device->properties.limits.maxComputeWorkGroupSize[1] >= 4u;
-        ggml_vk_create_pipeline(device, device->pipeline_exl3_get_rows, "exl3_get_rows",
-                                exl3_get_rows_len, exl3_get_rows_data, "main", 3,
-                                sizeof(vk_op_exl3_get_rows_push_constants), {1, 1, 1}, {}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_exl3_get_rows,
+                                exl3_had_shfl ? "exl3_get_rows_shfl" : "exl3_get_rows",
+                                exl3_had_shfl ? exl3_get_rows_shfl_len : exl3_get_rows_len,
+                                exl3_had_shfl ? exl3_get_rows_shfl_data : exl3_get_rows_data,
+                                "main", 3, sizeof(vk_op_exl3_get_rows_push_constants), {1, 1, 1}, {}, 1, true, exl3_had_shfl);
         ggml_vk_create_pipeline(device, device->pipeline_exl3_had128,
                                 exl3_had_shfl ? "exl3_had128_shfl" : "exl3_had128",
                                 exl3_had_shfl ? exl3_had128_shfl_len : exl3_had128_len,
@@ -10180,6 +10186,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         // For k>=1024 at n>=5, cross-subgroup column-split (cs) avoids RDNA3.5 VGPR spill and wins by 7..68%
         // (fixing Q125 n=6 Q4_K/Q5_K spill from v1.2.7 while unlocking +14.1% on Qwen3.8-27B IQ3_S at n<=4).
         if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP) {
+            static const uint32_t dsub_max_k = [] {
+                const char * e = getenv("GGML_ARIFI_DENSE_SUB_MAX_K");
+                return (e && *e) ? (uint32_t) std::max(0, atoi(e)) : 3584u;
+            }();
             static const uint32_t dsub_max_n_widek = [] {
                 const char * e = getenv("GGML_ARIFI_DENSE_SUB_WIDEK_MAX_N");
                 return (e && *e) ? (uint32_t) std::max(0, atoi(e)) : 4u;
@@ -10194,9 +10204,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             }();
             const bool is_sub4_iq = (a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ3_XXS ||
                                      a_type == GGML_TYPE_IQ2_S  || a_type == GGML_TYPE_IQ2_XS || a_type == GGML_TYPE_IQ2_XXS);
+            const uint32_t eff_sub_max_k = (is_sub4_iq && dsub_iq_max_k > 0u) ? dsub_iq_max_k : dsub_max_k;
             const bool sub_n_ok = is_sub4_iq
-                ? ((num_cols <= dsub_iq_max_n) && (dsub_iq_max_k == 0u || k <= dsub_iq_max_k))
-                : (k < 1024u || num_cols <= dsub_max_n_widek);
+                ? ((num_cols <= dsub_iq_max_n) && (eff_sub_max_k == 0u || k <= eff_sub_max_k))
+                : ((k < 1024u || num_cols <= dsub_max_n_widek) && (eff_sub_max_k == 0u || k <= eff_sub_max_k));
             if (sub_n_ok) {
                 if (k <= 512u && ctx->device->pipeline_mul_mat_vec_q8_1_sub16[a_type][num_cols - 1]) {
                     return ctx->device->pipeline_mul_mat_vec_q8_1_sub16[a_type][num_cols - 1];
@@ -10207,10 +10218,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             }
         }
         // arifi lane-310 + v1.2.5: cross-subgroup column-split twin (opt-out: GGML_ARIFI_CSPLIT=0).
-        // Row 80: Q4_K n=4 only on measured winning m >= 6144 and k <= 8192.
+        // Row 80: Q4_K n=4 skips csplit for m < 6144 at k <= 8192; k > 8192 (kc=2) uses single-SG r=1 to avoid VGPR spill.
         // Q8_0 n=8 short-K (kc=0): 1024 <= k < 4096 and 512 <= m <= 32768 (eliminates n=8 spill on DFlash2).
         if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP &&
-            !(a_type == GGML_TYPE_Q4_K && num_cols == 4 && m < 6144)) {
+            !(a_type == GGML_TYPE_Q4_K && num_cols == 4 && m < 6144 && k <= 8192u)) {
             const int kc = (k > 8192u) ? 2 : (k >= 4096u ? 1 : 0);
             const bool allow_kc0 = (kc != 0) ||
                 (num_cols <= 4) ||
@@ -12260,12 +12271,17 @@ static void ggml_vk_mul_mat_vec_q_f16_tensors(
             ((src0->type == GGML_TYPE_Q6_K && ne20 < 4096 && ne00 >= 1024) || (src0->type != GGML_TYPE_Q6_K && ne20 <= 8192 && ne00 >= 1024))) {
             gu_wg = DMMV_WG_SIZE_LARGE;
         }
+        static const uint32_t gu_sub_max_k = [] {
+            const char * e = getenv("GGML_ARIFI_DENSE_SUB_MAX_K");
+            return (e && *e) ? (uint32_t) std::max(0, atoi(e)) : 3584u;
+        }();
         const bool gu_sub_n_ok = (ne11 <= 4u) &&
             !((src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS) && ne11 > 3u);
         if (gu_wg == DMMV_WG_SIZE_SUBGROUP && gu_sub_n_ok && ne00 <= 512 &&
             ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub16[src0->type][ne11 - 1]) {
             dmmv = ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub16[src0->type][ne11 - 1];
-        } else if (gu_wg == DMMV_WG_SIZE_SUBGROUP && gu_sub_n_ok && (ne00 <= 1024 || (ne00 % 2048) != 0) &&
+        } else if (gu_wg == DMMV_WG_SIZE_SUBGROUP && gu_sub_n_ok && (gu_sub_max_k == 0u || ne00 <= gu_sub_max_k) &&
+            (ne00 <= 1024 || (ne00 % 2048) != 0) &&
             ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub32[src0->type][ne11 - 1]) {
             dmmv = ctx->device->pipeline_mul_mat_vec_gu_q8_1_sub32[src0->type][ne11 - 1];
         } else {
@@ -25101,9 +25117,9 @@ static int ggml_vk_can_fuse_gate_up_swiglu(const ggml_backend_vk_context * ctx, 
             return 0;
         }
         const bool shared_b_pre  = ggml_vk_exl3_suh_shared(gate_w, up_w);
-        // Distinct-suh EXL3 wins cleanly at N=1 (0.5 KiB LDS, +1.6% bit-exact) while N=2..8 fits in 4 MB L2;
-        // shared-B FITQ cuts had128_q8 dispatches in half across N=1..8!
-        const uint32_t exl3_gu_max_n = (exl3_gu_max_n_env > 0) ? (uint32_t) exl3_gu_max_n_env : (shared_b_pre ? 8u : 1u);
+        // Distinct-suh EXL3 wins cleanly across N=1..4 (+3.4% pp2, +1.8% pp3, +2.9% pp4, exact 0.0000 PPL)
+        // before unfused CM1_I8 WMMA takes over at N>=5; shared-B FITQ cuts had128_q8 dispatches across N=1..8.
+        const uint32_t exl3_gu_max_n = (exl3_gu_max_n_env > 0) ? (uint32_t) exl3_gu_max_n_env : (shared_b_pre ? 8u : 4u);
         const uint64_t N = src1->ne[1];
         const uint64_t M = gate_w->ne[1];
         if (N == 0 || N > exl3_gu_max_n || M < 2048u) {

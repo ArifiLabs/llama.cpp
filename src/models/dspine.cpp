@@ -42,6 +42,9 @@ void llama_model_dflash::load_tensors_dspine() {
 
 // anchor (token 0) of every block
 static ggml_tensor * dspine_anchor_ids(llm_graph_context & g, ggml_tensor * tokens, int64_t block, int64_t n_blocks) {
+    if (n_blocks == 1) {
+        return ggml_view_1d(g.ctx0, tokens, 1, 0);
+    }
     return ggml_cont_1d(g.ctx0, ggml_view_2d(g.ctx0, tokens, 1, n_blocks, block * tokens->nb[0], 0), n_blocks);
 }
 
@@ -77,8 +80,11 @@ ggml_tensor * llama_model_dflash::build_dspine_write(llm_graph_context & g, cons
     anchor_codes = ggml_scale(ctx0, ggml_reshape_3d(ctx0, anchor_codes, code, 1, n_blocks), sqrtf((float) code));
 
     codes = ggml_reshape_3d(ctx0, codes, code, block, n_blocks);
-    codes = ggml_concat(ctx0, anchor_codes,
-            ggml_cont(ctx0, ggml_view_3d(ctx0, codes, code, block - 1, n_blocks, codes->nb[1], codes->nb[2], codes->nb[1])), 1);
+    ggml_tensor * tail_codes = ggml_view_3d(ctx0, codes, code, block - 1, n_blocks, codes->nb[1], codes->nb[2], codes->nb[1]);
+    if (n_blocks > 1) {
+        tail_codes = ggml_cont(ctx0, tail_codes);
+    }
+    codes = ggml_concat(ctx0, anchor_codes, tail_codes, 1);
     codes = ggml_reshape_2d(ctx0, codes, code, n_tokens);
 
     ggml_tensor * q = ggml_reshape_3d(ctx0, g.build_lora_mm(model.dspine_gate,      codes), rank, block, n_blocks);
@@ -127,11 +133,20 @@ static void build_dspine_lattice(llm_graph_context & g, const llama_model & mode
         return;
     }
 
-    // rows 1..block-1 of every block, with a broadcast candidate dim: [ne0, 1, n_pos, n_blocks]
-    const auto pos_rows = [&](ggml_tensor * t) {
+    // rows pos_beg..pos_beg+pos_cnt-1 of every block, with a broadcast candidate dim: [ne0, 1, pos_cnt, n_blocks]
+    const auto pos_rows = [&](ggml_tensor * t, int64_t pos_beg, int64_t pos_cnt) {
+        if (n_blocks == 1) {
+            ggml_tensor * v = ggml_view_2d(ctx0, t, t->ne[0], pos_cnt, t->nb[1], (size_t) pos_beg * t->nb[1]);
+            return ggml_reshape_4d(ctx0, v, t->ne[0], 1, pos_cnt, 1);
+        }
         ggml_tensor * t3 = ggml_reshape_3d(ctx0, t, t->ne[0], block, n_blocks);
-        t3 = ggml_cont(ctx0, ggml_view_3d(ctx0, t3, t->ne[0], n_pos, n_blocks, t3->nb[1], t3->nb[2], t3->nb[1]));
-        return ggml_reshape_4d(ctx0, t3, t->ne[0], 1, n_pos, n_blocks);
+        t3 = ggml_cont(ctx0, ggml_view_3d(ctx0, t3, t->ne[0], pos_cnt, n_blocks, t3->nb[1], t3->nb[2], (size_t) pos_beg * t3->nb[1]));
+        return ggml_reshape_4d(ctx0, t3, t->ne[0], 1, pos_cnt, n_blocks);
+    };
+
+    const auto slice_pred = [&](ggml_tensor * t, int64_t beg, int64_t cnt) {
+        ggml_tensor * v = ggml_view_3d(ctx0, t, t->ne[0], cnt, n_blocks, t->nb[1], t->nb[2], (size_t) beg * t->nb[1]);
+        return (n_blocks > 1) ? ggml_cont(ctx0, v) : v;
     };
 
     ggml_tensor * cand_run;
@@ -139,37 +154,91 @@ static void build_dspine_lattice(llm_graph_context & g, const llama_model & mode
         cand_run = ggml_reshape_3d(ctx0, ggml_top_k(ctx0, res->t_logits, top_k), top_k, n_pos, n_blocks);
     } else {
         ggml_tensor * cand = ggml_reshape_3d(ctx0, ggml_top_k(ctx0, res->t_logits, top_k), top_k, block, n_blocks);
-        cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand, top_k, n_pos, n_blocks, cand->nb[1], cand->nb[2], cand->nb[1]));
+        ggml_tensor * cand_v = ggml_view_3d(ctx0, cand, top_k, n_pos, n_blocks, cand->nb[1], cand->nb[2], cand->nb[1]);
+        cand_run = (n_blocks > 1) ? ggml_cont(ctx0, cand_v) : cand_v;
     }
 
-    // exact predecessor codes: the anchor for row 1, the candidates of row t-1 for row t
-    ggml_tensor * pred = ggml_get_rows(ctx0, model.dspine_codebook, dspine_anchor_ids(g, tokens, block, n_blocks));
-    pred = ggml_repeat_4d(ctx0, ggml_reshape_4d(ctx0, pred, code, 1, 1, n_blocks), code, top_k, 1, n_blocks);
-    if (n_pos > 1) {
-        ggml_tensor * prev_ids = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_run, top_k, n_pos - 1, n_blocks, cand_run->nb[1], cand_run->nb[2], 0));
-        ggml_tensor * prev = ggml_get_rows(ctx0, model.dspine_codebook, ggml_reshape_1d(ctx0, prev_ids, top_k * (n_pos - 1) * n_blocks));
-        pred = ggml_concat(ctx0, pred, ggml_reshape_4d(ctx0, prev, code, top_k, n_pos - 1, n_blocks), 2);
+    // Exact predecessor codes without duplicating the single anchor token top_k times:
+    //   pos 1 has 1 predecessor (anchor), positions 2..n_pos have top_k predecessors each.
+    const int64_t n_rest     = n_pos - 1;
+    const int64_t n_pred_tot = 1 + top_k * n_rest;
+
+    ggml_tensor * pred = ggml_reshape_3d(ctx0,
+            ggml_get_rows(ctx0, model.dspine_codebook, dspine_anchor_ids(g, tokens, block, n_blocks)),
+            code, 1, n_blocks);
+    if (n_rest > 0) {
+        ggml_tensor * prev_ids_v = ggml_view_3d(ctx0, cand_run, top_k, n_rest, n_blocks, cand_run->nb[1], cand_run->nb[2], 0);
+        ggml_tensor * prev_ids   = (n_blocks > 1) ? ggml_cont(ctx0, prev_ids_v) : prev_ids_v;
+        ggml_tensor * prev = ggml_get_rows(ctx0, model.dspine_codebook, ggml_reshape_1d(ctx0, prev_ids, top_k * n_rest * n_blocks));
+        pred = ggml_concat(ctx0, pred, ggml_reshape_3d(ctx0, prev, code, top_k * n_rest, n_blocks), 1);
     }
-    pred = ggml_scale(ctx0, ggml_reshape_2d(ctx0, pred, code, top_k * n_pos * n_blocks), sqrtf((float) code));
+    pred = ggml_scale(ctx0, ggml_reshape_2d(ctx0, pred, code, n_pred_tot * n_blocks), sqrtf((float) code));
 
-    ggml_tensor * gp = ggml_reshape_4d(ctx0, g.build_lora_mm(model.dspine_pred_gate, pred), rank, top_k, n_pos, n_blocks);
-    ggml_tensor * pv = ggml_reshape_4d(ctx0, g.build_lora_mm(model.dspine_prev,      pred), rank, top_k, n_pos, n_blocks);
+    ggml_tensor * gp = ggml_reshape_3d(ctx0, g.build_lora_mm(model.dspine_pred_gate, pred), rank, n_pred_tot, n_blocks);
+    ggml_tensor * pv = ggml_reshape_3d(ctx0, g.build_lora_mm(model.dspine_prev,      pred), rank, n_pred_tot, n_blocks);
 
-    ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_add(ctx0, gp, pos_rows(stash.q)), model.dspine_gate_b));
-    ggml_tensor * msg  = ggml_mul(ctx0, gate, pv);
+    ggml_tensor * msg;
+    if (n_rest == 0) {
+        ggml_tensor * q0   = ggml_reshape_3d(ctx0, pos_rows(stash.q, 1, 1), rank, 1, n_blocks);
+        ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_add(ctx0, gp, q0), model.dspine_gate_b));
+        msg = ggml_mul(ctx0, gate, pv);
+    } else {
+        ggml_tensor * q0    = ggml_reshape_3d(ctx0, pos_rows(stash.q, 1, 1), rank, 1, n_blocks);
+        ggml_tensor * gate0 = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_add(ctx0, slice_pred(gp, 0, 1), q0), model.dspine_gate_b));
+        ggml_tensor * msg0  = ggml_mul(ctx0, gate0, slice_pred(pv, 0, 1));
+
+        ggml_tensor * gpr   = ggml_reshape_4d(ctx0, slice_pred(gp, 1, top_k * n_rest), rank, top_k, n_rest, n_blocks);
+        ggml_tensor * pvr   = ggml_reshape_4d(ctx0, slice_pred(pv, 1, top_k * n_rest), rank, top_k, n_rest, n_blocks);
+        ggml_tensor * gater = ggml_sigmoid(ctx0, ggml_add(ctx0, ggml_add(ctx0, gpr, pos_rows(stash.q, 2, n_rest)), model.dspine_gate_b));
+        ggml_tensor * msgr  = ggml_reshape_3d(ctx0, ggml_mul(ctx0, gater, pvr), rank, top_k * n_rest, n_blocks);
+
+        msg = ggml_concat(ctx0, msg0, msgr, 1);
+    }
 
     const auto & last = model.layers[g.n_layer - 1];
-    ggml_tensor * delta = g.build_lora_mm(last.dspine_write, ggml_reshape_2d(ctx0, msg, rank, top_k * n_pos * n_blocks));
-    delta = ggml_reshape_4d(ctx0, delta, n_embd, top_k, n_pos, n_blocks);
+    ggml_tensor * delta = g.build_lora_mm(last.dspine_write, ggml_reshape_2d(ctx0, msg, rank, n_pred_tot * n_blocks));
+    delta = ggml_reshape_3d(ctx0, delta, n_embd, n_pred_tot, n_blocks);
 
-    ggml_tensor * refined = ggml_add(ctx0, ggml_mul(ctx0, delta, pos_rows(stash.rms)), pos_rows(stash.raw));
+    ggml_tensor * refined;
+    if (n_rest == 0) {
+        ggml_tensor * rms0 = ggml_reshape_3d(ctx0, pos_rows(stash.rms, 1, 1), 1,      1, n_blocks);
+        ggml_tensor * raw0 = ggml_reshape_3d(ctx0, pos_rows(stash.raw, 1, 1), n_embd, 1, n_blocks);
+        refined = ggml_add(ctx0, ggml_mul(ctx0, delta, rms0), raw0);
+    } else {
+        ggml_tensor * rms0 = ggml_reshape_3d(ctx0, pos_rows(stash.rms, 1, 1), 1,      1, n_blocks);
+        ggml_tensor * raw0 = ggml_reshape_3d(ctx0, pos_rows(stash.raw, 1, 1), n_embd, 1, n_blocks);
+        ggml_tensor * ref0 = ggml_add(ctx0, ggml_mul(ctx0, slice_pred(delta, 0, 1), rms0), raw0);
+
+        ggml_tensor * dr   = ggml_reshape_4d(ctx0, slice_pred(delta, 1, top_k * n_rest), n_embd, top_k, n_rest, n_blocks);
+        ggml_tensor * refr = ggml_reshape_3d(ctx0,
+                ggml_add(ctx0, ggml_mul(ctx0, dr, pos_rows(stash.rms, 2, n_rest)), pos_rows(stash.raw, 2, n_rest)),
+                n_embd, top_k * n_rest, n_blocks);
+
+        refined = ggml_concat(ctx0, ref0, refr, 1);
+    }
     refined = g.build_norm(refined, model.output_norm, NULL, LLM_NORM_RMS, -1);
     g.cb(refined, "dspine_refined", -1);
 
     // table[k][j]: logit of candidate k after the write with predecessor candidate j
     ggml_tensor * head = ggml_get_rows(ctx0, output, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks));
     head = ggml_reshape_4d(ctx0, head, n_embd, top_k, n_pos, n_blocks);
-    ggml_tensor * table = ggml_mul_mat(ctx0, head, refined);
+
+    ggml_tensor * table;
+    if (n_rest == 0) {
+        ggml_tensor * t0 = ggml_mul_mat(ctx0, head, ggml_reshape_4d(ctx0, refined, n_embd, 1, 1, n_blocks));
+        table = ggml_repeat_4d(ctx0, t0, top_k, top_k, 1, n_blocks);
+    } else {
+        ggml_tensor * head0_v = ggml_view_4d(ctx0, head, n_embd, top_k, 1,      n_blocks, head->nb[1], head->nb[2], head->nb[3], 0);
+        ggml_tensor * headr_v = ggml_view_4d(ctx0, head, n_embd, top_k, n_rest, n_blocks, head->nb[1], head->nb[2], head->nb[3], head->nb[2]);
+        ggml_tensor * head0   = (n_blocks > 1) ? ggml_cont(ctx0, head0_v) : head0_v;
+        ggml_tensor * headr   = (n_blocks > 1) ? ggml_cont(ctx0, headr_v) : headr_v;
+
+        ggml_tensor * t0 = ggml_mul_mat(ctx0, head0, ggml_reshape_4d(ctx0, slice_pred(refined, 0, 1), n_embd, 1, 1, n_blocks));
+        t0 = ggml_repeat_4d(ctx0, t0, top_k, top_k, 1, n_blocks);
+
+        ggml_tensor * tr = ggml_mul_mat(ctx0, headr, ggml_reshape_4d(ctx0, slice_pred(refined, 1, top_k * n_rest), n_embd, top_k, n_rest, n_blocks));
+        table = ggml_concat(ctx0, t0, tr, 2);
+    }
 
     ggml_tensor * row = ggml_concat(ctx0,
             ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
@@ -203,9 +272,13 @@ llama_model_dflash::graph_dspine::graph_dspine(const llm_graph_params & params) 
     const bool slice_scored = block >= 2 && block <= (int64_t) hparams.dflash_block_size &&
             dspine.raw != nullptr && (int64_t) n_outputs <= n_pos * n_blocks;
     if (slice_scored) {
-        ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, block, n_blocks);
-        cur3 = ggml_cont(ctx0, ggml_view_3d(ctx0, cur3, n_embd, n_pos, n_blocks, cur3->nb[1], cur3->nb[2], cur3->nb[1]));
-        cur  = ggml_reshape_2d(ctx0, cur3, n_embd, n_pos * n_blocks);
+        if (n_blocks == 1) {
+            cur = ggml_view_2d(ctx0, cur, n_embd, n_pos, cur->nb[1], cur->nb[1]);
+        } else {
+            ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, block, n_blocks);
+            cur3 = ggml_cont(ctx0, ggml_view_3d(ctx0, cur3, n_embd, n_pos, n_blocks, cur3->nb[1], cur3->nb[2], cur3->nb[1]));
+            cur  = ggml_reshape_2d(ctx0, cur3, n_embd, n_pos * n_blocks);
+        }
     }
 
     build_logits(cur);

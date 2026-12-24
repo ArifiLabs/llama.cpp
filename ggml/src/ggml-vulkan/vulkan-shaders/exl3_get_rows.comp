@@ -8,6 +8,11 @@
 
 #extension GL_EXT_control_flow_attributes : enable
 
+#ifdef USE_SUBGROUP_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly  buffer A { uint  data_src0[]; };
@@ -27,10 +32,12 @@ layout(push_constant) uniform parameter {
     uint dst_nb2; // in floats (dst->nb[3]/4)
 } p;
 
+#define EXL3_R16_IN_SUBGROUP 1
 #include "exl3_common.glsl"
 
-shared float sh_buf[128][16];
-shared float sh_part[8][16];
+// +1 stride padding eliminates 16-way / 8-way LDS bank conflicts on 32-bank GPUs.
+shared float sh_buf[128][17];
+shared float sh_part[8][17];
 shared float sh_had[128];
 
 void main() {
@@ -94,6 +101,28 @@ void main() {
     const uint g_red = tid >> 4;
     const float fbias = is_fitq ? fitq_i8_bias_cb(h.codebook, rate_x2) : 0.0;
 
+    const uint nbits  = 128u * rate_x2;
+    const bool fast_r = (rate_x2 == 4u || rate_x2 == 5u || rate_x2 == 6u || rate_x2 == 7u ||
+                         rate_x2 == 8u || rate_x2 == 10u || rate_x2 == 12u || rate_x2 == 16u);
+    uint wi_lo = 0u, wi_hi = 0u, off_w = 0u;
+    uint wi_tc = 0u, off_tc = 0u;
+    if (!is_fitq && fast_r) {
+        if (tile_wmma) {
+            uint e0 = ((r * 8u + 1u) * rate_x2) >> 1;
+            uint p0 = e0 + nbits - 16u;
+            if (p0 >= nbits) p0 -= nbits;
+            wi_lo = p0 >> 5;
+            off_w = p0 & 31u;
+            wi_hi = exl3_wadd(wi_lo, 2u * rate_x2, nwords);
+        } else {
+            uint e0 = ((tc0 + 1u) * rate_x2) >> 1;
+            uint p0 = e0 + nbits - 16u;
+            if (p0 >= nbits) p0 -= nbits;
+            wi_tc  = p0 >> 5;
+            off_tc = p0 & 31u;
+        }
+    }
+
     for (uint kt_loc = 0u; kt_loc < 8u; ++kt_loc) {
         const uint tb = rtb + (b128 * 8u + kt_loc) * nwords;
         if (is_fitq) {
@@ -108,6 +137,50 @@ void main() {
             sh_buf[tid][ 8] = f0 * sgn; sh_buf[tid][ 9] = f1 * sgn; sh_buf[tid][10] = f2 * sgn; sh_buf[tid][11] = f3 * sgn;
             fitq_unpack4_f32(w3, fbias, f0, f1, f2, f3);
             sh_buf[tid][12] = f0 * sgn; sh_buf[tid][13] = f1 * sgn; sh_buf[tid][14] = f2 * sgn; sh_buf[tid][15] = f3 * sgn;
+        } else if (tile_wmma && fast_r) {
+            uint s0, s1, s2, s3, s4, s5, s6, s7;
+            uint t0, t1, t2, t3, t4, t5, t6, t7;
+            if (rate_x2 == 4u) {
+                exl3_wmma8_r4(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r4(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 5u) {
+                exl3_wmma8_r5(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r5(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 6u) {
+                exl3_wmma8_r6(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r6(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 7u) {
+                exl3_wmma8_r7(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r7(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 8u) {
+                exl3_wmma8_r8(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r8(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 10u) {
+                exl3_wmma8_r10(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r10(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else if (rate_x2 == 12u) {
+                exl3_wmma8_r12(tb, wi_lo, off_w, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r12(tb, wi_hi, off_w, t0, t1, t2, t3, t4, t5, t6, t7);
+            } else {
+                exl3_wmma8_r16(tb, wi_lo, s0, s1, s2, s3, s4, s5, s6, s7);
+                exl3_wmma8_r16(tb, wi_hi, t0, t1, t2, t3, t4, t5, t6, t7);
+            }
+            sh_buf[tid][ 0] = exl3_decode_f32(s0, h.codebook) * sgn;
+            sh_buf[tid][ 1] = exl3_decode_f32(s1, h.codebook) * sgn;
+            sh_buf[tid][ 2] = exl3_decode_f32(s2, h.codebook) * sgn;
+            sh_buf[tid][ 3] = exl3_decode_f32(s3, h.codebook) * sgn;
+            sh_buf[tid][ 4] = exl3_decode_f32(s4, h.codebook) * sgn;
+            sh_buf[tid][ 5] = exl3_decode_f32(s5, h.codebook) * sgn;
+            sh_buf[tid][ 6] = exl3_decode_f32(s6, h.codebook) * sgn;
+            sh_buf[tid][ 7] = exl3_decode_f32(s7, h.codebook) * sgn;
+            sh_buf[tid][ 8] = exl3_decode_f32(t0, h.codebook) * sgn;
+            sh_buf[tid][ 9] = exl3_decode_f32(t1, h.codebook) * sgn;
+            sh_buf[tid][10] = exl3_decode_f32(t2, h.codebook) * sgn;
+            sh_buf[tid][11] = exl3_decode_f32(t3, h.codebook) * sgn;
+            sh_buf[tid][12] = exl3_decode_f32(t4, h.codebook) * sgn;
+            sh_buf[tid][13] = exl3_decode_f32(t5, h.codebook) * sgn;
+            sh_buf[tid][14] = exl3_decode_f32(t6, h.codebook) * sgn;
+            sh_buf[tid][15] = exl3_decode_f32(t7, h.codebook) * sgn;
         } else if (tile_wmma) {
             const uint t_lo = r * 8u;
             const uint t_hi = 128u + r * 8u;
@@ -115,6 +188,41 @@ void main() {
                 sh_buf[tid][k]      = exl3_decode_f32(exl3_extract_state_global(tb, t_lo + k, rate_x2), h.codebook) * sgn;
                 sh_buf[tid][k + 8u] = exl3_decode_f32(exl3_extract_state_global(tb, t_hi + k, rate_x2), h.codebook) * sgn;
             }
+        } else if (fast_r) {
+            uint a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3;
+            if (rate_x2 == 4u) {
+                exl3_tc16_r4(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 5u) {
+                exl3_tc16_r5(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 6u) {
+                exl3_tc16_r6(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 7u) {
+                exl3_tc16_r7(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 8u) {
+                exl3_tc16_r8(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 10u) {
+                exl3_tc16_r10(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else if (rate_x2 == 12u) {
+                exl3_tc16_r12(tb, wi_tc, off_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            } else {
+                exl3_tc16_r16(tb, wi_tc, a0, a1, a2, a3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3);
+            }
+            sh_buf[tid][ 0] = exl3_decode_f32(a0, h.codebook) * sgn;
+            sh_buf[tid][ 1] = exl3_decode_f32(a1, h.codebook) * sgn;
+            sh_buf[tid][ 8] = exl3_decode_f32(a2, h.codebook) * sgn;
+            sh_buf[tid][ 9] = exl3_decode_f32(a3, h.codebook) * sgn;
+            sh_buf[tid][ 2] = exl3_decode_f32(c0, h.codebook) * sgn;
+            sh_buf[tid][ 3] = exl3_decode_f32(c1, h.codebook) * sgn;
+            sh_buf[tid][10] = exl3_decode_f32(c2, h.codebook) * sgn;
+            sh_buf[tid][11] = exl3_decode_f32(c3, h.codebook) * sgn;
+            sh_buf[tid][ 4] = exl3_decode_f32(d0, h.codebook) * sgn;
+            sh_buf[tid][ 5] = exl3_decode_f32(d1, h.codebook) * sgn;
+            sh_buf[tid][12] = exl3_decode_f32(d2, h.codebook) * sgn;
+            sh_buf[tid][13] = exl3_decode_f32(d3, h.codebook) * sgn;
+            sh_buf[tid][ 6] = exl3_decode_f32(e0, h.codebook) * sgn;
+            sh_buf[tid][ 7] = exl3_decode_f32(e1, h.codebook) * sgn;
+            sh_buf[tid][14] = exl3_decode_f32(e2, h.codebook) * sgn;
+            sh_buf[tid][15] = exl3_decode_f32(e3, h.codebook) * sgn;
         } else {
             sh_buf[tid][0]  = exl3_decode_f32(exl3_extract_state_global(tb, tc0 +  0u, rate_x2), h.codebook) * sgn;
             sh_buf[tid][1]  = exl3_decode_f32(exl3_extract_state_global(tb, tc0 +  1u, rate_x2), h.codebook) * sgn;
@@ -149,10 +257,31 @@ void main() {
             }
             sh_had[kt_loc * 16u + tid] = tot;
         }
-        barrier();
     }
+    barrier();
 
+    float v = sh_had[tid];
     if (rot_in > 1u) {
+#ifdef USE_SUBGROUP_SHUFFLE
+        for (uint d = 1u; d < rot_in && d < gl_SubgroupSize; d <<= 1) {
+            float b = subgroupShuffleXor(v, d);
+            v = ((tid & d) == 0u) ? (v + b) : (b - v);
+        }
+        if (rot_in > gl_SubgroupSize) {
+            sh_had[tid] = v;
+            barrier();
+            for (uint d = gl_SubgroupSize; d < (rot_in >> 1); d <<= 1) {
+                float a = sh_had[tid];
+                float b = sh_had[tid ^ d];
+                barrier();
+                sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+                barrier();
+            }
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ (rot_in >> 1)];
+            v = ((tid & (rot_in >> 1)) == 0u) ? (a + b) : (b - a);
+        }
+#else
         for (uint d = 1u; d < rot_in; d <<= 1) {
             float a = sh_had[tid];
             float b = sh_had[tid ^ d];
@@ -160,10 +289,12 @@ void main() {
             sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
             barrier();
         }
+        v = sh_had[tid];
+#endif
     }
 
     if (col_g < p.cols) {
-        float v = sh_had[tid] * ((rot_in > 1u) ? exl3_had_scale(rot_in) : 1.0);
+        v *= ((rot_in > 1u) ? exl3_had_scale(rot_in) : 1.0);
         if (has_suh) {
             v *= exl3_load_fp16(h.suh_u32, col_g);
         }

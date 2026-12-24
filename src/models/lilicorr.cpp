@@ -74,7 +74,7 @@ void llama_model_dflash::load_tensors_lilicorr() {
 }
 
 static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model,
-        ggml_tensor * tok_embd, ggml_tensor * anchors) {
+        ggml_tensor * tok_embd, ggml_tensor * anchors, bool logits_scored_only) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -87,7 +87,6 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     const int64_t heads    = hparams.lilicorr_num_heads;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     GGML_ASSERT(anchors && tok_embd);
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
@@ -98,24 +97,34 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     const int64_t factor_dim = model.lilicorr_out_head->ne[1];
     GGML_ASSERT(tokens_per_block == block_size);
 
+    const int64_t n_logit_rows = logits_scored_only ? (slots * n_blocks) : n_tokens;
+    GGML_ASSERT(res->t_logits->ne[1] == n_logit_rows);
+
     ggml_tensor * candidates = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_logit_rows);
     ggml_tensor * candidate_logits = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_logit_rows);
     // Rank features and embeddings require candidates in descending logit order.
     ggml_tensor * order = ggml_argsort(ctx0, candidate_logits, GGML_SORT_ORDER_DESC);
-    ggml_tensor * candidate_rows = ggml_reshape_3d(ctx0, candidates, 1, top_k, n_tokens);
-    candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, candidate_rows, order), top_k, n_tokens);
-    ggml_tensor * prob_rows   = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, res->t_logits), 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * candidate_rows = ggml_reshape_3d(ctx0, candidates, 1, top_k, n_logit_rows);
+    candidates = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, candidate_rows, order), top_k, n_logit_rows);
+    ggml_tensor * prob_rows   = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, res->t_logits), 1, res->t_logits->ne[0], n_logit_rows);
     ggml_tensor * probs       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, prob_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, prob_rows, candidates), top_k, n_logit_rows);
 
-    ggml_tensor * cand_run  = ggml_reshape_3d(ctx0, candidates, top_k, n_tokens / n_blocks, n_blocks);
-    ggml_tensor * probs_run = ggml_reshape_3d(ctx0, probs,      top_k, n_tokens / n_blocks, n_blocks);
-    cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_run, top_k, slots, n_blocks,
-            cand_run->nb[1], cand_run->nb[2], cand_run->nb[1]));
-    probs_run = ggml_cont(ctx0, ggml_view_3d(ctx0, probs_run, top_k, slots, n_blocks,
-            probs_run->nb[1], probs_run->nb[2], probs_run->nb[1]));
+    ggml_tensor * cand_run;
+    ggml_tensor * probs_run;
+    if (logits_scored_only) {
+        cand_run  = ggml_reshape_3d(ctx0, candidates, top_k, slots, n_blocks);
+        probs_run = ggml_reshape_3d(ctx0, probs,      top_k, slots, n_blocks);
+    } else {
+        ggml_tensor * cand_3d  = ggml_reshape_3d(ctx0, candidates, top_k, block_size, n_blocks);
+        ggml_tensor * probs_3d = ggml_reshape_3d(ctx0, probs,      top_k, block_size, n_blocks);
+        ggml_tensor * cand_v   = ggml_view_3d(ctx0, cand_3d,  top_k, slots, n_blocks, cand_3d->nb[1],  cand_3d->nb[2],  cand_3d->nb[1]);
+        ggml_tensor * probs_v  = ggml_view_3d(ctx0, probs_3d, top_k, slots, n_blocks, probs_3d->nb[1], probs_3d->nb[2], probs_3d->nb[1]);
+        cand_run  = (n_blocks > 1) ? ggml_cont(ctx0, cand_v)  : cand_v;
+        probs_run = (n_blocks > 1) ? ggml_cont(ctx0, probs_v) : probs_v;
+    }
 
     ggml_tensor * lp = ggml_log(ctx0, probs_run);
     ggml_tensor * lp_blk = ggml_reshape_3d(ctx0, lp, top_k, slots, n_blocks);
@@ -137,10 +146,17 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     ggml_tensor * embeds = ggml_get_rows(ctx0, tok_embd, ggml_reshape_1d(ctx0, cand_run, nodes * n_blocks));
     ggml_tensor * token_states = n_embd == hidden ? embeds : ggml_add(ctx0, g.build_lora_mm(model.lilicorr_token_proj, embeds), model.lilicorr_token_proj_b);
 
-    ggml_tensor * pass_blk = ggml_reshape_3d(ctx0, res->t_embd, n_embd, block_size, n_blocks);
-    ggml_tensor * passes = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, pass_blk, n_embd, slots, n_blocks,
-                pass_blk->nb[1], pass_blk->nb[2], pass_blk->nb[1])),
-            n_embd, slots * n_blocks);
+    ggml_tensor * passes;
+    if (logits_scored_only) {
+        passes = res->t_embd;
+    } else if (n_blocks == 1) {
+        passes = ggml_view_2d(ctx0, res->t_embd, n_embd, slots, res->t_embd->nb[1], res->t_embd->nb[1]);
+    } else {
+        ggml_tensor * pass_blk = ggml_reshape_3d(ctx0, res->t_embd, n_embd, block_size, n_blocks);
+        passes = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, pass_blk, n_embd, slots, n_blocks,
+                    pass_blk->nb[1], pass_blk->nb[2], pass_blk->nb[1])),
+                n_embd, slots * n_blocks);
+    }
 
     ggml_tensor * pass_states = ggml_add(ctx0, g.build_lora_mm(model.lilicorr_pass_hidden_proj, passes), model.lilicorr_pass_hidden_proj_b);
 
@@ -159,10 +175,15 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
 
     ggml_tensor * x = ggml_add(ctx0, ggml_add(ctx0, token_states, pass_states), feature_states);
     x = ggml_add(ctx0, x, pos);
-    ggml_tensor * anchor_blk = ggml_reshape_3d(ctx0, anchors, n_embd, block_size, n_blocks);
-    ggml_tensor * anchor = ggml_reshape_2d(ctx0,
-            ggml_cont(ctx0, ggml_view_3d(ctx0, anchor_blk, n_embd, 1, n_blocks,
-                    anchor_blk->nb[1], anchor_blk->nb[2], 0)), n_embd, n_blocks);
+    ggml_tensor * anchor;
+    if (n_blocks == 1) {
+        anchor = ggml_view_2d(ctx0, anchors, n_embd, 1, anchors->nb[1], 0);
+    } else {
+        ggml_tensor * anchor_blk = ggml_reshape_3d(ctx0, anchors, n_embd, block_size, n_blocks);
+        anchor = ggml_reshape_2d(ctx0,
+                ggml_cont(ctx0, ggml_view_3d(ctx0, anchor_blk, n_embd, 1, n_blocks,
+                        anchor_blk->nb[1], anchor_blk->nb[2], 0)), n_embd, n_blocks);
+    }
     ggml_tensor * anchor_state = ggml_add(ctx0, g.build_lora_mm(model.lilicorr_context_proj, anchor), model.lilicorr_context_proj_b);
 
     const int64_t head_dim = hidden / heads;
@@ -209,18 +230,21 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     anchor_out = ggml_l2_norm(ctx0, anchor_out, hparams.lilicorr_vector_eps);
     anchor_out = ggml_reshape_3d(ctx0, anchor_out, factor_dim, 1, n_blocks);
 
-    ggml_tensor * first_in = ggml_cont(ctx0, ggml_view_4d(ctx0, in, factor_dim, top_k, 1, n_blocks,
-            in->nb[1], in->nb[2], in->nb[3], 0));
+    ggml_tensor * first_in_v = ggml_view_4d(ctx0, in, factor_dim, top_k, 1, n_blocks,
+            in->nb[1], in->nb[2], in->nb[3], 0);
+    ggml_tensor * first_in = (n_blocks > 1) ? ggml_cont(ctx0, first_in_v) : first_in_v;
     ggml_tensor * first_score = ggml_scale(ctx0,
             ggml_mul_mat(ctx0, first_in, ggml_reshape_4d(ctx0, anchor_out, factor_dim, 1, 1, n_blocks)),
             hparams.lilicorr_logit_scale);
     ggml_tensor * scores = ggml_pad(ctx0,
             ggml_reshape_3d(ctx0, first_score, top_k, 1, n_blocks), top_k * top_k - top_k, 0, 0, 0);
     if (slots > 1) {
-        ggml_tensor * next = ggml_cont(ctx0, ggml_view_4d(ctx0, in, factor_dim, top_k, slots - 1, n_blocks,
-                in->nb[1], in->nb[2], in->nb[3], in->nb[2]));
-        ggml_tensor * previous = ggml_cont(ctx0, ggml_view_4d(ctx0, out, factor_dim, top_k, slots - 1, n_blocks,
-                out->nb[1], out->nb[2], out->nb[3], 0));
+        ggml_tensor * next_v = ggml_view_4d(ctx0, in, factor_dim, top_k, slots - 1, n_blocks,
+                in->nb[1], in->nb[2], in->nb[3], in->nb[2]);
+        ggml_tensor * previous_v = ggml_view_4d(ctx0, out, factor_dim, top_k, slots - 1, n_blocks,
+                out->nb[1], out->nb[2], out->nb[3], 0);
+        ggml_tensor * next     = (n_blocks > 1) ? ggml_cont(ctx0, next_v)     : next_v;
+        ggml_tensor * previous = (n_blocks > 1) ? ggml_cont(ctx0, previous_v) : previous_v;
         ggml_tensor * score = ggml_scale(ctx0, ggml_mul_mat(ctx0, next, previous), hparams.lilicorr_logit_scale);
         scores = ggml_concat(ctx0, scores,
                 ggml_reshape_3d(ctx0, score, top_k * top_k, slots - 1, n_blocks), 1);
@@ -266,9 +290,24 @@ llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & para
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
+    // Slice to scored draft positions 1..block_size-1 before lm_head + top_k + softmax, skipping anchor row 0.
+    const int64_t n_blocks   = ubatch.n_seqs_unq;
+    const int64_t block_size = hparams.dflash_block_size;
+    const int64_t slots      = block_size - 1;
+    const bool slice_scored  = is_block && (int64_t) n_outputs <= slots * n_blocks;
+    if (slice_scored) {
+        if (n_blocks == 1) {
+            cur = ggml_view_2d(ctx0, cur, n_embd, slots, cur->nb[1], cur->nb[1]);
+        } else {
+            ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, block_size, n_blocks);
+            cur3 = ggml_cont(ctx0, ggml_view_3d(ctx0, cur3, n_embd, slots, n_blocks, cur3->nb[1], cur3->nb[2], cur3->nb[1]));
+            cur  = ggml_reshape_2d(ctx0, cur3, n_embd, slots * n_blocks);
+        }
+    }
+
     build_logits(cur);
 
     if (is_block) {
-        build_lilicorr_scores(*this, model, get_tok_embd(*this, model), inp_anchor);
+        build_lilicorr_scores(*this, model, get_tok_embd(*this, model), inp_anchor, slice_scored);
     }
 }
