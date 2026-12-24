@@ -182,6 +182,13 @@
           "target": "test-speculative-adaptive",
           "args": [],
           "expect_regex": "PASS|passed|All.*passed|OK"
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "Vulkan0", "-o", "DFLASH2_CONV"],
+          "expect_regex": "Backend Vulkan0: OK"
         }
       ]
     },

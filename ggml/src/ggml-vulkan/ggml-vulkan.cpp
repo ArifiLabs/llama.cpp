@@ -32700,15 +32700,26 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
         terms.push_back(cur);
         std::reverse(terms.begin(), terms.end());
 
-        // Inspect tap 0: term0 = MUL(w0_r2, v0_r2)
+        // Inspect tap 0: supports BOTH current direct-view build_dflash2_conv() (w0 = VIEW_2D(weight_all))
+        // and legacy cont-based graph (w0 = RESHAPE(CONT(VIEW_4D(weight_all)))).
         const ggml_tensor * term0 = terms[0];
-        const ggml_tensor * w0_r2 = term0->src[0];
+        const ggml_tensor * w0_in = term0->src[0];
         const ggml_tensor * v0_r2 = term0->src[1];
-        if (!w0_r2 || !v0_r2 || w0_r2->op != GGML_OP_RESHAPE || v0_r2->op != GGML_OP_RESHAPE) {
+        if (!w0_in || !v0_r2 || v0_r2->op != GGML_OP_RESHAPE) {
             continue;
         }
-        const ggml_tensor * w0_cont    = w0_r2->src[0];
-        const ggml_tensor * w0_view    = (w0_cont && w0_cont->op == GGML_OP_CONT) ? w0_cont->src[0] : nullptr;
+        bool w0_direct = false;
+        const ggml_tensor * w0_r2      = nullptr;
+        const ggml_tensor * w0_cont    = nullptr;
+        const ggml_tensor * w0_view    = nullptr;
+        if (w0_in->op == GGML_OP_VIEW) {
+            w0_direct = true;
+            w0_view   = w0_in;
+        } else if (w0_in->op == GGML_OP_RESHAPE) {
+            w0_r2   = w0_in;
+            w0_cont = w0_r2->src[0];
+            w0_view = (w0_cont && w0_cont->op == GGML_OP_CONT) ? w0_cont->src[0] : nullptr;
+        }
         const ggml_tensor * weight_all = (w0_view && w0_view->op == GGML_OP_VIEW) ? w0_view->src[0] : nullptr;
         const ggml_tensor * blocks     = v0_r2->src[0];
         const ggml_tensor * hidden     = (blocks && blocks->op == GGML_OP_RESHAPE) ? blocks->src[0] : nullptr;
@@ -32722,9 +32733,18 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
         if (!coeff_all || !base_side || coeff_all->op != GGML_OP_REPEAT) {
             continue;
         }
-        const ggml_tensor * coeff_r4    = coeff_all->src[0];
-        const ggml_tensor * coeff_cont  = (coeff_r4 && coeff_r4->op == GGML_OP_RESHAPE) ? coeff_r4->src[0] : nullptr;
-        const ggml_tensor * coeffs_side = (coeff_cont && coeff_cont->op == GGML_OP_CONT) ? coeff_cont->src[0] : nullptr;
+        bool coeff_direct = false;
+        const ggml_tensor * coeff_r4    = nullptr;
+        const ggml_tensor * coeff_cont  = nullptr;
+        const ggml_tensor * coeffs_side = nullptr;
+        if (coeff_all->src[0] && coeff_all->src[0]->op == GGML_OP_VIEW) {
+            coeff_direct = true;
+            coeffs_side  = coeff_all->src[0];
+        } else if (coeff_all->src[0] && coeff_all->src[0]->op == GGML_OP_RESHAPE) {
+            coeff_r4    = coeff_all->src[0];
+            coeff_cont  = coeff_r4->src[0];
+            coeffs_side = (coeff_cont && coeff_cont->op == GGML_OP_CONT) ? coeff_cont->src[0] : nullptr;
+        }
         const ggml_tensor * coeffs      = (coeffs_side && coeffs_side->op == GGML_OP_VIEW) ? coeffs_side->src[0] : nullptr;
         const ggml_tensor * dynamic     = (coeffs && coeffs->op == GGML_OP_RESHAPE) ? coeffs->src[0] : nullptr;
         if (!dynamic) {
@@ -32778,6 +32798,33 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
             continue;
         }
 
+        const bool coeffs_side_ok = coeff_direct
+            ? (coeffs_side->type == GGML_TYPE_F32 &&
+               coeffs_side->ne[0] == 1 && coeffs_side->ne[1] == n_groups &&
+               coeffs_side->ne[2] == kernel_size && coeffs_side->ne[3] == n_tokens &&
+               coeffs_side->nb[0] == sizeof(float) && coeffs_side->nb[1] == coeffs->nb[0] &&
+               coeffs_side->nb[2] == coeffs->nb[1] && coeffs_side->nb[3] == coeffs->nb[3])
+            : (coeffs_side->type == GGML_TYPE_F32 &&
+               coeffs_side->ne[0] == n_groups && coeffs_side->ne[1] == kernel_size &&
+               coeffs_side->ne[2] == n_tokens && coeffs_side->ne[3] == 1 &&
+               coeffs_side->nb[0] == sizeof(float) && coeffs_side->nb[1] == coeffs->nb[1] &&
+               coeffs_side->nb[2] == coeffs->nb[3] &&
+               coeff_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(coeff_cont) &&
+               coeff_r4->ne[0] == 1 && coeff_r4->ne[1] == n_groups &&
+               coeff_r4->ne[2] == kernel_size && coeff_r4->ne[3] == n_tokens);
+        const bool w0_ok = w0_direct
+            ? (w0_view->type == GGML_TYPE_F32 &&
+               w0_view->ne[0] == hidden_size && w0_view->ne[1] == n_tokens &&
+               w0_view->ne[2] == 1 && w0_view->ne[3] == 1 &&
+               w0_view->nb[0] == sizeof(float) && w0_view->nb[1] == weight_all->nb[3] &&
+               w0_view->view_offs == base_view_offs(weight_all))
+            : (w0_view->ne[0] == group_size && w0_view->ne[1] == n_groups &&
+               w0_view->ne[2] == 1 && w0_view->ne[3] == n_tokens &&
+               w0_view->nb[1] == weight_all->nb[1] && w0_view->nb[2] == weight_all->nb[2] &&
+               w0_view->nb[3] == weight_all->nb[3] && w0_view->view_offs == base_view_offs(weight_all) &&
+               w0_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(w0_cont) &&
+               w0_r2->ne[0] == hidden_size && w0_r2->ne[1] == n_tokens && w0_r2->ne[2] == 1 && w0_r2->ne[3] == 1);
+
         ok = hidden->type == GGML_TYPE_F32 && ggml_is_contiguous(hidden) && hidden->nb[0] == sizeof(float) &&
              hidden->ne[0] == hidden_size && hidden->ne[1] == n_tokens && hidden->ne[2] == 1 && hidden->ne[3] == 1 &&
              dynamic->type == GGML_TYPE_F32 && ggml_is_contiguous(dynamic) && dynamic->nb[0] == sizeof(float) &&
@@ -32788,11 +32835,7 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
              dst->ne[0] == hidden_size && dst->ne[1] == n_tokens &&
              blocks->ne[0] == hidden_size && blocks->ne[3] == 1 && blocks->view_offs == base_view_offs(hidden) &&
              coeffs->type == GGML_TYPE_F32 && ggml_is_contiguous(coeffs) && coeffs->ne[2] == 2 && coeffs->view_offs == dyn_voff &&
-             coeffs_side->type == GGML_TYPE_F32 && coeffs_side->ne[0] == n_groups && coeffs_side->ne[1] == kernel_size &&
-             coeffs_side->ne[2] == n_tokens && coeffs_side->ne[3] == 1 &&
-             coeffs_side->nb[0] == sizeof(float) && coeffs_side->nb[1] == coeffs->nb[1] && coeffs_side->nb[2] == coeffs->nb[3] &&
-             coeff_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(coeff_cont) &&
-             coeff_r4->ne[0] == 1 && coeff_r4->ne[1] == n_groups && coeff_r4->ne[2] == kernel_size && coeff_r4->ne[3] == n_tokens &&
+             coeffs_side_ok &&
              coeff_all->type == GGML_TYPE_F32 && ggml_is_contiguous(coeff_all) &&
              coeff_all->ne[1] == n_groups && coeff_all->ne[2] == kernel_size && coeff_all->ne[3] == n_tokens &&
              base_view->ne[0] == hidden_size * kernel_size && base_view->ne[1] == 1 && base_view->ne[2] == 1 && base_view->ne[3] == 1 &&
@@ -32800,11 +32843,7 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
              base_r4->ne[0] == group_size && base_r4->ne[1] == n_groups && base_r4->ne[2] == kernel_size && base_r4->ne[3] == 1 &&
              weight_all->type == GGML_TYPE_F32 && ggml_is_contiguous(weight_all) &&
              weight_all->ne[0] == group_size && weight_all->ne[1] == n_groups && weight_all->ne[2] == kernel_size && weight_all->ne[3] == n_tokens &&
-             w0_view->ne[0] == group_size && w0_view->ne[1] == n_groups && w0_view->ne[2] == 1 && w0_view->ne[3] == n_tokens &&
-             w0_view->nb[1] == weight_all->nb[1] && w0_view->nb[2] == weight_all->nb[2] && w0_view->nb[3] == weight_all->nb[3] &&
-             w0_view->view_offs == base_view_offs(weight_all) &&
-             w0_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(w0_cont) &&
-             w0_r2->ne[0] == hidden_size && w0_r2->ne[1] == n_tokens && w0_r2->ne[2] == 1 && w0_r2->ne[3] == 1 &&
+             w0_ok &&
              v0_r2->ne[0] == hidden_size && v0_r2->ne[1] == n_tokens && v0_r2->ne[2] == 1 && v0_r2->ne[3] == 1;
         if (!ok) {
             continue;
@@ -32841,11 +32880,14 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
         };
 
         ok = add_int(coeffs, false) && add_int(coeffs_side, false) &&
-             add_int(coeff_cont, true) && add_int(coeff_r4, false) && add_int(coeff_all, true) &&
+             (coeff_direct || (add_int(coeff_cont, true) && add_int(coeff_r4, false))) &&
+             add_int(coeff_all, true) &&
              add_int(base_view, false) && add_int(base_r4, false) &&
              (!base_cast || add_int(base_cast, true)) &&
              add_int(weight_all, true) && add_int(blocks, false) &&
-             add_int(w0_view, false) && add_int(w0_cont, true) && add_int(w0_r2, false) && add_int(v0_r2, false);
+             add_int(w0_view, false) &&
+             (w0_direct || (add_int(w0_cont, true) && add_int(w0_r2, false))) &&
+             add_int(v0_r2, false);
         if (ok && term0 != dst) {
             ok = add_int(term0, true);
         }
@@ -32858,18 +32900,29 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
         // Validate taps 1 .. n_taps-1
         for (int64_t tap = 1; ok && tap < n_taps; ++tap) {
             const ggml_tensor * term_t  = terms[tap];
-            const ggml_tensor * wt_r2   = term_t->src[0];
+            const ggml_tensor * wt_in   = term_t->src[0];
             const ggml_tensor * vt_r2   = term_t->src[1];
-            const ggml_tensor * wt_cont = (wt_r2 && wt_r2->op == GGML_OP_RESHAPE) ? wt_r2->src[0] : nullptr;
-            const ggml_tensor * wt_view = (wt_cont && wt_cont->op == GGML_OP_CONT) ? wt_cont->src[0] : nullptr;
+            const bool wt_direct = wt_in && wt_in->op == GGML_OP_VIEW;
+            const ggml_tensor * wt_r2   = (!wt_direct && wt_in && wt_in->op == GGML_OP_RESHAPE) ? wt_in : nullptr;
+            const ggml_tensor * wt_cont = wt_r2 ? wt_r2->src[0] : nullptr;
+            const ggml_tensor * wt_view = wt_direct ? wt_in : ((wt_cont && wt_cont->op == GGML_OP_CONT) ? wt_cont->src[0] : nullptr);
             const ggml_tensor * pad_t   = (vt_r2 && vt_r2->op == GGML_OP_RESHAPE) ? vt_r2->src[0] : nullptr;
             const ggml_tensor * prev_v  = (pad_t && pad_t->op == GGML_OP_PAD) ? pad_t->src[0] : nullptr;
-            ok = wt_view && prev_v && wt_view->op == GGML_OP_VIEW && wt_view->src[0] == weight_all &&
-                 wt_view->ne[0] == group_size && wt_view->ne[1] == n_groups && wt_view->ne[2] == 1 && wt_view->ne[3] == n_tokens &&
-                 wt_view->nb[1] == weight_all->nb[1] && wt_view->nb[2] == weight_all->nb[2] && wt_view->nb[3] == weight_all->nb[3] &&
-                 wt_view->view_offs == base_view_offs(weight_all) + (size_t)tap * weight_all->nb[2] &&
-                 wt_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(wt_cont) &&
-                 wt_r2->ne[0] == hidden_size && wt_r2->ne[1] == n_tokens && wt_r2->ne[2] == 1 && wt_r2->ne[3] == 1 &&
+            const bool wt_ok = wt_view && wt_view->op == GGML_OP_VIEW && wt_view->src[0] == weight_all &&
+                (wt_direct
+                    ? (wt_view->type == GGML_TYPE_F32 &&
+                       wt_view->ne[0] == hidden_size && wt_view->ne[1] == n_tokens &&
+                       wt_view->ne[2] == 1 && wt_view->ne[3] == 1 &&
+                       wt_view->nb[0] == sizeof(float) && wt_view->nb[1] == weight_all->nb[3] &&
+                       wt_view->view_offs == base_view_offs(weight_all) + (size_t)tap * weight_all->nb[2])
+                    : (wt_view->ne[0] == group_size && wt_view->ne[1] == n_groups &&
+                       wt_view->ne[2] == 1 && wt_view->ne[3] == n_tokens &&
+                       wt_view->nb[1] == weight_all->nb[1] && wt_view->nb[2] == weight_all->nb[2] &&
+                       wt_view->nb[3] == weight_all->nb[3] &&
+                       wt_view->view_offs == base_view_offs(weight_all) + (size_t)tap * weight_all->nb[2] &&
+                       wt_cont->type == GGML_TYPE_F32 && ggml_is_contiguous(wt_cont) &&
+                       wt_r2->ne[0] == hidden_size && wt_r2->ne[1] == n_tokens && wt_r2->ne[2] == 1 && wt_r2->ne[3] == 1));
+            ok = wt_ok && prev_v &&
                  prev_v->op == GGML_OP_VIEW && prev_v->src[0] == blocks &&
                  prev_v->ne[0] == hidden_size && prev_v->ne[1] == block_size - tap && prev_v->ne[2] == n_blocks && prev_v->ne[3] == 1 &&
                  prev_v->nb[1] == blocks->nb[1] && prev_v->nb[2] == blocks->nb[2] &&
@@ -32883,7 +32936,8 @@ static void ggml_vk_dflash2_conv_prepass(ggml_backend_vk_context * ctx, ggml_cgr
                  ggml_get_op_params_i32(pad_t, 8) == 0 &&
                  vt_r2->ne[0] == hidden_size && vt_r2->ne[1] == n_tokens && vt_r2->ne[2] == 1 && vt_r2->ne[3] == 1 &&
                  term_t->type == GGML_TYPE_F32 && ggml_is_contiguous(term_t) &&
-                 add_int(wt_view, false) && add_int(wt_cont, true) && add_int(wt_r2, false) &&
+                 add_int(wt_view, false) &&
+                 (wt_direct || (add_int(wt_cont, true) && add_int(wt_r2, false))) &&
                  add_int(prev_v, false) && add_int(pad_t, true) && add_int(vt_r2, false) && add_int(term_t, true);
         }
         if (!ok) {
@@ -33713,8 +33767,8 @@ static void ggml_vk_run_prepasses(ggml_backend_vk_context * ctx, ggml_cgraph * c
     const bool want_gdn_pro  = (op_mask & (OP_BIT_GDN | OP_BIT_RMS_NORM)) == (OP_BIT_GDN | OP_BIT_RMS_NORM);
     const bool want_ssm_hist = (op_mask & (OP_BIT_SSM_CONV | OP_BIT_GET_ROWS | OP_BIT_CONCAT | OP_BIT_UNARY)) ==
                                (OP_BIT_SSM_CONV | OP_BIT_GET_ROWS | OP_BIT_CONCAT | OP_BIT_UNARY);
-    const bool want_df2      = (op_mask & (OP_BIT_REPEAT | OP_BIT_CONT | OP_BIT_MUL | OP_BIT_VIEW)) ==
-                               (OP_BIT_REPEAT | OP_BIT_CONT | OP_BIT_MUL | OP_BIT_VIEW);
+    const bool want_df2      = (op_mask & (OP_BIT_REPEAT | OP_BIT_MUL | OP_BIT_VIEW | OP_BIT_ADD)) ==
+                               (OP_BIT_REPEAT | OP_BIT_MUL | OP_BIT_VIEW | OP_BIT_ADD);
     const bool want_moe_sh     = has_moe_wsum_cand && (op_mask & (OP_BIT_VIEW | OP_BIT_ADD)) == (OP_BIT_VIEW | OP_BIT_ADD);
     const bool want_fwht_s     = has_fwht_cand && (op_mask & OP_BIT_MUL) != 0;
     const bool want_rms_mul_q8 = ggml_vk_rms_mul_q8_mode() > 0 &&

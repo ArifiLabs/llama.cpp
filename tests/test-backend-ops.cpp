@@ -5516,6 +5516,7 @@ struct test_dflash2_conv : public test_case {
     const int64_t block_size;
     const int64_t n_blocks;
     const int side;
+    const bool direct_views;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5527,13 +5528,13 @@ struct test_dflash2_conv : public test_case {
     double max_nmse_err() override { return 1e-7; }
 
     std::string vars() override {
-        return VARS_TO_STR7(base_type, hidden_size, group_size, kernel_size, block_size, n_blocks, side);
+        return VARS_TO_STR8(base_type, hidden_size, group_size, kernel_size, block_size, n_blocks, side, direct_views);
     }
 
     test_dflash2_conv(ggml_type base_type = GGML_TYPE_F32, int64_t hidden_size = 2048, int64_t group_size = 32,
-                      int64_t kernel_size = 4, int64_t block_size = 8, int64_t n_blocks = 1, int side = 0) :
+                      int64_t kernel_size = 4, int64_t block_size = 8, int64_t n_blocks = 1, int side = 0, bool direct_views = true) :
         base_type(base_type), hidden_size(hidden_size), group_size(group_size),
-        kernel_size(kernel_size), block_size(block_size), n_blocks(n_blocks), side(side) {}
+        kernel_size(kernel_size), block_size(block_size), n_blocks(n_blocks), side(side), direct_views(direct_views) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_tokens = block_size * n_blocks;
@@ -5548,12 +5549,18 @@ struct test_dflash2_conv : public test_case {
 
         ggml_tensor * blocks = ggml_reshape_3d(ctx, hidden, hidden_size, block_size, n_blocks);
         ggml_tensor * coeffs = ggml_reshape_4d(ctx, dynamic, n_groups, kernel_size, 2, n_tokens);
-        ggml_tensor * coeffs_side = ggml_view_3d(ctx, coeffs, n_groups, kernel_size, n_tokens,
-                coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
-
-        ggml_tensor * coeff_all = ggml_cont(ctx, coeffs_side);
-        coeff_all = ggml_reshape_4d(ctx, coeff_all, 1, n_groups, kernel_size, n_tokens);
-        coeff_all = ggml_repeat_4d(ctx, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+        ggml_tensor * coeff_all = nullptr;
+        if (direct_views) {
+            coeff_all = ggml_view_4d(ctx, coeffs, 1, n_groups, kernel_size, n_tokens,
+                    coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+            coeff_all = ggml_repeat_4d(ctx, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+        } else {
+            ggml_tensor * coeffs_side = ggml_view_3d(ctx, coeffs, n_groups, kernel_size, n_tokens,
+                    coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+            coeff_all = ggml_cont(ctx, coeffs_side);
+            coeff_all = ggml_reshape_4d(ctx, coeff_all, 1, n_groups, kernel_size, n_tokens);
+            coeff_all = ggml_repeat_4d(ctx, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+        }
 
         ggml_tensor * base_side = ggml_reshape_4d(ctx,
                 ggml_view_1d(ctx, base, hidden_size * kernel_size, side * base->nb[2]),
@@ -5575,10 +5582,13 @@ struct test_dflash2_conv : public test_case {
             }
             values = ggml_reshape_2d(ctx, values, hidden_size, n_tokens);
 
-            ggml_tensor * weight = ggml_reshape_2d(ctx,
-                    ggml_cont(ctx, ggml_view_4d(ctx, weight_all, group_size, n_groups, 1, n_tokens,
-                            weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
-                    hidden_size, n_tokens);
+            ggml_tensor * weight = direct_views
+                ? ggml_view_2d(ctx, weight_all, hidden_size, n_tokens,
+                        weight_all->nb[3], tap * weight_all->nb[2])
+                : ggml_reshape_2d(ctx,
+                        ggml_cont(ctx, ggml_view_4d(ctx, weight_all, group_size, n_groups, 1, n_tokens,
+                                weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
+                        hidden_size, n_tokens);
 
             ggml_tensor * term = ggml_mul(ctx, weight, values);
             result = result ? ggml_add(ctx, result, term) : term;
@@ -14005,12 +14015,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (ggml_type bt : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int side : { 0, 1 }) {
-            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 1, side));
-            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 2, side));
-            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 1, side));
-            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 2, side));
-            test_cases.emplace_back(new test_dflash2_conv(bt,  256, 16, 4, 2, 3, side));
-            test_cases.emplace_back(new test_dflash2_conv(bt,  300, 15, 4, 1, 2, side));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 1, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 2, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 1, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 32, 4, 8, 2, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt,  256, 16, 4, 2, 3, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt,  300, 15, 4, 1, 2, side, true));
+            test_cases.emplace_back(new test_dflash2_conv(bt, 2048, 16, 2, 8, 1, side, false));
         }
     }
 
