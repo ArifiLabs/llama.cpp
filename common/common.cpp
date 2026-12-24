@@ -1488,6 +1488,44 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         params.n_batch  = params.n_ubatch;
     }
 
+    // ArifiLabs v1.3.1 (RQ-20): high-expert-count MoEs (64..256 experts) starve at default n_ubatch=512
+    // (avg_n=16 tokens/expert forces 4x DRAM weight reads per 2K prompt). When the user did not explicitly
+    // pass -ub, auto-scale default n_ubatch to 2048 (n_expert>=128, -np<=4, ctx<=256K) or 1024 (n_expert>=64)
+    // for <=60B GPU-offloaded MoEs (opt-out: LLAMA_ARIFI_MOE_AUTO_UBATCH=0).
+    if (!params.n_ubatch_explicit && cparams.n_ubatch == 512 && !cparams.embeddings &&
+        cparams.pooling_type != LLAMA_POOLING_TYPE_RANK && params.n_chunks < 0 && params.ppl_stride == 0 &&
+        params.n_gpu_layers != 0 && cparams.n_batch >= 1024 && llama_model_n_params(model) <= 60'000'000'000ULL) {
+        static const bool moe_auto_ub = [] {
+            const char * e = std::getenv("LLAMA_ARIFI_MOE_AUTO_UBATCH");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        if (moe_auto_ub) {
+            char arch_buf[64] = {};
+            char ec_buf[32]   = {};
+            uint32_t n_exp = 0;
+            if (llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
+                const std::string ec_key = std::string(arch_buf) + ".expert_count";
+                if (llama_model_meta_val_str(model, ec_key.c_str(), ec_buf, sizeof(ec_buf)) > 0) {
+                    n_exp = (uint32_t) std::max(0, std::atoi(ec_buf));
+                }
+            }
+            const uint32_t eff_ctx     = cparams.n_ctx > 0 ? cparams.n_ctx : (uint32_t) llama_model_n_ctx_train(model);
+            const uint32_t eff_ctx_seq = cparams.kv_unified ? eff_ctx : (eff_ctx / (uint32_t) std::max(1, params.n_parallel));
+            uint32_t target_ub = 0;
+            if (n_exp >= 128 && cparams.n_batch >= 2048 && params.n_parallel <= 4 && eff_ctx_seq >= 2048 && eff_ctx <= 262144) {
+                target_ub = 2048;
+            } else if (n_exp >= 64 && cparams.n_batch >= 1024 && eff_ctx_seq >= 1024) {
+                target_ub = 1024;
+            }
+            if (target_ub > cparams.n_ubatch) {
+                cparams.n_ubatch = target_ub;
+                params.n_ubatch  = (int32_t) target_ub;
+                LOG_INF("%s: ArifiLabs high-expert MoE auto-ubatch: 512 -> %u (%u experts, override with -ub or LLAMA_ARIFI_MOE_AUTO_UBATCH=0)\n",
+                        __func__, target_ub, n_exp);
+            }
+        }
+    }
+
     // load and optionally apply lora adapters
     for (auto & la : params.lora_adapters) {
         llama_adapter_lora_ptr lora;
