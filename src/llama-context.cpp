@@ -205,10 +205,11 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
+    // TODO: consider a dedicated llm_arch_supports_rs_replay helper for the delta-net architecture list
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_CLOVER_MOE ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
@@ -502,7 +503,7 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE && !cparams.qsa_photon && cparams.photon_open < 0.0f && cparams.kv_tail == 0) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            cparams.auto_fkvr = cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK;
         } else {
             if (LLAMA_KV_ROWS_DISABLE) {
                 LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);

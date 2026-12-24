@@ -3084,7 +3084,8 @@ static void arifi_apply_draft_kv_tier(
         if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0) {
             is_qsa_mtp = (std::strcmp(arch, "qwen4exp") == 0 ||
                           std::strcmp(arch, "deepseek41") == 0 ||
-                          std::strcmp(arch, "deepseek4") == 0);
+                          std::strcmp(arch, "deepseek4") == 0 ||
+                          std::strcmp(arch, "nemochonk") == 0);
         }
     }
     const int64_t eff_ctx_swa = (swa > 0 && swa < (int64_t) cparams.n_ctx)
