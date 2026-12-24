@@ -171,6 +171,49 @@ def check_dl_api_hygiene() -> tuple[bool, str]:
     return True, f"3 headers GGML_API-clean + {len(dl_tests)} custom tests DL-clean"
 
 
+def check_tidy_hygiene() -> tuple[bool, str]:
+    """StashMail-aligned tidy-check: block stray .bak/.orig/.tmp/.log/.swp junk inside source/."""
+    p = subprocess.run(
+        ["git", "-C", str(SRC_ROOT), "status", "--porcelain", "-uall"],
+        capture_output=True, text=True, errors="replace",
+    )
+    if p.returncode != 0:
+        return False, f"git status failed: {p.stderr.strip()}"
+    bad_exts = (".bak", ".orig", ".tmp", ".log", ".swp", ".rej")
+    junk = []
+    for ln in p.stdout.splitlines():
+        if not ln.startswith("?? "):
+            continue
+        rel = ln[3:].strip().strip('"')
+        low = rel.lower()
+        if low.endswith(bad_exts) or "/__pycache__/" in low or low.startswith("__pycache__/"):
+            junk.append(rel)
+    if junk:
+        return False, f"Stray junk files in source/: {', '.join(junk[:6])}"
+    return True, "0 stray .bak/.orig/.tmp/.log/__pycache__ files in source/"
+
+
+def check_strings_hygiene() -> tuple[bool, str]:
+    """StashMail-aligned strings-check: ensure prod site JSON leaks zero -dev tags or local user paths."""
+    prod_json = PARENT_ROOT / "docs" / "llamacpp-benchmarks.json"
+    if not prod_json.exists():
+        return True, "standalone repo (no prod JSON)"
+    txt = prod_json.read_text(encoding="utf-8", errors="replace")
+    forbidden = [
+        (r"C:\\\\?Users\\\\?", "local Windows user path"),
+        (r"C:/Users/", "local Windows user path"),
+        (r"/home/ahmed/", "local SER7 home path"),
+        (r"127\.0\.0\.1:\d+", "loopback URL"),
+    ]
+    hits = []
+    for pat, lbl in forbidden:
+        if re.search(pat, txt, re.IGNORECASE):
+            hits.append(lbl)
+    if hits:
+        return False, f"Prod JSON leak detected ({', '.join(hits)}) in {prod_json.name}"
+    return True, f"{prod_json.name} clean (0 local-path/loopback leaks)"
+
+
 def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     rq_path = PARENT_ROOT / "bench-ledger" / "catalog" / "rd-queue.json"
     notes: list[str] = []
@@ -184,12 +227,14 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
         n_open = sum(1 for i in items if i.get("status") in ("ACTIVE", "QUEUED"))
         notes.append(f"rd-queue({len(items)} total, {n_open} open)")
 
-    db_script = PARENT_ROOT / "bench-ledger" / "arifi_bench_db.py"
-    if db_script.exists():
+    db_script = PARENT_ROOT / "scripts" / "arifi_bench_db.py"
+    if (PARENT_ROOT / "bench-ledger").exists():
+        if not db_script.exists():
+            return False, f"missing {db_script} (refusing silent skip)"
         p = subprocess.run([sys.executable, str(db_script), "validate"], capture_output=True, text=True, errors="replace")
         if p.returncode != 0:
             return False, f"arifi_bench_db validate failed: {(p.stdout + p.stderr).strip()[-300:]}"
-        notes.append("bench-db OK")
+        notes.append("bench-db+EQP OK")
 
     val_script = PARENT_ROOT / "docs" / "catalog" / "site_data_validator.py"
     prod_json = PARENT_ROOT / "docs" / "llamacpp-benchmarks.json"
@@ -258,6 +303,10 @@ def main() -> int:
                     ok, msg = check_claude_trailers()
                 elif tgt == "dl_api_hygiene":
                     ok, msg = check_dl_api_hygiene()
+                elif tgt == "tidy_hygiene":
+                    ok, msg = check_tidy_hygiene()
+                elif tgt == "strings_hygiene":
+                    ok, msg = check_strings_hygiene()
                 elif tgt == "parent_ledger_and_site":
                     ok, msg = check_parent_ledger_and_site(full)
                 else:
@@ -290,6 +339,33 @@ def main() -> int:
     passed = sum(1 for r in results if r[1])
     total = len(results)
     wall = time.time() - t0
+    # Append trend telemetry (StashMail ship-trends.jsonl pattern) when parent bench-ledger/local exists
+    trends_path = PARENT_ROOT / "bench-ledger" / "local" / "ship-trends.jsonl"
+    if trends_path.parent.exists():
+        try:
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(SRC_ROOT), "rev-parse", "--short=10", "HEAD"],
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+            bin_kb: dict[str, int] = {}
+            if bin_dir is not None:
+                for bn in ("llama-server", "llama-cli", "llama-quantize-exl3"):
+                    bp = resolve_bin(bin_dir, bn)
+                    if bp.exists():
+                        bin_kb[bn] = int(bp.stat().st_size // 1024)
+            rec = {
+                "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "head": head_sha,
+                "mode": mode_lbl,
+                "passed": passed,
+                "total": total,
+                "wall_s": round(wall, 2),
+                "bin_kb": bin_kb,
+            }
+            with trends_path.open("a", encoding="utf-8", newline="\n") as tf:
+                tf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
     print(f"=== SHIP GATE ({mode_lbl}): {passed}/{total} PASS in {wall:.2f}s ===", flush=True)
     return 0 if passed == total else 1
 

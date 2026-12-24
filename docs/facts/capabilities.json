@@ -293,6 +293,16 @@
         {
           "mode": "quick",
           "kind": "builtin",
+          "target": "tidy_hygiene"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "strings_hygiene"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
           "target": "parent_ledger_and_site"
         }
       ]
