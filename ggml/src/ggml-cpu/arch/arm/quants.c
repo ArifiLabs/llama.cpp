@@ -132,9 +132,78 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_q8_K_ref(x, y, k);
+// ARM64 NEON vectorized Q8_K row quantization (matches quantize_row_q8_K_ref sign-preserving scale & bsums[16]).
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    block_q8_K * GGML_RESTRICT y = (block_q8_K *) vy;
+
+    const int32x4_t v_min127 = vdupq_n_s32(-128);
+    const int32x4_t v_max127 = vdupq_n_s32(127);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        // 1. Find maximum absolute value across QK_K = 256 floats using 4-way NEON accumulators
+        float32x4_t vmax0 = vdupq_n_f32(0.0f);
+        float32x4_t vmax1 = vdupq_n_f32(0.0f);
+        float32x4_t vmax2 = vdupq_n_f32(0.0f);
+        float32x4_t vmax3 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < QK_K; j += 16) {
+            vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + j +  0)));
+            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + j +  4)));
+            vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(x + j +  8)));
+            vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(x + j + 12)));
+        }
+        const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        if (amax == 0.0f) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, QK_K);
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            x += QK_K;
+            continue;
+        }
+
+        // Preserve sign of the first element attaining amax (exact parity with quantize_row_q8_K_ref)
+        float max_signed = amax;
+        const float32x4_t v_amax = vdupq_n_f32(amax);
+        for (int j = 0; j < QK_K; j += 4) {
+            const float32x4_t vx = vld1q_f32(x + j);
+            const uint32x4_t eq = vceqq_f32(vabsq_f32(vx), v_amax);
+            if (vmaxvq_u32(eq) != 0) {
+                for (int lane = 0; lane < 4; ++lane) {
+                    if (fabsf(x[j + lane]) == amax) {
+                        max_signed = x[j + lane];
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+
+        const float iscale = -127.0f / max_signed;
+        y[i].d = 1.0f / iscale;
+
+        // 2. Quantize 16 elements per sub-block -> int8x16_t + exact int16 bsums[16]
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const float * xp = x + j * 16;
+            const int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xp +  0), iscale)), v_min127), v_max127);
+            const int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xp +  4), iscale)), v_min127), v_max127);
+            const int32x4_t q2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xp +  8), iscale)), v_min127), v_max127);
+            const int32x4_t q3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xp + 12), iscale)), v_min127), v_max127);
+
+            const int16x8_t q01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            const int16x8_t q23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            const int8x16_t q8  = vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23));
+
+            vst1q_s8(y[i].qs + j * 16, q8);
+            y[i].bsums[j] = (int16_t) vaddlvq_s16(vaddq_s16(q01, q23));
+        }
+
+        x += QK_K;
+    }
+#else
+    quantize_row_q8_K_ref(x, vy, k);
+#endif
 }
 
 //===================================== Dot products =================================
