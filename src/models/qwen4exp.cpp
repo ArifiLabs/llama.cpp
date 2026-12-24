@@ -1577,7 +1577,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         return s != nullptr && s[0] == '1';
     }();
     const bool clamp_qsa_topk = (cparams.qsa_photon_topk > 0) &&
-                                ((n_tokens > 16 && n_outputs == 0) || !cparams.qsa_photon || qsa_photon_decode_env);
+                                ((n_tokens > 16 && n_outputs < n_tokens) || !cparams.qsa_photon || qsa_photon_decode_env);
     const uint32_t top_k_eff = clamp_qsa_topk
         ? std::max<uint32_t>(kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
         : hparams.indexer_top_k;
