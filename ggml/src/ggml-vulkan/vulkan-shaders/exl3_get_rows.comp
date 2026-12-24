@@ -79,7 +79,7 @@ void main() {
     if (rot_out > 1u) {
         uint mask_out = rot_out - 1u;
         if ((tid & ~mask_out) == (r_loc & ~mask_out)) {
-            float sc_out = inversesqrt(float(rot_out));
+            float sc_out = exl3_had_scale(rot_out);
             sgn = ((bitCount((r_loc & mask_out) & (tid & mask_out)) & 1) == 0) ? sc_out : -sc_out;
         }
     } else {
@@ -163,7 +163,7 @@ void main() {
     }
 
     if (col_g < p.cols) {
-        float v = sh_had[tid] * ((rot_in > 1u) ? inversesqrt(float(rot_in)) : 1.0);
+        float v = sh_had[tid] * ((rot_in > 1u) ? exl3_had_scale(rot_in) : 1.0);
         if (has_suh) {
             v *= exl3_load_fp16(h.suh_u32, col_g);
         }

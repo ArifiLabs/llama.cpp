@@ -385,7 +385,7 @@ void main() {
     // FUSED output Hadamard (rot_out <= 128) + rscale (before H_out) + svh (after H_out) epilogue!
     const uint gr          = nb * 128u + tid_a;
     const uint rot_out     = exl3_rot_out(h.flags);
-    const float had_out_sc = inversesqrt(float(rot_out));
+    const float had_out_sc = exl3_had_scale(rot_out);
     const float bias_norm  = is_fitq ? fitq_i8_bias_cb(eff_cb, eff_r) : (is_mul1_tc ? EXL3_MUL1_I8_BIAS_NORM : 0.0);
     const float rscale     = (is_fitq && gr < h.padded_rows) ? exl3_load_rscale(h, eid, gr) : 1.0;
     const float sv_raw     = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
@@ -406,9 +406,34 @@ void main() {
         for (uint c2 = 0u; c2 < cn_sub; c2 += 2u) {
             const uint col = c2 + wy;
             float v = (col < cn_sub)
-                ? ((uintBitsToFloat(sh_pool[col * 128u + tid_a]) + (need_sx ? (sh_sx[col_base + col] * bias_norm) : 0.0)) * rscale)
+                ? (is_fitq
+                    ? ((uintBitsToFloat(sh_pool[col * 128u + tid_a]) + (sh_sx[col_base + col] * bias_norm)) * rscale)
+                    : (uintBitsToFloat(sh_pool[col * 128u + tid_a]) + (is_mul1_tc ? (sh_sx[col_base + col] * EXL3_MUL1_I8_BIAS_NORM) : 0.0)))
                 : 0.0;
-            if (rot_out > 1u) {
+            if (rot_out == 128u) {
+                for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                    float b = subgroupShuffleXor(v, d);
+                    v = ((tid_a & d) == 0u) ? (v + b) : (b - v);
+                }
+                sh_pool[2048u + wy * 128u + tid_a] = floatBitsToUint(v);
+                barrier();
+                for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+                    float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
+                    float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ d)]);
+                    v = ((tid_a & d) == 0u) ? (a + b) : (b - a);
+                    barrier();
+                    sh_pool[2048u + wy * 128u + tid_a] = floatBitsToUint(v);
+                    barrier();
+                }
+                if (col < cn_sub && gr < p.M) {
+                    float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
+                    float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ 64u)]);
+                    uint pk = sh_pk[col_base + col];
+                    uint d_off = (pk >> 16) * p.dst_nb2 + (pk & 0xFFFFu) * p.dst_nb1;
+                    data_dst[d_off + gr] = (((tid_a & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+            } else if (rot_out > 1u) {
                 for (uint d = 1u; d < rot_out && d < gl_SubgroupSize; d <<= 1) {
                     float b = subgroupShuffleXor(v, d);
                     v = ((tid_a & d) == 0u) ? (v + b) : (b - v);

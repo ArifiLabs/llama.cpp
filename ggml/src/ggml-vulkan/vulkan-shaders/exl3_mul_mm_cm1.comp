@@ -426,7 +426,7 @@ void main() {
     // FUSED output Hadamard (rot_out <= 128) + rscale (before H_out) + svh (after H_out) epilogue!
     const uint gr          = nb * 128u + tid_a;
     const uint rot_out     = exl3_rot_out(h.flags);
-    const float had_out_sc = inversesqrt(float(rot_out));
+    const float had_out_sc = exl3_had_scale(rot_out);
     const float rscale     = (is_fitq && gr < h.padded_rows) ? exl3_load_rscale(h, eid, gr) : 1.0;
     const float sv_raw     = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
         ? exl3_load_fp16(h.svh_u32, eid * h.padded_rows + gr) : 1.0;

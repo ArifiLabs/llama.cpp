@@ -74,7 +74,7 @@ shared float sh_red[WY][128];
 #if defined(USE_DP4A) && defined(FUSED_HAD_IN)
 shared int  sh_qs[32];
 shared vec2 sh_ds[4];
-#elif defined(USE_DP4A) && (N_MAX > 1) && (WY == 1)
+#elif defined(USE_DP4A) && (N_MAX > 1) && (WY == 1) && !defined(USE_KCOOP)
 // Double-buffered b128 activation staging (1 barrier per 128 K-elements, 128x less global B traffic!)
 // N_MAX=8: 2.5 KiB LDS; N_MAX=16: 5.0 KiB LDS -> max CU occupancy, zero bank conflicts!
 #define USE_LDS_B 1
@@ -241,7 +241,7 @@ void exl3_load_had128_q8_lds(uint b128, uint x_base, uint eid, exl3_hdr_t h, uin
             vq = ((tid & (rot_in >> 1)) == 0u) ? (vq + b) : (b - vq);
         }
         if (rot_in > 1u) {
-            vq *= inversesqrt(float(rot_in));
+            vq *= exl3_had_scale(rot_in);
         }
         uint bin = tid >> 5;
         uint sub = tid & 31u;
@@ -451,55 +451,92 @@ void main() {
 
     if (is_fitq) {
         float fbias = fitq_i8_bias_cb(eff_cb, eff_r);
-        for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
-            uint st = (b128 - b128_beg) & 1u;
-            exl3_stage_b128_lds(st, b_base, b128, tid);
-            [[unroll]] for (uint bin = 0u; bin < 4u; ++bin) {
-                uint b32 = b128 * 4u + bin;
-                uint tb0 = row_tr_base + (b32 * 2u) * nwords;
-                uint tb1 = tb0 + nwords;
-                uint u0, u1, u2, u3, u4, u5, u6, u7;
-                fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
-                fitq_row16_i8_cb(eff_cb, tb1, r, eff_r, 0u, u4, u5, u6, u7);
-                uint q0 = bin * 8u;
-                if (p.N <= 2u) {
-                    [[unroll]] for (uint n = 0u; n < 2u; ++n) {
-                        int iacc = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
-                                 + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
-                                 + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 2u])
-                                 + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 3u])
-                                 + dotPacked4x8EXT(int(u4), sh_bq[st][n][q0 + 4u])
-                                 + dotPacked4x8EXT(int(u5), sh_bq[st][n][q0 + 5u])
-                                 + dotPacked4x8EXT(int(u6), sh_bq[st][n][q0 + 6u])
-                                 + dotPacked4x8EXT(int(u7), sh_bq[st][n][q0 + 7u]);
-                        vec2 ds = sh_bds[st][n][bin];
-                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
-                    }
-                } else if (p.N <= 4u) {
+        if (p.N <= 2u) {
+            for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
+                uint st = (b128 - b128_beg) & 1u;
+                exl3_stage_b128_lds(st, b_base, b128, tid);
+                for (uint bin = 0u; bin < 4u; ++bin) {
+                    uint b32 = b128 * 4u + bin;
+                    uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                    uint q0  = bin * 8u;
+                    uint u0, u1, u2, u3;
+                    fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+                    int ia0 = dotPacked4x8EXT(int(u0), sh_bq[st][0][q0 + 0u])
+                            + dotPacked4x8EXT(int(u1), sh_bq[st][0][q0 + 1u])
+                            + dotPacked4x8EXT(int(u2), sh_bq[st][0][q0 + 2u])
+                            + dotPacked4x8EXT(int(u3), sh_bq[st][0][q0 + 3u]);
+                    int ia1 = dotPacked4x8EXT(int(u0), sh_bq[st][1][q0 + 0u])
+                            + dotPacked4x8EXT(int(u1), sh_bq[st][1][q0 + 1u])
+                            + dotPacked4x8EXT(int(u2), sh_bq[st][1][q0 + 2u])
+                            + dotPacked4x8EXT(int(u3), sh_bq[st][1][q0 + 3u]);
+                    fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, eff_r, 0u, u0, u1, u2, u3);
+                    ia0    += dotPacked4x8EXT(int(u0), sh_bq[st][0][q0 + 4u])
+                            + dotPacked4x8EXT(int(u1), sh_bq[st][0][q0 + 5u])
+                            + dotPacked4x8EXT(int(u2), sh_bq[st][0][q0 + 6u])
+                            + dotPacked4x8EXT(int(u3), sh_bq[st][0][q0 + 7u]);
+                    ia1    += dotPacked4x8EXT(int(u0), sh_bq[st][1][q0 + 4u])
+                            + dotPacked4x8EXT(int(u1), sh_bq[st][1][q0 + 5u])
+                            + dotPacked4x8EXT(int(u2), sh_bq[st][1][q0 + 6u])
+                            + dotPacked4x8EXT(int(u3), sh_bq[st][1][q0 + 7u]);
+                    vec2 ds0 = sh_bds[st][0][bin];
+                    vec2 ds1 = sh_bds[st][1][bin];
+                    acc[0] = fma(float(ia0), ds0.x, fma(fbias, ds0.y, acc[0]));
+                    acc[1] = fma(float(ia1), ds1.x, fma(fbias, ds1.y, acc[1]));
+                }
+            }
+        } else if (p.N <= 4u) {
+            for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
+                uint st = (b128 - b128_beg) & 1u;
+                exl3_stage_b128_lds(st, b_base, b128, tid);
+                for (uint bin = 0u; bin < 4u; ++bin) {
+                    uint b32 = b128 * 4u + bin;
+                    uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                    uint q0  = bin * 8u;
+                    uint u0, u1, u2, u3;
+                    fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+                    int ia[4];
                     [[unroll]] for (uint n = 0u; n < 4u; ++n) {
-                        int iacc = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
-                                 + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
-                                 + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 2u])
-                                 + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 3u])
-                                 + dotPacked4x8EXT(int(u4), sh_bq[st][n][q0 + 4u])
-                                 + dotPacked4x8EXT(int(u5), sh_bq[st][n][q0 + 5u])
-                                 + dotPacked4x8EXT(int(u6), sh_bq[st][n][q0 + 6u])
-                                 + dotPacked4x8EXT(int(u7), sh_bq[st][n][q0 + 7u]);
-                        vec2 ds = sh_bds[st][n][bin];
-                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                        ia[n] = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
+                              + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
+                              + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 2u])
+                              + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 3u]);
                     }
-                } else {
-                    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
-                        int iacc = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
-                                 + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
-                                 + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 2u])
-                                 + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 3u])
-                                 + dotPacked4x8EXT(int(u4), sh_bq[st][n][q0 + 4u])
-                                 + dotPacked4x8EXT(int(u5), sh_bq[st][n][q0 + 5u])
-                                 + dotPacked4x8EXT(int(u6), sh_bq[st][n][q0 + 6u])
-                                 + dotPacked4x8EXT(int(u7), sh_bq[st][n][q0 + 7u]);
+                    fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, eff_r, 0u, u0, u1, u2, u3);
+                    [[unroll]] for (uint n = 0u; n < 4u; ++n) {
+                        ia[n] += dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 4u])
+                               + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 5u])
+                               + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 6u])
+                               + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 7u]);
                         vec2 ds = sh_bds[st][n][bin];
-                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                        acc[n] = fma(float(ia[n]), ds.x, fma(fbias, ds.y, acc[n]));
+                    }
+                }
+            }
+        } else {
+            for (uint b128 = b128_beg; b128 < b128_end; ++b128) {
+                uint st = (b128 - b128_beg) & 1u;
+                exl3_stage_b128_lds(st, b_base, b128, tid);
+                for (uint bin = 0u; bin < 4u; ++bin) {
+                    uint b32 = b128 * 4u + bin;
+                    uint tb0 = row_tr_base + (b32 * 2u) * nwords;
+                    uint q0  = bin * 8u;
+                    uint u0, u1, u2, u3;
+                    fitq_row16_i8_cb(eff_cb, tb0, r, eff_r, 0u, u0, u1, u2, u3);
+                    int ia[N_MAX];
+                    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                        ia[n] = dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 0u])
+                              + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 1u])
+                              + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 2u])
+                              + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 3u]);
+                    }
+                    fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, eff_r, 0u, u0, u1, u2, u3);
+                    [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                        ia[n] += dotPacked4x8EXT(int(u0), sh_bq[st][n][q0 + 4u])
+                               + dotPacked4x8EXT(int(u1), sh_bq[st][n][q0 + 5u])
+                               + dotPacked4x8EXT(int(u2), sh_bq[st][n][q0 + 6u])
+                               + dotPacked4x8EXT(int(u3), sh_bq[st][n][q0 + 7u]);
+                        vec2 ds = sh_bds[st][n][bin];
+                        acc[n] = fma(float(ia[n]), ds.x, fma(fbias, ds.y, acc[n]));
                     }
                 }
             }
@@ -661,20 +698,65 @@ void main() {
             uint q_off   = bin * 8u + ht * 4u;
             uint u0, u1, u2, u3;
             fitq_row16_i8_cb(eff_cb, tb, r, eff_r, 0u, u0, u1, u2, u3);
-            [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
-                if (n < p.N) {
-                    uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
-                    int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
-                                + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
-                                + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
-                                + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
-                    int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
-                    if (ht == 0u) {
-                        vec2 ds = vec2(data_b[bx4].ds[bin]);
-                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+#if N_MAX == 1
+            uint bx4 = b_base + bx4_rel;
+            int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
+                        + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
+                        + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
+                        + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
+            int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+            if (ht == 0u) {
+                vec2 ds = vec2(data_b[bx4].ds[bin]);
+                acc[0] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[0]));
+            }
+#else
+            if (p.N <= 2u) {
+                [[unroll]] for (uint n = 0u; n < 2u; ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
+                                    + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
+                                    + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
+                                    + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
+                        int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                        if (ht == 0u) {
+                            vec2 ds = vec2(data_b[bx4].ds[bin]);
+                            acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                        }
+                    }
+                }
+            } else if (p.N <= 4u) {
+                [[unroll]] for (uint n = 0u; n < 4u; ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
+                                    + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
+                                    + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
+                                    + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
+                        int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                        if (ht == 0u) {
+                            vec2 ds = vec2(data_b[bx4].ds[bin]);
+                            acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                        }
+                    }
+                }
+            } else {
+                [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
+                    if (n < p.N) {
+                        uint bx4 = b_base + n * p.src1_nb1 + bx4_rel;
+                        int iacc_ht = dotPacked4x8EXT(int(u0), data_b[bx4].qs[q_off + 0u])
+                                    + dotPacked4x8EXT(int(u1), data_b[bx4].qs[q_off + 1u])
+                                    + dotPacked4x8EXT(int(u2), data_b[bx4].qs[q_off + 2u])
+                                    + dotPacked4x8EXT(int(u3), data_b[bx4].qs[q_off + 3u]);
+                        int iacc = iacc_ht + subgroupShuffleXor(iacc_ht, 16u);
+                        if (ht == 0u) {
+                            vec2 ds = vec2(data_b[bx4].ds[bin]);
+                            acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n]));
+                        }
                     }
                 }
             }
+#endif
         }
     } else if (is_mul24_wmma && fast_r) {
         uint t_lo = r * 8u;
@@ -1139,8 +1221,8 @@ void main() {
     // FUSED output Hadamard (rot_out <= 128) + rscale (before H_out) + svh (after H_out) epilogue!
     uint gr = nb * 128u + row;
     uint rot_out = exl3_rot_out(h.flags);
-    float had_out_scale = inversesqrt(float(rot_out));
-    float rscale = ((h.flags & EXL3_FLAG_FITQ_ROW_SCALES) != 0u && gr < h.padded_rows)
+    float had_out_scale = exl3_had_scale(rot_out);
+    float rscale = (is_fitq && (h.flags & EXL3_FLAG_FITQ_ROW_SCALES) != 0u && gr < h.padded_rows)
         ? exl3_load_rscale(h, eid, gr) : 1.0;
     float sv = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
         ? exl3_load_fp16(h.svh_u32, eid * h.padded_rows + gr) : 1.0;
@@ -1149,8 +1231,38 @@ void main() {
     [[unroll]] for (uint n = 0u; n < uint(N_MAX); ++n) {
         if (n < p.N) {
 #ifdef USE_KCOOP
-            float v = acc[n] * rscale;
-            if (rot_out > 1u) {
+            float v = is_fitq ? (acc[n] * rscale) : acc[n];
+            if (rot_out == 128u) {
+                [[unroll]] for (uint d = 1u; d < 16u; d <<= 1) {
+                    float b = subgroupShuffleXor(v, d);
+                    v = ((r & d) == 0u) ? (v + b) : (b - v);
+                }
+                uint lds_d_start = 16u;
+                if (gl_SubgroupSize >= 64u) {
+                    float b = subgroupShuffleXor(v, 32u);
+                    v = ((tg & 1u) == 0u) ? (v + b) : (b - v);
+                    lds_d_start = 32u;
+                }
+                if (ht == 0u) sh_had[row] = v;
+                barrier();
+                for (uint d = lds_d_start; d < 64u; d <<= 1) {
+                    float vtmp = 0.0;
+                    if (ht == 0u) {
+                        float a = sh_had[row];
+                        float b = sh_had[row ^ d];
+                        vtmp = ((row & d) == 0u) ? (a + b) : (b - a);
+                    }
+                    barrier();
+                    if (ht == 0u) sh_had[row] = vtmp;
+                    barrier();
+                }
+                if (ht == 0u && gr < p.M) {
+                    float a = sh_had[row];
+                    float b = sh_had[row ^ 64u];
+                    data_dst[d_base + n * p.dst_nb1 + gr] = (((row & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+            } else if (rot_out > 1u) {
                 for (uint d = 1u; d < rot_out && d < 16u; d <<= 1) {
                     float b = subgroupShuffleXor(v, d);
                     v = ((r & d) == 0u) ? (v + b) : (b - v);
@@ -1201,10 +1313,51 @@ void main() {
 #else
             float v = acc[n];
 #endif
-            if (wy == 0u) {
+            if (wy == 0u && is_fitq) {
                 v *= rscale;
             }
-            if (rot_out > 1u) {
+            if (rot_out == 128u) {
+#ifdef USE_SUBGROUP_SHUFFLE
+                if (wy == 0u) {
+                    for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                        float b = subgroupShuffleXor(v, d);
+                        v = ((tid & d) == 0u) ? (v + b) : (b - v);
+                    }
+                    sh_had[tid] = v;
+                }
+                barrier();
+                for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+                    if (wy == 0u) {
+                        float a = sh_had[tid];
+                        float b = sh_had[tid ^ d];
+                        v = ((tid & d) == 0u) ? (a + b) : (b - a);
+                    }
+                    barrier();
+                    if (wy == 0u) sh_had[tid] = v;
+                    barrier();
+                }
+                if (wy == 0u && gr < p.M) {
+                    float a = sh_had[tid];
+                    float b = sh_had[tid ^ 64u];
+                    data_dst[d_base + n * p.dst_nb1 + gr] = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+#else
+                if (wy == 0u) sh_had[tid] = v;
+                barrier();
+                for (uint d = 1u; d < 128u; d <<= 1) {
+                    float a = 0.0, b = 0.0;
+                    if (wy == 0u) { a = sh_had[tid]; b = sh_had[tid ^ d]; }
+                    barrier();
+                    if (wy == 0u) sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+                    barrier();
+                }
+                if (wy == 0u && gr < p.M) {
+                    data_dst[d_base + n * p.dst_nb1 + gr] = sh_had[tid] * EXL3_HAD_SCALE * sv;
+                }
+                barrier();
+#endif
+            } else if (rot_out > 1u) {
 #ifdef USE_SUBGROUP_SHUFFLE
                 if (wy == 0u) {
                     for (uint d = 1u; d < rot_out && d < gl_SubgroupSize; d <<= 1) {

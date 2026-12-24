@@ -14748,7 +14748,9 @@ static void ggml_vk_exl3_mul_mat_id(ggml_backend_vk_context * ctx, vk_context & 
         vk_subbuffer idx_sub = ids_sub;
         int mode = 0;
         if (!use_grouped) {
-            const bool use_wide = (n_blocks * n_ids * n_tokens <= 64u) && (n_b128 >= 8u) &&
+            // WY=2 only when total direct WGs < 64 (e.g. batch=1: 32 WGs = 2/CU); at batch=2 (64 WGs = 4/CU)
+            // WY=1 avoids LDS reduction barriers and VGPR pressure (+25% faster on FITQ2 batch=2).
+            const bool use_wide = (n_blocks * n_ids * n_tokens < 64u) && (n_b128 >= 8u) &&
                 ctx->device->pipeline_exl3_id_gu[1] != nullptr;
             mode = use_wide ? 1 : 0;
         } else {

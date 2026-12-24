@@ -116,8 +116,49 @@ float exl3_finish_had(float acc_in, uint tid, uint wy, uint rot_out, float rscal
         v *= rscale;
     }
     float res = 0.0;
-    if (rot_out > 1u) {
-        float had_sc = inversesqrt(float(rot_out));
+    if (rot_out == 128u) {
+#ifdef USE_SUBGROUP_SHUFFLE
+        if (wy == 0u) {
+            for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                float b = subgroupShuffleXor(v, d);
+                v = ((tid & d) == 0u) ? (v + b) : (b - v);
+            }
+            sh_had[tid] = v;
+        }
+        barrier();
+        for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+            if (wy == 0u) {
+                float a = sh_had[tid];
+                float b = sh_had[tid ^ d];
+                v = ((tid & d) == 0u) ? (a + b) : (b - a);
+            }
+            barrier();
+            if (wy == 0u) sh_had[tid] = v;
+            barrier();
+        }
+        if (wy == 0u) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ 64u];
+            res = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+        }
+        barrier();
+#else
+        if (wy == 0u) sh_had[tid] = v;
+        barrier();
+        for (uint d = 1u; d < 128u; d <<= 1) {
+            float a = 0.0, b = 0.0;
+            if (wy == 0u) { a = sh_had[tid]; b = sh_had[tid ^ d]; }
+            barrier();
+            if (wy == 0u) sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+        }
+        if (wy == 0u) {
+            res = sh_had[tid] * EXL3_HAD_SCALE * sv;
+        }
+        barrier();
+#endif
+    } else if (rot_out > 1u) {
+        float had_sc = exl3_had_scale(rot_out);
 #ifdef USE_SUBGROUP_SHUFFLE
         if (wy == 0u) {
             for (uint d = 1u; d < rot_out && d < gl_SubgroupSize; d <<= 1) {
@@ -310,25 +351,48 @@ float PFX##eval_n1(uint eid, uint nb, uint tid, uint wy, uint xoff0) { \
     uint n_b32 = h.padded_cols >> 5; \
     float acc0 = 0.0; \
     if (is_fitq) { \
-        float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
-        for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
-            uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
-            uint bx4 = xoff0 + (b32 >> 2); \
-            uint bin = b32 & 3u; \
-            uint q0  = bin * 8u; \
-            uint u0, u1, u2, u3; \
-            PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
-            int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
-                     + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
-                     + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
-                     + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]); \
-            PFX##fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
-            iacc    += dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 4u]) \
-                     + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 5u]) \
-                     + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 6u]) \
-                     + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 7u]); \
-            vec2 ds = vec2(BBUF[bx4].ds[bin]); \
-            acc0 = fma(float(iacc), ds.x, fma(fbias, ds.y, acc0)); \
+        if (eff_cb == EXL3_CB_FITQ2 && rate_x2 == 6u) { \
+            const float fbias = -19.0; \
+            for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
+                uint tb0 = row_tr_base + (b32 * 2u) * 24u; \
+                uint bx4 = xoff0 + (b32 >> 2); \
+                uint bin = b32 & 3u; \
+                uint q0  = bin * 8u; \
+                uint u0, u1, u2, u3; \
+                PFX##fitq2_row16_r6_i8(tb0, r, u0, u1, u2, u3); \
+                int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
+                         + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
+                         + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]); \
+                PFX##fitq2_row16_r6_i8(tb0 + 24u, r, u0, u1, u2, u3); \
+                iacc    += dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 4u]) \
+                         + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 5u]) \
+                         + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 6u]) \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 7u]); \
+                vec2 ds = vec2(BBUF[bx4].ds[bin]); \
+                acc0 = fma(float(iacc), ds.x, fma(fbias, ds.y, acc0)); \
+            } \
+        } else { \
+            float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
+            for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
+                uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
+                uint bx4 = xoff0 + (b32 >> 2); \
+                uint bin = b32 & 3u; \
+                uint q0  = bin * 8u; \
+                uint u0, u1, u2, u3; \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
+                int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
+                         + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
+                         + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]); \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0 + nwords, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
+                iacc    += dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 4u]) \
+                         + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 5u]) \
+                         + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 6u]) \
+                         + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 7u]); \
+                vec2 ds = vec2(BBUF[bx4].ds[bin]); \
+                acc0 = fma(float(iacc), ds.x, fma(fbias, ds.y, acc0)); \
+            } \
         } \
     } else if (is_mul24_wmma) { \
         uint t_lo = r * 8u; \
@@ -411,29 +475,57 @@ DEFINE_EXL3_GU_FUNCS(u_, data_b4)
     [[unroll]] for (uint n = 0u; n < GRP_N; ++n) acc[n] = 0.0; \
     uint n_b32 = h.padded_cols >> 5; \
     if (is_fitq) { \
-        float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
-        for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
-            uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
-            uint tb1 = tb0 + nwords; \
-            uint u0, u1, u2, u3, u4, u5, u6, u7; \
-            PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
-            PFX##fitq_row16_i8_cb(eff_cb, tb1, r, rate_x2, SPEC_RATE_CAP, u4, u5, u6, u7); \
-            uint bx4_rel = b32 >> 2; \
-            uint bin     = b32 & 3u; \
-            uint q0      = bin * 8u; \
-            [[unroll]] for (uint n = 0u; n < GRP_N; ++n) { \
-                if (n < cn) { \
-                    uint bx4 = x_offs[n] + bx4_rel; \
-                    int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
-                             + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
-                             + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
-                             + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]) \
-                             + dotPacked4x8EXT(int(u4), BBUF[bx4].qs[q0 + 4u]) \
-                             + dotPacked4x8EXT(int(u5), BBUF[bx4].qs[q0 + 5u]) \
-                             + dotPacked4x8EXT(int(u6), BBUF[bx4].qs[q0 + 6u]) \
-                             + dotPacked4x8EXT(int(u7), BBUF[bx4].qs[q0 + 7u]); \
-                    vec2 ds = vec2(BBUF[bx4].ds[bin]); \
-                    acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n])); \
+        if (eff_cb == EXL3_CB_FITQ2 && rate_x2 == 6u) { \
+            const float fbias = -19.0; \
+            for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
+                uint tb0 = row_tr_base + (b32 * 2u) * 24u; \
+                uint u0, u1, u2, u3, u4, u5, u6, u7; \
+                PFX##fitq2_row16_r6_i8(tb0,       r, u0, u1, u2, u3); \
+                PFX##fitq2_row16_r6_i8(tb0 + 24u, r, u4, u5, u6, u7); \
+                uint bx4_rel = b32 >> 2; \
+                uint bin     = b32 & 3u; \
+                uint q0      = bin * 8u; \
+                [[unroll]] for (uint n = 0u; n < GRP_N; ++n) { \
+                    if (n < cn) { \
+                        uint bx4 = x_offs[n] + bx4_rel; \
+                        int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
+                                 + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
+                                 + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
+                                 + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]) \
+                                 + dotPacked4x8EXT(int(u4), BBUF[bx4].qs[q0 + 4u]) \
+                                 + dotPacked4x8EXT(int(u5), BBUF[bx4].qs[q0 + 5u]) \
+                                 + dotPacked4x8EXT(int(u6), BBUF[bx4].qs[q0 + 6u]) \
+                                 + dotPacked4x8EXT(int(u7), BBUF[bx4].qs[q0 + 7u]); \
+                        vec2 ds = vec2(BBUF[bx4].ds[bin]); \
+                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n])); \
+                    } \
+                } \
+            } \
+        } else { \
+            float fbias = fitq_i8_bias_cb(eff_cb, rate_x2); \
+            for (uint b32 = wy; b32 < n_b32; b32 += uint(WY)) { \
+                uint tb0 = row_tr_base + (b32 * 2u) * nwords; \
+                uint tb1 = tb0 + nwords; \
+                uint u0, u1, u2, u3, u4, u5, u6, u7; \
+                PFX##fitq_row16_i8_cb(eff_cb, tb0, r, rate_x2, SPEC_RATE_CAP, u0, u1, u2, u3); \
+                PFX##fitq_row16_i8_cb(eff_cb, tb1, r, rate_x2, SPEC_RATE_CAP, u4, u5, u6, u7); \
+                uint bx4_rel = b32 >> 2; \
+                uint bin     = b32 & 3u; \
+                uint q0      = bin * 8u; \
+                [[unroll]] for (uint n = 0u; n < GRP_N; ++n) { \
+                    if (n < cn) { \
+                        uint bx4 = x_offs[n] + bx4_rel; \
+                        int iacc = dotPacked4x8EXT(int(u0), BBUF[bx4].qs[q0 + 0u]) \
+                                 + dotPacked4x8EXT(int(u1), BBUF[bx4].qs[q0 + 1u]) \
+                                 + dotPacked4x8EXT(int(u2), BBUF[bx4].qs[q0 + 2u]) \
+                                 + dotPacked4x8EXT(int(u3), BBUF[bx4].qs[q0 + 3u]) \
+                                 + dotPacked4x8EXT(int(u4), BBUF[bx4].qs[q0 + 4u]) \
+                                 + dotPacked4x8EXT(int(u5), BBUF[bx4].qs[q0 + 5u]) \
+                                 + dotPacked4x8EXT(int(u6), BBUF[bx4].qs[q0 + 6u]) \
+                                 + dotPacked4x8EXT(int(u7), BBUF[bx4].qs[q0 + 7u]); \
+                        vec2 ds = vec2(BBUF[bx4].ds[bin]); \
+                        acc[n] = fma(float(iacc), ds.x, fma(fbias, ds.y, acc[n])); \
+                    } \
                 } \
             } \
         } \

@@ -31,6 +31,22 @@ const uint EXL3_FLAG_FITQ_ROW_SCALES = (1u << 6);
 const float EXL3_HAD_SCALE      = 0.08838834764831844; // 1 / sqrt(128)
 const float EXL3_INT8_GRID_STEP = 4.0 * 887.0 / 131072.0;
 
+// Exact IEEE-754 1/sqrt(rot) constants for all supported power-of-2 Hadamard sizes
+// (avoids hardware v_rsq_f32 1-ULP error from inversesqrt() that flips greedy tokens).
+float exl3_had_scale(uint rot) {
+    if (rot == 128u)  return EXL3_HAD_SCALE;
+    if (rot == 64u)   return 0.125;
+    if (rot == 32u)   return 0.17677669529663689;
+    if (rot == 16u)   return 0.25;
+    if (rot == 256u)  return 0.0625;
+    if (rot == 512u)  return 0.04419417382415922;
+    if (rot == 1024u) return 0.03125;
+    if (rot == 2048u) return 0.02209708691207961;
+    if (rot == 4096u) return 0.015625;
+    if (rot <= 1u)    return 1.0;
+    return inversesqrt(float(rot));
+}
+
 uint exl3_rot_in(uint flags) {
     if ((flags & EXL3_FLAG_NO_HAD_IN) != 0u) return 1u;
     uint l2 = (flags >> 8u) & 0xFu;
@@ -711,6 +727,18 @@ void EXL3_FN(fitq_split_row16_i8)(uint tb, uint r, uint eff_r,
             w3 = ((c3 << 2u) + (fv3 + (fv3 << 1u))) ^ 0x80808080u;
         }
     }
+}
+
+// Dedicated branchless 4-VGPR FITQ2 fq3 (rate_x2=6, ~85% of mixed MoE experts) decoder for K-loop hoisting.
+void EXL3_FN(fitq2_row16_r6_i8)(uint tb, uint r, out uint w0, out uint w1, out uint w2, out uint w3) {
+    uint u1 = EXL3_RD(tb + r);
+    uint u0 = EXL3_FN(fitq_load_u0)(tb, r, u1);
+    uint fw = EXL3_RD(tb + 16u + (r >> 1));
+    uint sh = (r & 1u) << 2u;
+    w0 = fitq_q2_u32((u0 <<  8u) | (u1 >> 24u), 0xA4B0A0D3u) + (((fw >> (sh + 0u)) & 0x01010101u) << 3u);
+    w1 = fitq_q2_u32((u0 << 16u) | (u1 >> 16u), 0x56A38BFBu) + (((fw >> (sh + 1u)) & 0x01010101u) << 3u);
+    w2 = fitq_q2_u32((u0 << 24u) | (u1 >>  8u), 0x67BC822Du) + (((fw >> (sh + 2u)) & 0x01010101u) << 3u);
+    w3 = fitq_q2_u32(u1,                        0xED744423u) + (((fw >> (sh + 3u)) & 0x01010101u) << 3u);
 }
 
 void EXL3_FN(fitq2_row16_i8_cap)(uint tb, uint r, uint eff_r, uint cap,

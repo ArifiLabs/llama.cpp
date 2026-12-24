@@ -109,8 +109,43 @@ int exl3_dot4_mul1_n1(uint s0, uint s1, uint s2, uint s3, int qw) {
 
 float exl3_finish_had(float acc_in, uint tid, uint rot_out, float rscale, float sv) {
     float v = acc_in * rscale;
-    if (rot_out > 1u) {
-        float had_sc = inversesqrt(float(rot_out));
+    if (rot_out == 128u) {
+#ifdef USE_SUBGROUP_SHUFFLE
+        for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+            float b = subgroupShuffleXor(v, d);
+            v = ((tid & d) == 0u) ? (v + b) : (b - v);
+        }
+        sh_had[tid] = v;
+        barrier();
+        for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ d];
+            v = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+            sh_had[tid] = v;
+            barrier();
+        }
+        float a = sh_had[tid];
+        float b = sh_had[tid ^ 64u];
+        float res = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+        barrier();
+        return res;
+#else
+        sh_had[tid] = v;
+        barrier();
+        for (uint d = 1u; d < 128u; d <<= 1) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ d];
+            barrier();
+            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+        }
+        float res = sh_had[tid] * EXL3_HAD_SCALE * sv;
+        barrier();
+        return res;
+#endif
+    } else if (rot_out > 1u) {
+        float had_sc = exl3_had_scale(rot_out);
 #ifdef USE_SUBGROUP_SHUFFLE
         for (uint d = 1u; d < rot_out && d < gl_SubgroupSize; d <<= 1) {
             float b = subgroupShuffleXor(v, d);
