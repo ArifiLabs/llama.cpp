@@ -84,8 +84,9 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
+            auto string_value = p.rule("muse-arg-string",
+                                       p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -94,13 +95,39 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                    const auto types = prop.schema->value_types();
                     auto value_parser = p.eps();
-                    if (prop.schema->may_be_string()) {
+                    if (!types.has(common_chat_schema::TYPE_STRING) &&
+                        (types.has(common_chat_schema::TYPE_OBJECT) || types.has(common_chat_schema::TYPE_ARRAY))) {
+                        // Schema grammar fixes key order; allow arbitrary valid JSON key order + optional whitespace.
+                        value_parser = p.space() + p.tool_arg_json_value(p.json()) + p.space() + arg_close;
+                    } else if (!types.has(common_chat_schema::TYPE_STRING)) {
+                        value_parser = p.space() + p.tool_arg_json_value(
+                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
+                            + p.space() + arg_close;
+                    } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
                         value_parser = string_value;
                     } else {
-                        value_parser = p.tool_arg_json_value(
-                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+                        // Union/untyped schema (e.g. ["string", "null"] or {}): keep string grammar, parse typed JSON first.
+                        auto json_value = p.choice();
+                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
+                            json_value |= p.json_object();
+                        }
+                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
+                            json_value |= p.json_array();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
+                            json_value |= p.json_number();
+                        }
+                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                            json_value |= p.json_bool();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NULL)) {
+                            json_value |= p.json_null();
+                        }
+                        value_parser = p.gbnf(
+                            p.atomic(p.space() + p.tool_arg_json_value(json_value) + p.space() + arg_close) | string_value,
+                            "muse-arg-string");
                     }
 
                     arg_rules.push_back(p.tool_arg(
@@ -108,18 +135,27 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
                         value_parser));
                 });
 
-                auto args = p.eps();
-                if (!arg_rules.empty()) {
-                    args = p.zero_or_more(p.choice(arg_rules) + p.space());
+                if (arg_rules.empty()) {
+                    // Schema-less tool: accept zero or arbitrary ATEM parameters instead of rejecting valid calls.
+                    auto any_name = p.chars("[^\"\\n<]", 1, -1);
+                    arg_rules.push_back(p.rule("tool-" + std::to_string(tool_index) + "-arg-any",
+                        p.tool_arg(p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(any_name) + p.literal("\">")) +
+                                   string_value)));
                 }
 
-                auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
-                auto body = p.rule("tool-" + std::to_string(tool_index),
-                    p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
-                    << p.tool_args(args)
-                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+                auto args = p.zero_or_more(p.choice(arg_rules) + p.space());
 
-                tool_choice |= open + body;
+                // Template documents both to=<name> and to=tool recipients; extract canonical tool_name from <atem:invoke>.
+                auto open = p.tool_open(
+                    start_token + p.literal("assistant to=") + (p.literal(name) | p.literal("tool")) + message +
+                    p.literal("<atem:function_calls>") + p.space() +
+                    p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space());
+                auto call = p.rule("tool-" + std::to_string(tool_index),
+                    p.tool(open
+                        << p.tool_args(args)
+                        << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>"))));
+
+                tool_choice |= call;
             });
 
             auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + tool_choice) : p.eps();

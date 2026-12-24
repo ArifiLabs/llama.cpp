@@ -8033,6 +8033,61 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
+
+        // Generic "to=tool" recipient documented by muse-glimmer-1.5.jinja
+        tst.test(" to=tool<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // Whitespace-padded JSON parameter value inside ATEM parameter tags
+        tst.test(" to=special_function<|message|>"
+                 "<atem:function_calls>\n"
+                 "<atem:invoke name=\"special_function\">\n"
+                 "<atem:parameter name=\"arg1\">\n  1\n</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        // Schema-less tool call (no declared properties) still extracts arguments cleanly
+        const auto schemaless_tool = common_chat_tool{
+            "run_cmd",
+            "Run a command",
+            R"({"type": "object"})"
+        };
+        tst.test(" to=run_cmd<|message|>"
+                 "<atem:function_calls>\n"
+                 "<atem:invoke name=\"run_cmd\">\n"
+                 "<atem:parameter name=\"cmd\">ls -la</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ schemaless_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "run_cmd", R"({"cmd": "ls -la"})", {} } })
+            .run();
+
+        // Union-typed parameter (["string", "null"] / ["string", "integer"]) coerces typed JSON and preserves strings
+        const auto union_tool = common_chat_tool{
+            "edit_file",
+            "Edit a file",
+            R"({"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": ["integer", "null"]}, "meta": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "string"}}}}})"
+        };
+        tst.test(" to=edit_file<|message|>"
+                 "<atem:function_calls>\n"
+                 "<atem:invoke name=\"edit_file\">\n"
+                 "<atem:parameter name=\"path\">src/main.cpp</atem:parameter>\n"
+                 "<atem:parameter name=\"limit\">null</atem:parameter>\n"
+                 "<atem:parameter name=\"meta\">{\"b\": \"ok\", \"a\": 2}</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "edit_file", R"({"path": "src/main.cpp", "limit": null, "meta": {"b": "ok", "a": 2}})", {} } })
+            .run();
     }
 
     // GPT-OSS format tests

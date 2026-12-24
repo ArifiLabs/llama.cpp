@@ -1041,6 +1041,7 @@ struct llama_model {
 
     // optional looped recurrent-core adapter (e.g. Looped-Qwen3.8-Flash-Next)
     std::unique_ptr<llama_loop_adapter> loop_adapter;
+    int32_t loop_passes_req = 0; // CLI --loop-passes override (also honored by native looped archs like inkling2_loop)
 
     uint32_t loop_extra_layers() const;
     uint32_t loop_mem_to_phys(uint32_t il) const;

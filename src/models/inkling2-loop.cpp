@@ -118,7 +118,10 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const auto prelude_blocks = blocks;
     ggml_tensor * cur_p0 = nullptr;
     std::vector<ggml_tensor *> blocks_p0;
-    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
+    const uint32_t eff_passes = (cparams.loop_passes_override >= 1 && (uint32_t) cparams.loop_passes_override < m.n_passes)
+        ? (uint32_t) cparams.loop_passes_override
+        : m.n_passes;
+    for (uint32_t pass = 0; pass < eff_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
@@ -148,7 +151,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         res->t_layer_inp[visit++] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
-    GGML_ASSERT(visit == m.n_slot_base);
+    GGML_ASSERT(eff_passes < m.n_passes || visit == m.n_slot_base);
 
     static const bool loopcd_batch_lmhead = [] {
         const char * e = getenv("LLAMA_INKLING2_LOOPCD_BATCH_LMHEAD");

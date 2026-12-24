@@ -1986,9 +1986,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DMTP;
         });
 
+    mparams.loop_passes = params.loop_passes;
     if (!params.loop_adapter_path.empty()) {
         mparams.loop_adapter_path = params.loop_adapter_path.c_str();
-        mparams.loop_passes       = params.loop_passes;
         mparams.loop_cd_omega     = params.loop_cd_omega;
     }
     mparams.max_experts = params.max_experts;

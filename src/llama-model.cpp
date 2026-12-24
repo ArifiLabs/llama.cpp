@@ -2370,6 +2370,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    loop_passes_req = params.loop_passes;
     if (params.loop_adapter_path && params.loop_adapter_path[0] != '\0') {
         loop_adapter = llama_loop_adapter_load(*this, params.loop_adapter_path, params.loop_passes, params.loop_cd_omega);
     }

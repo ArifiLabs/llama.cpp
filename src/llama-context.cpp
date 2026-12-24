@@ -462,7 +462,7 @@ llama_context::llama_context(
         LLAMA_LOG_INFO("%s: loop_adaptive         = true (4-stream HC syndrome early-exit, T=%d)\n",
                 __func__, model.loop_adapter->num_passes);
     }
-    cparams.loop_passes_override = 0;
+    cparams.loop_passes_override = (model.arch == LLM_ARCH_INKLING2_LOOP && model.loop_passes_req >= 1) ? model.loop_passes_req : 0;
 
     const bool hc_cascade_phase_gated = model.loop_adapter && model.loop_adapter->hc_cascade && !model.loop_adapter->hc_cascade_uniform;
     if ((cparams.loop_think_only || hc_cascade_phase_gated) && model.loop_adapter && model.loop_adapter->active()) {
@@ -2065,8 +2065,12 @@ void llama_context::set_causal_attn(bool value) {
 void llama_context::set_loop_passes(int32_t n_passes) {
     LLAMA_LOG_DEBUG("%s: n_passes = %d\n", __func__, n_passes);
 
-    // 1 = 1-pass base speed, anything else (0 or >= 2) = adapter default T passes
-    cparams.loop_passes_override = (n_passes == 1) ? 1 : 0;
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        cparams.loop_passes_override = (n_passes >= 1) ? n_passes : 0;
+    } else {
+        // 1 = 1-pass base speed, anything else (0 or >= 2) = adapter default T passes
+        cparams.loop_passes_override = (n_passes == 1) ? 1 : 0;
+    }
 }
 
 void llama_context::set_solospec_lora(llama_adapter_lora * adapter) {
