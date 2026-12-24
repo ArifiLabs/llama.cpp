@@ -11502,6 +11502,25 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
                               (q5k_cm1_mode == 0 || (q5k_cm1_mode == 1 && ne01 < 1024) || (q5k_cm1_mode >= 2 && ne01 < 128));
     const bool q6k_cm1_skip = src0_type == GGML_TYPE_Q6_K && ctx->device->architecture == AMD_RDNA3 &&
                               q6k_cm1_mode == 0;
+    // ArifiLabs v1.3.1: Q6_K FP16-WMMA hits a 5.3x VGPR spill cliff on RDNA3 AMDVLK at n=9..47 (DSpine m=5120 k=17408:
+    // 5368 us / 531 GFLOPS -> 1012 us / 2818 GFLOPS on INT8-CM1, m=1024 k=5120: 248 -> 190 us). Opt-out: GGML_ARIFI_Q6K_VERIFY_CM1=0.
+    static const bool q6k_verify_cm1_en = [] {
+        const char * e = getenv("GGML_ARIFI_Q6K_VERIFY_CM1");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool q6k_verify_cm1 = !for_fused_gu && q6k_verify_cm1_en && src0_type == GGML_TYPE_Q6_K &&
+                                ctx->device->architecture == AMD_RDNA3 && !q6k_cm1_skip &&
+                                ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
+    // ArifiLabs v1.3.1: fused dense INT8-CM1 MUL_MAT_GATE_UP_SWIGLU beats unfused FP16-WMMA + GLU + 2nd input load
+    // at speculative verify/draft widths n=9..47 on RDNA3 AMDVLK for Q4_K (DSpine Q4_K m=17408 n=16: 9959 -> 6862 us, -31.1%;
+    // Q3_K excluded after UD-Q3_K_XL A/B proved Q3_K spills -3.6% on CM1 GU at n=16). Opt-out: GGML_ARIFI_GU_VERIFY_CM1=0.
+    static const bool gu_verify_cm1_en = [] {
+        const char * e = getenv("GGML_ARIFI_GU_VERIFY_CM1");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    const bool gu_verify_cm1 = for_fused_gu && gu_verify_cm1_en && src0_type == GGML_TYPE_Q4_K &&
+                               ctx->device->architecture == AMD_RDNA3 &&
+                               rdna3_cm1_int_allowed && ne11 >= 9 && ne11 < ctx->device->cm1_int_min_n;
     const bool iq4xs_prefill_skip = ((src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q4_K) &&
                                      !rdna3_cm1_int_allowed && !iq4xs_verify_cm1 && !q4k_verify_cm1) || iq3s_cm1_skip || q5k_cm1_skip || q6k_cm1_skip;
     const bool cm1_int_down = ctx->device->cm1_int_smalln_down &&
@@ -11509,7 +11528,7 @@ static bool arifi_mm_cm1_int_width_ok(const ggml_backend_vk_context * ctx, ggml_
     return !iq4xs_prefill_skip &&
            (!ctx->device->coopmat_int_support || ctx->device->coopmat2 ||
             (force_f32_acc && ne11 >= 2) ||
-            ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || iq3s_verify_cm1);
+            ne11 >= ctx->device->cm1_int_min_n || cm1_int_down || iq4xs_verify_cm1 || q4k_verify_cm1 || q6k_verify_cm1 || iq3s_verify_cm1 || gu_verify_cm1);
 }
 
 static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, bool allow_ws_fold = true, const ggml_tensor * src0_up = nullptr, const ggml_tensor * prec_node = nullptr, bool fused_gu_wmma = false, const ggml_tensor * up_node = nullptr) {

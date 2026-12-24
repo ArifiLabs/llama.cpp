@@ -216,8 +216,39 @@ def check_strings_hygiene() -> tuple[bool, str]:
     return True, f"{prod_json.name} clean (0 local-path/loopback leaks)"
 
 
-def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
-    """StashMail/X1 audit gate: strict ruff lint on ship_gate + parent scripts, plus tool_versions_audit on --full."""
+def build_runtime_env(bin_dir: pathlib.Path | None) -> dict[str, str]:
+    """Return a clean subprocess env (no leaked tuning vars) with the build's compiler runtime DLL dir first on PATH."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("GGML_ARIFI", "ARIFI_", "GGML_VK_", "LLAMA_"))
+    }
+    if os.name == "nt" and bin_dir is not None:
+        prepend: list[str] = [str(bin_dir)]
+        for cache_cand in (bin_dir.parent / "CMakeCache.txt", bin_dir.parent.parent / "CMakeCache.txt"):
+            if not cache_cand.exists():
+                continue
+            try:
+                for line in cache_cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("CMAKE_CXX_COMPILER:") and "=" in line:
+                        cxx_dir = pathlib.Path(line.split("=", 1)[1].strip()).parent
+                        if cxx_dir.is_dir() and str(cxx_dir) not in prepend:
+                            prepend.append(str(cxx_dir))
+                        break
+            except OSError:
+                pass
+            break
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+        cur_path = env.get(path_key, "")
+        env[path_key] = os.pathsep.join(prepend + ([cur_path] if cur_path else []))
+    return env
+
+
+def check_python_lint_and_tools(
+    full: bool,
+    bin_dir: pathlib.Path | None = None,
+    runtime_env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """StashMail/X1 audit gate: strict ruff --no-cache, gitleaks, hooksPath/tokensave health, binary --version timeout smoke, plus tool_versions_audit on --full."""
     notes: list[str] = []
     ruff_exe = shutil.which("ruff")
     if ruff_exe:
@@ -227,14 +258,15 @@ def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
             "scripts/tool_versions_audit.py",
             "scripts/make_slim_trunk.py",
             "scripts/arifi_bench.py",
+            "scripts/perf_canary.py",
             "docs/catalog/site_data_validator.py",
         ):
             p = PARENT_ROOT / rel
             if p.exists():
                 targets.append(str(p))
         p = subprocess.run(
-            [ruff_exe, "check", "--select", "E9,F,W,PLW1510,BLE001,FURB167", "--quiet"] + targets,
-            capture_output=True, text=True, errors="replace", timeout=30, check=False,
+            [ruff_exe, "check", "--no-cache", "--select", "E9,F,W,PLW1510,BLE001,FURB167", "--quiet"] + targets,
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30, check=False,
         )
         if p.returncode != 0:
             return False, f"ruff lint errors: {(p.stdout + p.stderr).strip()[:280]}"
@@ -243,17 +275,79 @@ def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
     if pathlib.Path(gl_exe).exists():
         p = subprocess.run(
             [gl_exe, "git", "--log-opts=-n5", "--no-banner", "--redact", str(SRC_ROOT)],
-            capture_output=True, text=True, errors="replace", timeout=30, check=False,
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30, check=False,
         )
         if p.returncode != 0:
             return False, f"gitleaks detected secret in last 5 commits: {(p.stdout + p.stderr).strip()[-240:]}"
         notes.append("gitleaks(-n5) OK")
+    # StashMail Trap #6: guard core.hooksPath == .githooks and non-empty local tokensave graph DB.
+    if (SRC_ROOT / ".githooks").is_dir():
+        hp = subprocess.run(
+            ["git", "-C", str(SRC_ROOT), "config", "--get", "core.hooksPath"],
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=10, check=False,
+        ).stdout.strip()
+        if hp != ".githooks":
+            return False, f"git core.hooksPath={hp!r} != '.githooks' (run: git -C source config core.hooksPath .githooks)"
+        notes.append("hooksPath OK")
+    ts_dir = SRC_ROOT / ".tokensave"
+    if ts_dir.is_dir():
+        import sqlite3
+        db_name = "tokensave.db"
+        meta = ts_dir / "branch-meta.json"
+        if meta.exists():
+            try:
+                db_name = json.loads(meta.read_text(encoding="utf-8")).get("db_file", db_name)
+            except (OSError, ValueError):
+                pass
+        ts_db = ts_dir / db_name
+        if not ts_db.exists():
+            return False, f"tokensave DB missing: {ts_db}"
+        try:
+            con = sqlite3.connect(f"file:{ts_db}?mode=ro", uri=True)
+            n_nodes = con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+            con.close()
+        except sqlite3.Error as exc:
+            return False, f"tokensave DB unreadable: {exc}"
+        if n_nodes <= 0:
+            return False, f"tokensave DB has 0 nodes ({ts_db}); run tokensave sync"
+        notes.append(f"tokensave({n_nodes}) OK")
+    # StashMail Trap #1: every built release CLI binary must exit cleanly within 5s (zero stdin hang / crash).
+    if bin_dir is not None:
+        ver_specs = [
+            ("llama-server", "--version", {0}),
+            ("llama-cli", "--version", {0}),
+            ("llama-bench", "--version", {0}),
+            ("llama-perplexity", "--version", {0}),
+            ("llama-speculative", "--version", {0}),
+            ("llama-quantize-exl3", "--help", {0}),
+            ("llama-quantize", "--help", {0, 1}),
+            ("llama-df11", "--help", {0, 1}),
+        ]
+        checked = 0
+        for bn, flag, ok_rcs in ver_specs:
+            exe = resolve_bin(bin_dir, bn)
+            if not exe.exists():
+                continue
+            try:
+                vp = subprocess.run(
+                    [str(exe), flag],
+                    env=runtime_env, capture_output=True, text=True, errors="replace",
+                    stdin=subprocess.DEVNULL, timeout=5, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"binary {flag} HANG (>5s): {exe.name}"
+            if vp.returncode not in ok_rcs or not (vp.stdout + vp.stderr).strip():
+                return False, f"binary {flag} rc={vp.returncode}: {exe.name}"
+            checked += 1
+        if checked == 0:
+            return False, f"no release CLI binaries found in {bin_dir}"
+        notes.append(f"ver-smoke({checked}) OK")
     if full:
         audit = PARENT_ROOT / "scripts" / "tool_versions_audit.py"
         if audit.exists():
             p = subprocess.run(
                 [sys.executable, str(audit), "--strict"],
-                capture_output=True, text=True, errors="replace", timeout=30, check=False,
+                capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30, check=False,
             )
             if p.returncode != 0:
                 return False, f"tool_versions_audit failed: {(p.stdout + p.stderr).strip()[-240:]}"
@@ -309,10 +403,17 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
 
     bench_cli = PARENT_ROOT / "scripts" / "arifi_bench.py"
     if bench_cli.exists():
-        p = subprocess.run([sys.executable, str(bench_cli), "--selftest"], capture_output=True, text=True, errors="replace", timeout=30, check=False)
+        p = subprocess.run([sys.executable, str(bench_cli), "--selftest"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30, check=False)
         if p.returncode != 0:
             return False, f"arifi_bench selftest failed: {(p.stdout + p.stderr).strip()[-240:]}"
         notes.append("arifi-bench OK")
+
+    canary_cli = PARENT_ROOT / "scripts" / "perf_canary.py"
+    if canary_cli.exists():
+        p = subprocess.run([sys.executable, str(canary_cli), "--selftest"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=30, check=False)
+        if p.returncode != 0:
+            return False, f"perf_canary selftest failed: {(p.stdout + p.stderr).strip()[-240:]}"
+        notes.append("perf-canary OK")
 
     val_script = PARENT_ROOT / "docs" / "catalog" / "site_data_validator.py"
     prod_json = PARENT_ROOT / "docs" / "llamacpp-benchmarks.json"
@@ -354,10 +455,7 @@ def main() -> int:
     full = bool(args.full)
     mode_lbl = "full" if full else "quick"
     bin_dir = find_build_bin()
-    clean_env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith(("GGML_ARIFI", "ARIFI_", "GGML_VK_", "LLAMA_"))
-    }
+    clean_env = build_runtime_env(bin_dir)
 
     t0 = time.time()
     results: list[tuple[str, bool, float, str]] = []
@@ -391,7 +489,7 @@ def main() -> int:
             elif tgt == "strings_hygiene":
                 ok, msg = check_strings_hygiene()
             elif tgt == "python_lint_and_tools":
-                ok, msg = check_python_lint_and_tools(full)
+                ok, msg = check_python_lint_and_tools(full, bin_dir, clean_env)
             elif tgt == "parent_ledger_and_site":
                 ok, msg = check_parent_ledger_and_site(full)
             else:
@@ -408,7 +506,7 @@ def main() -> int:
                         p = subprocess.run(
                             [str(exe)] + list(chk.get("args", [])),
                             env=clean_env, capture_output=True, text=True, errors="replace",
-                            cwd=str(SRC_ROOT), timeout=timeout_s, check=False,
+                            stdin=subprocess.DEVNULL, cwd=str(SRC_ROOT), timeout=timeout_s, check=False,
                         )
                         out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", p.stdout + "\n" + p.stderr)
                         rx = chk.get("expect_regex") or ""

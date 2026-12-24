@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+# Auto-sync local tokensave code graph on commit (StashMail / llama-voice.cpp pattern)
+if command -v tokensave >/dev/null 2>&1; then
+  ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  (cd "$ROOT" && tokensave sync >/dev/null 2>&1) || true
+fi

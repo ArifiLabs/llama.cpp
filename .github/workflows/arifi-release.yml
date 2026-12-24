@@ -65,8 +65,16 @@ jobs:
           $savedPath = $env:PATH
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           try {
-            & "$stage\llama-server.exe" --version
-            if ($LASTEXITCODE -ne 0) { throw "Smoke test failed: llama-server.exe --version exited $LASTEXITCODE" }
+            foreach ($b in @("llama-server.exe","llama-cli.exe","llama-bench.exe")) {
+              $proc = Start-Process -FilePath "$stage\$b" -ArgumentList "--version" -NoNewWindow -PassThru -RedirectStandardInput NUL
+              if (-not $proc.WaitForExit(5000)) { $proc.Kill(); throw "Smoke test TIMEOUT (>5s): $b --version" }
+              if ($proc.ExitCode -ne 0) { throw "Smoke test failed: $b --version exited $($proc.ExitCode)" }
+            }
+            foreach ($b in @("llama-quantize.exe","llama-quantize-exl3.exe","llama-df11.exe")) {
+              $proc = Start-Process -FilePath "$stage\$b" -ArgumentList "--help" -NoNewWindow -PassThru -RedirectStandardInput NUL
+              if (-not $proc.WaitForExit(5000)) { $proc.Kill(); throw "Smoke test TIMEOUT (>5s): $b --help" }
+              if ($proc.ExitCode -notin @(0, 1)) { throw "Smoke test failed: $b --help exited $($proc.ExitCode)" }
+            }
             & "$stage\llama-server.exe" --list-devices
             if ($LASTEXITCODE -ne 0) { throw "Smoke test failed: llama-server.exe --list-devices exited $LASTEXITCODE" }
           } finally {
@@ -127,8 +135,14 @@ jobs:
           cp build-linux/bin/llama-server build-linux/bin/llama-cli build-linux/bin/llama-bench build-linux/bin/llama-quantize build-linux/bin/llama-quantize-exl3 build-linux/bin/llama-df11 "$STAGE/"
           cp build-linux/bin/*.so* "$STAGE/" 2>/dev/null || true
           cp README.md LICENSE "$STAGE/"
-          env -u LD_LIBRARY_PATH "$STAGE/llama-server" --version
-          env -u LD_LIBRARY_PATH "$STAGE/llama-server" --list-devices
+          for b in llama-server llama-cli llama-bench; do
+            timeout 5s env -u LD_LIBRARY_PATH "$STAGE/$b" --version < /dev/null
+          done
+          for b in llama-quantize llama-quantize-exl3 llama-df11; do
+            rc=0; timeout 5s env -u LD_LIBRARY_PATH "$STAGE/$b" --help < /dev/null >/dev/null 2>&1 || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+          done
+          timeout 15s env -u LD_LIBRARY_PATH "$STAGE/llama-server" --list-devices < /dev/null
           TAR="arifilabs-llama.cpp-${TAG}-linux-x64-vulkan.tar.gz"
           tar -czf "$TAR" -C "$STAGE" .
           sha256sum "$TAR" > "${TAR}.sha256"
@@ -173,8 +187,14 @@ jobs:
           cp build-macos/bin/llama-server build-macos/bin/llama-cli build-macos/bin/llama-bench build-macos/bin/llama-quantize build-macos/bin/llama-quantize-exl3 build-macos/bin/llama-df11 "$STAGE/"
           cp build-macos/bin/*.dylib "$STAGE/" 2>/dev/null || true
           cp README.md LICENSE "$STAGE/"
-          "$STAGE/llama-server" --version
-          "$STAGE/llama-server" --list-devices
+          for b in llama-server llama-cli llama-bench; do
+            "$STAGE/$b" --version < /dev/null
+          done
+          for b in llama-quantize llama-quantize-exl3 llama-df11; do
+            rc=0; "$STAGE/$b" --help < /dev/null >/dev/null 2>&1 || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+          done
+          "$STAGE/llama-server" --list-devices < /dev/null
           TAR="arifilabs-llama.cpp-${TAG}-macos-arm64-metal.tar.gz"
           tar -czf "$TAR" -C "$STAGE" .
           sha256sum "$TAR" > "${TAR}.sha256"
