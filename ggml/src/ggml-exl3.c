@@ -48,7 +48,26 @@ static inline uint32_t fitq_stream_bit(const uint32_t * w, int64_t B, int64_t x)
     return (w[x >> 5] >> (31 - (int) (x & 31))) & 1u;
 }
 
+static inline uint32_t fitq_window_fast(const uint32_t * w, uint32_t nwords, uint32_t end_bit, int L) {
+    const uint32_t B     = nwords << 5;
+    const uint32_t start = (end_bit >= (uint32_t) L) ? (end_bit - (uint32_t) L) : (end_bit + B - (uint32_t) L);
+    const uint32_t wi    = start >> 5;
+    const uint32_t off   = start & 31u;
+    uint32_t v;
+    if (off == 0u) {
+        v = w[wi];
+    } else {
+        const uint32_t w0 = w[wi];
+        const uint32_t w1 = w[(wi + 1u == nwords) ? 0u : (wi + 1u)];
+        v = (w0 << off) | (w1 >> (32u - off));
+    }
+    return (L == 32) ? v : (v >> (32 - L));
+}
+
 static inline uint32_t fitq_window(const uint32_t * w, int64_t B, int64_t e, int L) {
+    if ((B & 31) == 0 && B >= 32 && e >= 0 && e <= B) {
+        return fitq_window_fast(w, (uint32_t) (B >> 5), (uint32_t) e, L);
+    }
     uint32_t s = 0u;
     for (int i = 0; i < L; ++i) {
         s = (s << 1) | fitq_stream_bit(w, B, e - L + i);
@@ -432,7 +451,7 @@ static inline uint32_t exl3_extract_state(const uint32_t * tile_u32, uint32_t t,
     const uint32_t nbits  = 128u * rate_x2;
     const uint32_t nwords = 4u * rate_x2;
     const uint32_t end_b  = ((t + 1u) * rate_x2) >> 1;
-    const uint32_t p0     = (end_b + nbits - 16u) % nbits;
+    const uint32_t p0     = (end_b >= 16u) ? (end_b - 16u) : (end_b + nbits - 16u);
     const uint32_t wi     = p0 >> 5;
     const uint32_t off    = p0 & 31u;
     const uint32_t a      = tile_u32[wi];
@@ -522,18 +541,28 @@ static void exl3_dot_block128(
             const uint32_t nt_idx = nb * 8u + tl;
             const uint32_t * row_tiles = exp_trellis + (uint64_t) nt_idx * kt * tile_words;
             float * y_tile = y_blk + tl * 16u;
+            float x_sum_tot = 0.0f;
             for (uint32_t kti = 0; kti < kt; ++kti) {
                 const uint32_t * tile_u32 = row_tiles + (uint64_t) kti * tile_words;
                 const float * x_tile = xh + (size_t) kti * 16u;
                 fitq_any_decode_tile_u8(codebook, tile_u32, rate_x2, q_tile);
+                float xs = 0.0f;
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    xs += x_tile[c];
+                }
+                x_sum_tot += xs;
                 for (uint32_t r = 0u; r < 16u; ++r) {
                     const uint8_t * qr = q_tile + r * 16u;
                     float sum = 0.0f;
                     for (uint32_t c = 0u; c < 16u; ++c) {
-                        sum += ((float) qr[c] - centre) * x_tile[c];
+                        sum += (float) qr[c] * x_tile[c];
                     }
                     y_tile[r] += sum;
                 }
+            }
+            const float c_bias = -centre * x_sum_tot;
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                y_tile[r] += c_bias;
             }
         }
     } else {
@@ -883,11 +912,15 @@ void ggml_exl3_mul_mat_f32(
     const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
     const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
 
-    float * xh = (float *) malloc((size_t) h.padded_cols * sizeof(float));
+    float xh_stack[4096];
+    float * xh = (h.padded_cols <= 4096u) ? xh_stack : (float *) malloc((size_t) h.padded_cols * sizeof(float));
     if (!xh) return;
 
     const uint64_t total_tasks = (uint64_t) ne12 * N_tok * n_blocks;
-    for (uint64_t task = (uint64_t) ith; task < total_tasks; task += (uint64_t) nth) {
+    const uint64_t t0 = (total_tasks * (uint64_t) ith) / (uint64_t) nth;
+    const uint64_t t1 = (total_tasks * (uint64_t) (ith + 1)) / (uint64_t) nth;
+    uint32_t last_b12 = UINT32_MAX, last_n = UINT32_MAX, last_eid = UINT32_MAX;
+    for (uint64_t task = t0; task < t1; ++task) {
         const uint32_t nb  = (uint32_t) (task % n_blocks);
         const uint64_t rem = task / n_blocks;
         const uint32_t n   = (uint32_t) (rem % N_tok);
@@ -905,8 +938,13 @@ void ggml_exl3_mul_mat_f32(
             ? (const ggml_fp16_t *) (base + h.svh_off) + (size_t) eid * h.padded_rows : NULL;
         const float * rscale = exl3_get_rscale_ptr(base, &h, eid);
 
-        const float * x_row = src1 + (size_t) b12 * src1_nb2_f32 + (size_t) n * src1_nb1_f32;
-        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
+        if (b12 != last_b12 || n != last_n || eid != last_eid) {
+            const float * x_row = src1 + (size_t) b12 * src1_nb2_f32 + (size_t) n * src1_nb1_f32;
+            exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
+            last_b12 = b12;
+            last_n   = n;
+            last_eid = eid;
+        }
 
         float out_128[128];
         exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, rscale, svh, rot_out, out_128);
@@ -916,7 +954,7 @@ void ggml_exl3_mul_mat_f32(
         memcpy(d_row, out_128, (size_t) valid * sizeof(float));
     }
 
-    free(xh);
+    if (xh != xh_stack) free(xh);
 }
 
 void ggml_exl3_mul_mat_id_f32(
@@ -949,11 +987,15 @@ void ggml_exl3_mul_mat_id_f32(
     const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
     const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
 
-    float * xh = (float *) malloc((size_t) h.padded_cols * sizeof(float));
+    float xh_stack[4096];
+    float * xh = (h.padded_cols <= 4096u) ? xh_stack : (float *) malloc((size_t) h.padded_cols * sizeof(float));
     if (!xh) return;
 
     const uint64_t total_tasks = (uint64_t) n_tokens * n_ids * n_blocks;
-    for (uint64_t task = (uint64_t) ith; task < total_tasks; task += (uint64_t) nth) {
+    const uint64_t t0 = (total_tasks * (uint64_t) ith) / (uint64_t) nth;
+    const uint64_t t1 = (total_tasks * (uint64_t) (ith + 1)) / (uint64_t) nth;
+    uint32_t last_tok = UINT32_MAX, last_s1 = UINT32_MAX, last_eid = UINT32_MAX;
+    for (uint64_t task = t0; task < t1; ++task) {
         const uint32_t nb   = (uint32_t) (task % n_blocks);
         const uint64_t rem  = task / n_blocks;
         const uint32_t slot = (uint32_t) (rem % n_ids);
@@ -978,13 +1020,18 @@ void ggml_exl3_mul_mat_id_f32(
         const float * rscale = exl3_get_rscale_ptr(base, &h, eid);
 
         const uint32_t s1_row = (src1_ne1 == 1u) ? 0u : slot;
-        const float * x_row = src1 + (size_t) tok * src1_nb2_f32 + (size_t) s1_row * src1_nb1_f32;
-        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
+        if (tok != last_tok || s1_row != last_s1 || eid != last_eid) {
+            const float * x_row = src1 + (size_t) tok * src1_nb2_f32 + (size_t) s1_row * src1_nb1_f32;
+            exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
+            last_tok = tok;
+            last_s1  = s1_row;
+            last_eid = eid;
+        }
 
         float out_128[128];
         exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, rscale, svh, rot_out, out_128);
         memcpy(d_row, out_128, (size_t) valid * sizeof(float));
     }
 
-    free(xh);
+    if (xh != xh_stack) free(xh);
 }

@@ -18,6 +18,7 @@
       "owner_files": [
         "ggml/src/ggml-exl3.h",
         "ggml/src/ggml-exl3.c",
+        "ggml/src/ggml-cpu/exl3-simd.h",
         "ggml/src/ggml-vulkan/vulkan-shaders/exl3_common.glsl",
         "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mat_vec.comp",
         "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mat_gu.comp",

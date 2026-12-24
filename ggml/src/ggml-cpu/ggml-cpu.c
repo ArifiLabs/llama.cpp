@@ -7,6 +7,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-ftq.h"
 #include "ggml-exl3.h"
+#include "exl3-simd.h"
 #include "ggml-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
@@ -1598,7 +1599,7 @@ void ggml_compute_forward_mul_mat(
         for (int64_t i13 = 0; i13 < src1->ne[3]; ++i13) {
             const float * x_ptr = (const float *) ((const char *) src1->data + i13 * src1->nb[3]);
             float * d_ptr       = (float *) ((char *) dst->data + i13 * dst->nb[3]);
-            ggml_exl3_mul_mat_f32(
+            ggml_cpu_exl3_mul_mat_f32(
                 src0->data, ggml_nbytes(src0),
                 x_ptr, src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float),
                 d_ptr, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float),
@@ -1981,7 +1982,7 @@ static void ggml_compute_forward_mul_mat_id(
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
         GGML_ASSERT(dst->type  == GGML_TYPE_F32);
         GGML_ASSERT(ids->type  == GGML_TYPE_I32);
-        ggml_exl3_mul_mat_id_f32(
+        ggml_cpu_exl3_mul_mat_id_f32(
             src0->data, ggml_nbytes(src0),
             (const float *) src1->data, (uint32_t) src1->ne[1],
             src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float),
