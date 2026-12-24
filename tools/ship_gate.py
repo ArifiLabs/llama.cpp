@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+ArifiLabs llama.cpp Spec-as-Code Ship Gate (aligned with llama-voice.cpp @ 40a449d)
+===================================================================================
+Single-command executable verification gate driven directly by
+`docs/facts/capabilities.json` (schema v2).
+
+Usage:
+    python tools/ship_gate.py --generate-docs   # regenerate docs/CAPABILITIES.md
+    python tools/ship_gate.py --quick           # fast pre-push / commit gate (~5-15s)
+    python tools/ship_gate.py --full            # full release gate (adds heavy TBO + site checks)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+SRC_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SPEC_PATH = SRC_ROOT / "docs" / "facts" / "capabilities.json"
+DOCS_OUT = SRC_ROOT / "docs" / "CAPABILITIES.md"
+PARENT_ROOT = SRC_ROOT.parent
+
+
+def find_build_bin() -> pathlib.Path | None:
+    candidates = [
+        PARENT_ROOT / "build-win-v131" / "bin",
+        SRC_ROOT / "build" / "bin",
+        SRC_ROOT / "build" / "bin" / "Release",
+    ]
+    env_dir = os.environ.get("ARIFI_BUILD_BIN")
+    if env_dir:
+        candidates.insert(0, pathlib.Path(env_dir))
+    for c in candidates:
+        if c.exists() and (any(c.glob("test-*.exe")) or any(c.glob("test-*"))):
+            return c
+    return None
+
+
+def resolve_bin(bin_dir: pathlib.Path, name: str) -> pathlib.Path:
+    for cand in (bin_dir / f"{name}.exe", bin_dir / name):
+        if cand.exists():
+            return cand
+    return bin_dir / name
+
+
+def render_capabilities_md(spec: dict[str, Any]) -> str:
+    lines: list[str] = [
+        "<!-- AUTO-GENERATED FROM docs/facts/capabilities.json BY tools/ship_gate.py --generate-docs -->",
+        "<!-- DO NOT HAND-EDIT THIS FILE: tools/ship_gate.py FAILS ON ANY DRIFT -->",
+        "",
+        f"# {spec.get('product', 'ArifiLabs llama.cpp')} — Verified Capabilities (Spec-as-Code v{spec.get('schema_version', 2)})",
+        "",
+        f"- **Branch:** `{spec.get('branch', 'v1.3.1-dev')}`",
+        f"- **License:** `{spec.get('license', 'MITNC-1.0')}`",
+        f"- **Total Verified Capabilities:** `{len(spec.get('capabilities', []))}`",
+        "",
+        "| ID | Area | User Promise | Owner Files | Automated Checks |",
+        "|---|---|---|---|---|",
+    ]
+    for cap in spec.get("capabilities", []):
+        cid = cap["id"]
+        area = cap["area"]
+        promise = cap["user_promise"].replace("|", "\\|")
+        owners = ", ".join(f"`{p}`" for p in cap.get("owner_files", [])[:4])
+        if len(cap.get("owner_files", [])) > 4:
+            owners += f" (+{len(cap['owner_files']) - 4})"
+        checks = ", ".join(
+            f"`{c['target']}` ({c['mode']})" for c in cap.get("checks", [])
+        )
+        lines.append(f"| `{cid}` | {area} | {promise} | {owners} | {checks} |")
+    lines.append("")
+    lines.append("## Machine-Readable Requirements Summary")
+    lines.append("")
+    for cap in spec.get("capabilities", []):
+        lines.append(f"### `{cap['id']}` ({cap['area']})")
+        lines.append(f"- **Promise:** {cap['user_promise']}")
+        req = cap.get("requirements") or {}
+        if req:
+            lines.append(f"- **Requirements:** `{json.dumps(req, sort_keys=True)}`")
+        lines.append(f"- **Owner files:** " + ", ".join(f"`{p}`" for p in cap.get("owner_files", [])))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def check_owner_files(spec: dict[str, Any]) -> tuple[bool, str]:
+    missing: list[str] = []
+    total = 0
+    for cap in spec.get("capabilities", []):
+        for rel in cap.get("owner_files", []):
+            total += 1
+            if not (SRC_ROOT / rel).exists():
+                missing.append(f"{cap['id']}:{rel}")
+    if missing:
+        return False, f"Missing {len(missing)} owner files: {', '.join(missing[:8])}"
+    return True, f"{total}/{total} owner files verified on disk"
+
+
+def check_docs_drift(spec: dict[str, Any]) -> tuple[bool, str]:
+    expected = render_capabilities_md(spec).replace("\r\n", "\n")
+    if not DOCS_OUT.exists():
+        return False, f"{DOCS_OUT.relative_to(SRC_ROOT)} missing (run --generate-docs)"
+    actual = DOCS_OUT.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if actual != expected:
+        return False, "docs/CAPABILITIES.md drifted from docs/facts/capabilities.json (run --generate-docs)"
+    return True, "docs/CAPABILITIES.md matches capabilities.json byte-for-byte"
+
+
+def check_claude_trailers() -> tuple[bool, str]:
+    p = subprocess.run(
+        ["git", "-C", str(SRC_ROOT), "log", "-n", "15", "--format=%h %B"],
+        capture_output=True, text=True, errors="replace",
+    )
+    if p.returncode != 0:
+        return False, f"git log failed: {p.stderr.strip()}"
+    if re.search(r"Co-Authored-By:\s*Claude", p.stdout, re.IGNORECASE):
+        return False, "Forbidden Co-Authored-By: Claude trailer found in recent commits!"
+    return True, "0 Claude trailers in last 15 commits"
+
+
+def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
+    rq_path = PARENT_ROOT / "bench-ledger" / "catalog" / "rd-queue.json"
+    notes: list[str] = []
+    if rq_path.exists():
+        rq = json.loads(rq_path.read_text(encoding="utf-8"))
+        items = rq.get("items", [])
+        valid_st = {"ACTIVE", "QUEUED", "SHIPPED", "WATCHLIST", "DEFERRED", "REJECTED"}
+        bad = [i.get("id", "?") for i in items if i.get("status") not in valid_st or not i.get("title")]
+        if bad or len(items) < 10:
+            return False, f"rd-queue.json invalid (items={len(items)}, bad={bad})"
+        n_open = sum(1 for i in items if i.get("status") in ("ACTIVE", "QUEUED"))
+        notes.append(f"rd-queue({len(items)} total, {n_open} open)")
+
+    db_script = PARENT_ROOT / "bench-ledger" / "arifi_bench_db.py"
+    if db_script.exists():
+        p = subprocess.run([sys.executable, str(db_script), "validate"], capture_output=True, text=True, errors="replace")
+        if p.returncode != 0:
+            return False, f"arifi_bench_db validate failed: {(p.stdout + p.stderr).strip()[-300:]}"
+        notes.append("bench-db OK")
+
+    val_script = PARENT_ROOT / "docs" / "catalog" / "site_data_validator.py"
+    prod_json = PARENT_ROOT / "docs" / "llamacpp-benchmarks.json"
+    dev_json = PARENT_ROOT / "bench-ledger" / "local" / "hq-live-benchmarks.json"
+    if val_script.exists() and prod_json.exists():
+        p = subprocess.run(
+            [sys.executable, str(val_script), "--channel", "prod", str(prod_json)],
+            capture_output=True, text=True, errors="replace",
+        )
+        if p.returncode != 0:
+            return False, f"site_data_validator prod failed: {(p.stdout + p.stderr).strip()[-300:]}"
+        notes.append("site-prod OK")
+    if full and val_script.exists() and dev_json.exists():
+        p = subprocess.run(
+            [sys.executable, str(val_script), "--channel", "dev", str(dev_json)],
+            capture_output=True, text=True, errors="replace",
+        )
+        if p.returncode != 0:
+            return False, f"site_data_validator dev failed: {(p.stdout + p.stderr).strip()[-300:]}"
+        notes.append("site-dev OK")
+
+    return True, ", ".join(notes) if notes else "standalone repo (no parent ledger)"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ArifiLabs llama.cpp Spec-as-Code Ship Gate")
+    ap.add_argument("--generate-docs", action="store_true", help="Regenerate docs/CAPABILITIES.md from capabilities.json")
+    ap.add_argument("--quick", action="store_true", help="Run quick checks (default)")
+    ap.add_argument("--full", action="store_true", help="Run full checks (quick + full)")
+    args = ap.parse_args()
+
+    spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+    if args.generate_docs:
+        DOCS_OUT.write_text(render_capabilities_md(spec), encoding="utf-8", newline="\n")
+        print(f"WROTE {DOCS_OUT} ({len(spec.get('capabilities', []))} capabilities)")
+        if not args.quick and not args.full:
+            return 0
+
+    full = bool(args.full)
+    mode_lbl = "full" if full else "quick"
+    bin_dir = find_build_bin()
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("GGML_ARIFI", "ARIFI_", "GGML_VK_", "LLAMA_"))
+    }
+
+    t0 = time.time()
+    results: list[tuple[str, bool, float, str]] = []
+    print(f"=== ARIFILABS LLAMA.CPP SHIP GATE ({mode_lbl}) | bin={bin_dir} ===", flush=True)
+
+    for cap in spec.get("capabilities", []):
+        for chk in cap.get("checks", []):
+            cmode = chk.get("mode", "quick")
+            if not full and cmode != "quick":
+                continue
+            cname = f"{cap['id']}:{chk['target']}"
+            ts = time.time()
+            kind = chk.get("kind", "bin")
+            if kind == "builtin":
+                tgt = chk["target"]
+                if tgt == "owner_files":
+                    ok, msg = check_owner_files(spec)
+                elif tgt == "docs_drift":
+                    ok, msg = check_docs_drift(spec)
+                elif tgt == "claude_trailers":
+                    ok, msg = check_claude_trailers()
+                elif tgt == "parent_ledger_and_site":
+                    ok, msg = check_parent_ledger_and_site(full)
+                else:
+                    ok, msg = False, f"unknown builtin {tgt}"
+            elif kind == "bin":
+                if bin_dir is None:
+                    ok, msg = False, "build bin dir not found (set ARIFI_BUILD_BIN)"
+                else:
+                    exe = resolve_bin(bin_dir, chk["target"])
+                    if not exe.exists():
+                        ok, msg = False, f"binary missing: {exe}"
+                    else:
+                        p = subprocess.run(
+                            [str(exe)] + list(chk.get("args", [])),
+                            env=clean_env, capture_output=True, text=True, errors="replace",
+                            cwd=str(SRC_ROOT),
+                        )
+                        out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", p.stdout + "\n" + p.stderr)
+                        rx = chk.get("expect_regex") or ""
+                        rx_ok = True if not rx else bool(re.search(rx, out, re.IGNORECASE))
+                        ok = (p.returncode == 0) and rx_ok
+                        msg = "PASS" if ok else f"rc={p.returncode} rx_ok={rx_ok} tail={out.strip()[-200:]}"
+            else:
+                ok, msg = False, f"unsupported check kind {kind}"
+            dt = time.time() - ts
+            results.append((cname, ok, dt, msg))
+            tag = "PASS" if ok else "FAIL"
+            print(f"  [{tag}] {cname:46s} ({dt:5.2f}s) :: {msg}", flush=True)
+
+    passed = sum(1 for r in results if r[1])
+    total = len(results)
+    wall = time.time() - t0
+    print(f"=== SHIP GATE ({mode_lbl}): {passed}/{total} PASS in {wall:.2f}s ===", flush=True)
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

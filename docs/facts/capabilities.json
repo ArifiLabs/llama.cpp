@@ -1,0 +1,288 @@
+{
+  "schema_version": 2,
+  "product": "ArifiLabs llama.cpp",
+  "branch": "v1.3.1-dev",
+  "license": "MITNC-1.0 (ArifiLabs additions) over upstream MIT",
+  "description": "Executable Spec-as-Code capability manifest for ArifiLabs llama.cpp (aligned with llama-voice.cpp @ 40a449d). Every capability declares user_promise, machine-readable requirements, verified owner_files, and executable checks enforced by tools/ship_gate.py. docs/CAPABILITIES.md is auto-generated from this file and never hand-edited.",
+  "capabilities": [
+    {
+      "id": "exl3-fitq2-vulkan-cpu",
+      "area": "L1/L2 Quantization & Kernels",
+      "user_promise": "Run native EXL3 (3INST/MCG/MUL1/MUL24-INT8), FITQ v1.0, and FITQ 2.0 (fq0p5..fq6) models on Vulkan and CPU with bit-exact parity and local $0 quantization.",
+      "requirements": {
+        "ggml_type_id": 203,
+        "codebooks": ["3INST", "MCG", "MUL1", "MUL24_INT8", "FITQ_SYAV", "FITQ_SPLIT", "FITQ2"],
+        "ppl_parity_delta": 0.0,
+        "zero_env_vars": true
+      },
+      "owner_files": [
+        "ggml/src/ggml-exl3.h",
+        "ggml/src/ggml-exl3.c",
+        "ggml/src/ggml-vulkan/vulkan-shaders/exl3_common.glsl",
+        "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mat_vec.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mat_gu.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mat_id.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/exl3_mul_mm_cm1_i8.comp",
+        "tools/quantize-exl3/quantize-exl3.cpp",
+        "tools/quantize-exl3/fitq_encoder.hpp",
+        "scripts/convert_fitq_to_gguf.py",
+        "tests/test-exl3.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-exl3",
+          "args": [],
+          "expect_regex": "ALL EXL3 TESTS PASSED|PASS"
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "llama-quantize-exl3",
+          "args": ["--selftest"],
+          "expect_regex": "SELFTEST: ALL PASS"
+        }
+      ]
+    },
+    {
+      "id": "ftq-trellis-202",
+      "area": "L1/L2 Quantization & Kernels",
+      "user_promise": "Run clean-room MITNC GGML_TYPE_FTQ (type 202) 57-level mixed-bitrate trellis weights natively on CPU and Vulkan.",
+      "requirements": {
+        "ggml_type_id": 202,
+        "zero_env_vars": true
+      },
+      "owner_files": [
+        "ggml/src/ggml-ftq.h",
+        "ggml/src/ggml-ftq.c",
+        "tests/test-ftq.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "full",
+          "kind": "bin",
+          "target": "test-ftq",
+          "args": ["D:\\ArifiLabs\\models\\hf\\FIT17\\Qwen4-35B-A3B-FTQ-GGUF\\Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf"],
+          "expect_regex": "PASS|passed|ALL"
+        }
+      ]
+    },
+    {
+      "id": "df11-lossless-bf16-ple-simd",
+      "area": "L1 Compression & SIMD",
+      "user_promise": "Decode lossless DF11 BF16 PLE tables with 0 bit error across scalar, AVX2, AVX-512 (split-TU on MSVC/GCC), and ARM64 NEON plus 3-slot async lookahead.",
+      "requirements": {
+        "bit_error_max": 0,
+        "isas": ["scalar", "avx2", "avx512", "neon"],
+        "async_lookahead_slots": 3
+      },
+      "owner_files": [
+        "src/llama-df11.h",
+        "src/arifi/df11_simd.h",
+        "src/arifi/df11_simd_avx2.cpp",
+        "src/arifi/df11_simd_avx512.cpp",
+        "tests/test-df11.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-df11",
+          "args": [],
+          "expect_regex": "0 bit err|PASS"
+        }
+      ]
+    },
+    {
+      "id": "portable-cpu-variants-and-simd",
+      "area": "L2/L6 Portability & CPU SIMD",
+      "user_promise": "Ship portable multi-variant CPU plugins (GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS with OSXSAVE/XCR0 gating) plus AVX-512 ZMM Q5_0/Q8_0/Q4_K vec_dot, ARM64 NEON quantize_row_q8_K, and SIMD GroupNorm/IM2COL/Conv2D.",
+      "requirements": {
+        "osxsave_xcr0_guarded": true,
+        "build_shared_libs_with_dl": true,
+        "cpu_tbo_zero_failures": true
+      },
+      "owner_files": [
+        "ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp",
+        "ggml/src/ggml-cpu/arch/x86/quants.c",
+        "ggml/src/ggml-cpu/arch/arm/quants.c",
+        "ggml/src/ggml-cpu/ops.cpp",
+        "ggml/src/ggml-cpu/CMakeLists.txt",
+        ".github/workflows/arifi-release.yml"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "CPU", "-o", "GROUP_NORM"],
+          "expect_regex": "Backend CPU: OK"
+        },
+        {
+          "mode": "full",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "CPU", "-o", "IM2COL"],
+          "expect_regex": "Backend CPU: OK"
+        },
+        {
+          "mode": "full",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "CPU", "-o", "CONV_2D"],
+          "expect_regex": "Backend CPU: OK"
+        }
+      ]
+    },
+    {
+      "id": "vulkan-cross-vendor-and-device-lost",
+      "area": "L2/L6 Vulkan Reliability",
+      "user_promise": "Scope RDNA3/4-specific Vulkan heuristics to AMD vendor ID (leaving Intel Arc/NVIDIA clean) and return GGML_STATUS_FAILED cleanly on VK_ERROR_DEVICE_LOST without SIGSEGV.",
+      "requirements": {
+        "amd_vendor_scoped_defaults": ["mmvq_a_hoist", "cm1_int_min_n", "MMID_BN32", "MMID_L_BS256", "moe_packed_effective_maxn"],
+        "device_lost_no_segfault": true,
+        "zero_driver_bug_workarounds": true
+      },
+      "owner_files": [
+        "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+        "ggml/src/ggml-vulkan/ggml-vulkan-types.h"
+      ],
+      "checks": [
+        {
+          "mode": "full",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "Vulkan0", "-o", "ADD"],
+          "expect_regex": "Backend Vulkan0: OK"
+        }
+      ]
+    },
+    {
+      "id": "speculative-adaptive-ocyroe-sam",
+      "area": "L4 Speculative Decoding",
+      "user_promise": "Accelerate decode losslessly across DFlash2, D-MTP, 0-KV DFly2, DSpark, DSpine, SoloSpec, Ocyroe 2-branch trees, and 1M lazy SAM suffix matching with tile-cliff-aware adaptive n_max.",
+      "requirements": {
+        "bit_exact_greedy": true,
+        "distribution_exact_sampling": true,
+        "multi_slot_uniform_block_grouping": true
+      },
+      "owner_files": [
+        "common/speculative.cpp",
+        "common/speculative-adaptive.h",
+        "common/arifi-sam.h",
+        "src/models/dflash2.cpp",
+        "tests/test-speculative-adaptive.cpp",
+        "tests/test-speculative-rejection-sampling.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-speculative-adaptive",
+          "args": [],
+          "expect_regex": "PASS|passed|All.*passed|OK"
+        }
+      ]
+    },
+    {
+      "id": "nested-moe-and-nvme-pool",
+      "area": "L3 Memory & Offload",
+      "user_promise": "Stream 220B-763B MoEs off NVMe with SLRU + async L+1 lookahead + 1536 MiB WDDM host-RAM floor, and slice prefix experts zero-copy via --max-experts.",
+      "requirements": {
+        "wddm_stage_margin_mib_min": 1536,
+        "nested_moe_flag": "--max-experts"
+      },
+      "owner_files": [
+        "src/llama-moe-pool.cpp",
+        "src/llama-moe-pool.h",
+        "src/llama-model-loader.cpp",
+        "common/arg.cpp",
+        "tests/test-alloc.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "llama-server",
+          "args": ["--help"],
+          "expect_regex": "--max-experts"
+        }
+      ]
+    },
+    {
+      "id": "model-archs-and-chat-parsers",
+      "area": "L4/L6 Model & Tool-Call Support",
+      "user_promise": "Support all 17+ ArifiLabs model families (including Qwen4, NemoChonk/Mistral 5, Muse-Glimmer-1.5, DeepSeek-V4.1, GLM-5.3, Hy4, Hydra-1, Inkling-2, Bonsai-2.5, LFM3) with verified Jinja templates and tool-call parsers.",
+      "requirements": {
+        "chat_parser_tests_pass": true,
+        "arch_tests_pass": true
+      },
+      "owner_files": [
+        "src/llama-arch.cpp",
+        "src/models/nemochonk.cpp",
+        "common/chat.cpp",
+        "common/parsers/muse.cpp",
+        "models/templates/mistralai-NemoChonk.jinja",
+        "models/templates/muse-glimmer-1.5.jinja",
+        "tests/test-chat.cpp",
+        "tests/test-llama-archs.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-chat",
+          "args": [],
+          "expect_regex": ""
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-llama-archs",
+          "args": ["--arch", "nemochonk"],
+          "expect_regex": "PASS|passed|OK|"
+        }
+      ]
+    },
+    {
+      "id": "anti-drift-ledger-and-site-truth",
+      "area": "L6 Governance & Benchmark Truth",
+      "user_promise": "Enforce single-source benchmark truth (bench.sqlite -> site JSON + HQ Live), machine-readable R&D backlog (rd-queue.json), zero prod leaks, zero Claude trailers, and zero docs drift.",
+      "requirements": {
+        "zero_claude_trailers": true,
+        "zero_prod_leaks": true,
+        "docs_capabilities_exact_match": true,
+        "rd_queue_valid_schema": true
+      },
+      "owner_files": [
+        "docs/facts/capabilities.json",
+        "docs/CAPABILITIES.md",
+        "tools/ship_gate.py",
+        ".githooks/pre-push"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "docs_drift"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "owner_files"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "claude_trailers"
+        },
+        {
+          "mode": "quick",
+          "kind": "builtin",
+          "target": "parent_ledger_and_site"
+        }
+      ]
+    }
+  ]
+}
