@@ -5132,13 +5132,37 @@ private:
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
+                        //  - 192 (ArifiLabs v1.3.1 / RQ-06, vLLM #75424: catches agentic/tool/suffix edits inside the final
+                        //         <= 192 tokens on hybrid GDN/QSA models without falling back 1,028 tokens or to 0; skipped
+                        //         when last_user_pos already covers [n_task-384, n_task-16] or n_task < 384)
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const int tail_ckpt_offset = [] {
+                                const char * e = std::getenv("LLAMA_ARIFI_TAIL_CKPT_OFFSET");
+                                return (e && *e) ? std::max(0, std::atoi(e)) : 192;
+                            }();
+                            const int32_t n_task_toks = (int32_t) slot.task->n_tokens();
+                            const bool has_near_user_ckpt =
+                                last_user_pos > 0 &&
+                                last_user_pos >= n_task_toks - std::max(384, 2 * tail_ckpt_offset) &&
+                                last_user_pos <= n_task_toks - 16;
+                            const bool use_tail_ckpt =
+                                tail_ckpt_offset > 4 &&
+                                tail_ckpt_offset < n_ubatch &&
+                                n_task_toks >= 2 * tail_ckpt_offset &&
+                                !has_near_user_ckpt;
+                            const int checkpoint_offsets[] = {
+                                4 + n_ubatch,
+                                use_tail_ckpt ? tail_ckpt_offset : -1,
+                                4,
+                            };
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset <= 0) {
+                                    continue;
+                                }
                                 // When think_ckpt_pos already places the tail checkpoint > 4 tokens before the end,
                                 // skip the redundant 4-token split so prefill never runs an extra tiny forward pass.
                                 if (offset == 4 && think_ckpt_pos > 0) {
