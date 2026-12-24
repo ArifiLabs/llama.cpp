@@ -394,9 +394,24 @@ llama_model_dflash::graph_qwen4_hc::graph_qwen4_hc(const llm_graph_params & para
         return;
     }
 
-    ggml_tensor * inp_tokens = nullptr;
-    ggml_tensor * mtp_state  = nullptr;
-    if (hparams.dflash_mtp_prefix && ubatch.embd_state) {
+    ggml_tensor * inp_tokens     = nullptr;
+    ggml_tensor * mtp_state      = nullptr;
+    ggml_tensor * mtp_state_rows = nullptr;
+    const bool has_mtp_dev_rows = hparams.dflash_mtp_prefix && embd_dev_src != nullptr &&
+                                  ubatch.data && !ubatch.data->embd_state_row.empty();
+    if (has_mtp_dev_rows) {
+        inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp_tokens);
+        res->t_inp_tokens = inp_tokens;
+
+        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
+        inp->tokens = inp_tokens;
+        inp->h_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->h_rows);
+        ggml_set_name(inp->h_rows, "dmtp_t1_rows");
+        mtp_state_rows = inp->h_rows;
+        res->add_input(std::move(inp));
+    } else if (hparams.dflash_mtp_prefix && ubatch.embd_state) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
@@ -426,11 +441,20 @@ llama_model_dflash::graph_qwen4_hc::graph_qwen4_hc(const llm_graph_params & para
 
     // D-MTP FrozenT1LowRankResidualConditioner: emb[:, 1] += proj(down_proj(RMSNorm(h_mtp, eps) * norm_w))
     const int64_t n_blocks = ubatch.n_seqs_unq;
-    if (mtp_state && model.dflash_mtp_prefix_norm && n_blocks > 0 && n_tokens % n_blocks == 0 && (n_tokens / n_blocks) >= 2) {
+    if ((mtp_state || mtp_state_rows) && model.dflash_mtp_prefix_norm && n_blocks > 0 && n_tokens % n_blocks == 0 && (n_tokens / n_blocks) >= 2) {
         const int64_t bsz = n_tokens / n_blocks;
-        ggml_tensor * h_t1 = ggml_view_3d(ctx0, mtp_state, n_embd, 1, n_blocks,
-                mtp_state->nb[1], bsz * mtp_state->nb[1], mtp_state->nb[1]);
-        h_t1 = ggml_cont_2d(ctx0, h_t1, n_embd, n_blocks);
+        ggml_tensor * h_t1 = nullptr;
+        if (mtp_state_rows) {
+            // Each block repeats its ctx_mtp output row index at offset 0 (aligned on all Vulkan/Metal/CUDA devices).
+            ggml_tensor * r1 = (n_blocks == 1)
+                ? ggml_view_1d(ctx0, mtp_state_rows, 1, 0)
+                : ggml_cont_1d(ctx0, ggml_view_2d(ctx0, mtp_state_rows, 1, n_blocks, bsz * mtp_state_rows->nb[0], 0), n_blocks);
+            h_t1 = ggml_get_rows(ctx0, embd_dev_src, r1);
+        } else {
+            h_t1 = ggml_view_3d(ctx0, mtp_state, n_embd, 1, n_blocks,
+                    mtp_state->nb[1], bsz * mtp_state->nb[1], mtp_state->nb[1]);
+            h_t1 = ggml_cont_2d(ctx0, h_t1, n_embd, n_blocks);
+        }
 
         ggml_tensor * delta = build_norm(h_t1, model.dflash_mtp_prefix_norm, nullptr, LLM_NORM_RMS, -1);
         delta = build_lora_mm(model.dflash_mtp_prefix_down, delta);

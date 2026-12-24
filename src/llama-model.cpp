@@ -3913,6 +3913,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->build_h_nextn_dev();
 
+    llm->build_embd_dev();
+
     llm->res->set_outputs(params);
 
     return llm->res->get_gf();

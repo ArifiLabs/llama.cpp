@@ -1825,6 +1825,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    embd_dev         (params.embd_dev),
+    embd_dev_src     (params.embd_dev_src),
     w_scales         (params.w_scales),
     dfly_step        (params.dfly_step),
     samplers         (params.samplers),
@@ -5326,6 +5328,18 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_embd_dev() const {
+    ggml_tensor * src = res->t_embd;
+    if (embd_dev == nullptr || src == nullptr || n_outputs <= 0) {
+        return;
+    }
+    if (src->ne[0] != embd_dev->ne[0] || n_outputs > embd_dev->ne[1]) {
+        return;
+    }
+    ggml_tensor * dst = ggml_view_2d(ctx0, embd_dev, src->ne[0], n_outputs, embd_dev->nb[1], 0);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, src, src->ne[0], n_outputs), dst));
 }
 
 void llm_graph_context::build_sampling() const {

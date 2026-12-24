@@ -95,6 +95,7 @@ struct llama_cparams {
     uint32_t embeddings_layer_inp_rows; // > 0: extracted layer inputs past the first KV-shared layer are valid only for the last N rows of each ubatch
     uint32_t embeddings_layer_inp_min_rows; // the row window applies only to a ubatch with at least this many rows (0 = any)
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_dev;           // write res->t_embd rows to a device buffer instead of host, see llama_set_embeddings_dev()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

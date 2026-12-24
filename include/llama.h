@@ -1379,6 +1379,13 @@ extern "C" {
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
 
+    // Write res->t_embd output rows of each decode to a device buffer [n_embd, n_outputs_max] instead of host memory
+    // (used by D-MTP ctx_mtp -> ctx_dft to keep h_t1 100% device-resident without GPU->CPU->GPU round-trips).
+    LLAMA_API bool llama_set_embeddings_dev(struct llama_context * ctx, bool value);
+
+    // Resolve batch index i to its output row index (0..n_outputs-1) in logits / embd_dev, or -1 if invalid.
+    LLAMA_API int32_t llama_get_output_row(struct llama_context * ctx, int32_t i);
+
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
 

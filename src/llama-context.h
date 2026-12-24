@@ -95,6 +95,8 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_tensor * get_embd_dev()      const { return embd_dev; }
+    int32_t       get_output_row(int32_t i);
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -134,6 +136,9 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+
+    // t_embd device buffer, see llama_set_embeddings_dev()
+    bool set_embeddings_dev(bool value);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -301,6 +306,7 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
+    bool embd_dev_alloc();
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
@@ -545,6 +551,17 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // device buffer with res->t_embd rows, F32 [n_embd, n_outputs_max] (e.g. D-MTP ctx_mtp -> ctx_dft h_t1)
+    ggml_context_ptr        ctx_embd_dev;
+    ggml_backend_buffer_ptr buf_embd_dev;
+    ggml_tensor *           embd_dev = nullptr;
+    ggml_backend_dev_t      embd_dev_dev = nullptr;
+    ggml_backend_t          embd_dev_backend = nullptr;
+    ggml_backend_event_ptr  ev_embd_dev_written;
+    ggml_backend_event_ptr  ev_embd_dev_read;
+    bool ev_embd_dev_written_recorded = false;
+    bool ev_embd_dev_read_recorded    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

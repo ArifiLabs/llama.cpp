@@ -244,6 +244,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_rows = 0;
     cparams.embeddings_layer_inp_min_rows = 0;
     cparams.embeddings_nextn_dev     = false;
+    cparams.embeddings_dev           = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1463,6 +1464,14 @@ float * llama_context::get_embeddings_ith(int32_t i) {
     }
 }
 
+int32_t llama_context::get_output_row(int32_t i) {
+    try {
+        return (int32_t) output_resolve_row(i);
+    } catch (const std::exception &) {
+        return -1;
+    }
+}
+
 float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
     auto it = embd_seq.find(seq_id);
     if (it == embd_seq.end()) {
@@ -1986,6 +1995,85 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+bool llama_context::embd_dev_alloc() {
+    synchronize();
+
+    auto reset = [&]() {
+        embd_dev         = nullptr;
+        embd_dev_dev     = nullptr;
+        embd_dev_backend = nullptr;
+        buf_embd_dev.reset();
+        ctx_embd_dev.reset();
+        ev_embd_dev_written_recorded = false;
+        ev_embd_dev_read_recorded    = false;
+    };
+
+    const char * func = __func__;
+    auto fail = [&](const char * why) {
+        LLAMA_LOG_WARN("%s: %s, extracting t_embd rows to host memory\n", func, why);
+        cparams.embeddings_dev = false;
+        reset();
+        return false;
+    };
+
+    reset();
+
+    if (!cparams.embeddings_dev) {
+        return true;
+    }
+
+    embd_dev_dev     = model.dev_output();
+    embd_dev_backend = embd_dev_dev ? backend_from_dev(embd_dev_dev) : nullptr;
+    if (embd_dev_backend == nullptr) {
+        return fail("no device backend for model output");
+    }
+
+    const int64_t max_rows = std::max<int64_t>(1, std::max<int64_t>(cparams.n_outputs_max, cparams.n_seq_max));
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_embd_dev.reset(ggml_init(params));
+
+    embd_dev = ggml_new_tensor_2d(ctx_embd_dev.get(), GGML_TYPE_F32, model.hparams.n_embd, max_rows);
+    ggml_set_name(embd_dev, "embd_dev");
+
+    buf_embd_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_embd_dev.get(), ggml_backend_dev_buffer_type(embd_dev_dev)));
+    if (!buf_embd_dev) {
+        return fail("failed to allocate embd_dev device buffer");
+    }
+
+    if (!ev_embd_dev_written) {
+        ev_embd_dev_written.reset(ggml_backend_event_new(embd_dev_dev));
+        ev_embd_dev_read.reset(ggml_backend_event_new(embd_dev_dev));
+    }
+    if (!ev_embd_dev_written || !ev_embd_dev_read) {
+        return fail("the device has no events");
+    }
+
+    LLAMA_LOG_INFO("%s: %10s embd_dev buffer size = %8.4f MiB\n", __func__,
+            ggml_backend_buffer_name(buf_embd_dev.get()), ggml_backend_buffer_get_size(buf_embd_dev.get())/1024.0/1024.0);
+
+    return true;
+}
+
+bool llama_context::set_embeddings_dev(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (value && !cparams.embeddings) {
+        return false;
+    }
+
+    if (cparams.embeddings_dev != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_dev = value;
+
+    return embd_dev_alloc() && cparams.embeddings_dev == value;
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
@@ -1995,13 +2083,18 @@ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
 }
 
 bool llama_context::supports_state_row() const {
-    // the MTP graphs read the rows, see llm_graph_context::build_inp_embd_state()
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+    const ggml_tensor * src = nullptr;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // the MTP graphs read the rows, see llm_graph_context::build_inp_embd_state()
+        src = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+    } else if (model.hparams.dflash_mtp_prefix) {
+        // D-MTP ctx_dft reads ctx_mtp's t_embd (h_t1) directly from device memory
+        src = cparams.ctx_state_src ? cparams.ctx_state_src->get_embd_dev() : nullptr;
+    } else {
         return false;
     }
 
     // the rows replace the host state rows, so they must have the width the graph takes for those
-    const ggml_tensor * src = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
     if (src == nullptr || src->ne[0] != (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams)) {
         return false;
     }
@@ -2992,20 +3085,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
     }
 
-    // ordering for the h_nextn device buffer, as for the layer input buffer
-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
-    ggml_backend_t  state_backend = nullptr;
+    // ordering for the h_nextn / embd_dev device buffers, as for the layer input buffer
+    llama_context * state_src       = has_state_row ? cparams.ctx_state_src : nullptr;
+    const bool      state_from_embd = state_src != nullptr && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;
+    ggml_backend_t  state_backend   = nullptr;
     if (state_src) {
-        state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+        if (state_from_embd) {
+            state_backend = backend_from_dev(state_src->embd_dev_dev);
+            if (state_src->ev_embd_dev_written_recorded) {
+                ggml_backend_event_synchronize(state_src->ev_embd_dev_written.get());
+            } else {
+                state_src->synchronize();
+            }
         } else {
-            state_src->synchronize();
+            state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+            if (state_src->ev_h_nextn_written_recorded) {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            } else {
+                state_src->synchronize();
+            }
         }
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+    const bool write_embd_dev = cparams.embeddings_dev && embd_dev != nullptr;
+    if (write_embd_dev && ev_embd_dev_read_recorded) {
+        ggml_backend_event_wait(embd_dev_backend, ev_embd_dev_read.get());
     }
 
     // ArifiLabs v1.3.1: overlap upcoming ubatch PLE/DF11 NVMe prefetch + Huffman decode with ubatch 0 GPU compute.
@@ -3209,8 +3316,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
-        // extract embeddings
-        if (embd.data && t_embd && n_outputs > 0) {
+        // extract embeddings (skipped when device buffer embd_dev replaces host extraction)
+        if (embd.data && t_embd && n_outputs > 0 && !write_embd_dev) {
             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
@@ -3408,10 +3515,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
+    if (write_embd_dev) {
+        ggml_backend_event_record(ev_embd_dev_written.get(), embd_dev_backend);
+        ev_embd_dev_written_recorded = true;
+    }
     if (state_src) {
         if (state_backend) {
-            ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
-            state_src->ev_h_nextn_read_recorded = true;
+            if (state_from_embd) {
+                ggml_backend_event_record(state_src->ev_embd_dev_read.get(), state_backend);
+                state_src->ev_embd_dev_read_recorded = true;
+            } else {
+                ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
+                state_src->ev_h_nextn_read_recorded = true;
+            }
         } else {
             synchronize();
         }
@@ -4018,7 +4134,9 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.h_nextn_src   =*/ (supports_state_row() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.embd_dev      =*/ cparams.embeddings_dev ? embd_dev : nullptr,
+        /*.embd_dev_src  =*/ (supports_state_row() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) ? cparams.ctx_state_src->get_embd_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.dfly_step   =*/ dfly_step_cur,
         /*.samplers    =*/ sampling.samplers,
@@ -5777,6 +5895,14 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+bool llama_set_embeddings_dev(llama_context * ctx, bool value) {
+    return ctx->set_embeddings_dev(value);
+}
+
+int32_t llama_get_output_row(llama_context * ctx, int32_t i) {
+    return ctx->get_output_row(i);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

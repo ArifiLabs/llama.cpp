@@ -934,6 +934,8 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * embd_dev      = nullptr; // own t_embd device buffer (write)
+    ggml_tensor * embd_dev_src  = nullptr; // ctx_state_src's t_embd device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
     const llm_dfly_step_state * dfly_step = nullptr;
 
@@ -1051,6 +1053,8 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            embd_dev      == other.embd_dev      &&
+            embd_dev_src  == other.embd_dev_src  &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1248,6 +1252,8 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * embd_dev;
+    ggml_tensor * embd_dev_src;
     const llama_weight_scales * w_scales;
     const llm_dfly_step_state * dfly_step;
 
@@ -1728,6 +1734,7 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+    void build_embd_dev() const;
 
     //
     // dense (out)
