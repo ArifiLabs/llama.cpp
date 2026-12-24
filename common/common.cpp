@@ -1991,6 +1991,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.loop_passes       = params.loop_passes;
         mparams.loop_cd_omega     = params.loop_cd_omega;
     }
+    mparams.max_experts = params.max_experts;
 
     return mparams;
 }

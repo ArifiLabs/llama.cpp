@@ -1118,7 +1118,9 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         const std::string & name,
         const std::vector<int64_t> & ne,
         bool required,
-        bool allow_reshape) const {
+        bool allow_reshape,
+        int64_t prefix_from,
+        int64_t prefix_to) const {
     const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
 
     if (cur == NULL) {
@@ -1145,6 +1147,23 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
             if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
                 is_ok = false;
                 break;
+            }
+        }
+        // Nested-MoE zero-copy prefix slice along the outermost dimension (experts)
+        if (!is_ok && prefix_from > prefix_to && prefix_to > 0 && !ne.empty()) {
+            const size_t outer = ne.size() - 1;
+            if (cur->ne[outer] == prefix_from && ne[outer] == prefix_to &&
+                    (outer > 0 || ggml_blck_size(cur->type) == 1)) {
+                is_ok = true;
+                for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+                    if (i == outer) {
+                        continue;
+                    }
+                    if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+                        is_ok = false;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1495,7 +1514,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 std::map<std::string, size_t> max_by_role;
                 for (const auto & w : weights_map) {
                     const ggml_tensor * x = w.second.tensor;
-                    const size_t nb = ggml_nbytes(x);
+                    size_t nb = ggml_nbytes(x);
+                    if (hparams.n_expert_orig > hparams.n_expert && x->ne[2] == (int64_t) hparams.n_expert_orig &&
+                            strstr(w.first.c_str(), "_exps.weight")) {
+                        nb = (nb / hparams.n_expert_orig) * hparams.n_expert;
+                    }
                     // an unloaded NextN/MTP block is TENSOR_SKIP: count only what the pool will hold (GLM blk.45 Q2_K/Q3_K
                     // experts added 2.44 GiB to both experts and scratch, lane-308 D86)
                     int il = -1;
@@ -1570,9 +1593,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1])) {
                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar or have one value per output channel", scale_name.c_str()));
             }
+            const int64_t exp_meta = hparams.n_expert_orig > hparams.n_expert ? (int64_t) hparams.n_expert_orig : t_meta->ne[2];
             if (scale_meta && op == GGML_OP_MUL_MAT_ID && !ggml_is_scalar(scale_meta) &&
-                    !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[2]) &&
-                    !(scale_meta->ne[0] == t_meta->ne[1] && scale_meta->ne[1] == t_meta->ne[2] && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1)) {
+                    !(ggml_is_vector(scale_meta) && (scale_meta->ne[0] == t_meta->ne[2] || scale_meta->ne[0] == exp_meta)) &&
+                    !(scale_meta->ne[0] == t_meta->ne[1] && (scale_meta->ne[1] == t_meta->ne[2] || scale_meta->ne[1] == exp_meta) && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1)) {
                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar, per expert or per output channel and expert", scale_name.c_str()));
             }
         }
@@ -1710,7 +1734,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
+    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE,
+            hparams.n_expert_orig, hparams.n_expert);
     if (cur == NULL) {
         return NULL;
     }
@@ -1721,6 +1746,29 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
+    bool expert_sliced = false;
+    bool expert_blob_kept = false;
+    if (hparams.n_expert_orig > hparams.n_expert && !(flags & TENSOR_ALLOW_RESHAPE) && ne.size() > 0) {
+        const size_t outer = ne.size() - 1;
+        if (cur->ne[outer] == (int64_t) hparams.n_expert_orig && ne.begin()[outer] == (int64_t) hparams.n_expert) {
+            t_meta.ne[outer] = (int64_t) hparams.n_expert;
+            if (t_meta.type == GGML_TYPE_EXL3 || t_meta.type == GGML_TYPE_FTQ) {
+                // EXL3/FTQ store self-describing blobs (nb[3] = blob bytes with trailing suh/svh tables);
+                // keep the container byte range intact while restricting routed expert count via ne[outer].
+                expert_blob_kept = true;
+            } else if (outer == 0) {
+                t_meta.nb[1] = ggml_row_size(t_meta.type, t_meta.ne[0]);
+                for (size_t d = 2; d < GGML_MAX_DIMS; ++d) {
+                    t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
+                }
+            } else {
+                for (size_t d = outer + 1; d < GGML_MAX_DIMS; ++d) {
+                    t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
+                }
+            }
+            expert_sliced = true;
+        }
+    }
     if ((flags & TENSOR_ALLOW_RESHAPE) && t_meta.type != GGML_TYPE_FTQ && t_meta.type != GGML_TYPE_EXL3) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
@@ -1734,7 +1782,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    if (expert_sliced && !expert_blob_kept) {
+        const size_t full_bytes   = ggml_nbytes(cur);
+        const size_t sliced_bytes = ggml_nbytes(&t_meta);
+        GGML_ASSERT(sliced_bytes < full_bytes);
+        if (!(flags & TENSOR_DUPLICATED)) {
+            size_data -= (full_bytes - sliced_bytes);
+        }
+    } else {
+        GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    }
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {

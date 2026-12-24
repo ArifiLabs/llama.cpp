@@ -261,7 +261,9 @@ struct llama_model_loader {
             const std::string & name,
             const std::vector<int64_t> & ne,
             bool required,
-            bool allow_reshape) const;
+            bool allow_reshape,
+            int64_t prefix_from = 0,
+            int64_t prefix_to = 0) const;
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,

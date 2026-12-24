@@ -408,6 +408,9 @@ extern "C" {
         const char * loop_adapter_path; // NULL or empty disables
         int32_t      loop_passes;       // 0 = adapter default (3 for loop4-hc-v3, 2 otherwise); 1 = off; 2..8 = looped
         float        loop_cd_omega;     // optional LoopCD-Hidden weight (0.0 disables)
+
+        // Nested-MoE: zero-copy prefix slice of routed experts (0 = load all experts)
+        uint32_t     max_experts;
     };
 
     struct llama_sampler_seq_config {

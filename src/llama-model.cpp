@@ -1736,6 +1736,24 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
+    if (params.max_experts > 0 && hparams.n_expert > 0 && params.max_experts < hparams.n_expert) {
+        const uint32_t used_max = hparams.n_expert_used_max();
+        if (params.max_experts < used_max) {
+            throw std::runtime_error(format("--max-experts %u is smaller than n_expert_used (%u)", params.max_experts, used_max));
+        }
+        hparams.n_expert_orig = hparams.n_expert;
+        hparams.n_expert      = params.max_experts;
+        if (hparams.n_expert_groups > 1 && (hparams.n_expert % hparams.n_expert_groups != 0)) {
+            LLAMA_LOG_WARN("%s: --max-experts %u is not divisible by n_expert_groups %u; disabling group routing\n",
+                    __func__, hparams.n_expert, hparams.n_expert_groups);
+            hparams.n_expert_groups = 0;
+            hparams.n_group_used    = 0;
+        }
+        LLAMA_LOG_INFO("%s: Nested-MoE --max-experts: zero-copy prefix slice %u -> %u experts (%.1f%%)\n",
+                __func__, hparams.n_expert_orig, hparams.n_expert,
+                100.0 * (double) hparams.n_expert / (double) hparams.n_expert_orig);
+    }
+
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
         if (hparams.n_expert <= 1) {
             hparams.n_expert = 0;
@@ -3935,6 +3953,7 @@ llama_model_params llama_model_default_params() {
         /*.loop_adapter_path           =*/ nullptr,
         /*.loop_passes                 =*/ 0,
         /*.loop_cd_omega               =*/ 0.0f,
+        /*.max_experts                 =*/ 0,
     };
 
     return result;

@@ -3282,6 +3282,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--max-experts"}, "N",
+        "Nested-MoE: load only the first N routed experts zero-copy from disk (0 = load all experts)",
+        [](common_params & params, int value) {
+            params.max_experts = value > 0 ? (uint32_t) value : 0u;
+        }
+    ));
+    add_opt(common_arg(
         {"--loop-think-only"},
         "when --loop-adapter is active, run T recurrent passes only during prefill and <think>...</think>, then drop to 1-pass base speed for the final answer",
         [](common_params & params) {
