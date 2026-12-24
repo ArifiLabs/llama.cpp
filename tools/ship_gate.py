@@ -86,7 +86,7 @@ def render_capabilities_md(spec: dict[str, Any]) -> str:
         req = cap.get("requirements") or {}
         if req:
             lines.append(f"- **Requirements:** `{json.dumps(req, sort_keys=True)}`")
-        lines.append(f"- **Owner files:** " + ", ".join(f"`{p}`" for p in cap.get("owner_files", [])))
+        lines.append("- **Owner files:** " + ", ".join(f"`{p}`" for p in cap.get("owner_files", [])))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -117,7 +117,7 @@ def check_docs_drift(spec: dict[str, Any]) -> tuple[bool, str]:
 def check_claude_trailers() -> tuple[bool, str]:
     p = subprocess.run(
         ["git", "-C", str(SRC_ROOT), "log", "-n", "15", "--format=%h %B"],
-        capture_output=True, text=True, errors="replace",
+        capture_output=True, text=True, errors="replace", check=False,
     )
     if p.returncode != 0:
         return False, f"git log failed: {p.stderr.strip()}"
@@ -177,7 +177,7 @@ def check_tidy_hygiene() -> tuple[bool, str]:
     """StashMail-aligned tidy-check: block stray .bak/.orig/.tmp/.log/.swp junk inside source/."""
     p = subprocess.run(
         ["git", "-C", str(SRC_ROOT), "status", "--porcelain", "-uall"],
-        capture_output=True, text=True, errors="replace",
+        capture_output=True, text=True, errors="replace", check=False,
     )
     if p.returncode != 0:
         return False, f"git status failed: {p.stderr.strip()}"
@@ -217,27 +217,33 @@ def check_strings_hygiene() -> tuple[bool, str]:
 
 
 def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
-    """StashMail/X1 audit gate: ruff lint on ship_gate + parent scripts, plus tool_versions_audit on --full."""
+    """StashMail/X1 audit gate: strict ruff lint on ship_gate + parent scripts, plus tool_versions_audit on --full."""
     notes: list[str] = []
     ruff_exe = shutil.which("ruff")
     if ruff_exe:
         targets = [str(SRC_ROOT / "tools" / "ship_gate.py")]
-        for rel in ("scripts/truth_brief.py", "scripts/tool_versions_audit.py", "scripts/make_slim_trunk.py"):
+        for rel in (
+            "scripts/truth_brief.py",
+            "scripts/tool_versions_audit.py",
+            "scripts/make_slim_trunk.py",
+            "scripts/arifi_bench.py",
+            "docs/catalog/site_data_validator.py",
+        ):
             p = PARENT_ROOT / rel
             if p.exists():
                 targets.append(str(p))
         p = subprocess.run(
-            [ruff_exe, "check", "--select", "E9,F63,F7,F82", "--quiet"] + targets,
-            capture_output=True, text=True, errors="replace", timeout=30,
+            [ruff_exe, "check", "--select", "E9,F,W,PLW1510,BLE001,FURB167", "--quiet"] + targets,
+            capture_output=True, text=True, errors="replace", timeout=30, check=False,
         )
         if p.returncode != 0:
-            return False, f"ruff fatal syntax/name errors: {(p.stdout + p.stderr).strip()[:240]}"
+            return False, f"ruff lint errors: {(p.stdout + p.stderr).strip()[:280]}"
         notes.append(f"ruff({len(targets)} files) OK")
     gl_exe = shutil.which("gitleaks") or str(pathlib.Path.home() / "AppData/Local/Microsoft/WinGet/Links/gitleaks.exe")
     if pathlib.Path(gl_exe).exists():
         p = subprocess.run(
             [gl_exe, "git", "--log-opts=-n5", "--no-banner", "--redact", str(SRC_ROOT)],
-            capture_output=True, text=True, errors="replace", timeout=30,
+            capture_output=True, text=True, errors="replace", timeout=30, check=False,
         )
         if p.returncode != 0:
             return False, f"gitleaks detected secret in last 5 commits: {(p.stdout + p.stderr).strip()[-240:]}"
@@ -247,7 +253,7 @@ def check_python_lint_and_tools(full: bool) -> tuple[bool, str]:
         if audit.exists():
             p = subprocess.run(
                 [sys.executable, str(audit), "--strict"],
-                capture_output=True, text=True, errors="replace", timeout=30,
+                capture_output=True, text=True, errors="replace", timeout=30, check=False,
             )
             if p.returncode != 0:
                 return False, f"tool_versions_audit failed: {(p.stdout + p.stderr).strip()[-240:]}"
@@ -272,10 +278,17 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     if (PARENT_ROOT / "bench-ledger").exists():
         if not db_script.exists():
             return False, f"missing {db_script} (refusing silent skip)"
-        p = subprocess.run([sys.executable, str(db_script), "validate"], capture_output=True, text=True, errors="replace")
+        p = subprocess.run([sys.executable, str(db_script), "validate"], capture_output=True, text=True, errors="replace", check=False)
         if p.returncode != 0:
             return False, f"arifi_bench_db validate failed: {(p.stdout + p.stderr).strip()[-300:]}"
         notes.append("bench-db+EQP OK")
+
+    bench_cli = PARENT_ROOT / "scripts" / "arifi_bench.py"
+    if bench_cli.exists():
+        p = subprocess.run([sys.executable, str(bench_cli), "--selftest"], capture_output=True, text=True, errors="replace", timeout=30, check=False)
+        if p.returncode != 0:
+            return False, f"arifi_bench selftest failed: {(p.stdout + p.stderr).strip()[-240:]}"
+        notes.append("arifi-bench OK")
 
     val_script = PARENT_ROOT / "docs" / "catalog" / "site_data_validator.py"
     prod_json = PARENT_ROOT / "docs" / "llamacpp-benchmarks.json"
@@ -283,7 +296,7 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     if val_script.exists() and prod_json.exists():
         p = subprocess.run(
             [sys.executable, str(val_script), "--channel", "prod", str(prod_json)],
-            capture_output=True, text=True, errors="replace",
+            capture_output=True, text=True, errors="replace", check=False,
         )
         if p.returncode != 0:
             return False, f"site_data_validator prod failed: {(p.stdout + p.stderr).strip()[-300:]}"
@@ -291,7 +304,7 @@ def check_parent_ledger_and_site(full: bool) -> tuple[bool, str]:
     if full and val_script.exists() and dev_json.exists():
         p = subprocess.run(
             [sys.executable, str(val_script), "--channel", "dev", str(dev_json)],
-            capture_output=True, text=True, errors="replace",
+            capture_output=True, text=True, errors="replace", check=False,
         )
         if p.returncode != 0:
             return False, f"site_data_validator dev failed: {(p.stdout + p.stderr).strip()[-300:]}"
@@ -371,7 +384,7 @@ def main() -> int:
                         p = subprocess.run(
                             [str(exe)] + list(chk.get("args", [])),
                             env=clean_env, capture_output=True, text=True, errors="replace",
-                            cwd=str(SRC_ROOT), timeout=timeout_s,
+                            cwd=str(SRC_ROOT), timeout=timeout_s, check=False,
                         )
                         out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", p.stdout + "\n" + p.stderr)
                         rx = chk.get("expect_regex") or ""
@@ -429,8 +442,8 @@ def main() -> int:
             }
             with trends_path.open("a", encoding="utf-8", newline="\n") as tf:
                 tf.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        except Exception:
-            pass
+        except (subprocess.SubprocessError, OSError):
+            print("  [WARN] failed to append ship-trends.jsonl", flush=True)
     print(f"=== SHIP GATE ({mode_lbl}): {passed}/{total} PASS in {wall:.2f}s ===", flush=True)
     return 0 if passed == total else 1
 

@@ -266,6 +266,7 @@
       "owner_files": [
         "docs/facts/capabilities.json",
         "docs/CAPABILITIES.md",
+        "docs/adr/ADR-001-brollama-rename.md",
         "tools/ship_gate.py",
         ".githooks/pre-push"
       ],
