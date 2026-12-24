@@ -287,6 +287,14 @@ void ggml_vk_print_device_lost_info(const vk_device& device) {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s\n", device->name.c_str());
     }
 }
+bool ggml_vk_set_device_lost(const vk_device& device) {
+    if (device->device_lost.exchange(true)) {
+        return false;
+    }
+    ggml_vk_print_device_lost_info(device);
+    return true;
+}
+
 void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
 
 size_t vk_tensor_offset(const ggml_tensor * tensor) {
@@ -380,12 +388,16 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     // Spin (w/pause) waiting for the graph to finish executing.
     vk::Result result;
     for (;;) {
+        if (ctx->device->device_lost) {
+            break;
+        }
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
-            ggml_vk_print_device_lost_info(ctx->device);
-            GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
-            throw;
+            if (ggml_vk_set_device_lost(ctx->device)) {
+                GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
+            }
+            break;
         }
         if (result == vk::Result::eSuccess) {
             break;
@@ -9962,6 +9974,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             if (m <= 8192 && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
+        }
+    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && m <= 8192) {
+        // Quantized types only gain on large matrices with a single column.
+        const bool large = ggml_is_quantized(a_type) ? (num_cols == 1 && m >= 4096 && k >= 8192)
+                                                     : (k >= 1024 && (a_type != GGML_TYPE_F32 || num_cols > 1));
+        if (large) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
     }
     // hq145: F32 mat-vec small-M large-K (m<=64, k>=4096) -> DMMV_WG_SIZE_LARGE (4x waves/CU).
@@ -20234,6 +20253,11 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     GGML_UNUSED(src2);
 }
 
+// Empirical threshold: below it the row path (im2col_row) is faster.
+static bool ggml_vk_im2col_small_chw(uint32_t CHW) {
+    return CHW < 512;
+}
+
 template<typename PC>
 static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst, ggml_op op, PC&& pc, vk_pipeline pipeline_override = nullptr) {
     VK_LOG_DEBUG("ggml_vk_op_f32((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -20392,6 +20416,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t batch = src1->ne[is_2D ? 3 : 2];
 
             const uint32_t CHW = IC * KH * KW;
+            if (ggml_vk_im2col_small_chw(CHW)) {
+                // each workgroup covers 512 values of an OW * CHW output row
+                elements = { std::min(OW * CHW, 512u * 65535u), 1, OH * batch };
+                elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+                break;
+            }
             // Cap X workgroups to limit concurrent IC channel reads.
             // The shader loops over X to cover the full CHW dimension.
             // AMD prefers a lower limit
@@ -23991,7 +24021,8 @@ void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
         IC, IW, IH, OW, OH, KW, KH,
         OH * batch,
         IC * KH * KW,
-        s0, s1, p0, p1, d0, d1, batch * IC
+        s0, s1, p0, p1, d0, d1, batch * IC,
+        ggml_vk_im2col_small_chw(IC * KH * KW) ? 1u : 0u
     });
 }
 
@@ -33346,6 +33377,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ggml_vk_numa_collapse_pending();
 #endif
 
+    if (ctx->device->device_lost) {
+        return GGML_STATUS_FAILED;
+    }
+
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
@@ -33478,7 +33513,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 #endif
 
     auto const submit_after = [&](int start, int end) {
-        if (ctx->device->serialize_submissions) {
+        if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
             try {
                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
                 if (res != vk::Result::eSuccess) {
@@ -33486,12 +33521,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
                 }
             } catch (vk::DeviceLostError &) {
-                ggml_vk_print_device_fault_info(ctx->device);
-                GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
-                        ctx->device->name.c_str(), start, end);
-                ggml_vk_print_node_list(cgraph, start, end);
-                fflush(stderr);
-                throw;
+                if (!ctx->device->device_lost.exchange(true)) {
+                    ggml_vk_print_device_fault_info(ctx->device);
+                    GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
+                            ctx->device->name.c_str(), start, end);
+                    ggml_vk_print_node_list(cgraph, start, end);
+                    fflush(stderr);
+                }
             }
             ctx->device->device.resetFences({ ctx->fence });
             ctx->submit_pending = false;
@@ -34214,6 +34250,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
+    }
+
+    if (ctx->device->device_lost) {
+        return GGML_STATUS_FAILED;
     }
 
     // a graph that built new pipelines saves them once (the rare case; a no-op otherwise)
@@ -35321,6 +35361,9 @@ static void ggml_vk_start_keepalive(ggml_backend_vk_context * ctx) {
                 ggml_vk_buffer_memset(buf, 0, 0, 4);
             } catch (const std::exception & e) {
                 GGML_LOG_WARN("ggml_vulkan: keepalive stopped: %s\n", e.what());
+                return;
+            }
+            if (buf->device->device_lost) {
                 return;
             }
         }
@@ -36855,9 +36898,8 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
         if (auto dev = device.lock()) {
-            ggml_vk_print_device_lost_info(dev);
+            ggml_vk_set_device_lost(dev);
         }
-        throw;
     }
 }
 
@@ -36871,9 +36913,8 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
         if (auto dev = device.lock()) {
-            ggml_vk_print_device_lost_info(dev);
+            ggml_vk_set_device_lost(dev);
         }
-        throw;
     }
 }
 
