@@ -1,0 +1,97 @@
+#version 450
+
+// ArifiLabs v1.3.1 (RQ-23): Fused GDN replay store-inputs pass.
+// Absorbs the 4 store_inputs() CPYs after GATED_DELTA_NET (k -> ck, v -> cv, g -> cgb[0], b -> cgb[n_pend])
+// directly from L2-hot raw prologue inputs (k_raw, v, alpha, dt, a, beta_raw), enabling full GDN_PROLOGUE
+// fusion under rs_replay (eliminates 9 prologue ops + 3 store CPYs per GDN layer).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H_k;
+    uint H_v;
+    uint S_v;
+    uint n_st;
+    uint n_seqs;
+    uint n_pend;
+    uint sk1, sk2, sk3;
+    uint sv1, sv2, sv3;
+    uint sb1, sb2, sb3;
+    float eps;
+    float qk_scale;
+    uint k_mis, v_mis, alpha_mis, beta_mis, dt_mis, a_mis;
+    uint dk_mis, dv_mis, dgb_mis;
+};
+
+layout(binding = 0) readonly  buffer KBuf     { float data_k[];     };
+layout(binding = 1) readonly  buffer VBuf     { float data_v[];     };
+layout(binding = 2) readonly  buffer AlphaBuf { float data_alpha[]; };
+layout(binding = 3) readonly  buffer DtBuf    { float data_dt[];    };
+layout(binding = 4) readonly  buffer ABuf     { float data_a[];     };
+layout(binding = 5) readonly  buffer BetaBuf  { float data_beta[];  };
+layout(binding = 6) writeonly buffer DstKBuf  { float data_dk[];    };
+layout(binding = 7) writeonly buffer DstVBuf  { float data_dv[];    };
+layout(binding = 8) writeonly buffer DstGBBuf { float data_dgb[];   };
+
+shared float sh[32];
+
+void main() {
+    const uint h   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint s   = gl_WorkGroupID.z;
+    const uint tid = gl_LocalInvocationID.x;
+
+    // 1. Store V [S_v, H_v, n_st, n_seqs] -> cv [S_v, H_v, n_pend, n_seqs]
+    const uint v_base  = v_mis  + s * sv3 + t * sv2 + h * sv1;
+    const uint dv_base = dv_mis + ((s * n_pend + t) * H_v + h) * S_v;
+    for (uint i = tid; i < S_v; i += 32u) {
+        data_dv[dv_base + i] = data_v[v_base + i];
+    }
+
+    // 2. Compute and store g = softplus(alpha + dt[h]) * a[h] and b = sigmoid(beta_raw)
+    if (tid == 0u) {
+        const uint gb_off = s * sb3 + t * sb2 + h * sb1;
+        const float alpha_val = data_alpha[alpha_mis + gb_off] + data_dt[dt_mis + h];
+        const float g_val = ((alpha_val > 20.0) ? alpha_val : log(1.0 + exp(alpha_val))) * data_a[a_mis + h];
+        const float b_val = 1.0 / (1.0 + exp(-data_beta[beta_mis + gb_off]));
+        const uint dgb_base = dgb_mis + (s * 2u * n_pend + t) * H_v + h;
+        data_dgb[dgb_base]              = g_val;
+        data_dgb[dgb_base + n_pend * H_v] = b_val;
+    }
+
+    // 3. Compute and store k = rms_norm(k_raw, eps) * qk_scale (workgroup-uniform branch on h < H_k)
+    if (h < H_k) {
+        const uint k_base  = k_mis  + s * sk3 + t * sk2 + h * sk1;
+        const uint dk_base = dk_mis + ((s * n_pend + t) * H_k + h) * S_v;
+        float kv_reg[4];
+        float ss = 0.0;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint i = r * 32u + tid;
+            if (i < S_v) {
+                const float kv = data_k[k_base + i];
+                kv_reg[r] = kv;
+                ss = fma(kv, kv, ss);
+            }
+        }
+        sh[tid] = ss;
+        barrier();
+        if (tid < 16u) { sh[tid] += sh[tid + 16u]; }
+        barrier();
+        if (tid <  8u) { sh[tid] += sh[tid +  8u]; }
+        barrier();
+        if (tid <  4u) { sh[tid] += sh[tid +  4u]; }
+        barrier();
+        if (tid <  2u) { sh[tid] += sh[tid +  2u]; }
+        barrier();
+        if (tid <  1u) { sh[tid] += sh[tid +  1u]; }
+        barrier();
+
+        const float inv = inversesqrt(sh[0] / float(S_v) + eps) * qk_scale;
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint i = r * 32u + tid;
+            if (i < S_v) {
+                data_dk[dk_base + i] = kv_reg[r] * inv;
+            }
+        }
+    }
+}

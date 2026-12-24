@@ -173,6 +173,7 @@
         "common/speculative-adaptive.h",
         "common/arifi-sam.h",
         "src/models/dflash2.cpp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/gdn_replay_store.comp",
         "tests/test-speculative-adaptive.cpp",
         "tests/test-speculative-rejection-sampling.cpp"
       ],
@@ -189,6 +190,13 @@
           "kind": "bin",
           "target": "test-backend-ops",
           "args": ["test", "-b", "Vulkan0", "-o", "DFLASH2_CONV"],
+          "expect_regex": "Backend Vulkan0: OK"
+        },
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "Vulkan0", "-o", "GDN_PROLOGUE"],
           "expect_regex": "Backend Vulkan0: OK"
         }
       ]

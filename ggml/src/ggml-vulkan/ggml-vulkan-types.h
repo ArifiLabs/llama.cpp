@@ -1404,7 +1404,8 @@ struct vk_device_struct {
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_bank[4][2][2]; // GDN_BANK: state read from / written to the cache in place
-    vk_pipeline pipeline_gated_delta_net_pro[4][2];     // [size_idx][bank]: GDN_PROLOGUE (KDA=0, REPLAY=0)
+    vk_pipeline pipeline_gated_delta_net_pro[4][2][2];  // [size_idx][bank][replay]: GDN_PROLOGUE (KDA=0)
+    vk_pipeline pipeline_gdn_replay_store_f32;          // RQ-23: fused store_inputs (k, v, g, b -> spk/spv/spgb)
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -2049,7 +2050,24 @@ struct ggml_backend_vk_context {
         float eps;
         float qk_scale;
     };
+    struct gdn_replay_store_fusion {
+        const ggml_tensor * k_raw;
+        const ggml_tensor * v;
+        const ggml_tensor * alpha;
+        const ggml_tensor * dt;
+        const ggml_tensor * a;
+        const ggml_tensor * beta_raw;
+        const ggml_tensor * dst_k;
+        const ggml_tensor * dst_v;
+        const ggml_tensor * dst_g;
+        const ggml_tensor * dst_b;
+        uint32_t n_st;
+        uint32_t n_pend;
+        float eps;
+        float qk_scale;
+    };
     std::unordered_map<const ggml_tensor *, gdn_prologue_fusion> gdn_prologue;
+    std::unordered_map<const ggml_tensor *, gdn_replay_store_fusion> gdn_replay_store;
     std::set<const ggml_tensor *> gdn_prologue_skip;
 
     // SSM_CONV_CONCAT: per graph, SSM_CONV nodes that absorb CONCAT(conv_state, TRANSPOSE(qkv)) [+ CPY(tail -> cell)],
@@ -2200,6 +2218,7 @@ struct ggml_backend_vk_context {
     struct prepass_cache_slot {
         std::unordered_map<const ggml_tensor *, gdn_bank_fusion>        gdn_bank;
         std::unordered_map<const ggml_tensor *, gdn_prologue_fusion>    gdn_prologue;
+        std::unordered_map<const ggml_tensor *, gdn_replay_store_fusion> gdn_replay_store;
         std::unordered_map<const ggml_tensor *, ssm_conv_concat_fusion> ssm_conv_concat;
         std::unordered_map<const ggml_tensor *, ssm_conv_hist_fusion>   ssm_conv_hist;
         std::unordered_map<const ggml_tensor *, rms_norm_gated_fusion>  rms_norm_gated;

@@ -967,6 +967,24 @@ struct vk_op_gated_delta_net_push_constants {
 
 static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 
+struct vk_op_gdn_replay_store_push_constants {
+    uint32_t H_k;
+    uint32_t H_v;
+    uint32_t S_v;
+    uint32_t n_st;
+    uint32_t n_seqs;
+    uint32_t n_pend;
+    uint32_t sk1, sk2, sk3;
+    uint32_t sv1, sv2, sv3;
+    uint32_t sb1, sb2, sb3;
+    float eps;
+    float qk_scale;
+    uint32_t k_mis, v_mis, alpha_mis, beta_mis, dt_mis, a_mis;
+    uint32_t dk_mis, dv_mis, dgb_mis;
+};
+
+static_assert(sizeof(vk_op_gdn_replay_store_push_constants) <= 128);
+
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
     uint32_t nb21, nb22, nb31;

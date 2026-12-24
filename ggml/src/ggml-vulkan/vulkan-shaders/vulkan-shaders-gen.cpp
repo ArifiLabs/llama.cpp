@@ -1645,14 +1645,18 @@ void process_shaders() {
 
     for (const std::string pro : {"0", "1"}) {
         for (const std::string bank : {"0", "1"}) {
-            // GDN_BANK = 1 (lane-299 c474cc1d93): state read from / written to the recurrent cache in place
-            // GDN_PROLOGUE = 1 (port of #33868): fuse 9-op Q/K rms_norm+scale, alpha softplus+mul, beta sigmoid
-            const std::string sfx = std::string(bank == "1" ? "_bank" : "") + (pro == "1" ? "_pro" : "");
-            string_to_spv("gated_delta_net" + sfx + "_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}}));
-            string_to_spv("gated_delta_net" + sfx + "_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}}));
-            string_to_spv("gated_delta_net" + sfx + "_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}}));
+            for (const std::string prep : (pro == "1" ? std::vector<std::string>{"0", "1"} : std::vector<std::string>{"0"})) {
+                // GDN_BANK = 1 (lane-299 c474cc1d93): state read from / written to the recurrent cache in place
+                // GDN_PROLOGUE = 1 (port of #33868): fuse 9-op Q/K rms_norm+scale, alpha softplus+mul, beta sigmoid
+                // GDN_REPLAY = 1 (RQ-23): keep PK/PV/PGB/NRep bindings intact and bind Dt/A on separate descriptors
+                const std::string sfx = std::string(bank == "1" ? "_bank" : "") + (pro == "1" ? "_pro" : "") + (prep == "1" ? "_rep" : "");
+                string_to_spv("gated_delta_net" + sfx + "_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}, {"GDN_REPLAY", prep}}));
+                string_to_spv("gated_delta_net" + sfx + "_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}, {"GDN_REPLAY", prep}}));
+                string_to_spv("gated_delta_net" + sfx + "_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_BANK", bank}, {"GDN_PROLOGUE", pro}, {"GDN_REPLAY", prep}}));
+            }
         }
     }
+    string_to_spv("gdn_replay_store_f32", "gdn_replay_store.comp", {});
 
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
