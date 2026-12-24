@@ -1694,6 +1694,7 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+    virtual bool needs_per_seq_inject() const { return false; }
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1775,6 +1776,99 @@ public:
         // lane-310 row window: every row is injected (the draft KV needs consecutive positions); with the window on, the
         // rows before it carry the first KV-shared layer's input in the slots of the higher taps (approximate features)
 
+        // ArifiLabs v1.3.1 (RQ-04): batch multi-sequence DFlash/DFlash2 injection into ONE ctx_dft decode
+        // instead of N_SLOTS serial calls (build_inject() is 100% per-token independent: fc + norm + KV store).
+        // Cuts ctx_dft injection submits, reallocs, and weight reads by 4x at -np 4 and 8x at -np 8!
+        static const bool batch_inject_multi = [] {
+            const char * e = std::getenv("LLAMA_DFLASH_BATCH_INJECT");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        int32_t n_active_seqs = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] >= 0) {
+                ++n_active_seqs;
+            }
+        }
+        if (batch_inject_multi && n_active_seqs > 1 && !needs_per_seq_inject()) {
+            struct inject_item {
+                int32_t      row;
+                llama_seq_id seq_id;
+            };
+            std::vector<inject_item> all_items;
+            all_items.reserve((size_t) batch_in.size());
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && i_batch_end[seq_id] > i_batch_beg[seq_id] && pos_pinned) {
+                    continue;
+                }
+                const size_t seq_start = all_items.size();
+                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                    if (batch_in.tokens[k].seq_id != seq_id) {
+                        continue;
+                    }
+                    if (seq_id >= (llama_seq_id) win_floor.size() || batch_in.tokens[k].pos[0] >= win_floor[seq_id]) {
+                        all_items.push_back({ k, seq_id });
+                    }
+                }
+                if (all_items.size() > seq_start) {
+                    const llama_pos first_pos = batch_in.tokens[all_items[seq_start].row].pos[0];
+                    const llama_pos p0        = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p0 >= 0 && first_pos > p0 + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+            const int32_t n_total = (int32_t) all_items.size();
+            for (int32_t offset = 0; offset < n_total; offset += n_ubatch) {
+                const int32_t n_chunk = std::min(n_ubatch, n_total - offset);
+                if (use_dev_features) {
+                    batch_inject.clear();
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const auto    & it         = all_items[offset + i];
+                        const llama_pos p          = batch_in.tokens[it.row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(it.row, pos_arr, it.seq_id, false);
+                    }
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (rc != 0) {
+                        LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    continue;
+                }
+                features_buf.resize((size_t) n_chunk * n_embd_enc);
+                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                    if (!layer) {
+                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                    }
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                        const float * src = layer + (size_t) all_items[offset + i].row * n_embd_tgt;
+                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                    }
+                }
+                batch_inject.clear();
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    const auto    & it         = all_items[offset + i];
+                    const llama_pos p          = batch_in.tokens[it.row].pos[0];
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, it.seq_id, false);
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                            __func__, rc, (int) n_chunk, (int) offset);
+                    return false;
+                }
+            }
+            return true;
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1789,6 +1883,9 @@ public:
 
             std::vector<int32_t> rows;
             for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                if (batch_in.tokens[k].seq_id != seq_id) {
+                    continue;
+                }
                 if (seq_id >= (llama_seq_id) win_floor.size() || batch_in.tokens[k].pos[0] >= win_floor[seq_id]) {
                     rows.push_back(k);
                 }
@@ -1997,6 +2094,21 @@ public:
             continue;
         }
 
+        // ArifiLabs v1.3.1 (RQ-04): on hybrid/recurrent targets (which require equal_seqs ubatches in split_equal),
+        // truncating individual slots to different draft lengths forces split_equal to serialize N slots into N
+        // separate full-model target forward passes! Keep uniform draft lengths whenever >=2 slots draft together.
+        static const bool multi_uniform_env = [] {
+            const char * e = std::getenv("LLAMA_DFLASH_MULTI_UNIFORM");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        int32_t n_batch_seqs = 0;
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            if (i_block_beg[sid] >= 0) { ++n_batch_seqs; }
+        }
+        const bool tgt_split_equal = multi_uniform_env && n_batch_seqs >= 2 && this->params.ctx_tgt != nullptr &&
+            (llama_model_is_hybrid(llama_get_model(this->params.ctx_tgt)) ||
+             llama_model_is_recurrent(llama_get_model(this->params.ctx_tgt)));
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -2011,7 +2123,7 @@ public:
             auto & result = *dp.result;
 
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-            const double cur_conf = (dflash_auto_conf && seq_id < (llama_seq_id) dflash_dyn_conf.size()) ? dflash_dyn_conf[seq_id] : 0.0;
+            const double cur_conf = (!tgt_split_equal && dflash_auto_conf && seq_id < (llama_seq_id) dflash_dyn_conf.size()) ? dflash_dyn_conf[seq_id] : 0.0;
             double chain = 1.0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
@@ -2172,6 +2284,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
+    bool needs_per_seq_inject() const override { return has_markov_context; }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
@@ -2603,6 +2716,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             continue;
         }
 
+        // ArifiLabs v1.3.1 (RQ-04): on hybrid/recurrent targets (split_equal), keep uniform draft length across
+        // >=2 concurrent slots instead of truncating each slot to a different length (which serializes N slots into N
+        // separate target forward passes!). Opt-out: LLAMA_DFLASH_MULTI_UNIFORM=0.
+        static const bool multi_uniform_env = [] {
+            const char * e = std::getenv("LLAMA_DFLASH_MULTI_UNIFORM");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        int32_t n_batch_seqs = 0;
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            if (i_block_beg[sid] >= 0) { ++n_batch_seqs; }
+        }
+        const bool tgt_split_equal = multi_uniform_env && n_batch_seqs >= 2 && this->params.ctx_tgt != nullptr &&
+            (llama_model_is_hybrid(llama_get_model(this->params.ctx_tgt)) ||
+             llama_model_is_recurrent(llama_get_model(this->params.ctx_tgt)));
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -2632,7 +2760,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
-            const double cur_draft_conf = dflash2_ac.threshold(seq_id);
+            const double cur_draft_conf = tgt_split_equal ? 0.0 : dflash2_ac.threshold(seq_id);
             double lin_expected_acc = 0.0;
             if (use_dp && !sample && n_block_tokens > 1) {
                 // Exact Expected-Accepted-Length Bellman DP over the D x K x K transition matrix:
@@ -4112,6 +4240,7 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
+    bool needs_per_seq_inject() const override { return true; }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);

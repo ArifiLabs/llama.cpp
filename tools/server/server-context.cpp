@@ -3408,6 +3408,44 @@ private:
 
                     const int id_task = task.id;
 
+                    // ArifiLabs v1.3.1 (RQ-04 / BigRabbit arXiv:2612.22935): 2-param live NVMe miss-rate/latency
+                    // slot-admission throttle. Prevents multi-slot expert-pool thrashing on NVMe-offloaded MoEs
+                    // while leaving VRAM-resident models and -np 1 completely untouched (zero overhead).
+                    if (slots.size() > 1 && llama_moe_pool_is_active()) {
+                        static const double max_miss_rate = []() {
+                            const char * v = std::getenv("LLAMA_ARIFI_BIGRABBIT_MAX_MISS");
+                            return v ? std::atof(v) : 0.35;
+                        }();
+                        static const double max_miss_ms = []() {
+                            const char * v = std::getenv("LLAMA_ARIFI_BIGRABBIT_MAX_MS");
+                            return v ? std::atof(v) : 120.0;
+                        }();
+                        size_t n_active = 0;
+                        for (const auto & s : slots) {
+                            if (s.is_processing()) {
+                                n_active++;
+                            }
+                        }
+                        if (n_active >= 1) {
+                            const double miss_rate = llama_moe_pool_ema_miss_rate();
+                            const double miss_ms   = llama_moe_pool_ema_miss_ms();
+                            const bool over_rate   = max_miss_rate > 0.0 && max_miss_rate < 1.0 && miss_rate > max_miss_rate;
+                            const bool over_ms     = max_miss_ms > 0.0 && miss_ms > max_miss_ms;
+                            if (over_rate || over_ms) {
+                                const bool severe =
+                                    (over_rate && miss_rate > std::min(0.95, max_miss_rate * 1.5)) ||
+                                    (over_ms   && miss_ms   > max_miss_ms * 2.0);
+                                const size_t max_conc = severe ? 1 : std::max<size_t>(1, slots.size() / 2);
+                                if (n_active >= max_conc) {
+                                    SRV_DBG("bigrabbit throttle: defer id_task = %d (active=%zu/%zu, miss_rate=%.3f, miss_ms=%.1f)\n",
+                                            id_task, n_active, max_conc, miss_rate, miss_ms);
+                                    queue_tasks.defer(std::move(task));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -4334,6 +4372,40 @@ private:
                     sptr->spec_alt_fork_depth = -1;
                 }
             }
+            // ArifiLabs v1.3.1 (RQ-04): on hybrid/recurrent targets (which require equal_seqs ubatches),
+            // trim any outlier longer draft (e.g. ngram-simple returning 8 while dflash2 returns 7) down
+            // to the modal non-zero draft length so split_equal merges ALL slots into ONE target forward pass!
+            if (drafting.size() >= 2 &&
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL)) {
+                size_t modal_len = 0;
+                int    modal_cnt = 0;
+                for (const server_slot * a : drafting) {
+                    const size_t la = a->spec_draft.size();
+                    if (la == 0) { continue; }
+                    int cnt = 0;
+                    for (const server_slot * b : drafting) {
+                        if (b->spec_draft.size() == la) { ++cnt; }
+                    }
+                    if (cnt > modal_cnt || (cnt == modal_cnt && (modal_len == 0 || la < modal_len))) {
+                        modal_cnt = cnt;
+                        modal_len = la;
+                    }
+                }
+                if (modal_len > 0) {
+                    for (server_slot * sptr : drafting) {
+                        if (sptr->spec_draft.size() > modal_len) {
+                            sptr->spec_draft.resize(modal_len);
+                            if (sptr->spec_draft_q.size() > modal_len) {
+                                sptr->spec_draft_q.resize(modal_len);
+                            }
+                            sptr->spec_draft_alt.clear();
+                            sptr->spec_draft_alt_q.clear();
+                            sptr->spec_alt_fork_depth = -1;
+                        }
+                    }
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -4801,8 +4873,9 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
-                    // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+                    // make checkpoints only for cacheable completion tasks (skip dead 145+ MiB recurrent
+                    // checkpoint copies and 3-way prefill splits when the caller sets cache_prompt=false)
+                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->params.cache_prompt;
 
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:

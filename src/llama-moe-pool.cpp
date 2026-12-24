@@ -140,11 +140,14 @@ struct pool_state {
     uint8_t * pin = nullptr; // backend host (pinned) stage, so uploads skip the staging memcpy; pageable when absent
     size_t pin_cap = 0;
     pool_stats st, last, pf;
-    // ArifiLabs v1.3.0: live per-round NVMe miss latency (ms/token EMA across all pooled layers)
-    // exposed via llama_moe_pool_ema_miss_ms() so speculative AutoConf adapts to Gen3 vs Gen4/Gen5 drives.
-    double              round_op_s  = 0.0;
-    int64_t             round_n_tok = 0;
+    // ArifiLabs v1.3.0/v1.3.1: live per-round NVMe miss latency (ms/token EMA) and miss-rate EMA across all pooled layers
+    // exposed via llama_moe_pool_ema_miss_ms() / llama_moe_pool_ema_miss_rate() for speculative AutoConf and BigRabbit slot throttling.
+    double              round_op_s   = 0.0;
+    int64_t             round_n_tok  = 0;
+    uint64_t            round_hits   = 0;
+    uint64_t            round_misses = 0;
     std::atomic<double> ema_miss_ms_per_tok{0.0};
+    std::atomic<double> ema_miss_rate{0.0};
     // lane-308 layer B: expert union of tokens 0..t (t < ru_n), summed over pooled layers, for the latest small pass
     static constexpr int RU_MAX = 17;
     int32_t ru_n = 0;
@@ -1503,9 +1506,20 @@ static void remap_core(ggml_tensor * dst, const ggml_tensor * a, const ggml_tens
             const double prev = s.ema_miss_ms_per_tok.load(std::memory_order_relaxed);
             const double next = (prev <= 0.0) ? cur_ms_per_tok : (0.80 * prev + 0.20 * cur_ms_per_tok);
             s.ema_miss_ms_per_tok.store(next, std::memory_order_relaxed);
+
+            const uint64_t dh = s.st.hits   >= s.round_hits   ? (s.st.hits   - s.round_hits)   : 0;
+            const uint64_t dm = s.st.misses >= s.round_misses ? (s.st.misses - s.round_misses) : 0;
+            if (dh + dm > 0) {
+                const double cur_rate  = (double) dm / (double) (dh + dm);
+                const double prev_rate = s.ema_miss_rate.load(std::memory_order_relaxed);
+                const double next_rate = (prev_rate <= 0.0) ? cur_rate : (0.80 * prev_rate + 0.20 * cur_rate);
+                s.ema_miss_rate.store(next_rate, std::memory_order_relaxed);
+            }
         }
-        s.round_op_s  = layer_op_s;
-        s.round_n_tok = n_tok;
+        s.round_op_s   = layer_op_s;
+        s.round_n_tok  = n_tok;
+        s.round_hits   = s.st.hits;
+        s.round_misses = s.st.misses;
         // drafted decode verifies 2-3 tokens per node, so count tokens per node (n_tok == 1 only never printed, D195)
         s.st.tokens += (uint64_t) n_tok;
         if (s.stats_every > 0 && ++s.first_nodes % s.stats_every == 0) { s.print_stats("stat"); }
@@ -2796,6 +2810,10 @@ bool llama_moe_pool_is_active(void) { return llama_moe_pool_active(); }
 
 double llama_moe_pool_ema_miss_ms(void) {
     return llama_moe_pool_active() ? S().ema_miss_ms_per_tok.load(std::memory_order_relaxed) : 0.0;
+}
+
+double llama_moe_pool_ema_miss_rate(void) {
+    return llama_moe_pool_active() ? S().ema_miss_rate.load(std::memory_order_relaxed) : 0.0;
 }
 
 // Measured crossover (lane-308 D66, GLM-5.3 Flash Maya-S-v2 IQ2_XXS, Radeon 890M, pool profile on): decode wins at pool

@@ -767,16 +767,46 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
         };
 
-        // keep the longest prefix of seqs that satisfy the constraint, to preserve sequential seq ids
+        // keep seqs that satisfy the tail constraint:
+        // - when sequential==true, keep the longest valid prefix to preserve contiguous seq ids;
+        // - when sequential==false (unified KV), compact ALL valid seqs together so a single
+        //   unequal-length slot never breaks batching for all other matching slots!
         uint32_t n_keep = 0;
-        while (n_keep < n_seqs) {
-            const uint32_t remaining = n_remaining(n_keep);
+        if (sequential) {
+            while (n_keep < n_seqs) {
+                const uint32_t remaining = n_remaining(n_keep);
 
-            if (remaining != 0 && remaining < n_keep_tail) {
-                break;
+                if (remaining != 0 && remaining < n_keep_tail) {
+                    break;
+                }
+
+                n_keep++;
             }
-
-            n_keep++;
+        } else {
+            uint32_t valid_cnt = 0;
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                const uint32_t remaining = n_remaining(s);
+                if (remaining == 0 || remaining >= n_keep_tail) {
+                    valid_cnt++;
+                }
+            }
+            if (valid_cnt > 0) {
+                for (uint32_t s = 0; s < n_seqs; ++s) {
+                    const uint32_t remaining = n_remaining(s);
+                    if (remaining == 0 || remaining >= n_keep_tail) {
+                        if (n_keep != s) {
+                            idxs_per_seq[n_keep] = std::move(idxs_per_seq[s]);
+                        }
+                        n_keep++;
+                    } else {
+                        for (const int32_t idx : idxs_per_seq[s]) {
+                            used[idx] = false;
+                            --n_used;
+                        }
+                        idxs_per_seq[s].clear();
+                    }
+                }
+            }
         }
 
         // all seqs violate the constraint - resolve the first one directly and emit it alone
