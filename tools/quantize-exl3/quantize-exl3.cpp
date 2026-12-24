@@ -12,6 +12,7 @@
 #include "common.h"
 #include "exl3_ldlq.hpp"
 #include "exl3_vk_viterbi.hpp"
+#include "fitq_encoder.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +80,7 @@ enum quant_preset {
     PRESET_LLM_INT8 = 0,
     PRESET_LLM_KFC  = 1,
     PRESET_VOICE    = 2,
+    PRESET_LLM_FITQ = 3,
 };
 
 struct quant_config {
@@ -99,6 +101,7 @@ struct quant_config {
     int          gpu_mode   = -1;   // -1 = auto (dGPU=GPU, UMA iGPU+LDLQ+AVX2=lock-free CPU), 1 = --gpu, 0 = --cpu
     bool         mixed_bpw  = false; // boost sensitive attn_v / attn_output / ssm_out / first&last ffn_down
     uint32_t     beam_bits  = 0;    // 0 = exact; 8..11 = fast approximate bucketed mode
+    uint32_t     fitq_keep  = 0;    // 0 = per-code default FITQ beam width; >0 = override (e.g. 64, 128, 256)
     float        alpha_ovr  = 0.0f; // 0 = per-rate optimal pre-scale
     int          n_threads  = 0;
     bool         selftest   = false;
@@ -108,7 +111,9 @@ struct quant_config {
 // Compensates rate-distortion shrinkage at low rates and avoids the 4-byte Irwin-Hall +-3.33 ceiling at high rates.
 // Absorbed automatically into closed-form FP16 svh[r] (zero inference cost!).
 static float default_alpha(uint32_t codebook, uint32_t rate_x2) {
-    (void) codebook;
+    if (ggml_exl3_is_fitq(codebook)) {
+        return 1.0f; // FITQ units (§6.7) are already unit-variance calibrated!
+    }
     switch (rate_x2) {
         case 4:  return 1.04f; // 2.0 bpw
         case 5:  return 0.96f; // 2.5 bpw
@@ -180,6 +185,13 @@ struct exl3_tables {
         codebook  = cb_id;
         tile_wmma = wmma;
         simd      = detect_simd_level();
+        if (ggml_exl3_is_fitq(cb_id)) {
+            for (uint32_t t = 0; t < 256u; ++t) {
+                pos_n[t] = (uint8_t) (t >> 4);
+                pos_k[t] = (uint8_t) (t & 15u);
+            }
+            return;
+        }
         for (uint32_t s = 0; s < 65536u; ++s) {
             cb[s] = ggml_exl3_codebook_f32(s, cb_id);
         }
@@ -827,15 +839,19 @@ static void encode_tile_viterbi_beam(
 // ---------------------------------------------------------------------------
 // Quantize a full 2D/3D tensor [K, M, n_experts] into an EX31 binary blob!
 // ---------------------------------------------------------------------------
-static uint64_t calc_exl3_blob_bytes(uint32_t M, uint32_t K, uint32_t n_experts, uint32_t rate_x2) {
+static uint64_t calc_exl3_blob_bytes(uint32_t M, uint32_t K, uint32_t n_experts, uint32_t rate_x2, bool is_fitq = false) {
     const uint32_t pad_rows = (M + 127u) & ~127u;
     const uint32_t pad_cols = (K + 127u) & ~127u;
     const uint32_t nt = pad_rows >> 4;
     const uint32_t kt = pad_cols >> 4;
     const uint64_t trellis_bytes = (uint64_t) n_experts * nt * kt * (4u * rate_x2) * sizeof(uint32_t);
     uint64_t cur = align_up(GGML_EXL3_HEADER_BYTES + trellis_bytes, 16ull);
-    cur = align_up(cur + (uint64_t) n_experts * pad_cols * sizeof(ggml_fp16_t), 16ull);
-    cur = align_up(cur + (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t), 16ull);
+    if (!is_fitq) {
+        cur = align_up(cur + (uint64_t) n_experts * pad_cols * sizeof(ggml_fp16_t), 16ull);
+    }
+    const uint64_t svh_sz = (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t);
+    const uint64_t rsc_sz = is_fitq ? ((uint64_t) n_experts * pad_rows * sizeof(float)) : 0ull;
+    cur = align_up(cur + svh_sz + rsc_sz, 16ull);
     return cur;
 }
 
@@ -854,7 +870,12 @@ static void quantize_matrix_exl3(
     const float        * H_in,      // optional [K, K] full symmetric input Hessian for exact Block-16 LDLQ!
     exl3_vk::viterbi_gpu * gpu,     // optional Vulkan GPU exact 16-bit Viterbi accelerator
     std::vector<uint8_t> & blob,
-    double             * out_rel_l2) {
+    double             * out_rel_l2,
+    uint32_t             fitq_keep = 0u) {
+    const bool is_fitq      = ggml_exl3_is_fitq(tbl.codebook);
+    const uint32_t eff_cb   = is_fitq
+        ? ((rate_x2 <= 6u) ? GGML_EXL3_CB_FITQ_SYAV : GGML_EXL3_CB_FITQ_SPLIT)
+        : tbl.codebook;
     const uint32_t pad_rows = (M + 127u) & ~127u;
     const uint32_t pad_cols = (K + 127u) & ~127u;
     const uint32_t nt       = pad_rows >> 4;
@@ -862,15 +883,22 @@ static void quantize_matrix_exl3(
     const uint32_t n_blk_r  = pad_rows >> 7;
     const uint32_t n_blk_c  = pad_cols >> 7;
     const uint32_t twords   = 4u * rate_x2;
-    const uint32_t flags    = GGML_EXL3_FLAG_HAS_SUH | GGML_EXL3_FLAG_HAS_SVH |
-                              (tbl.tile_wmma ? GGML_EXL3_FLAG_TILE_WMMA : 0u);
+    const bool has_suh      = !is_fitq;
+    const uint32_t flags    = (has_suh ? GGML_EXL3_FLAG_HAS_SUH : 0u) | GGML_EXL3_FLAG_HAS_SVH |
+                              (is_fitq
+                                  ? (GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(128u, 128u))
+                                  : (tbl.tile_wmma ? GGML_EXL3_FLAG_TILE_WMMA : 0u));
 
     const uint64_t trellis_off   = GGML_EXL3_HEADER_BYTES;
     const uint64_t exp_tr_words  = (uint64_t) nt * kt * twords;
     const uint64_t trellis_bytes = (uint64_t) n_experts * exp_tr_words * sizeof(uint32_t);
-    const uint64_t suh_off       = align_up(trellis_off + trellis_bytes, 16ull);
-    const uint64_t svh_off       = align_up(suh_off + (uint64_t) n_experts * pad_cols * sizeof(ggml_fp16_t), 16ull);
-    const uint64_t blob_bytes    = align_up(svh_off + (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t), 16ull);
+    const uint64_t suh_off       = has_suh ? align_up(trellis_off + trellis_bytes, 16ull) : 0ull;
+    const uint64_t svh_off       = has_suh
+        ? align_up(suh_off + (uint64_t) n_experts * pad_cols * sizeof(ggml_fp16_t), 16ull)
+        : align_up(trellis_off + trellis_bytes, 16ull);
+    const uint64_t svh_sz        = (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t);
+    const uint64_t rsc_sz        = is_fitq ? ((uint64_t) n_experts * pad_rows * sizeof(float)) : 0ull;
+    const uint64_t blob_bytes    = align_up(svh_off + svh_sz + rsc_sz, 16ull);
 
     blob.assign(blob_bytes, 0u);
     ggml_exl3_header hdr = {};
@@ -881,7 +909,7 @@ static void quantize_matrix_exl3(
     hdr.padded_rows = pad_rows;
     hdr.padded_cols = pad_cols;
     hdr.n_experts   = n_experts;
-    hdr.codebook    = tbl.codebook;
+    hdr.codebook    = eff_cb;
     hdr.rate_x2     = rate_x2;
     hdr.flags       = flags;
     hdr.trellis_off = trellis_off;
@@ -892,11 +920,18 @@ static void quantize_matrix_exl3(
     memcpy(blob.data(), &hdr, sizeof(hdr));
 
     uint32_t    * tr_base  = reinterpret_cast<uint32_t *>(blob.data() + trellis_off);
-    ggml_fp16_t * suh_base = reinterpret_cast<ggml_fp16_t *>(blob.data() + suh_off);
+    ggml_fp16_t * suh_base = has_suh ? reinterpret_cast<ggml_fp16_t *>(blob.data() + suh_off) : nullptr;
     ggml_fp16_t * svh_base = reinterpret_cast<ggml_fp16_t *>(blob.data() + svh_off);
+    if (is_fitq) {
+        const float fitq_unit = fitq_enc::get_params(rate_x2).unit;
+        float * rsc_base = reinterpret_cast<float *>(blob.data() + svh_off + svh_sz);
+        for (uint64_t i = 0; i < (uint64_t) n_experts * pad_rows; ++i) {
+            rsc_base[i] = fitq_unit;
+        }
+    }
 
     // When full Hessian H_in is available for Block-16 LDLQ, keep suh pure +-1.0 (zero AWQ distortion!).
-    // Otherwise use damped imatrix RMS scaling when provided.
+    // For FITQ (has_suh=false), R_in is pure H_128 matching official FITQ v1.0 & enabling shared_b fused GU!
     std::vector<float> col_scale(pad_cols, 1.0f);
     std::vector<float> col_w2(K, 1.0f);
     if (!H_in && act_rms && act_rms->size() >= K) {
@@ -907,7 +942,7 @@ static void quantize_matrix_exl3(
         const float mean_rms = (float) (sum_rms / std::max<uint32_t>(1u, K));
         for (uint32_t c = 0; c < K; ++c) {
             const float r = std::max(1e-6f, (*act_rms)[c]) / std::max(1e-6f, mean_rms);
-            col_scale[c] = std::clamp(1.0f / std::sqrt(r), 0.50f, 2.0f);
+            if (has_suh) col_scale[c] = std::clamp(1.0f / std::sqrt(r), 0.50f, 2.0f);
             col_w2[c]    = std::clamp(r * r, 0.25f, 16.0f);
         }
     }
@@ -917,22 +952,24 @@ static void quantize_matrix_exl3(
     std::atomic<double>   err2_sum{0.0};
     std::atomic<double>   ref2_sum{0.0};
 
-    std::vector<float> suh_f32((size_t) n_experts * pad_cols);
-    for (uint32_t e = 0; e < n_experts; ++e) {
-        uint64_t rng = seed_base ^ ((uint64_t) e * 0x517cc1b727220a95ull + 1ull);
-        for (uint32_t c = 0; c < pad_cols; ++c) {
-            const float sgn = (splitmix32(rng) & 1u) ? 1.0f : -1.0f;
-            const ggml_fp16_t hval = ggml_fp32_to_fp16(sgn * col_scale[c]);
-            suh_base[(size_t) e * pad_cols + c] = hval;
-            suh_f32[(size_t) e * pad_cols + c]  = ggml_fp16_to_fp32(hval);
+    std::vector<float> suh_f32((size_t) n_experts * pad_cols, 1.0f);
+    if (has_suh) {
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            uint64_t rng = seed_base ^ ((uint64_t) e * 0x517cc1b727220a95ull + 1ull);
+            for (uint32_t c = 0; c < pad_cols; ++c) {
+                const float sgn = (splitmix32(rng) & 1u) ? 1.0f : -1.0f;
+                const ggml_fp16_t hval = ggml_fp32_to_fp16(sgn * col_scale[c]);
+                suh_base[(size_t) e * pad_cols + c] = hval;
+                suh_f32[(size_t) e * pad_cols + c]  = ggml_fp16_to_fp32(hval);
+            }
         }
     }
 
     const float alpha = (alpha_ovr > 0.0f) ? alpha_ovr : default_alpha(tbl.codebook, rate_x2);
     const float inv_alpha = 1.0f / alpha;
     const uint32_t max_bt = (rate_x2 + 1u) >> 1;
-    const bool use_exact  = (beam_bits == 0u) || (beam_bits >= 16u - max_bt);
-    const bool use_gpu    = (gpu != nullptr) && use_exact && gpu->supports_rate(rate_x2);
+    const bool use_exact  = !is_fitq && ((beam_bits == 0u) || (beam_bits >= 16u - max_bt));
+    const bool use_gpu    = !is_fitq && (gpu != nullptr) && use_exact && gpu->supports_rate(rate_x2);
 
     // -----------------------------------------------------------------------
     // PATH A: Exact Block-16 LDLQ with full KxK Hessian
@@ -960,10 +997,13 @@ static void quantize_matrix_exl3(
                 std::atomic<double>   e_err2{0.0}, e_ref2{0.0};
                 const int nw = std::max(1, std::min<int>(n_threads, (int) n_blk_r));
                 auto ldlq_cpu_worker = [&]() {
-                    exact_viterbi_scratch esc;
-                    viterbi_scratch       bsc;
-                    if (use_exact) esc.init();
-                    else           bsc.init(beam_bits);
+                    exact_viterbi_scratch      esc;
+                    viterbi_scratch            bsc;
+                    fitq_enc::encoder_scratch  fsc;
+                    if (!is_fitq) {
+                        if (use_exact) esc.init();
+                        else           bsc.init(beam_bits);
+                    }
                     std::vector<float> blk_w_rot (128u * pad_cols);
                     std::vector<float> blk_w_work(128u * pad_cols);
                     std::vector<float> blk_q_raw (128u * pad_cols);
@@ -1019,8 +1059,9 @@ static void quantize_matrix_exl3(
                                     w_seq[t] = alpha * blk_w_work[(size_t) (r0 + tbl.pos_n[t]) * pad_cols + (c0 + tbl.pos_k[t])];
                                 }
                                 uint32_t * tile_out = tr_e + ((uint64_t) (nb * 8u + tl) * kt + (uint32_t) kti) * twords;
-                                if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc, tile_out, q_seq);
-                                else           encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc, tile_out, q_seq);
+                                if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, simd_i, fsc, tile_out, q_seq);
+                                else if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc, tile_out, q_seq);
+                                else                encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc, tile_out, q_seq);
                                 for (uint32_t t = 0; t < 256u; ++t) {
                                     const uint32_t rr = r0 + tbl.pos_n[t];
                                     const uint32_t cc = c0 + tbl.pos_k[t];
@@ -1439,10 +1480,12 @@ static void quantize_matrix_exl3(
         double total_err2 = 0.0, total_ref2 = 0.0;
         const uint32_t n_tiles_blk = 8u * kt;
         const int n_tile_workers = std::max(1, std::min<int>(n_threads, (int) n_tiles_blk));
-        std::vector<exact_viterbi_scratch> esc_pool;
-        std::vector<viterbi_scratch>       bsc_pool;
-        if (use_exact) { esc_pool.resize(n_tile_workers); for (auto & s : esc_pool) s.init(); }
-        else           { bsc_pool.resize(n_tile_workers); for (auto & s : bsc_pool) s.init(beam_bits); }
+        std::vector<exact_viterbi_scratch>     esc_pool;
+        std::vector<viterbi_scratch>           bsc_pool;
+        std::vector<fitq_enc::encoder_scratch> fsc_pool;
+        if (is_fitq)        { fsc_pool.resize(n_tile_workers); }
+        else if (use_exact) { esc_pool.resize(n_tile_workers); for (auto & s : esc_pool) s.init(); }
+        else                { bsc_pool.resize(n_tile_workers); for (auto & s : bsc_pool) s.init(beam_bits); }
 
         for (uint64_t job = 0; job < total_jobs; ++job) {
             const uint32_t e  = (uint32_t) (job / n_blk_r);
@@ -1500,8 +1543,9 @@ static void quantize_matrix_exl3(
                     for (uint32_t t = 0; t < 256u; ++t) {
                         w_seq[t] = blk_w[(size_t) (tl * 16u + tbl.pos_n[t]) * pad_cols + (kti * 16u + tbl.pos_k[t])];
                     }
-                    if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc_pool[wid], tile_out, q_seq);
-                    else           encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc_pool[wid], tile_out, q_seq);
+                    if (is_fitq)        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc_pool[wid], tile_out, q_seq);
+                    else if (use_exact) encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc_pool[wid], tile_out, q_seq);
+                    else                encode_tile_viterbi_beam (w_seq, rate_x2, tbl, bsc_pool[wid], tile_out, q_seq);
                     for (uint32_t t = 0; t < 256u; ++t) {
                         blk_q[(size_t) (tl * 16u + tbl.pos_n[t]) * pad_cols + (kti * 16u + tbl.pos_k[t])] = q_seq[t];
                     }
@@ -1553,10 +1597,13 @@ static void quantize_matrix_exl3(
 
     const int n_workers = std::max(1, std::min<int>(n_threads, (int) total_jobs));
     auto worker = [&]() {
-        exact_viterbi_scratch esc;
-        viterbi_scratch       bsc;
-        if (use_exact) esc.init();
-        else           bsc.init(beam_bits);
+        exact_viterbi_scratch     esc;
+        viterbi_scratch           bsc;
+        fitq_enc::encoder_scratch fsc;
+        if (!is_fitq) {
+            if (use_exact) esc.init();
+            else           bsc.init(beam_bits);
+        }
         std::vector<float> blk_w(128u * pad_cols);   // Q* target for 128-row block
         std::vector<float> blk_q(128u * pad_cols);   // quantized Q_hat for svh refinement
         float col_buf[128];
@@ -1631,7 +1678,9 @@ static void quantize_matrix_exl3(
                         const uint32_t cc = kti * 16u + tbl.pos_k[t];
                         w_seq[t] = blk_w[(size_t) rr * pad_cols + cc];
                     }
-                    if (use_exact) {
+                    if (is_fitq) {
+                        fitq_enc::encode_tile_fitq(w_seq, rate_x2, fitq_keep, (int) tbl.simd, fsc, row_tiles + (uint64_t) kti * twords, q_seq);
+                    } else if (use_exact) {
                         encode_tile_viterbi_exact(w_seq, rate_x2, tbl, esc, row_tiles + (uint64_t) kti * twords, q_seq);
                     } else {
                         encode_tile_viterbi_beam(w_seq, rate_x2, tbl, bsc, row_tiles + (uint64_t) kti * twords, q_seq);
@@ -2366,6 +2415,117 @@ static int run_selftest(uint32_t beam_bits, float alpha_ovr, bool use_gpu_req, i
         }
     }
 
+    // Also verify ALL 7 FITQ v1.0 code types (t2..t6) + 1024x1024 EX31 round-trip + Block-16 LDLQ!
+    {
+        const uint32_t fitq_rates[] = {4u, 5u, 6u, 7u, 8u, 10u, 12u};
+        const char *   fitq_names[] = {"t2  ", "t2p5", "t3  ", "t3p5", "t4  ", "t5  ", "t6  "};
+        fitq_enc::encoder_scratch fsc;
+        for (int fi = 0; fi < 7; ++fi) {
+            const uint32_t rx2 = fitq_rates[fi];
+            const auto cp = fitq_enc::get_params(rx2);
+            uint64_t rng = 0xF170123456789ull + rx2 * 31u;
+            double mse_sum = 0.0, ref_sum = 0.0;
+            int mismatches = 0;
+            const int n_tiles = 32;
+            std::vector<uint32_t> packed(4u * rx2);
+            float w_raw[256], q_seq[256];
+            uint8_t q_dec[256];
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                for (int i = 0; i < 256; ++i) {
+                    double u1 = std::max(1e-7, (double) splitmix32(rng) / 4294967296.0);
+                    double u2 = (double) splitmix32(rng) / 4294967296.0;
+                    w_raw[i] = (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+                }
+                fitq_enc::encode_tile_fitq(w_raw, rx2, 0u, (int) simd, fsc, packed.data(), q_seq);
+                if (!ggml_fitq_decode_ring_u8(packed.data(), 256u, rx2, q_dec)) ++mismatches;
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < 256; ++i) {
+                    const float dec = ((float) q_dec[i] - cp.centre) * cp.unit;
+                    if (std::fabs(dec - q_seq[i]) > 1e-6f) ++mismatches;
+                    num += (double) w_raw[i] * (double) dec;
+                    den += (double) dec * (double) dec;
+                }
+                const double s_opt = num / (den + 1e-18);
+                for (int i = 0; i < 256; ++i) {
+                    const double d = s_opt * (double) q_seq[i] - (double) w_raw[i];
+                    mse_sum += d * d;
+                    ref_sum += (double) w_raw[i] * (double) w_raw[i];
+                }
+            }
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const double snr = 10.0 * std::log10(ref_sum / (mse_sum + 1e-18));
+            const double shannon = 6.0206 * (0.5 * rx2);
+            const bool pass = (mismatches == 0) && (snr >= shannon - 3.0);
+            ok &= pass;
+            printf("[%s] FITQ-%s %.1fbpw | CPU=%.2f dB err=%d (%.0f t/s 1T, keep=%u)\n",
+                pass ? "PASS" : "FAIL", fitq_names[fi], 0.5 * rx2, snr, mismatches,
+                (double) n_tiles / std::max(dt, 1e-6), cp.def_keep);
+        }
+        // FITQ 1024x1024 EX31 round-trip via ggml_exl3_dequant_f32!
+        exl3_tables ftbl;
+        ftbl.init(GGML_EXL3_CB_FITQ_SYAV, false);
+        const uint32_t M = 1024, K = 1024;
+        std::vector<float> W((size_t) M * K);
+        uint64_t rng = 0xF170CAFEBABEull;
+        for (size_t i = 0; i < W.size(); ++i) {
+            double u1 = std::max(1e-7, (double) splitmix32(rng) / 4294967296.0);
+            double u2 = (double) splitmix32(rng) / 4294967296.0;
+            W[i] = (float) (0.04 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        }
+        std::vector<uint8_t> blob;
+        double est_rel = 0.0;
+        const auto mt0 = std::chrono::steady_clock::now();
+        quantize_matrix_exl3(W.data(), M, K, 1, 6u, ftbl, 0u, 0.0f, n_threads, 99ull,
+                             nullptr, nullptr, nullptr, blob, &est_rel, 0u);
+        const double mdt = std::chrono::duration<double>(std::chrono::steady_clock::now() - mt0).count();
+        std::vector<float> W_dec((size_t) M * K);
+        bool dec_ok = ggml_exl3_dequant_f32(blob.data(), blob.size(), 0, W_dec.data(), M, true);
+        double e2 = 0.0, r2 = 0.0, dot = 0.0, d2 = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            double a = W[i], b = W_dec[i];
+            e2 += (a - b) * (a - b); r2 += a * a; d2 += b * b; dot += a * b;
+        }
+        double rel = std::sqrt(e2 / (r2 + 1e-18));
+        double cos_sim = dot / (std::sqrt(r2 * d2) + 1e-18);
+        bool m_ok = dec_ok && (std::fabs(rel - est_rel) < 1e-4) && (cos_sim > 0.988);
+        ok &= m_ok;
+        printf("[%s] FITQ-t3   3.0bpw [%ux%u] EX31 round-trip | rel_l2=%.5f (est=%.5f) cos=%.6f | %.2f Mw/s (CPU)\n",
+            m_ok ? "PASS" : "FAIL", M, K, rel, est_rel, cos_sim, ((double) M * K / 1e6) / std::max(mdt, 1e-6));
+    }
+    // Full matrix FITQ-t3p5 (3.5bpw Split) EX31 round-trip
+    {
+        exl3_tables ftbl;
+        ftbl.init(GGML_EXL3_CB_FITQ_SPLIT, false);
+        const uint32_t M = 1024u, K = 1024u;
+        std::vector<float> W((size_t) M * K);
+        uint64_t rng = 0xCAFE55AA1234ull;
+        for (size_t i = 0; i < W.size(); ++i) {
+            double u1 = std::max(1e-7, (double) splitmix32(rng) / 4294967296.0);
+            double u2 = (double) splitmix32(rng) / 4294967296.0;
+            W[i] = (float) (0.04 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+        }
+        std::vector<uint8_t> blob;
+        double est_rel = 0.0;
+        const auto mt0 = std::chrono::steady_clock::now();
+        quantize_matrix_exl3(W.data(), M, K, 1, 7u, ftbl, 0u, 0.0f, n_threads, 128ull,
+                             nullptr, nullptr, nullptr, blob, &est_rel, 0u);
+        const double mdt = std::chrono::duration<double>(std::chrono::steady_clock::now() - mt0).count();
+        std::vector<float> Wd((size_t) M * K);
+        bool dec_ok = ggml_exl3_dequant_f32(blob.data(), blob.size(), 0u, Wd.data(), M, true);
+        double e2 = 0.0, r2 = 0.0, dot = 0.0, d2 = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            double a = W[i], b = Wd[i];
+            e2 += (a - b) * (a - b); r2 += a * a; d2 += b * b; dot += a * b;
+        }
+        double rel = std::sqrt(e2 / (r2 + 1e-18));
+        double cos_sim = dot / (std::sqrt(r2 * d2) + 1e-18);
+        bool m_ok = dec_ok && (std::fabs(rel - est_rel) < 1e-4) && (cos_sim > 0.994);
+        ok &= m_ok;
+        printf("[%s] FITQ-t3p5 3.5bpw [%ux%u] EX31 round-trip | rel_l2=%.5f (est=%.5f) cos=%.6f | %.2f Mw/s (CPU)\n",
+            m_ok ? "PASS" : "FAIL", M, K, rel, est_rel, cos_sim, ((double) M * K / 1e6) / std::max(mdt, 1e-6));
+    }
+
     printf("\nSELFTEST: %s\n", ok ? "ALL PASS" : "FAIL");
     return ok ? 0 : 1;
 }
@@ -2415,8 +2575,9 @@ static void print_usage(const char * argv0) {
            "  --bpw <float>         Target bitrate: 2.0, 2.5, 3.0 (default), 3.5, 4.0, 5.0, 6.0, 8.0\n"
            "  --head-bpw <float>    LM head bitrate (default: max(bpw+1, 5.0))\n"
            "  --head-q8             Keep output.weight (lm_head) at Q8_0 instead of EXL3\n"
-           "  --codebook <int8|kfc> int8 = EXL3-INT8 MUL24+WMMA (default, fastest), kfc = EXL3-KFC MUL1+TC\n"
-           "  --preset <name>       llm-int8 (default) | llm-kfc | voice (locks audio/vocoder/heads at Q8_0)\n"
+           "  --codebook <int8|kfc|fitq> int8 = EXL3-INT8 MUL24+WMMA (default), kfc = EXL3-KFC MUL1+TC, fitq = FITQ v1.0 (t2..t6)\n"
+           "  --preset <name>       llm-int8 (default) | llm-kfc | llm-fitq | voice (locks audio/vocoder/heads at Q8_0)\n"
+           "  --keep <N>            FITQ beam width override (default: per-code optimal 32..128)\n"
            "  --mixed               Boost sensitive attn_v / attn_output / ssm_out layers by +1.0 bpw\n"
            "  --calibrate <file>    Collect exact KxK input Hessians via GPU forward pass for Block-16 LDLQ!\n"
            "  --calib-chunks <N>    Calibration 512-token chunks (default: 16 = 8192 tokens)\n"
@@ -2458,12 +2619,15 @@ int main(int argc, char ** argv) {
             std::string c = argv[++i]; cb_set = true;
             if (c == "int8") { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; }
             else if (c == "kfc") { cfg.codebook = GGML_EXL3_CB_MUL1; cfg.tile_wmma = false; }
-            else { fprintf(stderr, "Unknown codebook '%s' (use int8 or kfc)\n", c.c_str()); return 1; }
+            else if (c == "fitq") { cfg.codebook = GGML_EXL3_CB_FITQ_SYAV; cfg.tile_wmma = false; }
+            else { fprintf(stderr, "Unknown codebook '%s' (use int8, kfc, or fitq)\n", c.c_str()); return 1; }
         }
+        else if (a == "--keep" && i + 1 < argc) { cfg.fitq_keep = (uint32_t) std::max(4, std::atoi(argv[++i])); }
         else if (a == "--preset" && i + 1 < argc) {
             std::string p = argv[++i];
             if (p == "llm-int8") { cfg.preset = PRESET_LLM_INT8; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; } }
             else if (p == "llm-kfc") { cfg.preset = PRESET_LLM_KFC; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL1; cfg.tile_wmma = false; } }
+            else if (p == "llm-fitq") { cfg.preset = PRESET_LLM_FITQ; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_FITQ_SYAV; cfg.tile_wmma = false; } }
             else if (p == "voice") { cfg.preset = PRESET_VOICE; cfg.head_q8 = true; if (!cb_set) { cfg.codebook = GGML_EXL3_CB_MUL24_INT8; cfg.tile_wmma = true; } }
             else { fprintf(stderr, "Unknown preset '%s'\n", p.c_str()); return 1; }
         }
@@ -2487,11 +2651,19 @@ int main(int argc, char ** argv) {
     }
     cfg.in_path  = pos_args[0];
     cfg.out_path = pos_args[1];
+    const bool is_fitq = ggml_exl3_is_fitq(cfg.codebook);
+    if (is_fitq && cfg.rate_x2 > 12u) {
+        fprintf(stderr, "FITQ supports rates up to 6.0 bpw (t2..t6). Use --bpw <= 6.0.\n");
+        return 1;
+    }
     if (!head_bpw_set) {
-        cfg.head_rx2 = std::max<uint32_t>(10u, std::min<uint32_t>(16u, cfg.rate_x2 + 2u));
+        const uint32_t max_head = is_fitq ? 12u : 16u;
+        cfg.head_rx2 = std::max<uint32_t>(10u, std::min<uint32_t>(max_head, cfg.rate_x2 + 2u));
         if (cfg.head_rx2 == 9u) cfg.head_rx2 = 10u;
         if (cfg.head_rx2 == 11u) cfg.head_rx2 = 12u;
         if (cfg.head_rx2 == 13u || cfg.head_rx2 == 14u || cfg.head_rx2 == 15u) cfg.head_rx2 = 16u;
+    } else if (is_fitq && cfg.head_rx2 > 12u) {
+        cfg.head_rx2 = 12u;
     }
 
     const auto t_start = std::chrono::steady_clock::now();
@@ -2532,7 +2704,7 @@ int main(int argc, char ** argv) {
             decide_tensor(d.name, d.src_type, d.n_dims, d.ne, cfg, d.action, d.rx2);
             if (d.action == ACT_EXL3) {
                 d.dst_type   = GGML_TYPE_EXL3;
-                d.dst_nbytes = calc_exl3_blob_bytes((uint32_t) d.ne[1], (uint32_t) d.ne[0], (uint32_t) d.ne[2], d.rx2);
+                d.dst_nbytes = calc_exl3_blob_bytes((uint32_t) d.ne[1], (uint32_t) d.ne[0], (uint32_t) d.ne[2], d.rx2, is_fitq);
             } else if (d.action == ACT_Q8_0) {
                 d.dst_type   = GGML_TYPE_Q8_0;
                 d.dst_nbytes = (uint64_t) ggml_row_size(GGML_TYPE_Q8_0, d.ne[0]) * (uint64_t) (d.ne[1] * d.ne[2] * d.ne[3]);
@@ -2578,11 +2750,14 @@ int main(int argc, char ** argv) {
         }
     }
     if (!had_ftype) out_kvs.push_back(make_kv_u32("general.file_type", 203u));
-    out_kvs.push_back(make_kv_str("quantize.exl3.codebook", cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "MUL24_INT8" : "MUL1"));
+    out_kvs.push_back(make_kv_str("quantize.exl3.codebook",
+        is_fitq ? "FITQ_V1" : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "MUL24_INT8" : "MUL1")));
     out_kvs.push_back(make_kv_f32("quantize.exl3.bpw", 0.5f * (float) cfg.rate_x2));
     out_kvs.push_back(make_kv_str("quantize.exl3.preset",
-        cfg.preset == PRESET_VOICE ? "voice" : (cfg.preset == PRESET_LLM_KFC ? "llm-kfc" : "llm-int8")));
-    out_kvs.push_back(make_kv_u32("quantize.exl3.beam_buckets", cfg.beam_bits ? (1u << cfg.beam_bits) : 65536u));
+        cfg.preset == PRESET_VOICE ? "voice" : (cfg.preset == PRESET_LLM_FITQ ? "llm-fitq" : (cfg.preset == PRESET_LLM_KFC ? "llm-kfc" : "llm-int8"))));
+    out_kvs.push_back(make_kv_u32("quantize.exl3.beam_buckets",
+        is_fitq ? (cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2).def_keep)
+                : (cfg.beam_bits ? (1u << cfg.beam_bits) : 65536u)));
 
     // Compute exact relative offsets in output data section
     uint64_t cur_rel = 0;
@@ -2598,11 +2773,13 @@ int main(int argc, char ** argv) {
     printf("ArifiLabs llama-quantize-exl3: %zu shard(s), %zu tensors (EXL3=%zu, Q8_0=%zu, Copy=%zu)\n",
         shards.size(), descs.size(), n_exl3, n_q8, n_copy);
     printf("  Codebook=%s  BPW=%.1f%s  Head=%s  Viterbi=%s (%s)  LDLQ=%s  Threads=%d\n",
-        cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "EXL3-INT8 (MUL24+WMMA)" : "EXL3-KFC (MUL1+TC)",
+        is_fitq ? "FITQ v1.0 (SyAv/Split)"
+                : (cfg.codebook == GGML_EXL3_CB_MUL24_INT8 ? "EXL3-INT8 (MUL24+WMMA)" : "EXL3-KFC (MUL1+TC)"),
         0.5 * cfg.rate_x2, cfg.mixed_bpw ? "+mixed" : "",
         cfg.head_q8 ? "Q8_0" : (std::to_string(0.5 * cfg.head_rx2).substr(0, 3) + "bpw").c_str(),
-        cfg.beam_bits ? ("beam=" + std::to_string(1u << cfg.beam_bits)).c_str() : "EXACT-16bit",
-        gpu_ready ? gpu.dev_name : (tbl.simd == SIMD_AVX512 ? "AVX-512F" : (tbl.simd == SIMD_AVX2 ? "AVX2+FMA" : "Scalar")),
+        is_fitq ? ("FITQ-beam=" + std::to_string(cfg.fitq_keep ? cfg.fitq_keep : fitq_enc::get_params(cfg.rate_x2).def_keep)).c_str()
+                : (cfg.beam_bits ? ("beam=" + std::to_string(1u << cfg.beam_bits)).c_str() : "EXACT-16bit"),
+        (!is_fitq && gpu_ready) ? gpu.dev_name : (tbl.simd == SIMD_AVX512 ? "AVX-512F" : (tbl.simd == SIMD_AVX2 ? "AVX2+FMA" : "Scalar")),
         hstore.groups.empty() ? "OFF" : "Block-16",
         cfg.n_threads);
     printf("  Size: %.2f GiB -> %.2f GiB (%.2fx smaller)\n",
@@ -2689,7 +2866,7 @@ int main(int argc, char ** argv) {
                 const float * H_ptr = hstore.get(d.name, (uint32_t) d.ne[0]);
                 quantize_matrix_exl3(wf.data(), (uint32_t) d.ne[1], (uint32_t) d.ne[0], (uint32_t) d.ne[2],
                     d.rx2, tbl, cfg.beam_bits, cfg.alpha_ovr, cfg.n_threads, fnv1a_64(d.name, 0x31335845ull),
-                    rms_ptr, H_ptr, gpu_ready ? &gpu : nullptr, blob, &rel);
+                    rms_ptr, H_ptr, gpu_ready ? &gpu : nullptr, blob, &rel, cfg.fitq_keep);
                 if (blob.size() != d.dst_nbytes) {
                     fprintf(stderr, "INTERNAL ERROR: blob size mismatch on %s\n", d.name.c_str());
                     return 1;

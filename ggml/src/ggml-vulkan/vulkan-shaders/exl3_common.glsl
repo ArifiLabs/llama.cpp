@@ -16,6 +16,8 @@ const uint EXL3_CB_3INST      = 0u;
 const uint EXL3_CB_MCG        = 1u;
 const uint EXL3_CB_MUL1       = 2u;
 const uint EXL3_CB_MUL24_INT8 = 3u;
+const uint EXL3_CB_FITQ_SYAV  = 4u;
+const uint EXL3_CB_FITQ_SPLIT = 5u;
 
 const uint EXL3_FLAG_HAS_SUH         = (1u << 0);
 const uint EXL3_FLAG_HAS_SVH         = (1u << 1);
@@ -23,9 +25,54 @@ const uint EXL3_FLAG_TILE_WMMA       = (1u << 2);
 const uint EXL3_FLAG_PER_EXPERT_META = (1u << 3);
 const uint EXL3_FLAG_NO_HAD_IN       = (1u << 4);
 const uint EXL3_FLAG_NO_HAD_OUT      = (1u << 5);
+const uint EXL3_FLAG_FITQ_ROW_SCALES = (1u << 6);
 
 const float EXL3_HAD_SCALE      = 0.08838834764831844; // 1 / sqrt(128)
 const float EXL3_INT8_GRID_STEP = 4.0 * 887.0 / 131072.0;
+
+uint exl3_rot_in(uint flags) {
+    if ((flags & EXL3_FLAG_NO_HAD_IN) != 0u) return 1u;
+    uint l2 = (flags >> 8u) & 0xFu;
+    return (l2 == 0u) ? 128u : (1u << l2);
+}
+
+uint exl3_rot_out(uint flags) {
+    if ((flags & EXL3_FLAG_NO_HAD_OUT) != 0u) return 1u;
+    uint l2 = (flags >> 12u) & 0xFu;
+    return (l2 == 0u) ? 128u : (1u << l2);
+}
+
+float fitq_i8_bias(uint rate_x2) {
+    if (rate_x2 <= 6u) return 421.0 / 256.0; // +1.64453125 (q_s8 = q - 128, c = 32347/256)
+    if (rate_x2 == 7u) return -21.0;         // q in [0..42] (no XOR), c = 21.0
+    if (rate_x2 == 8u) return -28.5;         // q in [0..57] (no XOR), c = 28.5
+    if (rate_x2 == 10u) return 13.5;         // q_s8 = q - 128, c = 114.5
+    return 15.5;                             // t6: q_s8 = q - 128, c = 112.5
+}
+
+uint fitq_syav_u32(uint x, uint K) {
+    uint r1 = x * K;
+    uint y  = r1 & 0x87878787u;
+    return (y + (y << 4u)) + r1;
+}
+
+uint fitq_q2_u32(uint x, uint K0) {
+    uint A = x * K0;
+    return (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+}
+
+uint fitq_q3_u32(uint x, uint K0, uint K1) {
+    uint A = x * K0;
+    uint B = x * K1;
+    return (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+}
+
+void fitq_unpack4_f32(uint w_i8, float bias, out float f0, out float f1, out float f2, out float f3) {
+    f0 = float(bitfieldExtract(int(w_i8),  0, 8)) + bias;
+    f1 = float(bitfieldExtract(int(w_i8),  8, 8)) + bias;
+    f2 = float(bitfieldExtract(int(w_i8), 16, 8)) + bias;
+    f3 = float(bitfieldExtract(int(w_i8), 24, 8)) + bias;
+}
 
 struct exl3_hdr_t {
     uint rows;
@@ -79,6 +126,17 @@ float EXL3_FN(exl3_load_fp16)(uint u32_base, uint idx) {
     uint w = EXL3_RD(u32_base + (idx >> 1));
     vec2 v = unpackHalf2x16(w);
     return ((idx & 1u) == 0u) ? v.x : v.y;
+}
+
+float EXL3_FN(exl3_load_rscale)(in exl3_hdr_t h, uint eid, uint row) {
+    if ((h.flags & EXL3_FLAG_FITQ_ROW_SCALES) == 0u) {
+        return 1.0;
+    }
+    uint base = h.svh_u32;
+    if ((h.flags & EXL3_FLAG_HAS_SVH) != 0u) {
+        base += (h.n_experts * h.padded_rows) >> 1;
+    }
+    return uintBitsToFloat(EXL3_RD(base + eid * h.padded_rows + row));
 }
 
 #ifndef EXL3_COMMON_ALU_DEFINED
@@ -501,6 +559,131 @@ uint EXL3_FN(exl3_extract_state_global)(uint tile_u32, uint t, uint rate_x2) {
     return (off <= 16u)
         ? ((a >> (16u - off)) & 0xFFFFu)
         : (((a << (off - 16u)) | (b >> (48u - off))) & 0xFFFFu);
+}
+
+// Direct-L1D FITQ 16-weight row decoders -> 4 packed signed int8 u32s (exact FORMAT.md §6.2, §6.3, §9.3)!
+void EXL3_FN(fitq_syav_row16_i8)(uint tb, uint r, uint eff_r,
+                                 out uint w0, out uint w1, out uint w2, out uint w3) {
+    uint x0, x1, x2, x3;
+    if (eff_r == 4u) {
+        uint u0 = EXL3_RD(tb + ((r + 15u) & 15u));
+        uint u1 = EXL3_RD(tb + r);
+        x0 = (u0 <<  8u) | (u1 >> 24u);
+        x1 = (u0 << 16u) | (u1 >> 16u);
+        x2 = (u0 << 24u) | (u1 >>  8u);
+        x3 = u1;
+    } else if (eff_r == 5u) {
+        uint s0  = (r == 0u) ? 618u : (40u * r - 22u);
+        uint wi0 = s0 >> 5;
+        uint off = s0 & 31u;
+        uint u0  = EXL3_RD(tb + wi0);
+        uint u1  = EXL3_RD(tb + exl3_wadd(wi0, 1u, 20u));
+        uint u2  = EXL3_RD(tb + exl3_wadd(wi0, 2u, 20u));
+        uint f0  = exl3_fshift(u0, u1, off);
+        uint f1  = exl3_fshift(u1, u2, off);
+        x0 = f0;
+        x1 = (f0 << 10u) | (f1 >> 22u);
+        x2 = (f0 << 20u) | (f1 >> 12u);
+        x3 = (f0 << 30u) | (f1 >>  2u);
+    } else {
+        uint s0  = (r == 0u) ? 748u : (48u * r - 20u);
+        uint wi0 = s0 >> 5;
+        uint off = s0 & 31u;
+        uint u0  = EXL3_RD(tb + wi0);
+        uint u1  = EXL3_RD(tb + exl3_wadd(wi0, 1u, 24u));
+        uint u2  = EXL3_RD(tb + exl3_wadd(wi0, 2u, 24u));
+        uint f0  = (u0 << off) | (u1 >> (32u - off));
+        uint f1  = (u1 << off) | (u2 >> (32u - off));
+        uint f2  = u2 << off;
+        x0 = f0;
+        x1 = (f0 << 12u) | (f1 >> 20u);
+        x2 = (f0 << 24u) | (f1 >>  8u);
+        x3 = (f1 <<  4u) | (f2 >> 28u);
+    }
+    w0 = fitq_syav_u32(x0, 0x229C08B7u) ^ 0x80808080u;
+    w1 = fitq_syav_u32(x1, 0x1721C301u) ^ 0x80808080u;
+    w2 = fitq_syav_u32(x2, 0x1CBE79B1u) ^ 0x80808080u;
+    w3 = fitq_syav_u32(x3, 0xEF93FDEDu) ^ 0x80808080u;
+}
+
+void EXL3_FN(fitq_split_row16_i8)(uint tb, uint r, uint eff_r,
+                                  out uint w0, out uint w1, out uint w2, out uint w3) {
+    if (eff_r == 7u) {
+        uint s0  = (r == 0u) ? 366u : (24u * r - 18u);
+        uint wi0 = s0 >> 5;
+        uint off = s0 & 31u;
+        uint u0  = EXL3_RD(tb + wi0);
+        uint u1  = EXL3_RD(tb + exl3_wadd(wi0, 1u, 12u));
+        uint u2  = EXL3_RD(tb + exl3_wadd(wi0, 2u, 12u));
+        uint f0  = (u0 << off) | (u1 >> (32u - off));
+        uint f1  = (u1 << off) | (u2 >> (32u - off));
+        uint x0  = f0 >> 8u;
+        uint x1  = (f0 >> 2u) & 0x00FFFFFFu;
+        uint x2  = ((f0 << 4u) | (f1 >> 28u)) & 0x00FFFFFFu;
+        uint x3  = ((f0 << 10u) | (f1 >> 22u)) & 0x00FFFFFFu;
+        uint fw  = EXL3_RD(tb + 12u + r);
+        w0 = fitq_q2_u32(x0, 0xA4B0A0D3u) + ((fw       & 0x03030303u) << 2u);
+        w1 = fitq_q2_u32(x1, 0x56A38BFBu) + (((fw >> 2u) & 0x03030303u) << 2u);
+        w2 = fitq_q2_u32(x2, 0x67BC822Du) + (((fw >> 4u) & 0x03030303u) << 2u);
+        w3 = fitq_q2_u32(x3, 0xED744423u) + (((fw >> 6u) & 0x03030303u) << 2u);
+    } else {
+        uint u0 = EXL3_RD(tb + ((r + 15u) & 15u));
+        uint u1 = EXL3_RD(tb + r);
+        uint c0 = fitq_q3_u32((u0 <<  8u) | (u1 >> 24u), 0xA4B0A0D3u, 0xCA260199u);
+        uint c1 = fitq_q3_u32((u0 << 16u) | (u1 >> 16u), 0x56A38BFBu, 0xE0A3BAE7u);
+        uint c2 = fitq_q3_u32((u0 << 24u) | (u1 >>  8u), 0x67BC822Du, 0x30541CA5u);
+        uint c3 = fitq_q3_u32(u1,                        0xED744423u, 0x6764AA37u);
+        if (eff_r == 8u) {
+            uint fw = EXL3_RD(tb + 16u + r);
+            w0 = c0 + ((fw       & 0x03030303u) << 2u);
+            w1 = c1 + (((fw >> 2u) & 0x03030303u) << 2u);
+            w2 = c2 + (((fw >> 4u) & 0x03030303u) << 2u);
+            w3 = c3 + (((fw >> 6u) & 0x03030303u) << 2u);
+        } else if (eff_r == 10u) {
+            uint g = r >> 1;
+            uint fv0, fv1, fv2, fv3;
+            if ((r & 1u) == 0u) {
+                uint fw0 = EXL3_RD(tb + 16u + 3u * g + 0u);
+                uint fw1 = EXL3_RD(tb + 16u + 3u * g + 1u);
+                fv0 =  fw0        & 0x07070707u;
+                fv1 = (fw0 >> 3u) & 0x07070707u;
+                fv2 =  fw1        & 0x07070707u;
+                fv3 = (fw1 >> 3u) & 0x07070707u;
+            } else {
+                uint fw0 = EXL3_RD(tb + 16u + 3u * g + 0u);
+                uint fw1 = EXL3_RD(tb + 16u + 3u * g + 1u);
+                uint fw2 = EXL3_RD(tb + 16u + 3u * g + 2u);
+                fv0 =  fw2        & 0x07070707u;
+                fv1 = (fw2 >> 3u) & 0x07070707u;
+                fv2 = ((fw0 >> 6u) & 0x03030303u) | ((fw1 >> 4u) & 0x04040404u);
+                fv3 = ((fw1 >> 7u) & 0x01010101u) | ((fw2 >> 5u) & 0x06060606u);
+            }
+            w0 = ((c0 << 2u) + fv0 * 7u) ^ 0x80808080u;
+            w1 = ((c1 << 2u) + fv1 * 7u) ^ 0x80808080u;
+            w2 = ((c2 << 2u) + fv2 * 7u) ^ 0x80808080u;
+            w3 = ((c3 << 2u) + fv3 * 7u) ^ 0x80808080u;
+        } else {
+            uint fw0 = EXL3_RD(tb + 16u + 2u * r + 0u);
+            uint fw1 = EXL3_RD(tb + 16u + 2u * r + 1u);
+            uint fv0 =  fw0        & 0x0F0F0F0Fu;
+            uint fv1 = (fw0 >> 4u) & 0x0F0F0F0Fu;
+            uint fv2 =  fw1        & 0x0F0F0F0Fu;
+            uint fv3 = (fw1 >> 4u) & 0x0F0F0F0Fu;
+            w0 = ((c0 << 2u) + fv0 * 3u) ^ 0x80808080u;
+            w1 = ((c1 << 2u) + fv1 * 3u) ^ 0x80808080u;
+            w2 = ((c2 << 2u) + fv2 * 3u) ^ 0x80808080u;
+            w3 = ((c3 << 2u) + fv3 * 3u) ^ 0x80808080u;
+        }
+    }
+}
+
+void EXL3_FN(fitq_row16_i8)(uint tb, uint r, uint eff_r,
+                            out uint w0, out uint w1, out uint w2, out uint w3) {
+    if (eff_r <= 6u) {
+        EXL3_FN(fitq_syav_row16_i8)(tb, r, eff_r, w0, w1, w2, w3);
+    } else {
+        EXL3_FN(fitq_split_row16_i8)(tb, r, eff_r, w0, w1, w2, w3);
+    }
 }
 
 #ifndef EXL3_COMMON_DEC_DEFINED

@@ -4218,6 +4218,11 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // Dynamically assign available shadow tree-spec sequence IDs [n_parallel .. n_seq_max-1] to active
+        // drafting slots so even +1 shadow seq covers ALL slots (0..n_parallel-1) under LRU rotation!
+        int32_t next_tree_seq_id = params_base.n_parallel;
+        const int32_t max_tree_seq_id = (ctx_tgt != nullptr) ? (int32_t) llama_n_seq_max(ctx_tgt) : params_base.n_parallel;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4275,12 +4280,17 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
-                        const bool allow_tree =
-                            slot.spec_tree_seq_id >= 0 &&
+                        const bool can_tree =
                             ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
                             ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
                             !slot.spec_is_replay &&
                             slot.task->params.sampling.n_probs == 0;
+                        if (can_tree && next_tree_seq_id < max_tree_seq_id) {
+                            slot.spec_tree_seq_id = next_tree_seq_id++;
+                        } else {
+                            slot.spec_tree_seq_id = -1;
+                        }
+                        const bool allow_tree = can_tree && slot.spec_tree_seq_id >= 0;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting       = */ true,

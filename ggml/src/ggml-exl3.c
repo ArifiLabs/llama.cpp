@@ -24,6 +24,155 @@ bool ggml_exl3_rate_x2_valid(uint32_t rate_x2) {
            rate_x2 == 3u || rate_x2 == 5u || rate_x2 == 7u || rate_x2 == 9u;
 }
 
+bool ggml_fitq_rate_x2_valid(uint32_t rate_x2) {
+    return rate_x2 == 4u || rate_x2 == 5u || rate_x2 == 6u ||
+           rate_x2 == 7u || rate_x2 == 8u || rate_x2 == 10u || rate_x2 == 12u;
+}
+
+float ggml_fitq_centre_f32(uint32_t rate_x2) {
+    switch (rate_x2) {
+        case  4u:
+        case  5u:
+        case  6u: return 32347.0f / 256.0f; /* 126.35546875f */
+        case  7u: return  5376.0f / 256.0f; /*  21.0f */
+        case  8u: return  7296.0f / 256.0f; /*  28.5f */
+        case 10u: return 29312.0f / 256.0f; /* 114.5f */
+        case 12u: return 28800.0f / 256.0f; /* 112.5f */
+        default:  return 0.0f;
+    }
+}
+
+static inline uint32_t fitq_stream_bit(const uint32_t * w, int64_t B, int64_t x) {
+    x %= B;
+    if (x < 0) x += B;
+    return (w[x >> 5] >> (31 - (int) (x & 31))) & 1u;
+}
+
+static inline uint32_t fitq_window(const uint32_t * w, int64_t B, int64_t e, int L) {
+    uint32_t s = 0u;
+    for (int i = 0; i < L; ++i) {
+        s = (s << 1) | fitq_stream_bit(w, B, e - L + i);
+    }
+    return s;
+}
+
+static inline uint32_t fitq_word_syav(uint32_t x, uint32_t t) {
+    static const uint32_t K[4] = { 0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu };
+    const uint32_t r1 = x * K[t & 3u];
+    const uint32_t y  = r1 & 0x87878787u;
+    return (y + (y << 4)) + r1;
+}
+
+static inline uint32_t fitq_coarse_q2(uint32_t x, uint32_t phase) {
+    static const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    const uint32_t A = x * K0[phase & 3u];
+    return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+}
+
+static inline uint32_t fitq_coarse_q3(uint32_t x, uint32_t phase) {
+    static const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+    static const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+    const uint32_t A = x * K0[phase & 3u];
+    const uint32_t B = x * K1[phase & 3u];
+    return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+}
+
+static inline uint32_t fitq_fine_word(const uint32_t * wf, uint32_t t, uint32_t f_bits) {
+    if (f_bits == 2u) {
+        return (wf[t >> 2] >> (2u * (t & 3u))) & 0x03030303u;
+    }
+    if (f_bits == 3u) {
+        const uint32_t g = t >> 3;
+        const uint32_t s = t & 7u;
+        switch (s) {
+            case 0u: return  wf[3u * g + 0u]       & 0x07070707u;
+            case 1u: return (wf[3u * g + 0u] >> 3) & 0x07070707u;
+            case 2u: return  wf[3u * g + 1u]       & 0x07070707u;
+            case 3u: return (wf[3u * g + 1u] >> 3) & 0x07070707u;
+            case 4u: return  wf[3u * g + 2u]       & 0x07070707u;
+            case 5u: return (wf[3u * g + 2u] >> 3) & 0x07070707u;
+            case 6u: return ((wf[3u * g + 0u] >> 6) & 0x03030303u) | ((wf[3u * g + 1u] >> 4) & 0x04040404u);
+            default: return ((wf[3u * g + 1u] >> 7) & 0x01010101u) | ((wf[3u * g + 2u] >> 5) & 0x06060606u);
+        }
+    }
+    if (f_bits == 4u) {
+        const uint32_t u = wf[t >> 1];
+        return (t & 1u) ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
+    }
+    return 0u;
+}
+
+bool ggml_fitq_check_ring_pad_bits(const uint32_t * words, uint32_t nvals, uint32_t rate_x2) {
+    if (!words || nvals == 0u || (nvals & 31u) != 0u || !ggml_fitq_rate_x2_valid(rate_x2)) {
+        return false;
+    }
+    const uint32_t n_steps = nvals >> 2;
+    if (rate_x2 <= 6u) {
+        const uint32_t kS   = 2u * rate_x2; /* 8, 10, 12 */
+        const uint32_t B    = n_steps * kS;
+        const uint32_t nw   = (B + 31u) >> 5;
+        const uint32_t cpad = 32u * nw - B;
+        return !(cpad != 0u && (words[nw - 1u] & ((1u << cpad) - 1u)) != 0u);
+    } else {
+        const uint32_t kS_c = (rate_x2 == 7u) ? 6u : 8u;
+        const uint32_t B_c  = n_steps * kS_c;
+        const uint32_t W_c  = (B_c + 31u) >> 5;
+        const uint32_t cpad = 32u * W_c - B_c;
+        return !(cpad != 0u && (words[W_c - 1u] & ((1u << cpad) - 1u)) != 0u);
+    }
+}
+
+bool ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t rate_x2, uint8_t * out_q) {
+    if (!words || !out_q || nvals == 0u || (nvals & 31u) != 0u || !ggml_fitq_rate_x2_valid(rate_x2)) {
+        return false;
+    }
+    const uint32_t n_steps = nvals >> 2;
+    if (rate_x2 <= 6u) {
+        const uint32_t kS = 2u * rate_x2; /* 8, 10, 12 */
+        const int64_t  B  = (int64_t) n_steps * kS;
+        for (uint32_t t = 0u; t < n_steps; ++t) {
+            const uint32_t x = fitq_window(words, B, (int64_t) (t + 1u) * kS, 32);
+            const uint32_t r = fitq_word_syav(x, t);
+            out_q[4u * t + 0u] = (uint8_t) (r & 0xFFu);
+            out_q[4u * t + 1u] = (uint8_t) ((r >>  8) & 0xFFu);
+            out_q[4u * t + 2u] = (uint8_t) ((r >> 16) & 0xFFu);
+            out_q[4u * t + 3u] = (uint8_t) ((r >> 24) & 0xFFu);
+        }
+        return true;
+    }
+    const bool     is_q2  = (rate_x2 == 7u);
+    const int      L      = is_q2 ? 24 : 32;
+    const uint32_t kS_c   = is_q2 ? 6u : 8u;
+    const uint32_t f_bits = (rate_x2 <= 8u) ? 2u : ((rate_x2 == 10u) ? 3u : 4u);
+    const uint32_t sc     = (rate_x2 <= 8u) ? 1u : 4u;
+    const uint32_t delta  = (rate_x2 <= 8u) ? 4u : ((rate_x2 == 10u) ? 7u : 3u);
+    const int64_t  B_c    = (int64_t) n_steps * kS_c;
+    const uint32_t W_c    = (uint32_t) ((B_c + 31) / 32);
+    const uint32_t * wf   = words + W_c;
+    for (uint32_t t = 0u; t < n_steps; ++t) {
+        const uint32_t x  = fitq_window(words, B_c, (int64_t) (t + 1u) * kS_c, L);
+        const uint32_t cv = is_q2 ? fitq_coarse_q2(x, t) : fitq_coarse_q3(x, t);
+        const uint32_t fv = fitq_fine_word(wf, t, f_bits);
+        const uint32_t r  = sc * cv + delta * fv;
+        out_q[4u * t + 0u] = (uint8_t) (r & 0xFFu);
+        out_q[4u * t + 1u] = (uint8_t) ((r >>  8) & 0xFFu);
+        out_q[4u * t + 2u] = (uint8_t) ((r >> 16) & 0xFFu);
+        out_q[4u * t + 3u] = (uint8_t) ((r >> 24) & 0xFFu);
+    }
+    return true;
+}
+
+static inline const float * exl3_get_rscale_ptr(const uint8_t * base, const ggml_exl3_header * h, uint32_t eid) {
+    if ((h->flags & GGML_EXL3_FLAG_FITQ_ROW_SCALES) == 0u) {
+        return NULL;
+    }
+    uint64_t off = h->svh_off;
+    if ((h->flags & GGML_EXL3_FLAG_HAS_SVH) != 0u) {
+        off += (uint64_t) h->n_experts * h->padded_rows * sizeof(ggml_fp16_t);
+    }
+    return (const float *) (base + off) + (size_t) eid * h->padded_rows;
+}
+
 bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_header * out) {
     if (!data || !out || max_bytes < GGML_EXL3_HEADER_BYTES) {
         return false;
@@ -57,11 +206,27 @@ bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_heade
     if ((out->padded_rows % 128u) != 0u || (out->padded_cols % 128u) != 0u) {
         return false;
     }
-    if (out->codebook > GGML_EXL3_CB_MUL24_INT8) {
+    if (out->codebook > GGML_EXL3_CB_FITQ_SPLIT) {
         return false;
     }
     const bool per_exp = (out->flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u;
-    if (!per_exp && !ggml_exl3_rate_x2_valid(out->rate_x2)) {
+    if (!per_exp) {
+        if (out->codebook == GGML_EXL3_CB_FITQ_SYAV) {
+            if (out->rate_x2 != 4u && out->rate_x2 != 5u && out->rate_x2 != 6u) {
+                return false;
+            }
+        } else if (out->codebook == GGML_EXL3_CB_FITQ_SPLIT) {
+            if (out->rate_x2 != 7u && out->rate_x2 != 8u && out->rate_x2 != 10u && out->rate_x2 != 12u) {
+                return false;
+            }
+        } else if (!ggml_exl3_rate_x2_valid(out->rate_x2)) {
+            return false;
+        }
+    }
+    const uint32_t rot_in  = ggml_exl3_rot_in(out->flags);
+    const uint32_t rot_out = ggml_exl3_rot_out(out->flags);
+    if (rot_in > 4096u || rot_out > 128u ||
+        (out->padded_cols % rot_in) != 0u || (out->padded_rows % rot_out) != 0u) {
         return false;
     }
     if (out->blob_bytes < GGML_EXL3_HEADER_BYTES || (max_bytes != (size_t)-1 && out->blob_bytes > (uint64_t) max_bytes)) {
@@ -76,10 +241,16 @@ bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_heade
             return false;
         }
     }
-    if ((out->flags & GGML_EXL3_FLAG_HAS_SVH) != 0u) {
-        const uint64_t need = (uint64_t) out->n_experts * out->padded_rows * sizeof(ggml_fp16_t);
-        if (out->svh_off + need > out->blob_bytes) {
-            return false;
+    {
+        const bool has_svh    = (out->flags & GGML_EXL3_FLAG_HAS_SVH) != 0u;
+        const bool has_rscale = (out->flags & GGML_EXL3_FLAG_FITQ_ROW_SCALES) != 0u;
+        if (has_svh || has_rscale) {
+            uint64_t need = 0u;
+            if (has_svh)    need += (uint64_t) out->n_experts * out->padded_rows * sizeof(ggml_fp16_t);
+            if (has_rscale) need += (uint64_t) out->n_experts * out->padded_rows * sizeof(float);
+            if ((out->svh_off & 3u) != 0u || out->svh_off + need > out->blob_bytes) {
+                return false;
+            }
         }
     }
     if (per_exp) {
@@ -115,17 +286,21 @@ float ggml_exl3_codebook_f32(uint32_t state, uint32_t codebook) {
     return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
 }
 
-void ggml_exl3_had128_f32(float * x) {
-    for (int d = 1; d < (int) GGML_EXL3_HAD_SIZE; d <<= 1) {
-        for (int i = 0; i < (int) GGML_EXL3_HAD_SIZE; i += (d << 1)) {
-            for (int j = 0; j < d; ++j) {
+void ggml_exl3_had_f32(float * x, uint32_t b) {
+    for (uint32_t d = 1u; d < b; d <<= 1) {
+        for (uint32_t i = 0u; i < b; i += (d << 1)) {
+            for (uint32_t j = 0u; j < d; ++j) {
                 const float a = x[i + j];
-                const float b = x[i + j + d];
-                x[i + j]     = a + b;
-                x[i + j + d] = a - b;
+                const float c = x[i + j + d];
+                x[i + j]     = a + c;
+                x[i + j + d] = a - c;
             }
         }
     }
+}
+
+void ggml_exl3_had128_f32(float * x) {
+    ggml_exl3_had_f32(x, GGML_EXL3_HAD_SIZE);
 }
 
 static inline uint32_t exl3_extract_state(const uint32_t * tile_u32, uint32_t t, uint32_t rate_x2) {
@@ -178,7 +353,7 @@ static void exl3_prepare_input_row(
     uint32_t           K_in,
     uint32_t           padded_cols,
     const ggml_fp16_t * suh,
-    bool               do_had,
+    uint32_t           rot_in,
     float            * x_out) {
     for (uint32_t i = 0; i < padded_cols; ++i) {
         float v = (i < K_in) ? x_in[i] : 0.0f;
@@ -187,11 +362,12 @@ static void exl3_prepare_input_row(
         }
         x_out[i] = v;
     }
-    if (do_had) {
-        for (uint32_t i = 0; i < padded_cols; i += GGML_EXL3_HAD_SIZE) {
-            ggml_exl3_had128_f32(x_out + i);
-            for (uint32_t j = 0; j < GGML_EXL3_HAD_SIZE; ++j) {
-                x_out[i + j] *= GGML_EXL3_HAD_SCALE;
+    if (rot_in > 1u) {
+        const float sc = 1.0f / sqrtf((float) rot_in);
+        for (uint32_t i = 0; i < padded_cols; i += rot_in) {
+            ggml_exl3_had_f32(x_out + i, rot_in);
+            for (uint32_t j = 0; j < rot_in; ++j) {
+                x_out[i + j] *= sc;
             }
         }
     }
@@ -205,34 +381,68 @@ static void exl3_dot_block128(
     uint32_t         kt,
     uint32_t         nb,
     const float    * xh,
+    const float    * rscale,
     const ggml_fp16_t * svh,
-    bool             do_had_out,
+    uint32_t         rot_out,
     float          * out_128) {
     const uint32_t tile_words = 4u * rate_x2;
+    const bool is_fitq = ggml_exl3_is_fitq(codebook);
     float y_blk[128];
     memset(y_blk, 0, sizeof(y_blk));
 
-    for (uint32_t tl = 0; tl < 8u; ++tl) {
-        const uint32_t nt_idx = nb * 8u + tl;
-        const uint32_t * row_tiles = exp_trellis + (uint64_t) nt_idx * kt * tile_words;
-        float * y_tile = y_blk + tl * 16u;
-        for (uint32_t kti = 0; kti < kt; ++kti) {
-            const uint32_t * tile_u32 = row_tiles + (uint64_t) kti * tile_words;
-            const float * x_tile = xh + (size_t) kti * 16u;
-            for (uint32_t t = 0; t < 256u; ++t) {
-                uint32_t rk, rn;
-                exl3_tile_pos(t, tile_wmma, &rk, &rn);
-                const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
-                const float    w  = ggml_exl3_codebook_f32(st, codebook);
-                y_tile[rn] += w * x_tile[rk];
+    if (is_fitq) {
+        const float centre = ggml_fitq_centre_f32(rate_x2);
+        uint8_t q_tile[256];
+        for (uint32_t tl = 0; tl < 8u; ++tl) {
+            const uint32_t nt_idx = nb * 8u + tl;
+            const uint32_t * row_tiles = exp_trellis + (uint64_t) nt_idx * kt * tile_words;
+            float * y_tile = y_blk + tl * 16u;
+            for (uint32_t kti = 0; kti < kt; ++kti) {
+                const uint32_t * tile_u32 = row_tiles + (uint64_t) kti * tile_words;
+                const float * x_tile = xh + (size_t) kti * 16u;
+                ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    const uint8_t * qr = q_tile + r * 16u;
+                    float sum = 0.0f;
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        sum += ((float) qr[c] - centre) * x_tile[c];
+                    }
+                    y_tile[r] += sum;
+                }
+            }
+        }
+    } else {
+        for (uint32_t tl = 0; tl < 8u; ++tl) {
+            const uint32_t nt_idx = nb * 8u + tl;
+            const uint32_t * row_tiles = exp_trellis + (uint64_t) nt_idx * kt * tile_words;
+            float * y_tile = y_blk + tl * 16u;
+            for (uint32_t kti = 0; kti < kt; ++kti) {
+                const uint32_t * tile_u32 = row_tiles + (uint64_t) kti * tile_words;
+                const float * x_tile = xh + (size_t) kti * 16u;
+                for (uint32_t t = 0; t < 256u; ++t) {
+                    uint32_t rk, rn;
+                    exl3_tile_pos(t, tile_wmma, &rk, &rn);
+                    const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
+                    const float    w  = ggml_exl3_codebook_f32(st, codebook);
+                    y_tile[rn] += w * x_tile[rk];
+                }
             }
         }
     }
 
-    if (do_had_out) {
-        ggml_exl3_had128_f32(y_blk);
+    if (rscale) {
+        const float * rs = rscale + (size_t) nb * 128u;
         for (uint32_t i = 0; i < 128u; ++i) {
-            y_blk[i] *= GGML_EXL3_HAD_SCALE;
+            y_blk[i] *= rs[i];
+        }
+    }
+    if (rot_out > 1u) {
+        const float sc = 1.0f / sqrtf((float) rot_out);
+        for (uint32_t i = 0u; i < 128u; i += rot_out) {
+            ggml_exl3_had_f32(y_blk + i, rot_out);
+            for (uint32_t j = 0u; j < rot_out; ++j) {
+                y_blk[i + j] *= sc;
+            }
         }
     }
     if (svh) {
@@ -242,6 +452,19 @@ static void exl3_dot_block128(
         }
     }
     memcpy(out_128, y_blk, sizeof(y_blk));
+}
+
+static void exl3_had_f64(double * x, uint32_t b) {
+    for (uint32_t d = 1u; d < b; d <<= 1) {
+        for (uint32_t i = 0u; i < b; i += (d << 1)) {
+            for (uint32_t j = 0u; j < d; ++j) {
+                const double a = x[i + j];
+                const double c = x[i + j + d];
+                x[i + j]     = a + c;
+                x[i + j + d] = a - c;
+            }
+        }
+    }
 }
 
 bool ggml_exl3_dequant_f32(
@@ -263,9 +486,34 @@ bool ggml_exl3_dequant_f32(
     const uint32_t kt = h.padded_cols >> 4;
     const uint32_t nt = h.padded_rows >> 4;
     const bool tile_wmma = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
+    const bool is_fitq   = ggml_exl3_is_fitq(h.codebook);
+    const float * rscale = exl3_get_rscale_ptr(base, &h, expert_idx);
     const uint32_t lim = (rows_limit > 0 && rows_limit < h.rows) ? rows_limit : h.rows;
 
     if (!apply_had_and_scales) {
+        if (is_fitq) {
+            const float centre = ggml_fitq_centre_f32(rate_x2);
+            uint8_t q_tile[256];
+            for (uint32_t nti = 0; nti < nt; ++nti) {
+                if (nti * 16u >= lim) break;
+                for (uint32_t kti = 0; kti < kt; ++kti) {
+                    const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
+                    ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        const uint32_t gr = nti * 16u + r;
+                        if (gr >= lim) continue;
+                        const float rs = rscale ? rscale[gr] : 1.0f;
+                        for (uint32_t c = 0u; c < 16u; ++c) {
+                            const uint32_t gc = kti * 16u + c;
+                            if (gc < h.cols) {
+                                dst[(size_t) gr * h.cols + gc] = ((float) q_tile[r * 16u + c] - centre) * rs;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         for (uint32_t nti = 0; nti < nt; ++nti) {
             if (nti * 16u >= lim) break;
             for (uint32_t kti = 0; kti < kt; ++kti) {
@@ -285,57 +533,84 @@ bool ggml_exl3_dequant_f32(
         return true;
     }
 
-    // Full unrotated dequantization: W = diag(svh) * H_out * T * H_in * diag(suh)
-    float * full = (float *) calloc((size_t) h.padded_rows * h.padded_cols, sizeof(float));
-    if (!full) return false;
-    for (uint32_t nti = 0; nti < nt; ++nti) {
-        for (uint32_t kti = 0; kti < kt; ++kti) {
-            const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
-            for (uint32_t t = 0; t < 256u; ++t) {
-                uint32_t rk, rn;
-                exl3_tile_pos(t, tile_wmma, &rk, &rn);
-                const uint32_t gr = nti * 16u + rn;
-                const uint32_t gc = kti * 16u + rk;
-                const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
-                full[(size_t) gr * h.padded_cols + gc] = ggml_exl3_codebook_f32(st, h.codebook);
-            }
-        }
-    }
-    const bool do_had_in  = (h.flags & GGML_EXL3_FLAG_NO_HAD_IN)  == 0u;
-    const bool do_had_out = (h.flags & GGML_EXL3_FLAG_NO_HAD_OUT) == 0u;
+    // Full unrotated dequantization:
+    //   EXL3: W = diag(svh) * H_out * T * H_in * diag(suh)
+    //   FITQ: W = diag(svh) * H_out * (diag(rscale) * Q_centered) * H_in * diag(suh) (fp64 per FITQ §7.4!)
+    const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
+    const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
     const ggml_fp16_t * suh = (h.flags & GGML_EXL3_FLAG_HAS_SUH)
         ? (const ggml_fp16_t *) (base + h.suh_off) + (size_t) expert_idx * h.padded_cols : NULL;
     const ggml_fp16_t * svh = (h.flags & GGML_EXL3_FLAG_HAS_SVH)
         ? (const ggml_fp16_t *) (base + h.svh_off) + (size_t) expert_idx * h.padded_rows : NULL;
 
-    // Input Hadamard across rows (K) + suh
-    for (uint32_t r = 0; r < h.padded_rows; ++r) {
-        float * rowp = full + (size_t) r * h.padded_cols;
-        if (do_had_in) {
-            for (uint32_t c = 0; c < h.padded_cols; c += 128u) {
-                ggml_exl3_had128_f32(rowp + c);
-                for (uint32_t j = 0; j < 128u; ++j) rowp[c + j] *= GGML_EXL3_HAD_SCALE;
+    double * full = (double *) calloc((size_t) h.padded_rows * h.padded_cols, sizeof(double));
+    if (!full) return false;
+    if (is_fitq) {
+        const float centre = ggml_fitq_centre_f32(rate_x2);
+        uint8_t q_tile[256];
+        for (uint32_t nti = 0; nti < nt; ++nti) {
+            for (uint32_t kti = 0; kti < kt; ++kti) {
+                const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
+                ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    const uint32_t gr = nti * 16u + r;
+                    const float rs = rscale ? rscale[gr] : 1.0f;
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        const uint32_t gc = kti * 16u + c;
+                        const float wt = ((float) q_tile[r * 16u + c] - centre) * rs;
+                        full[(size_t) gr * h.padded_cols + gc] = (double) wt;
+                    }
+                }
             }
         }
-        if (suh) {
-            for (uint32_t c = 0; c < h.padded_cols; ++c) rowp[c] *= ggml_fp16_to_fp32(suh[c]);
+    } else {
+        for (uint32_t nti = 0; nti < nt; ++nti) {
+            for (uint32_t kti = 0; kti < kt; ++kti) {
+                const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
+                for (uint32_t t = 0; t < 256u; ++t) {
+                    uint32_t rk, rn;
+                    exl3_tile_pos(t, tile_wmma, &rk, &rn);
+                    const uint32_t gr = nti * 16u + rn;
+                    const uint32_t gc = kti * 16u + rk;
+                    const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
+                    full[(size_t) gr * h.padded_cols + gc] = (double) ggml_exl3_codebook_f32(st, h.codebook);
+                }
+            }
+        }
+    }
+
+    // Input Hadamard across rows (K) + suh
+    if (rot_in > 1u || suh) {
+        const double sc_in = (rot_in > 1u) ? (1.0 / sqrt((double) rot_in)) : 1.0;
+        for (uint32_t r = 0; r < h.padded_rows; ++r) {
+            double * rowp = full + (size_t) r * h.padded_cols;
+            if (rot_in > 1u) {
+                for (uint32_t c = 0; c < h.padded_cols; c += rot_in) {
+                    exl3_had_f64(rowp + c, rot_in);
+                    for (uint32_t j = 0; j < rot_in; ++j) rowp[c + j] *= sc_in;
+                }
+            }
+            if (suh) {
+                for (uint32_t c = 0; c < h.padded_cols; ++c) rowp[c] *= (double) ggml_fp16_to_fp32(suh[c]);
+            }
         }
     }
     // Output Hadamard across columns (N) + svh
-    if (do_had_out) {
-        float col_buf[128];
-        for (uint32_t r0 = 0; r0 < h.padded_rows; r0 += 128u) {
+    if (rot_out > 1u) {
+        const double sc_out = 1.0 / sqrt((double) rot_out);
+        double col_buf[128];
+        for (uint32_t r0 = 0; r0 < h.padded_rows; r0 += rot_out) {
             for (uint32_t c = 0; c < h.padded_cols; ++c) {
-                for (uint32_t j = 0; j < 128u; ++j) col_buf[j] = full[(size_t) (r0 + j) * h.padded_cols + c];
-                ggml_exl3_had128_f32(col_buf);
-                for (uint32_t j = 0; j < 128u; ++j) full[(size_t) (r0 + j) * h.padded_cols + c] = col_buf[j] * GGML_EXL3_HAD_SCALE;
+                for (uint32_t j = 0; j < rot_out; ++j) col_buf[j] = full[(size_t) (r0 + j) * h.padded_cols + c];
+                exl3_had_f64(col_buf, rot_out);
+                for (uint32_t j = 0; j < rot_out; ++j) full[(size_t) (r0 + j) * h.padded_cols + c] = col_buf[j] * sc_out;
             }
         }
     }
     for (uint32_t r = 0; r < lim; ++r) {
-        const float sv = svh ? ggml_fp16_to_fp32(svh[r]) : 1.0f;
+        const double sv = svh ? (double) ggml_fp16_to_fp32(svh[r]) : 1.0;
         for (uint32_t c = 0; c < h.cols; ++c) {
-            dst[(size_t) r * h.cols + c] = full[(size_t) r * h.padded_cols + c] * sv;
+            dst[(size_t) r * h.cols + c] = (float) (full[(size_t) r * h.padded_cols + c] * sv);
         }
     }
     free(full);
@@ -356,13 +631,15 @@ void ggml_exl3_get_rows_f32(
         return;
     }
     const uint8_t * base = (const uint8_t *) src0_blob;
-    const bool tile_wmma  = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
-    const bool do_had_in  = (h.flags & GGML_EXL3_FLAG_NO_HAD_IN) == 0u;
-    const bool do_had_out = (h.flags & GGML_EXL3_FLAG_NO_HAD_OUT) == 0u;
+    const bool tile_wmma = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
+    const bool is_fitq   = ggml_exl3_is_fitq(h.codebook);
+    const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
+    const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
     const ggml_fp16_t * suh = (h.flags & GGML_EXL3_FLAG_HAS_SUH)
         ? (const ggml_fp16_t *) (base + h.suh_off) : NULL;
     const ggml_fp16_t * svh = (h.flags & GGML_EXL3_FLAG_HAS_SVH)
         ? (const ggml_fp16_t *) (base + h.svh_off) : NULL;
+    const float * rscale = exl3_get_rscale_ptr(base, &h, 0u);
 
     uint32_t rate_x2 = h.rate_x2;
     const uint32_t * exp_tr = (const uint32_t *) (base + h.trellis_off);
@@ -373,6 +650,7 @@ void ggml_exl3_get_rows_f32(
     }
     const uint32_t kt         = h.padded_cols >> 4;
     const uint32_t tile_words = 4u * rate_x2;
+    const float    centre     = is_fitq ? ggml_fitq_centre_f32(rate_x2) : 0.0f;
 
     // Buffer for 128-row Hadamard block [128, padded_cols]
     float * blk = (float *) malloc((size_t) 128u * h.padded_cols * sizeof(float));
@@ -380,6 +658,7 @@ void ggml_exl3_get_rows_f32(
         return;
     }
     int64_t cached_nb = -1;
+    uint8_t q_tile[256];
 
     for (int64_t i = ith; i < n_ids; i += nth) {
         int32_t row = ids[i];
@@ -395,20 +674,32 @@ void ggml_exl3_get_rows_f32(
                 const uint32_t nti = (uint32_t) nb * 8u + tg;
                 for (uint32_t kti = 0u; kti < kt; ++kti) {
                     const uint32_t * tile_u32 = exp_tr + ((uint64_t) nti * kt + kti) * tile_words;
-                    for (uint32_t t = 0u; t < 256u; ++t) {
-                        uint32_t rk, rn;
-                        exl3_tile_pos(t, tile_wmma, &rk, &rn);
-                        const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
-                        blk[(size_t) (tg * 16u + rn) * h.padded_cols + kti * 16u + rk] = ggml_exl3_codebook_f32(st, h.codebook);
+                    if (is_fitq) {
+                        ggml_fitq_decode_ring_u8(tile_u32, 256u, rate_x2, q_tile);
+                        for (uint32_t r = 0u; r < 16u; ++r) {
+                            const uint32_t lr = tg * 16u + r;
+                            const float rs = rscale ? rscale[(size_t) nb * 128u + lr] : 1.0f;
+                            for (uint32_t c = 0u; c < 16u; ++c) {
+                                blk[(size_t) lr * h.padded_cols + kti * 16u + c] = ((float) q_tile[r * 16u + c] - centre) * rs;
+                            }
+                        }
+                    } else {
+                        for (uint32_t t = 0u; t < 256u; ++t) {
+                            uint32_t rk, rn;
+                            exl3_tile_pos(t, tile_wmma, &rk, &rn);
+                            const uint32_t st = exl3_extract_state(tile_u32, t, rate_x2);
+                            blk[(size_t) (tg * 16u + rn) * h.padded_cols + kti * 16u + rk] = ggml_exl3_codebook_f32(st, h.codebook);
+                        }
                     }
                 }
             }
-            if (do_had_in) {
+            if (rot_in > 1u) {
+                const float sc_in = 1.0f / sqrtf((float) rot_in);
                 for (uint32_t r = 0u; r < 128u; ++r) {
                     float * rp = blk + (size_t) r * h.padded_cols;
-                    for (uint32_t c = 0u; c < h.padded_cols; c += 128u) {
-                        ggml_exl3_had128_f32(rp + c);
-                        for (uint32_t j = 0u; j < 128u; ++j) rp[c + j] *= GGML_EXL3_HAD_SCALE;
+                    for (uint32_t c = 0u; c < h.padded_cols; c += rot_in) {
+                        ggml_exl3_had_f32(rp + c, rot_in);
+                        for (uint32_t j = 0u; j < rot_in; ++j) rp[c + j] *= sc_in;
                     }
                 }
             }
@@ -418,12 +709,15 @@ void ggml_exl3_get_rows_f32(
                     for (uint32_t c = 0u; c < h.padded_cols; ++c) rp[c] *= ggml_fp16_to_fp32(suh[c]);
                 }
             }
-            if (do_had_out) {
+            if (rot_out > 1u) {
+                const float sc_out = 1.0f / sqrtf((float) rot_out);
                 float col_buf[128];
                 for (uint32_t c = 0u; c < h.padded_cols; ++c) {
-                    for (uint32_t j = 0u; j < 128u; ++j) col_buf[j] = blk[(size_t) j * h.padded_cols + c];
-                    ggml_exl3_had128_f32(col_buf);
-                    for (uint32_t j = 0u; j < 128u; ++j) blk[(size_t) j * h.padded_cols + c] = col_buf[j] * GGML_EXL3_HAD_SCALE;
+                    for (uint32_t r0 = 0u; r0 < 128u; r0 += rot_out) {
+                        for (uint32_t j = 0u; j < rot_out; ++j) col_buf[j] = blk[(size_t) (r0 + j) * h.padded_cols + c];
+                        ggml_exl3_had_f32(col_buf, rot_out);
+                        for (uint32_t j = 0u; j < rot_out; ++j) blk[(size_t) (r0 + j) * h.padded_cols + c] = col_buf[j] * sc_out;
+                    }
                 }
             }
             cached_nb = nb;
@@ -460,9 +754,9 @@ void ggml_exl3_mul_mat_f32(
     const uint8_t * base = (const uint8_t *) src0_blob;
     const uint32_t kt = h.padded_cols >> 4;
     const uint32_t n_blocks = (M_out + 127u) >> 7;
-    const bool tile_wmma  = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
-    const bool do_had_in  = (h.flags & GGML_EXL3_FLAG_NO_HAD_IN)  == 0u;
-    const bool do_had_out = (h.flags & GGML_EXL3_FLAG_NO_HAD_OUT) == 0u;
+    const bool tile_wmma = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
+    const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
+    const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
 
     float * xh = (float *) malloc((size_t) h.padded_cols * sizeof(float));
     if (!xh) return;
@@ -484,12 +778,13 @@ void ggml_exl3_mul_mat_f32(
             ? (const ggml_fp16_t *) (base + h.suh_off) + (size_t) eid * h.padded_cols : NULL;
         const ggml_fp16_t * svh = (h.flags & GGML_EXL3_FLAG_HAS_SVH)
             ? (const ggml_fp16_t *) (base + h.svh_off) + (size_t) eid * h.padded_rows : NULL;
+        const float * rscale = exl3_get_rscale_ptr(base, &h, eid);
 
         const float * x_row = src1 + (size_t) b12 * src1_nb2_f32 + (size_t) n * src1_nb1_f32;
-        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, do_had_in, xh);
+        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
 
         float out_128[128];
-        exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, svh, do_had_out, out_128);
+        exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, rscale, svh, rot_out, out_128);
 
         float * d_row = dst + (size_t) b12 * dst_nb2_f32 + (size_t) n * dst_nb1_f32 + (size_t) nb * 128u;
         const uint32_t valid = (nb * 128u + 128u <= M_out) ? 128u : (M_out - nb * 128u);
@@ -525,9 +820,9 @@ void ggml_exl3_mul_mat_id_f32(
     const uint8_t * base = (const uint8_t *) src0_blob;
     const uint32_t kt = h.padded_cols >> 4;
     const uint32_t n_blocks = (M_out + 127u) >> 7;
-    const bool tile_wmma  = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
-    const bool do_had_in  = (h.flags & GGML_EXL3_FLAG_NO_HAD_IN)  == 0u;
-    const bool do_had_out = (h.flags & GGML_EXL3_FLAG_NO_HAD_OUT) == 0u;
+    const bool tile_wmma = (h.flags & GGML_EXL3_FLAG_TILE_WMMA) != 0u;
+    const uint32_t rot_in  = ggml_exl3_rot_in(h.flags);
+    const uint32_t rot_out = ggml_exl3_rot_out(h.flags);
 
     float * xh = (float *) malloc((size_t) h.padded_cols * sizeof(float));
     if (!xh) return;
@@ -555,13 +850,14 @@ void ggml_exl3_mul_mat_id_f32(
             ? (const ggml_fp16_t *) (base + h.suh_off) + (size_t) eid * h.padded_cols : NULL;
         const ggml_fp16_t * svh = (h.flags & GGML_EXL3_FLAG_HAS_SVH)
             ? (const ggml_fp16_t *) (base + h.svh_off) + (size_t) eid * h.padded_rows : NULL;
+        const float * rscale = exl3_get_rscale_ptr(base, &h, eid);
 
         const uint32_t s1_row = (src1_ne1 == 1u) ? 0u : slot;
         const float * x_row = src1 + (size_t) tok * src1_nb2_f32 + (size_t) s1_row * src1_nb1_f32;
-        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, do_had_in, xh);
+        exl3_prepare_input_row(x_row, K_in, h.padded_cols, suh, rot_in, xh);
 
         float out_128[128];
-        exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, svh, do_had_out, out_128);
+        exl3_dot_block128(exp_tr, rate_x2, h.codebook, tile_wmma, kt, nb, xh, rscale, svh, rot_out, out_128);
         memcpy(d_row, out_128, (size_t) valid * sizeof(float));
     }
 

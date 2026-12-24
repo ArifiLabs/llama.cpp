@@ -70,7 +70,7 @@
 
 layout(constant_id = 0) const uint SPEC_RATE_X2 = 0u;  // 0=dynamic, 4/5/6/7/8/10/12/16=specialized
 layout(constant_id = 1) const uint TK           = 16u; // 16 (RDNA3/3.5) or 32 (RDNA4)
-layout(constant_id = 2) const uint SPEC_CB      = 0u;  // 0=dynamic, 2=MUL1/TC (EXL3-KFC), 3=MUL24_INT8/WMMA (EXL3-INT8)
+layout(constant_id = 2) const uint SPEC_CB      = 0u;  // 0=dynamic, 2=MUL1/TC, 3=MUL24_INT8/WMMA, 4=FITQ_SYAV, 5=FITQ_SPLIT
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -185,8 +185,19 @@ void exl3_tc16_disp(uint tb, uint wi0, uint off, uint eff_r,
 }
 
 void exl3_decode_tile16_i8_to_pool(uint tb, uint dst_u32, uint wi_a, uint wi_a_hi, uint off_a, uint eff_r,
-                                   bool is_mul1_tc, bool fast_r, uint r_a) {
-    if (!is_mul1_tc) {
+                                   uint eff_cb, bool is_mul1_tc, bool fast_r, uint r_a) {
+    if (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT) {
+        uint w0, w1, w2, w3;
+        if (eff_cb == EXL3_CB_FITQ_SYAV || eff_r <= 6u) {
+            fitq_syav_row16_i8(tb, r_a, eff_r, w0, w1, w2, w3);
+        } else {
+            fitq_split_row16_i8(tb, r_a, eff_r, w0, w1, w2, w3);
+        }
+        sh_pool[dst_u32 + 0u] = w0;
+        sh_pool[dst_u32 + 1u] = w1;
+        sh_pool[dst_u32 + 2u] = w2;
+        sh_pool[dst_u32 + 3u] = w3;
+    } else if (!is_mul1_tc) {
         if (fast_r) {
             uint s0, s1, s2, s3, s4, s5, s6, s7;
             exl3_wmma8_disp(tb, wi_a, off_a, eff_r, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -287,7 +298,10 @@ void main() {
     exl3_get_expert(h, eid, exp_tr_u32, rate_x2_dyn);
 
     const uint eff_r      = (SPEC_RATE_X2 != 0u) ? SPEC_RATE_X2 : rate_x2_dyn;
-    const bool is_mul1_tc = (SPEC_CB == 2u) ? true : ((SPEC_CB == 3u) ? false : (h.codebook == EXL3_CB_MUL1));
+    const uint eff_cb     = (SPEC_CB != 0u) ? SPEC_CB : h.codebook;
+    const bool is_fitq    = (eff_cb == EXL3_CB_FITQ_SYAV || eff_cb == EXL3_CB_FITQ_SPLIT);
+    const bool is_mul1_tc = (SPEC_CB == 2u) ? true : ((SPEC_CB != 0u) ? false : (h.codebook == EXL3_CB_MUL1));
+    const bool need_sx    = is_mul1_tc || is_fitq;
     const bool fast_r     = (SPEC_RATE_X2 != 0u) ||
                             (eff_r == 4u || eff_r == 5u || eff_r == 6u || eff_r == 7u ||
                              eff_r == 8u || eff_r == 10u || eff_r == 12u || eff_r == 16u);
@@ -309,21 +323,23 @@ void main() {
     const uint row_tr_base = exp_tr_u32 + nt_idx * kt * nwords;
 
     uint wi_a = 0u, wi_a_hi = 0u, off_a = 0u;
-    if (is_mul1_tc) {
-        uint tc_base0 = ((r_a & 7u) * 4u) * 8u + ((r_a >> 3) * 4u);
-        uint e0 = ((tc_base0 + 1u) * eff_r) >> 1;
-        uint p0 = e0 + nbits - 16u;
-        if (p0 >= nbits) p0 -= nbits;
-        wi_a  = p0 >> 5;
-        off_a = p0 & 31u;
-    } else {
-        uint t_lo = r_a * 8u;
-        uint e0   = ((t_lo + 1u) * eff_r) >> 1;
-        uint p0   = e0 + nbits - 16u;
-        if (p0 >= nbits) p0 -= nbits;
-        wi_a    = p0 >> 5;
-        off_a   = p0 & 31u;
-        wi_a_hi = exl3_wadd(wi_a, 2u * eff_r, nwords);
+    if (!is_fitq) {
+        if (is_mul1_tc) {
+            uint tc_base0 = ((r_a & 7u) * 4u) * 8u + ((r_a >> 3) * 4u);
+            uint e0 = ((tc_base0 + 1u) * eff_r) >> 1;
+            uint p0 = e0 + nbits - 16u;
+            if (p0 >= nbits) p0 -= nbits;
+            wi_a  = p0 >> 5;
+            off_a = p0 & 31u;
+        } else {
+            uint t_lo = r_a * 8u;
+            uint e0   = ((t_lo + 1u) * eff_r) >> 1;
+            uint p0   = e0 + nbits - 16u;
+            if (p0 >= nbits) p0 -= nbits;
+            wi_a    = p0 >> 5;
+            off_a   = p0 & 31u;
+            wi_a_hi = exl3_wadd(wi_a, 2u * eff_r, nwords);
+        }
     }
 
     const uint sg_id = gl_SubgroupID;
@@ -348,7 +364,7 @@ void main() {
     }
 
     const uint b_batch_base = b12 * p.src1_nb2 + n0_tile * p.src1_nb1;
-    if (is_mul1_tc && tid < uint(BN)) {
+    if (need_sx && tid < uint(BN)) {
         sh_sx[tid] = 0.0;
     }
 
@@ -361,7 +377,7 @@ void main() {
             const uint bin     = b32_beg & 3u;
             const uint q0      = bin * 8u;
             const uint tb      = row_tr_base + (kti + wy) * nwords;
-            exl3_decode_tile16_i8_to_pool(tb, tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, is_mul1_tc, fast_r, r_a);
+            exl3_decode_tile16_i8_to_pool(tb, tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, eff_cb, is_mul1_tc, fast_r, r_a);
 #if BN == 16
             if (tid < 128u) {
                 const uint col = tid >> 3;
@@ -372,7 +388,7 @@ void main() {
             if (tid < 16u) {
                 vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                 sh_bd[0][tid] = ds.x;
-                if (is_mul1_tc) sh_sx[tid] = ds.y;
+                if (need_sx) sh_sx[tid] = ds.y;
             }
 #elif BN == 32
             {
@@ -384,7 +400,7 @@ void main() {
             if (tid < 32u) {
                 vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                 sh_bd[0][tid] = ds.x;
-                if (is_mul1_tc) sh_sx[tid] = ds.y;
+                if (need_sx) sh_sx[tid] = ds.y;
             }
 #else
             [[unroll]] for (uint s = 0u; s < 2u; ++s) {
@@ -397,7 +413,7 @@ void main() {
             if (tid < 64u) {
                 vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                 sh_bd[0][tid] = ds.x;
-                if (is_mul1_tc) sh_sx[tid] = ds.y;
+                if (need_sx) sh_sx[tid] = ds.y;
             }
 #endif
             barrier();
@@ -417,7 +433,7 @@ void main() {
                 const uint bin     = nb32 & 3u;
                 const uint q0      = bin * 8u;
                 const uint tb      = row_tr_base + (kti + wy) * nwords;
-                exl3_decode_tile16_i8_to_pool(tb, nxt_base + tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, is_mul1_tc, fast_r, r_a);
+                exl3_decode_tile16_i8_to_pool(tb, nxt_base + tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, eff_cb, is_mul1_tc, fast_r, r_a);
 #if BN == 16
                 if (tid < 128u) {
                     const uint col = tid >> 3;
@@ -428,7 +444,7 @@ void main() {
                 if (tid < 16u) {
                     vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                     sh_bd[nxt_s][tid] = ds.x;
-                    if (is_mul1_tc) sh_sx[tid] += ds.y;
+                    if (need_sx) sh_sx[tid] += ds.y;
                 }
 #elif BN == 32
                 {
@@ -440,7 +456,7 @@ void main() {
                 if (tid < 32u) {
                     vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                     sh_bd[nxt_s][tid] = ds.x;
-                    if (is_mul1_tc) sh_sx[tid] += ds.y;
+                    if (need_sx) sh_sx[tid] += ds.y;
                 }
 #else
                 [[unroll]] for (uint s = 0u; s < 2u; ++s) {
@@ -453,7 +469,7 @@ void main() {
                 if (tid < 64u) {
                     vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
                     sh_bd[nxt_s][tid] = ds.x;
-                    if (is_mul1_tc) sh_sx[tid] += ds.y;
+                    if (need_sx) sh_sx[tid] += ds.y;
                 }
 #endif
             }
@@ -498,7 +514,7 @@ void main() {
         const uint bin     = b32 & 3u;
         const uint q0      = bin * 8u;
         const uint tb = row_tr_base + (kti + wy) * nwords;
-        exl3_decode_tile16_i8_to_pool(tb, tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, is_mul1_tc, fast_r, r_a);
+        exl3_decode_tile16_i8_to_pool(tb, tid_a * SH_STRIDE + wy * 4u, wi_a, wi_a_hi, off_a, eff_r, eff_cb, is_mul1_tc, fast_r, r_a);
         // BN == 64: 64 cols x 8 u32 = 512 u32 -> 2 loads per thread across 256 threads!
         [[unroll]] for (uint s = 0u; s < 2u; ++s) {
             const uint idx = tid + s * 256u;
@@ -510,7 +526,7 @@ void main() {
         if (tid < 64u) {
             vec2 ds = (tid < n_rem) ? vec2(data_b[b_batch_base + tid * p.src1_nb1 + bx4_rel].ds[bin]) : vec2(0.0);
             sh_bd[tid] = ds.x;
-            if (is_mul1_tc) sh_sx[tid] += ds.y;
+            if (need_sx) sh_sx[tid] += ds.y;
         }
         barrier();
 
@@ -548,13 +564,16 @@ void main() {
     }
 #endif
 
-    // FUSED output Hadamard-128 + (sv_raw * EXL3_INT8_GRID_STEP) epilogue (reusing sh_pool[0..2048) as sh_C[128 x 16] FP32!)
-    const uint gr         = nb * 128u + tid_a;
-    const bool do_had_out = (h.flags & EXL3_FLAG_NO_HAD_OUT) == 0u;
-    const float sv_raw    = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
+    // FUSED output Hadamard (rot_out <= 128) + rscale (before H_out) + svh (after H_out) epilogue!
+    const uint gr            = nb * 128u + tid_a;
+    const uint rot_out       = exl3_rot_out(h.flags);
+    const float had_out_sc   = inversesqrt(float(rot_out));
+    const float bias_norm    = is_fitq ? fitq_i8_bias(eff_r) : (is_mul1_tc ? EXL3_MUL1_I8_BIAS_NORM : 0.0);
+    const float rscale       = (is_fitq && gr < h.padded_rows) ? exl3_load_rscale(h, eid, gr) : 1.0;
+    const float sv_raw       = ((h.flags & EXL3_FLAG_HAS_SVH) != 0u && gr < h.padded_rows)
         ? exl3_load_fp16(h.svh_u32, eid * h.padded_rows + gr) : 1.0;
-    const float sv        = sv_raw * EXL3_INT8_GRID_STEP;
-    const uint d_base     = sk * p.split_stride + b12 * p.dst_nb2 + n0_tile * p.dst_nb1;
+    const float sv           = is_fitq ? sv_raw : (sv_raw * EXL3_INT8_GRID_STEP);
+    const uint d_base        = sk * p.split_stride + b12 * p.dst_nb2 + n0_tile * p.dst_nb1;
 
     [[unroll]] for (uint strip = 0u; strip < uint(BN / 16); ++strip) {
         const uint strip_n0 = strip * 16u;
@@ -572,49 +591,52 @@ void main() {
             for (uint c2 = 0u; c2 < strip_rem; c2 += uint(HAD_ROWS)) {
                 const uint col = c2 + wy;
                 float v = (col < strip_rem)
-                    ? (uintBitsToFloat(sh_pool[col * 128u + tid_a]) + (is_mul1_tc ? (sh_sx[strip_n0 + col] * EXL3_MUL1_I8_BIAS_NORM) : 0.0))
+                    ? ((uintBitsToFloat(sh_pool[col * 128u + tid_a]) + (need_sx ? (sh_sx[strip_n0 + col] * bias_norm) : 0.0)) * rscale)
                     : 0.0;
-                if (do_had_out) {
-                    for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
+                if (rot_out > 1u) {
+                    for (uint d = 1u; d < rot_out && d < gl_SubgroupSize; d <<= 1) {
                         float b = subgroupShuffleXor(v, d);
                         v = ((tid_a & d) == 0u) ? (v + b) : (b - v);
                     }
+                    if (rot_out > gl_SubgroupSize) {
 #if PING_PONG
-                    sh_pool[2048u + wy * 128u + tid_a] = floatBitsToUint(v);
-                    barrier();
-                    for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
-                        float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
-                        float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ d)]);
-                        v = ((tid_a & d) == 0u) ? (a + b) : (b - a);
-                        barrier();
                         sh_pool[2048u + wy * 128u + tid_a] = floatBitsToUint(v);
                         barrier();
-                    }
-                    if (col < strip_rem && gr < p.M) {
-                        float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
-                        float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ 64u)]);
-                        data_dst[d_base + (strip_n0 + col) * p.dst_nb1 + gr] =
-                            (((tid_a & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
-                    }
+                        for (uint d = gl_SubgroupSize; d < (rot_out >> 1); d <<= 1) {
+                            float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
+                            float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ d)]);
+                            v = ((tid_a & d) == 0u) ? (a + b) : (b - a);
+                            barrier();
+                            sh_pool[2048u + wy * 128u + tid_a] = floatBitsToUint(v);
+                            barrier();
+                        }
+                        {
+                            float a = uintBitsToFloat(sh_pool[2048u + wy * 128u + tid_a]);
+                            float b = uintBitsToFloat(sh_pool[2048u + wy * 128u + (tid_a ^ (rot_out >> 1))]);
+                            v = ((tid_a & (rot_out >> 1)) == 0u) ? (a + b) : (b - a);
+                        }
 #else
-                    sh_had[wy][tid_a] = v;
-                    barrier();
-                    for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
-                        float a = sh_had[wy][tid_a];
-                        float b = sh_had[wy][tid_a ^ d];
-                        v = ((tid_a & d) == 0u) ? (a + b) : (b - a);
-                        barrier();
                         sh_had[wy][tid_a] = v;
                         barrier();
+                        for (uint d = gl_SubgroupSize; d < (rot_out >> 1); d <<= 1) {
+                            float a = sh_had[wy][tid_a];
+                            float b = sh_had[wy][tid_a ^ d];
+                            v = ((tid_a & d) == 0u) ? (a + b) : (b - a);
+                            barrier();
+                            sh_had[wy][tid_a] = v;
+                            barrier();
+                        }
+                        {
+                            float a = sh_had[wy][tid_a];
+                            float b = sh_had[wy][tid_a ^ (rot_out >> 1)];
+                            v = ((tid_a & (rot_out >> 1)) == 0u) ? (a + b) : (b - a);
+                        }
+#endif
+                        barrier();
                     }
                     if (col < strip_rem && gr < p.M) {
-                        float a = sh_had[wy][tid_a];
-                        float b = sh_had[wy][tid_a ^ 64u];
-                        data_dst[d_base + (strip_n0 + col) * p.dst_nb1 + gr] =
-                            (((tid_a & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE * sv;
+                        data_dst[d_base + (strip_n0 + col) * p.dst_nb1 + gr] = v * had_out_sc * sv;
                     }
-#endif
-                    barrier();
                 } else {
                     if (col < strip_rem && gr < p.M) {
                         data_dst[d_base + (strip_n0 + col) * p.dst_nb1 + gr] = v * sv;

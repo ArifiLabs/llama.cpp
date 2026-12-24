@@ -22,6 +22,8 @@ extern "C" {
 #define GGML_EXL3_CB_MCG            1u /* x*0xCBAC1FED -> mask -> lo+hi fp16 */
 #define GGML_EXL3_CB_MUL1           2u /* x*0x83DCD12D -> bytesum -> fp16 fma(0x1eee, 0xc931) */
 #define GGML_EXL3_CB_MUL24_INT8     3u /* x*0x00DCD12D -> ((bytesum - 509) >> 2) * (4*887/131072) */
+#define GGML_EXL3_CB_FITQ_SYAV      4u /* FITQ §6.2 SyAv V=4 L=32 (t2=rx2:4, t2p5=rx2:5, t3=rx2:6) */
+#define GGML_EXL3_CB_FITQ_SPLIT     5u /* FITQ §6.3 split-trellis V=4 (t3p5=rx2:7, t4=rx2:8, t5=rx2:10, t6=rx2:12; MoE may also mix rx2<=6) */
 
 #define GGML_EXL3_FLAG_HAS_SUH         (1u << 0)
 #define GGML_EXL3_FLAG_HAS_SVH         (1u << 1)
@@ -29,10 +31,49 @@ extern "C" {
 #define GGML_EXL3_FLAG_PER_EXPERT_META (1u << 3) /* meta[n_experts] of {uint64_t trellis_u32_off; uint32_t rate_x2; uint32_t pad;} */
 #define GGML_EXL3_FLAG_NO_HAD_IN       (1u << 4)
 #define GGML_EXL3_FLAG_NO_HAD_OUT      (1u << 5)
+#define GGML_EXL3_FLAG_FITQ_ROW_SCALES (1u << 6) /* FP32 (unit * s_row)[n_experts * padded_rows] applied BEFORE H_out; stored at svh_off (+ n_exp*pad_rows*2 if HAS_SVH) */
+#define GGML_EXL3_FLAG_ROT_IN_SHIFT    8u        /* 4-bit log2(rot_in): 0 -> default 128 (unless NO_HAD_IN), 1..12 -> 2..4096 */
+#define GGML_EXL3_FLAG_ROT_OUT_SHIFT   12u       /* 4-bit log2(rot_out): 0 -> default 128 (unless NO_HAD_OUT), 1..7 -> 2..128 */
+#define GGML_EXL3_FLAG_ROT_MASK        0xFu
 
 #define GGML_EXL3_HAD_SIZE          128u
 #define GGML_EXL3_HAD_SCALE         0.08838834764831844f /* 1 / sqrt(128) */
 #define GGML_EXL3_INT8_GRID_STEP    (4.0f * 887.0f / 131072.0f)
+
+static inline bool ggml_exl3_is_fitq(uint32_t codebook) {
+    return codebook == GGML_EXL3_CB_FITQ_SYAV || codebook == GGML_EXL3_CB_FITQ_SPLIT;
+}
+
+static inline uint32_t ggml_exl3_rot_in(uint32_t flags) {
+    if ((flags & GGML_EXL3_FLAG_NO_HAD_IN) != 0u) return 1u;
+    const uint32_t l2 = (flags >> GGML_EXL3_FLAG_ROT_IN_SHIFT) & GGML_EXL3_FLAG_ROT_MASK;
+    return (l2 == 0u) ? GGML_EXL3_HAD_SIZE : (1u << l2);
+}
+
+static inline uint32_t ggml_exl3_rot_out(uint32_t flags) {
+    if ((flags & GGML_EXL3_FLAG_NO_HAD_OUT) != 0u) return 1u;
+    const uint32_t l2 = (flags >> GGML_EXL3_FLAG_ROT_OUT_SHIFT) & GGML_EXL3_FLAG_ROT_MASK;
+    return (l2 == 0u) ? GGML_EXL3_HAD_SIZE : (1u << l2);
+}
+
+static inline uint32_t ggml_exl3_make_rot_flags(uint32_t rot_in, uint32_t rot_out) {
+    uint32_t f = 0u;
+    if (rot_in <= 1u) {
+        f |= GGML_EXL3_FLAG_NO_HAD_IN;
+    } else if (rot_in != GGML_EXL3_HAD_SIZE) {
+        uint32_t l2 = 0u;
+        while ((1u << l2) < rot_in && l2 < 15u) ++l2;
+        f |= (l2 & GGML_EXL3_FLAG_ROT_MASK) << GGML_EXL3_FLAG_ROT_IN_SHIFT;
+    }
+    if (rot_out <= 1u) {
+        f |= GGML_EXL3_FLAG_NO_HAD_OUT;
+    } else if (rot_out != GGML_EXL3_HAD_SIZE) {
+        uint32_t l2 = 0u;
+        while ((1u << l2) < rot_out && l2 < 15u) ++l2;
+        f |= (l2 & GGML_EXL3_FLAG_ROT_MASK) << GGML_EXL3_FLAG_ROT_OUT_SHIFT;
+    }
+    return f;
+}
 
 typedef struct ggml_exl3_expert_meta {
     uint64_t trellis_u32_off; /* offset in uint32 words relative to hdr.trellis_off */
@@ -64,6 +105,15 @@ bool ggml_exl3_parse_header(const void * data, size_t max_bytes, ggml_exl3_heade
 
 // Decode one codebook 16-bit state to FP32.
 float ggml_exl3_codebook_f32(uint32_t state, uint32_t codebook);
+
+// FITQ (§6.1-§6.7) normative C99 reference helpers:
+bool  ggml_fitq_rate_x2_valid(uint32_t rate_x2);
+float ggml_fitq_centre_f32(uint32_t rate_x2);
+bool  ggml_fitq_check_ring_pad_bits(const uint32_t * words, uint32_t nvals, uint32_t rate_x2);
+bool  ggml_fitq_decode_ring_u8(const uint32_t * words, uint32_t nvals, uint32_t rate_x2, uint8_t * out_q);
+
+// In-place b-point Sylvester Walsh-Hadamard transform (unscaled; b is a power of two >= 1).
+void ggml_exl3_had_f32(float * x, uint32_t b);
 
 // In-place 128-point Sylvester Walsh-Hadamard transform (unscaled; caller multiplies by GGML_EXL3_HAD_SCALE).
 void ggml_exl3_had128_f32(float * x);

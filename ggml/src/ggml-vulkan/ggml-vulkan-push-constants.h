@@ -1979,6 +1979,21 @@ struct vk_op_exl3_mul_mat_id_gu_push_constants {
 };
 static_assert(sizeof(vk_op_exl3_mul_mat_id_gu_push_constants) <= 128, "exl3_mul_mat_id_gu pc > 128B");
 
+struct vk_op_exl3_mul_mat_gu_push_constants {
+    uint32_t M;
+    uint32_t K;
+    uint32_t N;
+    uint32_t n_base;
+    uint32_t src1_nb1;
+    uint32_t src1_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+    uint32_t r2;
+    uint32_t ne12;
+    float    glu_limit;
+};
+static_assert(sizeof(vk_op_exl3_mul_mat_gu_push_constants) <= 128, "exl3_mul_mat_gu pc > 128B");
+
 struct vk_op_exl3_get_rows_push_constants {
     uint32_t cols;
     uint32_t ne10;

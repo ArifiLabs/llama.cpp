@@ -18,6 +18,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 
+layout(constant_id = 0) const uint WIDE_HAD = 0u; // 0: rot <= 128 (grid.x = pad/128), 1: rot in {256..4096} (grid.x = pad/rot)
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef OUTPUT_Q8_1
@@ -59,94 +61,13 @@ shared int   sh_qsum[4][32];
 shared int   sh_qs[4][32];
 #endif
 
-void main() {
-    uint tid = gl_LocalInvocationID.x; // 0..127
-    uint blk = gl_WorkGroupID.x;       // 128-element block
-    uint row = gl_WorkGroupID.y;       // row index in [0..p.n_rows)
-
-    if (row >= p.n_rows) {
-        return;
-    }
-
-    exl3_hdr_t h = exl3_parse_hdr();
-    uint idx = blk * 128u + tid;
-
-    uint eid = 0u;
-    uint in_row_off = row * p.in_nb1;
-    if (p.use_ids != 0u) {
-        uint tok  = row / p.n_ids;
-        uint slot = row % p.n_ids;
-        int  ei   = data_ids[tok * p.ids_nb1 + slot];
-        if (ei < 0 || uint(ei) >= h.n_experts) {
+void emit_block128(float v, uint tid, uint blk128, uint row, uint eid, in exl3_hdr_t h) {
+    uint idx = blk128 * 128u + tid;
 #ifdef OUTPUT_Q8_1
-            uint ob = row * p.out_nb1 + blk;
-            if (tid < 4u)  data_q8[ob].ds[tid] = f16vec2(vec2(0.0, 0.0));
-            if (tid < 32u) data_q8[ob].qs[tid] = 0;
-#elif defined(OUTPUT_F16)
-            if (idx < p.out_len) data_out[row * p.out_nb1 + idx] = float16_t(0.0);
-#else
-            if (idx < p.out_len) data_out[row * p.out_nb1 + idx] = 0.0;
-#endif
-            return;
-        }
-        eid = uint(ei);
-        uint s1_slot = (p.src1_ne1 == 1u) ? 0u : slot;
-        in_row_off = tok * p.in_nb2 + s1_slot * p.in_nb1;
-    } else if (p.r2_div > 0u) {
-        uint b02 = row / p.r2_div;
-        eid = (b02 < h.n_experts) ? b02 : 0u;
-    }
-
-    float v = (idx < p.in_len) ? data_in[in_row_off + idx] : 0.0;
-    bool do_had = (p.mode == 0u)
-        ? ((h.flags & EXL3_FLAG_NO_HAD_IN) == 0u)
-        : ((h.flags & EXL3_FLAG_NO_HAD_OUT) == 0u);
-
-    if (p.mode == 0u && (h.flags & EXL3_FLAG_HAS_SUH) != 0u) {
-        v *= exl3_load_fp16(h.suh_u32, eid * h.padded_cols + idx);
-    }
-
-    if (do_had) {
-#ifdef USE_SUBGROUP_SHUFFLE
-        for (uint d = 1u; d < 128u && d < gl_SubgroupSize; d <<= 1) {
-            float b = subgroupShuffleXor(v, d);
-            v = ((tid & d) == 0u) ? (v + b) : (b - v);
-        }
-        sh_had[tid] = v;
-        barrier();
-        for (uint d = gl_SubgroupSize; d < 64u; d <<= 1) {
-            float a = sh_had[tid];
-            float b = sh_had[tid ^ d];
-            barrier();
-            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
-            barrier();
-        }
-        {
-            float a = sh_had[tid];
-            float b = sh_had[tid ^ 64u];
-            v = (((tid & 64u) == 0u) ? (a + b) : (b - a)) * EXL3_HAD_SCALE;
-        }
-#else
-        sh_had[tid] = v;
-        barrier();
-        for (uint d = 1u; d < 128u; d <<= 1) {
-            float a = sh_had[tid];
-            float b = sh_had[tid ^ d];
-            barrier();
-            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
-            barrier();
-        }
-        v = sh_had[tid] * EXL3_HAD_SCALE;
-#endif
-    }
-
-#ifdef OUTPUT_Q8_1
-    // Quantize 128 transformed floats directly into 1 block_q8_1_x4 (4 sub-blocks of 32)!
     uint bin = tid >> 5;  // 0..3
     uint sub = tid & 31u; // 0..31
-    uint ob  = row * p.out_nb1 + blk;
+    uint ob  = row * p.out_nb1 + blk128;
 #ifdef USE_SUBGROUP_SHUFFLE
-    // Zero-LDS, zero-barrier 32-lane subgroup reduction & 4-byte pack (requires gl_SubgroupSize >= 32, runtime-gated!)
     float amax = abs(v);
     amax = max(amax, subgroupShuffleXor(amax, 16u));
     amax = max(amax, subgroupShuffleXor(amax,  8u));
@@ -207,6 +128,7 @@ void main() {
         uint b3 = uint(sh_qs[bin][k0 + 3u]) & 0xFFu;
         data_q8[ob].qs[bin * 8u + sub] = int(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
     }
+    barrier();
 #endif
 #else
     if (p.mode == 1u && (h.flags & EXL3_FLAG_HAS_SVH) != 0u) {
@@ -220,4 +142,129 @@ void main() {
 #endif
     }
 #endif
+}
+
+float run_had_le128(float v, uint tid, uint rot) {
+    if (rot <= 1u) {
+        return v;
+    }
+#ifdef USE_SUBGROUP_SHUFFLE
+    for (uint d = 1u; d < rot && d < gl_SubgroupSize; d <<= 1) {
+        float b = subgroupShuffleXor(v, d);
+        v = ((tid & d) == 0u) ? (v + b) : (b - v);
+    }
+    if (rot > gl_SubgroupSize) {
+        sh_had[tid] = v;
+        barrier();
+        for (uint d = gl_SubgroupSize; d < (rot >> 1); d <<= 1) {
+            float a = sh_had[tid];
+            float b = sh_had[tid ^ d];
+            barrier();
+            sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+            barrier();
+        }
+        float a = sh_had[tid];
+        float b = sh_had[tid ^ (rot >> 1)];
+        v = ((tid & (rot >> 1)) == 0u) ? (a + b) : (b - a);
+    }
+#else
+    sh_had[tid] = v;
+    barrier();
+    for (uint d = 1u; d < rot; d <<= 1) {
+        float a = sh_had[tid];
+        float b = sh_had[tid ^ d];
+        barrier();
+        sh_had[tid] = ((tid & d) == 0u) ? (a + b) : (b - a);
+        barrier();
+    }
+    v = sh_had[tid];
+#endif
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 128-element block (WIDE_HAD=0) or rot_in-element block (WIDE_HAD=1)
+    uint row = gl_WorkGroupID.y;       // row index in [0..p.n_rows)
+
+    if (row >= p.n_rows) {
+        return;
+    }
+
+    exl3_hdr_t h = exl3_parse_hdr();
+    uint rot = (p.mode == 0u) ? exl3_rot_in(h.flags) : exl3_rot_out(h.flags);
+
+    uint eid = 0u;
+    uint in_row_off = row * p.in_nb1;
+    if (p.use_ids != 0u) {
+        uint tok  = row / p.n_ids;
+        uint slot = row % p.n_ids;
+        int  ei   = data_ids[tok * p.ids_nb1 + slot];
+        if (ei < 0 || uint(ei) >= h.n_experts) {
+            uint P = (WIDE_HAD != 0u) ? max(1u, rot >> 7) : 1u;
+            for (uint b = 0u; b < P; ++b) {
+                uint b128 = blk * P + b;
+                uint idx0 = b128 * 128u + tid;
+#ifdef OUTPUT_Q8_1
+                uint ob = row * p.out_nb1 + b128;
+                if (tid < 4u)  data_q8[ob].ds[tid] = f16vec2(vec2(0.0, 0.0));
+                if (tid < 32u) data_q8[ob].qs[tid] = 0;
+#elif defined(OUTPUT_F16)
+                if (idx0 < p.out_len) data_out[row * p.out_nb1 + idx0] = float16_t(0.0);
+#else
+                if (idx0 < p.out_len) data_out[row * p.out_nb1 + idx0] = 0.0;
+#endif
+            }
+            return;
+        }
+        eid = uint(ei);
+        uint s1_slot = (p.src1_ne1 == 1u) ? 0u : slot;
+        in_row_off = tok * p.in_nb2 + s1_slot * p.in_nb1;
+    } else if (p.r2_div > 0u) {
+        uint b02 = row / p.r2_div;
+        eid = (b02 < h.n_experts) ? b02 : 0u;
+    }
+
+    if (WIDE_HAD != 0u) {
+        // Kronecker H_P (x) H_128 for rot_in in {256, 512, 1024, 2048, 4096} in 512 B LDS!
+        uint P = rot >> 7; // 2..32
+        float reg[32];
+        for (uint b = 0u; b < P; ++b) {
+            uint idx = (blk * P + b) * 128u + tid;
+            float v = (idx < p.in_len) ? data_in[in_row_off + idx] : 0.0;
+            if ((h.flags & EXL3_FLAG_HAS_SUH) != 0u) {
+                v *= exl3_load_fp16(h.suh_u32, eid * h.padded_cols + idx);
+            }
+            reg[b] = run_had_le128(v, tid, 128u);
+            barrier();
+        }
+        for (uint d = 1u; d < P; d <<= 1) {
+            for (uint i = 0u; i < P; i += (d << 1)) {
+                for (uint j = 0u; j < d; ++j) {
+                    float a = reg[i + j];
+                    float c = reg[i + j + d];
+                    reg[i + j]     = a + c;
+                    reg[i + j + d] = a - c;
+                }
+            }
+        }
+        float sc = inversesqrt(float(rot));
+        for (uint b = 0u; b < P; ++b) {
+            emit_block128(reg[b] * sc, tid, blk * P + b, row, eid, h);
+        }
+        return;
+    }
+
+    uint idx = blk * 128u + tid;
+    float v = (idx < p.in_len) ? data_in[in_row_off + idx] : 0.0;
+    if (p.mode == 0u && (h.flags & EXL3_FLAG_HAS_SUH) != 0u) {
+        v *= exl3_load_fp16(h.suh_u32, eid * h.padded_cols + idx);
+    } else if (p.mode == 1u && (h.flags & EXL3_FLAG_FITQ_ROW_SCALES) != 0u) {
+        v *= exl3_load_rscale(h, eid, idx);
+    }
+
+    if (rot > 1u) {
+        v = run_had_le128(v, tid, rot) * inversesqrt(float(rot));
+    }
+    emit_block128(v, tid, blk, row, eid, h);
 }

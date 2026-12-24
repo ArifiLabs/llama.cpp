@@ -42,6 +42,29 @@ void main() {
     uint nbits    = 128u * rate_x2;
     uint tile_u32 = exp_tr_u32 + (nti * kt + kti) * nwords;
 
+    if (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT) {
+        if (tid < 16u) {
+            uint w0, w1, w2, w3;
+            fitq_row16_i8(tile_u32, tid, rate_x2, w0, w1, w2, w3);
+            float bias = fitq_i8_bias(rate_x2);
+            float f0, f1, f2, f3;
+            uint dst_base = gl_WorkGroupID.z * p.dst_slice + (nti * 16u + tid) * p.dst_stride + kti * 16u;
+            fitq_unpack4_f32(w0, bias, f0, f1, f2, f3);
+            data_dst[dst_base +  0u] = float16_t(f0); data_dst[dst_base +  1u] = float16_t(f1);
+            data_dst[dst_base +  2u] = float16_t(f2); data_dst[dst_base +  3u] = float16_t(f3);
+            fitq_unpack4_f32(w1, bias, f0, f1, f2, f3);
+            data_dst[dst_base +  4u] = float16_t(f0); data_dst[dst_base +  5u] = float16_t(f1);
+            data_dst[dst_base +  6u] = float16_t(f2); data_dst[dst_base +  7u] = float16_t(f3);
+            fitq_unpack4_f32(w2, bias, f0, f1, f2, f3);
+            data_dst[dst_base +  8u] = float16_t(f0); data_dst[dst_base +  9u] = float16_t(f1);
+            data_dst[dst_base + 10u] = float16_t(f2); data_dst[dst_base + 11u] = float16_t(f3);
+            fitq_unpack4_f32(w3, bias, f0, f1, f2, f3);
+            data_dst[dst_base + 12u] = float16_t(f0); data_dst[dst_base + 13u] = float16_t(f1);
+            data_dst[dst_base + 14u] = float16_t(f2); data_dst[dst_base + 15u] = float16_t(f3);
+        }
+        return;
+    }
+
     for (uint w = tid; w < nwords; w += 64u) {
         sh_tw[w] = data_src0[tile_u32 + w];
     }

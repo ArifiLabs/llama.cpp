@@ -9,6 +9,7 @@
 #include "ggml-vulkan.h"
 #include "gguf.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,7 @@ static std::vector<uint8_t> build_exl3_blob(
     const uint32_t nt = pad_rows >> 4;
     const uint32_t kt = pad_cols >> 4;
     const bool per_exp = (flags & GGML_EXL3_FLAG_PER_EXPERT_META) != 0u;
+    const bool has_rscale = (flags & GGML_EXL3_FLAG_FITQ_ROW_SCALES) != 0u;
 
     uint64_t trellis_words = 0;
     std::vector<ggml_exl3_expert_meta> metas(n_experts);
@@ -56,9 +58,14 @@ static std::vector<uint8_t> build_exl3_blob(
         cur = align16(cur + (uint64_t) n_experts * pad_cols * sizeof(ggml_fp16_t));
     }
     uint64_t svh_off = 0;
-    if (flags & GGML_EXL3_FLAG_HAS_SVH) {
+    if ((flags & GGML_EXL3_FLAG_HAS_SVH) || has_rscale) {
         svh_off = cur;
-        cur = align16(cur + (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t));
+        if (flags & GGML_EXL3_FLAG_HAS_SVH) {
+            cur = align16(cur + (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t));
+        }
+        if (has_rscale) {
+            cur = align16(cur + (uint64_t) n_experts * pad_rows * sizeof(float));
+        }
     }
     uint64_t meta_off = 0;
     if (per_exp) {
@@ -98,12 +105,27 @@ static std::vector<uint8_t> build_exl3_blob(
             p[i] = ggml_fp32_to_fp16((xorshift32(rng) & 1u) ? 1.0f : -1.0f);
         }
     }
-    if (svh_off) {
+    if (flags & GGML_EXL3_FLAG_HAS_SVH) {
         ggml_fp16_t * p = reinterpret_cast<ggml_fp16_t *>(blob.data() + svh_off);
         for (uint64_t i = 0; i < (uint64_t) n_experts * pad_rows; ++i) {
-            float sc = 0.02f + 0.08f * ((float)(xorshift32(rng) & 1023u) / 1023.0f);
-            if (xorshift32(rng) & 1u) sc = -sc;
+            float sc = has_rscale
+                ? ((xorshift32(rng) & 1u) ? 1.0f : -1.0f)
+                : ((0.02f + 0.08f * ((float)(xorshift32(rng) & 1023u) / 1023.0f)) * ((xorshift32(rng) & 1u) ? -1.0f : 1.0f));
             p[i] = ggml_fp32_to_fp16(sc);
+        }
+    }
+    if (has_rscale) {
+        const uint64_t rsc_off = svh_off + ((flags & GGML_EXL3_FLAG_HAS_SVH)
+            ? (uint64_t) n_experts * pad_rows * sizeof(ggml_fp16_t) : 0ull);
+        float * rp = reinterpret_cast<float *>(blob.data() + rsc_off);
+        for (uint64_t e = 0; e < n_experts; ++e) {
+            const uint32_t rx2 = exp_rates_x2[e % exp_rates_x2.size()];
+            const float unit = (rx2 == 4u) ? 0.01878815f : (rx2 == 5u) ? 0.02053940f : (rx2 == 6u) ? 0.02089974f
+                             : (rx2 == 7u) ? 0.14546478f : (rx2 == 8u) ? 0.12019884f : (rx2 == 10u) ? 0.03301749f : 0.03677842f;
+            for (uint64_t r = 0; r < pad_rows; ++r) {
+                const float srow = (r < M) ? (0.25f + 0.75f * ((float)(xorshift32(rng) & 1023u) / 1023.0f)) : 0.0f;
+                rp[e * pad_rows + r] = unit * srow;
+            }
         }
     }
     if (meta_off) {
@@ -276,6 +298,73 @@ static bool run_get_rows_case(
     bool pass = (nans == 0) && (rel_l2 <= rel_tol);
     printf("[%s] %-42s R=%-3d max_abs=%.3e rel_l2=%.3e nan=%d (ref=%.5f got=%.5f)\n",
         pass ? "PASS" : "FAIL", label, n_rows, max_abs, rel_l2, nans,
+        out_cpu.empty() ? 0.0f : out_cpu[0], out_gpu.empty() ? 0.0f : out_gpu[0]);
+    return pass;
+}
+
+static bool run_dense_gu_case(
+    ggml_backend_t cpu, ggml_backend_t gpu,
+    const char * label,
+    const std::vector<uint8_t> & blob_g,
+    const std::vector<uint8_t> & blob_u,
+    uint32_t M, uint32_t K, int n_tok, float rel_tol) {
+    ggml_exl3_header hg, hu;
+    if (!ggml_exl3_parse_header(blob_g.data(), blob_g.size(), &hg) ||
+        !ggml_exl3_parse_header(blob_u.data(), blob_u.size(), &hu)) {
+        printf("[FAIL] %s: parse_header failed\n", label);
+        return false;
+    }
+    auto fill_meta = [](ggml_tensor * w, const std::vector<uint8_t> & b, const ggml_exl3_header & h) {
+        w->nb[0] = 1; w->nb[1] = 1; w->nb[2] = b.size(); w->nb[3] = b.size();
+        uint32_t m[4] = {
+            h.padded_rows, h.padded_cols,
+            (h.codebook & 0xFFu) | ((h.rate_x2 & 0xFFu) << 8) | ((h.flags & 0xFFFFu) << 16),
+            h.n_experts
+        };
+        memcpy(w->op_params, m, sizeof(m));
+    };
+    std::vector<float> out_cpu, out_gpu;
+    for (int is_gpu = 0; is_gpu < 2; ++is_gpu) {
+        ggml_backend_t bk = is_gpu ? gpu : cpu;
+        ggml_init_params ip = { 128u * 1024u * 1024u, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_EXL3, K, M);
+        ggml_tensor * wu  = ggml_new_tensor_2d(ctx, GGML_TYPE_EXL3, K, M);
+        fill_meta(wg, blob_g, hg);
+        fill_meta(wu, blob_u, hu);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tok);
+        ggml_tensor * mg  = ggml_mul_mat(ctx, wg, x);
+        ggml_tensor * mu  = ggml_mul_mat(ctx, wu, x);
+        ggml_tensor * dst = ggml_swiglu_split(ctx, mg, mu);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+        ggml_backend_tensor_set(wg, blob_g.data(), 0, blob_g.size());
+        ggml_backend_tensor_set(wu, blob_u.data(), 0, blob_u.size());
+        std::vector<float> hx(ggml_nelements(x));
+        uint32_t rng = 0x51A7F00Du;
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = ((float)(xorshift32(rng) & 2047u) / 1024.0f - 1.0f) * 0.5f;
+        ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, dst);
+        ggml_backend_graph_compute(bk, gf);
+        std::vector<float> & out = is_gpu ? out_gpu : out_cpu;
+        out.resize(ggml_nelements(dst));
+        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
+    int nans = 0;
+    for (size_t i = 0; i < out_cpu.size(); ++i) {
+        if (!std::isfinite(out_gpu[i])) { ++nans; continue; }
+        double d = (double) out_gpu[i] - (double) out_cpu[i];
+        err2 += d * d;
+        ref2 += (double) out_cpu[i] * (double) out_cpu[i];
+        if (std::fabs(d) > max_abs) max_abs = std::fabs(d);
+    }
+    double rel_l2 = std::sqrt(err2 / (ref2 + 1e-12));
+    bool pass = (nans == 0) && (rel_l2 <= rel_tol);
+    printf("[%s] %-42s N=%-3d max_abs=%.3e rel_l2=%.3e nan=%d (ref=%.5f got=%.5f)\n",
+        pass ? "PASS" : "FAIL", label, n_tok, max_abs, rel_l2, nans,
         out_cpu.empty() ? 0.0f : out_cpu[0], out_gpu.empty() ? 0.0f : out_gpu[0]);
     return pass;
 }
@@ -481,9 +570,202 @@ static int audit_gguf_weights(const char * exl3_path, const char * ref_path) {
     return bad == 0 ? 0 : 1;
 }
 
+// Official Morrowmake/fitq v1.0 §6.8 bit-exact conformance suite (all 19 test vectors + pad-bit rejection)
+static bool run_fitq_spec_vectors() {
+    struct FitqVec {
+        const char * name;
+        uint32_t rate_x2;
+        uint32_t n_vals;
+        uint32_t unit_u32;   // 0 if short ring (no w[0:8])
+        uint16_t srow_f16;
+        uint32_t expected_sum;
+        uint32_t expected_check;
+        std::vector<uint32_t> words; // empty => generate from xorshift32(0x12345678)
+        uint32_t pad_mask_word_idx;  // for non-zero pad bit rejection (UINT32_MAX if none)
+        uint32_t pad_mask_clear;     // mask applied to generated word
+        uint32_t exp_w8[8];
+    };
+
+    auto gen_xorshift = [](size_t n) {
+        std::vector<uint32_t> w(n);
+        uint32_t x = 0x12345678u;
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            w[i] = x;
+        }
+        return w;
+    };
+
+    const std::vector<FitqVec> vecs = {
+        { "t2 (256)",         4u, 256u, 0x3C99E99Bu, 0x3555u, 32953u, 0x0043D88Eu, {}, UINT32_MAX, 0u,
+          { 0xBF2DADD8u, 0x3E824B99u, 0xBD6FEDC0u, 0x3E045C8Cu, 0xBF240FD8u, 0x3F014321u, 0xBDEB5EDDu, 0xBE87C7B6u } },
+        { "t2p5 (256)",       5u, 256u, 0x3CA84241u, 0x3555u, 31815u, 0x003F11F1u, {}, UINT32_MAX, 0u,
+          { 0x3E17B545u, 0xBE8D6D5Du, 0xBD9F2EBEu, 0xBE0EAC46u, 0xBE7ED16Fu, 0xBE9EF32Bu, 0x3F22568Au, 0x3E876E60u } },
+        { "t2p5 ring 160",    5u, 160u, 0u, 0u, 20388u, 0x00199276u,
+          { 0xF41BFF65u, 0xF514495Eu, 0xFBC95F61u, 0xD487F913u, 0x5F1414E1u, 0x6C831E85u, 0xE5249CACu, 0xA095D974u,
+            0x6CD1C189u, 0xC8F9B4D9u, 0x323F96E8u, 0xDCBC25B9u, 0x596E0000u }, 12u, 0u, {} },
+        { "t2p5 ring 32",     5u,  32u, 0u, 0u,  3584u, 0x0000DE96u, {}, 2u, 0xFFFF0000u, {} },
+        { "t3 (256)",         6u, 256u, 0x3CAB35F1u, 0x3555u, 33981u, 0x0040FF36u, {}, UINT32_MAX, 0u,
+          { 0x3F5553CDu, 0x3EA2C4EEu, 0x3F38CC96u, 0x3E21806Du, 0xBC8664F3u, 0x3DC2A06Bu, 0x3E1A5E9Fu, 0xBE1F70A7u } },
+        { "t3 ring 160",      6u, 160u, 0u, 0u, 20040u, 0x0018BCCDu,
+          { 0xECDB3505u, 0xC501D738u, 0x0333B1ABu, 0xD5DB8E28u, 0x27C558C7u, 0x17622B89u, 0x10777280u, 0x3AC6BFF3u,
+            0x4A2D848Fu, 0xAD3F23F1u, 0x6165CD71u, 0xC1BBA394u, 0x0CE65770u, 0x070EBAF4u, 0xDA5A095Cu }, UINT32_MAX, 0u, {} },
+        { "t3 ring 32",       6u,  32u, 0u, 0u,  4353u, 0x00011CC9u, {}, UINT32_MAX, 0u, {} },
+        { "t3p5 (256)",       7u, 256u, 0x3E14F4B8u, 0x3555u,  5395u, 0x000A6906u, {}, UINT32_MAX, 0u,
+          { 0xBF3A2642u, 0xBEADBD4Fu, 0x3E14EB69u, 0x00000000u, 0xBEC68F36u, 0xBEC68F36u, 0x3F5F611Du, 0x3EF83304u } },
+        { "t3p5 ring 160",    7u, 160u, 0u, 0u,  3394u, 0x00042672u, {}, 7u, 0xFFFF0000u, {} },
+        { "t3p5 ring 32",     7u,  32u, 0u, 0u,   633u, 0x00002C29u, {}, 1u, 0xFFFF0000u, {} },
+        { "t4 (256)",         8u, 256u, 0x3DF62ACFu, 0x3555u,  7444u, 0x000E8E63u, {}, UINT32_MAX, 0u,
+          { 0x3E0F8FFFu, 0x3DCD16DAu, 0xBEAE536Du, 0x3E99D124u, 0xBF002E49u, 0x3DCD16DAu, 0x3F2932DAu, 0x3F14B092u } },
+        { "t4 ring 160",      8u, 160u, 0u, 0u,  4656u, 0x0005B47Du, {}, UINT32_MAX, 0u, {} },
+        { "t4 ring 32",       8u,  32u, 0u, 0u,   879u, 0x000039F6u, {}, UINT32_MAX, 0u, {} },
+        { "t5 (256)",        10u, 256u, 0x3D073D59u, 0x3555u, 29464u, 0x00395CEAu, {}, UINT32_MAX, 0u,
+          { 0xBD4ACF58u, 0x3E5BB5F4u, 0xBD92794Eu, 0x3F089D72u, 0xBECDA073u, 0xBD92794Eu, 0x3E8A05FFu, 0x3E39E8BBu } },
+        { "t5 ring 160",     10u, 160u, 0u, 0u, 18894u, 0x00173B1Bu, {}, UINT32_MAX, 0u, {} },
+        { "t5 ring 32",      10u,  32u, 0u, 0u,  3459u, 0x0000DCD3u, {}, UINT32_MAX, 0u, {} },
+        { "t6 (256)",        12u, 256u, 0x3D16A4F8u, 0x3555u, 29236u, 0x0038D490u, {}, UINT32_MAX, 0u,
+          { 0xBE03C81Cu, 0xBCFB0341u, 0x3D2FB57Bu, 0x3F2B009Eu, 0xBE86EB59u, 0x3DBC4270u, 0x3F087CF8u, 0x3F1509EFu } },
+        { "t6 ring 160",     12u, 160u, 0u, 0u, 18658u, 0x0016F249u, {}, UINT32_MAX, 0u, {} },
+        { "t6 ring 32",      12u,  32u, 0u, 0u,  3540u, 0x0000E2CDu, {}, UINT32_MAX, 0u, {} },
+    };
+
+    bool ok = true;
+    int passed = 0;
+    for (const auto & v : vecs) {
+        const size_t n_words = (v.n_vals * v.rate_x2 + 63u) / 64u;
+        std::vector<uint32_t> words = v.words.empty() ? gen_xorshift(n_words) : v.words;
+        if (v.words.empty() && v.pad_mask_word_idx != UINT32_MAX) {
+            words[v.pad_mask_word_idx] &= v.pad_mask_clear;
+        }
+        bool pad_ok = ggml_fitq_check_ring_pad_bits(words.data(), v.n_vals, v.rate_x2);
+        uint8_t q[256] = {};
+        bool dec_ok = ggml_fitq_decode_ring_u8(words.data(), v.n_vals, v.rate_x2, q);
+        uint32_t sum = 0u, check = 0u;
+        for (uint32_t p = 0; p < v.n_vals; ++p) {
+            sum   += (uint32_t) q[p];
+            check += (p + 1u) * (uint32_t) q[p];
+        }
+        bool w_ok = true;
+        if (v.unit_u32 != 0u) {
+            float unit = 0.0f;
+            memcpy(&unit, &v.unit_u32, sizeof(unit));
+            const float srow = ggml_fp16_to_fp32(v.srow_f16);
+            const float centre = ggml_fitq_centre_f32(v.rate_x2);
+            for (int i = 0; i < 8; ++i) {
+                float wf = (((float) q[i] - centre) * unit) * srow;
+                uint32_t wu = 0u;
+                memcpy(&wu, &wf, sizeof(wu));
+                if (wu != v.exp_w8[i]) {
+                    printf("  [DIFF] %s w[%d]: got=%08X exp=%08X\n", v.name, i, wu, v.exp_w8[i]);
+                    w_ok = false;
+                }
+            }
+        }
+        bool bad_pad_rejected = true;
+        if (v.pad_mask_word_idx != UINT32_MAX) {
+            std::vector<uint32_t> bad = words;
+            bad[v.pad_mask_word_idx] |= 0x00000001u;
+            bad_pad_rejected = !ggml_fitq_check_ring_pad_bits(bad.data(), v.n_vals, v.rate_x2);
+        }
+        bool v_ok = pad_ok && dec_ok && (sum == v.expected_sum) && (check == v.expected_check) && w_ok && bad_pad_rejected;
+        if (v_ok) ++passed;
+        else {
+            printf("[FAIL] FITQ §6.8 vector %-16s sum=%u(exp %u) check=%08X(exp %08X) pad=%d dec=%d w=%d rej=%d\n",
+                v.name, sum, v.expected_sum, check, v.expected_check, pad_ok, dec_ok, w_ok, bad_pad_rejected);
+        }
+        ok &= v_ok;
+    }
+    printf("[%s] FITQ §6.8 official conformance vectors     (%d/19 exact bit-match + pad-bit rejection)\n",
+        ok ? "PASS" : "FAIL", passed);
+    return ok;
+}
+
+static int bench_fitq_vs_exl3(ggml_backend_t gpu) {
+    printf("\nBenchmarking FITQ vs EXL3 on Vulkan0 (Qwen3.8 real shapes + 5120x5120):\n");
+    struct BenchCfg {
+        const char * name;
+        uint32_t M;
+        uint32_t K;
+        uint32_t cb;
+        uint32_t flags;
+        uint32_t rx2;
+    };
+    const uint32_t f_tc   = GGML_EXL3_FLAG_HAS_SUH | GGML_EXL3_FLAG_HAS_SVH;
+    const uint32_t f_wmma = f_tc | GGML_EXL3_FLAG_TILE_WMMA;
+    const uint32_t f_fitq128 = f_tc | GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(128u, 128u);
+    const uint32_t f_fitq1k  = f_tc | GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(1024u, 128u);
+    const std::vector<BenchCfg> cfgs = {
+        { "EXL3-I8 3b [5120x5120]",    5120,  5120, GGML_EXL3_CB_MUL24_INT8, f_wmma,    6u },
+        { "EXL3-I8 3b [17408x5120]",  17408,  5120, GGML_EXL3_CB_MUL24_INT8, f_wmma,    6u },
+        { "EXL3-I8 3b [5120x17408]",   5120, 17408, GGML_EXL3_CB_MUL24_INT8, f_wmma,    6u },
+        { "EXL3-I8 3b [5120x6144]",    5120,  6144, GGML_EXL3_CB_MUL24_INT8, f_wmma,    6u },
+        { "FITQ-t3 3b [5120x17408]",   5120, 17408, GGML_EXL3_CB_FITQ_SYAV,  f_fitq1k,  6u },
+        { "FITQ-t3 3b [17408x5120]",  17408,  5120, GGML_EXL3_CB_FITQ_SYAV,  f_fitq1k,  6u },
+        { "FITQ-t4 4b [5120x5120]",    5120,  5120, GGML_EXL3_CB_FITQ_SPLIT, f_fitq128, 8u },
+        { "EXL3-KFC 3.5b [5120x5120]", 5120,  5120, GGML_EXL3_CB_MUL1,       f_tc,      7u },
+    };
+    const int ns[] = { 1, 2, 4, 5, 8, 9, 14, 16, 32, 64 };
+    printf("%-28s", "Format");
+    for (int n : ns) printf("  N=%-4d", n);
+    printf("\n");
+    for (const auto & c : cfgs) {
+        const uint32_t M = c.M, K = c.K;
+        auto blob = build_exl3_blob(M, K, 1, c.cb, c.flags, {c.rx2}, 900u + c.rx2);
+        ggml_exl3_header hdr;
+        ggml_exl3_parse_header(blob.data(), blob.size(), &hdr);
+        printf("%-28s", c.name);
+        for (int n : ns) {
+            ggml_init_params ip = { 64u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_EXL3, K, M);
+            w->nb[0] = 1; w->nb[1] = 1; w->nb[2] = blob.size(); w->nb[3] = blob.size();
+            uint32_t meta[6] = { hdr.padded_rows, hdr.padded_cols,
+                (hdr.codebook & 0xFFu) | ((hdr.rate_x2 & 0xFFu) << 8) | ((hdr.flags & 0xFFFFu) << 16),
+                hdr.n_experts, hdr.rate_x2, (hdr.rate_x2 <= 10u) ? 1u : 0u };
+            memcpy(w->op_params, meta, sizeof(meta));
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
+            const int n_ops = (n >= 64) ? 4 : 16; // chain ops in 1 submit to eliminate WDDM fence latency!
+            std::vector<ggml_tensor *> dsts(n_ops);
+            for (int oi = 0; oi < n_ops; ++oi) dsts[oi] = ggml_mul_mat(ctx, w, x);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+            ggml_backend_tensor_set(w, blob.data(), 0, blob.size());
+            std::vector<float> hx((size_t) K * n, 0.125f);
+            ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            for (int oi = 0; oi < n_ops; ++oi) ggml_build_forward_expand(gf, dsts[oi]);
+            for (int wi = 0; wi < 3; ++wi) ggml_backend_graph_compute(gpu, gf);
+            const int iters = (n >= 64) ? 8 : 20;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int it = 0; it < iters; ++it) ggml_backend_graph_compute(gpu, gf);
+            auto t1 = std::chrono::high_resolution_clock::now();
+            double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / (iters * n_ops);
+            if (n <= 16) {
+                double gbs = ((double) blob.size() / 1e9) / (us * 1e-6);
+                printf(" %5.1fG", gbs);
+            } else {
+                double tops = (2.0 * (double) M * K * n / 1e12) / (us * 1e-6);
+                printf(" %5.2fT", tops);
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 4 && strcmp(argv[1], "--audit-gguf") == 0) {
         return audit_gguf_weights(argv[2], argv[3]);
+    }
+    if (argc == 2 && strcmp(argv[1], "--bench-fitq") == 0) {
+        ggml_backend_t gpu = ggml_backend_vk_init(0);
+        if (!gpu) return 1;
+        int rc = bench_fitq_vs_exl3(gpu);
+        ggml_backend_free(gpu);
+        return rc;
     }
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_t gpu = ggml_backend_vk_init(0);
@@ -664,6 +946,87 @@ int main(int argc, char ** argv) {
         ok &= det_ok;
         printf("[%s] Qwen4 MoE 256-exp N=512 determinism       max_abs=%.3e diffs=%zu/%zu\n",
             det_ok ? "PASS" : "FAIL", max_d, diff_cnt, r1.size());
+    }
+
+    // 7. FITQ v1.0 official §6.8 bit-exact conformance vectors (all 19 vectors + pad-bit rejection)
+    ok &= run_fitq_spec_vectors();
+
+    // 8. Native Vulkan FITQ (t2, t2p5, t3, t3p5, t4, t5, t6) dense CPU <-> Vulkan parity!
+    {
+        const uint32_t f_fitq = GGML_EXL3_FLAG_HAS_SUH | GGML_EXL3_FLAG_HAS_SVH | GGML_EXL3_FLAG_FITQ_ROW_SCALES;
+        for (uint32_t rx2 : {4u, 5u, 6u, 7u, 8u, 10u, 12u}) {
+            const uint32_t cb = (rx2 <= 6u) ? GGML_EXL3_CB_FITQ_SYAV : GGML_EXL3_CB_FITQ_SPLIT;
+            auto blob = build_exl3_blob(512, 512, 1, cb, f_fitq | ggml_exl3_make_rot_flags(128u, 128u), {rx2}, 700u + rx2);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "FITQ %s %.1fbpw [512x512]", (rx2 <= 6u) ? "SyAv " : "Split", 0.5 * rx2);
+            for (int n : {1, 5, 8, 9, 14, 16, 64, 128}) {
+                ok &= run_case(cpu, gpu, lbl, blob, 512, 512, 1, 0, n, 1, 1.5e-2f);
+            }
+        }
+        // Arbitrary rot_in in {1..4096} & rot_out in {1..128} (including Kronecker H_P (x) H_128 wide Hadamard!)
+        const uint32_t rot_cases[][4] = {
+            { 512u,  512u,    1u,   1u },
+            { 512u,  512u,   16u,  16u },
+            { 448u,  512u,   64u,  32u },
+            { 512u,  512u,  512u, 128u },
+            { 256u, 2048u, 2048u,  64u },
+            { 256u, 4096u, 4096u, 128u },
+        };
+        for (const auto & rc : rot_cases) {
+            const uint32_t rm = rc[0], rk = rc[1], rin = rc[2], rout = rc[3];
+            uint32_t flg = GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(rin, rout);
+            if (rin > 1u)  flg |= GGML_EXL3_FLAG_HAS_SUH;
+            if (rout > 1u) flg |= GGML_EXL3_FLAG_HAS_SVH;
+            auto b_sy = build_exl3_blob(rm, rk, 1, GGML_EXL3_CB_FITQ_SYAV,  flg, {6u}, 750u + rin + rout);
+            auto b_sp = build_exl3_blob(rm, rk, 1, GGML_EXL3_CB_FITQ_SPLIT, flg, {8u}, 780u + rin + rout);
+            char lbl1[64], lbl2[64];
+            snprintf(lbl1, sizeof(lbl1), "FITQ-t3 rot(%u,%u) [%ux%u]", rin, rout, rm, rk);
+            snprintf(lbl2, sizeof(lbl2), "FITQ-t4 rot(%u,%u) [%ux%u]", rin, rout, rm, rk);
+            for (int n : {1, 8, 16, 64}) {
+                ok &= run_case(cpu, gpu, lbl1, b_sy, rm, rk, 1, 0, n, 1, 1.5e-2f);
+                ok &= run_case(cpu, gpu, lbl2, b_sp, rm, rk, 1, 0, n, 1, 1.5e-2f);
+            }
+        }
+        // Mixed-code FITQ MoE (ALL 7 codes t2..t6 in ONE tensor + pure SyAv + wide rot_in=512 + FUSED GATE+UP+SwiGLU!)
+        std::vector<uint32_t> fitq_syav_mix = {4u, 5u, 6u, 5u, 6u, 4u, 6u, 5u};
+        std::vector<uint32_t> fitq_all7_mix = {4u, 5u, 6u, 7u, 8u, 10u, 12u, 6u};
+        const uint32_t f_moe_128 = f_fitq | GGML_EXL3_FLAG_PER_EXPERT_META | ggml_exl3_make_rot_flags(128u, 128u);
+        const uint32_t f_moe_512 = f_fitq | GGML_EXL3_FLAG_PER_EXPERT_META | ggml_exl3_make_rot_flags(512u, 128u);
+        auto b_fmoe_sy = build_exl3_blob(256,  512, 8, GGML_EXL3_CB_FITQ_SYAV,  f_moe_128, fitq_syav_mix, 801u);
+        auto b_fmoe_a7 = build_exl3_blob(256,  512, 8, GGML_EXL3_CB_FITQ_SPLIT, f_moe_512, fitq_all7_mix, 802u);
+        auto b_fmoe_g  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_FITQ_SYAV,  f_moe_512, fitq_syav_mix, 803u);
+        auto b_fmoe_u  = build_exl3_blob(512, 1024, 8, GGML_EXL3_CB_FITQ_SPLIT, f_moe_512, fitq_all7_mix, 804u);
+        for (int n : {1, 2, 5, 7, 8, 16, 32, 64}) {
+            ok &= run_case(cpu, gpu, "MoE FITQ-SyAv (rot128, s1=1)",    b_fmoe_sy, 256, 512, 8, 2, n, 1, 1.5e-2f);
+            ok &= run_case(cpu, gpu, "MoE FITQ-All7 (rot512, s1=4)",    b_fmoe_a7, 256, 512, 8, 2, n, 4, 1.5e-2f);
+        }
+        for (int n : {1, 2, 7, 16, 32, 64}) {
+            ok &= run_moe_gu_case(cpu, gpu, "MoE FITQ SyAv+Split FUSED GU", b_fmoe_g, b_fmoe_u, 512, 1024, 8, n, 2.5e-2f);
+        }
+        // FITQ GET_ROWS (packedrow-style unrotated embedding)
+        const uint32_t f_gr = GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(1u, 1u);
+        auto b_fgr_sy = build_exl3_blob(448, 512, 1, GGML_EXL3_CB_FITQ_SYAV,  f_gr, {6u}, 811u);
+        auto b_fgr_sp = build_exl3_blob(448, 512, 1, GGML_EXL3_CB_FITQ_SPLIT, f_gr, {8u}, 812u);
+        for (int r : {1, 16}) {
+            ok &= run_get_rows_case(cpu, gpu, "GET_ROWS FITQ-t3 [448x512]", b_fgr_sy, 448, 512, r, 2.0e-3f);
+            ok &= run_get_rows_case(cpu, gpu, "GET_ROWS FITQ-t4 [448x512]", b_fgr_sp, 448, 512, r, 2.0e-3f);
+        }
+
+        // 9. Dense Fused EXL3 / FITQ GATE + UP + SwiGLU (Qwen3.8-27B / Qwen3.5-4B hot path!)
+        const uint32_t f_fitq_shared = GGML_EXL3_FLAG_FITQ_ROW_SCALES | ggml_exl3_make_rot_flags(128u, 128u);
+        auto b_dgu_i8_g  = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_MUL24_INT8, f_wmma, {6u}, 901u);
+        auto b_dgu_i8_u  = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_MUL24_INT8, f_wmma, {6u}, 902u);
+        auto b_dgu_kfc_g = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_MUL1,       f_tc,   {7u}, 903u);
+        auto b_dgu_kfc_u = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_MUL1,       f_tc,   {7u}, 904u);
+        auto b_dgu_ft3_g = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_FITQ_SYAV,  f_fitq_shared, {6u}, 905u);
+        auto b_dgu_ft3_u = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_FITQ_SYAV,  f_fitq_shared, {6u}, 906u);
+        auto b_dgu_ft4_u = build_exl3_blob(2048, 512, 1, GGML_EXL3_CB_FITQ_SPLIT, f_fitq_shared, {8u}, 907u);
+        for (int n : {1, 2, 4, 5, 8, 14, 16}) {
+            ok &= run_dense_gu_case(cpu, gpu, "Dense EXL3-INT8 FUSED GU [2048x512]",   b_dgu_i8_g,  b_dgu_i8_u,  2048, 512, n, 2.0e-2f);
+            ok &= run_dense_gu_case(cpu, gpu, "Dense EXL3-KFC  FUSED GU [2048x512]",   b_dgu_kfc_g, b_dgu_kfc_u, 2048, 512, n, 2.0e-2f);
+            ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ-t3 shared_b FUSED GU",       b_dgu_ft3_g, b_dgu_ft3_u, 2048, 512, n, 2.5e-2f);
+            ok &= run_dense_gu_case(cpu, gpu, "Dense FITQ-t3+t4 mixed FUSED GU",       b_dgu_ft3_g, b_dgu_ft4_u, 2048, 512, n, 2.5e-2f);
+        }
     }
 
     ggml_backend_free(gpu);

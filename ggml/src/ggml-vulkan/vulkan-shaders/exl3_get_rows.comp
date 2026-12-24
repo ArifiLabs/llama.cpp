@@ -58,11 +58,12 @@ void main() {
     const uint row_u      = uint(row_i);
     const uint nb         = row_u >> 7;
     const uint r_loc      = row_u & 127u;
-    const bool do_had_in  = (h.flags & EXL3_FLAG_NO_HAD_IN) == 0u;
-    const bool do_had_out = (h.flags & EXL3_FLAG_NO_HAD_OUT) == 0u;
+    const uint rot_in     = exl3_rot_in(h.flags);
+    const uint rot_out    = exl3_rot_out(h.flags);
     const bool has_suh    = (h.flags & EXL3_FLAG_HAS_SUH) != 0u;
     const bool has_svh    = (h.flags & EXL3_FLAG_HAS_SVH) != 0u;
     const bool tile_wmma  = (h.flags & EXL3_FLAG_TILE_WMMA) != 0u;
+    const bool is_fitq    = (h.codebook == EXL3_CB_FITQ_SYAV || h.codebook == EXL3_CB_FITQ_SPLIT);
 
     uint exp_tr_u32, rate_x2;
     exl3_get_expert(h, 0u, exp_tr_u32, rate_x2);
@@ -74,17 +75,40 @@ void main() {
     const uint nt_idx = nb * 8u + tg;
     const uint rtb = exp_tr_u32 + nt_idx * kt * nwords;
 
-    const float sgn = do_had_out
-        ? (((bitCount(r_loc & tid) & 1) == 0) ? EXL3_HAD_SCALE : -EXL3_HAD_SCALE)
-        : ((tid == r_loc) ? 1.0 : 0.0);
+    float sgn = 0.0;
+    if (rot_out > 1u) {
+        uint mask_out = rot_out - 1u;
+        if ((tid & ~mask_out) == (r_loc & ~mask_out)) {
+            float sc_out = inversesqrt(float(rot_out));
+            sgn = ((bitCount((r_loc & mask_out) & (tid & mask_out)) & 1) == 0) ? sc_out : -sc_out;
+        }
+    } else {
+        sgn = (tid == r_loc) ? 1.0 : 0.0;
+    }
+    if ((h.flags & EXL3_FLAG_FITQ_ROW_SCALES) != 0u) {
+        sgn *= exl3_load_rscale(h, 0u, nb * 128u + tid);
+    }
 
     const uint tc0 = ((r & 7u) * 4u) * 8u + ((r >> 3) * 4u);
     const uint c_red = tid & 15u;
     const uint g_red = tid >> 4;
+    const float fbias = is_fitq ? fitq_i8_bias(rate_x2) : 0.0;
 
     for (uint kt_loc = 0u; kt_loc < 8u; ++kt_loc) {
         const uint tb = rtb + (b128 * 8u + kt_loc) * nwords;
-        if (tile_wmma) {
+        if (is_fitq) {
+            uint w0, w1, w2, w3;
+            fitq_row16_i8(tb, r, rate_x2, w0, w1, w2, w3);
+            float f0, f1, f2, f3;
+            fitq_unpack4_f32(w0, fbias, f0, f1, f2, f3);
+            sh_buf[tid][ 0] = f0 * sgn; sh_buf[tid][ 1] = f1 * sgn; sh_buf[tid][ 2] = f2 * sgn; sh_buf[tid][ 3] = f3 * sgn;
+            fitq_unpack4_f32(w1, fbias, f0, f1, f2, f3);
+            sh_buf[tid][ 4] = f0 * sgn; sh_buf[tid][ 5] = f1 * sgn; sh_buf[tid][ 6] = f2 * sgn; sh_buf[tid][ 7] = f3 * sgn;
+            fitq_unpack4_f32(w2, fbias, f0, f1, f2, f3);
+            sh_buf[tid][ 8] = f0 * sgn; sh_buf[tid][ 9] = f1 * sgn; sh_buf[tid][10] = f2 * sgn; sh_buf[tid][11] = f3 * sgn;
+            fitq_unpack4_f32(w3, fbias, f0, f1, f2, f3);
+            sh_buf[tid][12] = f0 * sgn; sh_buf[tid][13] = f1 * sgn; sh_buf[tid][14] = f2 * sgn; sh_buf[tid][15] = f3 * sgn;
+        } else if (tile_wmma) {
             const uint t_lo = r * 8u;
             const uint t_hi = 128u + r * 8u;
             [[unroll]] for (uint k = 0u; k < 8u; ++k) {
@@ -128,8 +152,8 @@ void main() {
         barrier();
     }
 
-    if (do_had_in) {
-        for (uint d = 1u; d < 128u; d <<= 1) {
+    if (rot_in > 1u) {
+        for (uint d = 1u; d < rot_in; d <<= 1) {
             float a = sh_had[tid];
             float b = sh_had[tid ^ d];
             barrier();
@@ -139,7 +163,7 @@ void main() {
     }
 
     if (col_g < p.cols) {
-        float v = sh_had[tid] * (do_had_in ? EXL3_HAD_SCALE : 1.0);
+        float v = sh_had[tid] * ((rot_in > 1u) ? inversesqrt(float(rot_in)) : 1.0);
         if (has_suh) {
             v *= exl3_load_fp16(h.suh_u32, col_g);
         }
