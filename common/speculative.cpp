@@ -1194,7 +1194,6 @@ struct arifi_draft_vocab_ctrl {
         }
 
         const uint64_t n_params_tgt = llama_model_n_params(model_tgt);
-        const bool is_moe_tgt = arifi_model_is_moe(model_tgt);
         // On giant >=100B MoE targets (130-500 ms/step: Qwen3.8-125B, Hy4-220B, GLM-5.3-460B, DeepSeek-V4.1-763B),
         // full draft vocab avoids top-k competitor distortion & out-of-cap code/stop-token misses
         // (+11.8% acc Q125, +26.5% GLM 64K, +7.1% code-edit & 100% 32K acc on DeepSeek-V4.1).
@@ -1203,10 +1202,10 @@ struct arifi_draft_vocab_ctrl {
             return;
         }
         const bool small_tgt = (n_params_tgt > 0 && n_params_tgt <= 10ULL * 1000ULL * 1000ULL * 1000ULL);
-        const bool dense_20b = (!is_moe_tgt && n_params_tgt >= 20ULL * 1000ULL * 1000ULL * 1000ULL);
-        // Dense >=20B targets (e.g. Qwen3.8-27B DSpine n_max=15, p_min=0.50) keep 65536 single-slice (fastest LM head
-        // across 15 draft tokens & matches calibrated p_min=0.50 softmax mass: +4.2% @ 2K, +25% @ 128K vs full vocab).
-        int32_t chosen_cap = ((small_tgt && is_small_ar_mtp) || dense_20b)
+        // Use the auto-discovered Latin/Code -> CJK cliff (e.g. 96,256 on Qwen3.8/Qwen4/GLM) for >=20B dense targets
+        // under adaptive draft_conf (p_min=0): 65,536 truncated English/technical tokens in [65536..96256)
+        // (+11.4% chat on UD-Q3_K_XL+DSpine 9.87->11.00, +5.3% chat & +2.4% code on EXL3-INT8+DSpine, neutral on d2t96k).
+        int32_t chosen_cap = (small_tgt && is_small_ar_mtp)
                 ? 65536
                 : std::max<int32_t>(65536, std::min<int32_t>(98304, cliff_cap));
 

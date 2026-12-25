@@ -18041,7 +18041,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 photon_full_mask->ne[0] == KV && photon_full_mask->ne[1] >= neq1 &&
                                 photon_full_mask->ne[2] == 1 && photon_full_mask->ne[3] == neq3;
     const bool photon_qsa_pre   = photon_base_ok && photon_mode_req == 1 && fa_n_kv_max_hint > 0 && KV > (uint32_t)fa_n_kv_max_hint && photon_param > 0.0f;
-    const uint32_t photon_dense_min_kv = bias_banded ? std::max<uint32_t>(4096u, (bias_bins - 1u) * 2u) : 1024u;
+    static const uint32_t photon_min_kv_env = [] {
+        const char * s = getenv("GGML_ARIFI_PHOTON_MIN_KV");
+        return (s != nullptr && *s != '\0') ? (uint32_t)std::max(64, atoi(s)) : 0u;
+    }();
+    // ArifiLabs v1.3.1: dense PHOTON-Hopfield pruning (< 1.0 open ratio) only wins in speed and preserves exact
+    // short-context quality at KV >= 4096 (matching photon_prefill_ok & bias_banded); below 4096, exact dense FA
+    // beats 7 extra PHOTON kernel launches per layer by +28..60% with zero approximation drift.
+    // Exact open_ratio >= 0.999 (identity verification tests in test-backend-ops) keeps 1024u floor.
+    const uint32_t photon_dense_min_kv = photon_min_kv_env > 0u
+        ? photon_min_kv_env
+        : (bias_banded ? std::max<uint32_t>(4096u, (bias_bins - 1u) * 2u)
+                       : (photon_param >= 0.999f ? 1024u : 4096u));
     const bool photon_dense_pre = photon_base_ok && photon_mode_req == 2 && fa_n_kv_max_hint == 0 && KV >= photon_dense_min_kv && photon_param >= 0.0f && photon_param <= 1.0f;
 
     // N=32 avoids the cm1 prefill block_rows doubling

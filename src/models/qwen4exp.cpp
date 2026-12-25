@@ -1576,8 +1576,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         const char * s = std::getenv("GGML_ARIFI_QSA_PHOTON_DECODE");
         return s != nullptr && s[0] == '1';
     }();
+    // ArifiLabs v1.3.1: never clamp QSA top-K below native indexer_top_k when the entire KV already fits inside
+    // native top-K (keeps exact zero-indexer want_prefix on <=2K prompts), and keep full native top-K on the final
+    // output-generating prompt chunk (n_outputs > 0) so cache_prompt=false matches cache_prompt=true quality & acc.
+    const bool exceeds_native_topk = (n_pool > 0) && ((n_pool - 1) > (hparams.indexer_top_k / kpool));
     const bool clamp_qsa_topk = (cparams.qsa_photon_topk > 0) &&
-                                ((n_tokens > 16 && n_outputs < n_tokens) || !cparams.qsa_photon || qsa_photon_decode_env);
+                                ((exceeds_native_topk && n_tokens > 16 && n_outputs == 0) || !cparams.qsa_photon || qsa_photon_decode_env);
     const uint32_t top_k_eff = clamp_qsa_topk
         ? std::max<uint32_t>(kpool, std::min<uint32_t>(hparams.indexer_top_k, (uint32_t) cparams.qsa_photon_topk))
         : hparams.indexer_top_k;
