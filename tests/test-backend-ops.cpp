@@ -5599,7 +5599,8 @@ struct test_dflash2_conv : public test_case {
 
 struct test_snake_fuse : public test_case {
     const ggml_type type;
-    const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
+    const std::array<int64_t, 4> ne;   // [ne0, ne1, ne2, ne3]
+    const int bcast_dim;               // 0: [ne0,1,1,1], 1: [1,ne1,1,1], 2: [1,1,ne2,1], 3: [1,1,1,1]
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5620,24 +5621,29 @@ struct test_snake_fuse : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, bcast_dim);
     }
 
     test_snake_fuse(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {256, 192, 1, 1})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {256, 192, 1, 1},
+            int bcast_dim = 1)
+        : type(type), ne(ne), bcast_dim(bcast_dim) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         ggml_set_name(x, "x");
 
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        std::array<int64_t, 4> bne = {1, 1, 1, 1};
+        if (bcast_dim >= 0 && bcast_dim <= 2) {
+            bne[bcast_dim] = ne[bcast_dim];
+        }
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, bne[0], bne[1], bne[2], bne[3]);
         ggml_set_name(a, "a");
 
-        ggml_tensor * inv_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        ggml_tensor * inv_b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, bne[0], bne[1], bne[2], bne[3]);
         ggml_set_name(inv_b, "inv_b");
 
-        // exact 5-op chain that BigVGAN / Vocos frontends emit
+        // exact 5-op chain that BigVGAN / Vocos / ACE-Music frontends emit
         ggml_tensor * ax     = ggml_mul(ctx, x, a);
         ggml_tensor * sin_ax = ggml_sin(ctx, ax);
         ggml_tensor * sin_sq = ggml_sqr(ctx, sin_ax);
@@ -11318,6 +11324,67 @@ struct test_conv_2d_bias : public test_case {
     }
 };
 
+// ArifiLabs RQ-24: Large-N CoopMat1 MUL_MAT + bias/residual ADD(+ADD) epilogue fusion
+struct test_mul_mat_add_large_n : public test_case {
+    const ggml_type type_a;
+    const int64_t M, N, K, batch;
+    const int mode; // 0: bias, 1: res, 2: bias+res, 3: res+bias, 4: bias+res_inplace, 5: bias+res->rms_norm
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ADD_LARGE_N";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, M, N, K, batch, mode);
+    }
+
+    test_mul_mat_add_large_n(ggml_type type_a, int64_t M, int64_t N, int64_t K, int64_t batch = 1, int mode = 0)
+        : type_a(type_a), M(M), N(N), K(K), batch(batch), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, K, M, batch);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, N, batch);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_tensor * cur = ggml_mul_mat(ctx, a, b);
+        if (mode == 0) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, M);
+            ggml_set_name(bias, "bias");
+            cur = ggml_add(ctx, cur, bias);
+        } else if (mode == 1) {
+            ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, M, N, batch);
+            ggml_set_name(res, "res");
+            cur = ggml_add(ctx, cur, res);
+        } else if (mode == 2 || mode == 4 || mode == 5) {
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, M);
+            ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, M, N, batch);
+            ggml_set_name(bias, "bias");
+            ggml_set_name(res, "res");
+            cur = ggml_add(ctx, cur, bias);
+            cur = (mode == 4) ? ggml_add_inplace(ctx, res, cur) : ggml_add(ctx, cur, res);
+            if (mode == 5) {
+                cur = ggml_rms_norm(ctx, cur, 1e-5f);
+            }
+        } else if (mode == 3) {
+            ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, M, N, batch);
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, M);
+            ggml_set_name(res, "res");
+            ggml_set_name(bias, "bias");
+            cur = ggml_add(ctx, cur, res);
+            cur = ggml_add(ctx, cur, bias);
+        }
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+
+    double max_nmse_err() override {
+        return ggml_is_quantized(type_a) ? 2e-3 : 5e-4;
+    }
+};
+
 // ArifiLabs T1-37 #3: Fused NORM -> MUL -> ADD (AdaLN-Zero)
 struct test_norm_affine : public test_case {
     const std::array<int64_t, 4> ne;
@@ -13945,10 +14012,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {1025,  13, 1, 1}));   // large prime, grid-stride
         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
-        // higher-rank shapes: matcher must reject fusion, fallback to naive chain
-        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
-        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
-        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
+        // higher-rank shapes: generalized 1-axis Snake2D fusion
+        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1, dim-1
+        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1, dim-1
+        test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1, dim-1
+        // ArifiLabs RQ-24: dim-0 (ACE-Music [F, T, C, 1]), dim-2, scalar, and equal-shape [F, 1, 1, 1]
+        test_cases.emplace_back(new test_snake_fuse(type, { 128,  37, 16, 1}, 0)); // ACE-Music dim-0
+        test_cases.emplace_back(new test_snake_fuse(type, {  65,  19,  3, 2}, 0)); // non-pow2 dim-0 4D
+        test_cases.emplace_back(new test_snake_fuse(type, { 128,   1,  1, 1}, 0)); // equal-shape [F,1,1,1]
+        test_cases.emplace_back(new test_snake_fuse(type, {  17,  13,  8, 2}, 2)); // dim-2 broadcast
+        test_cases.emplace_back(new test_snake_fuse(type, {  33,  17,  2, 1}, 3)); // scalar broadcast
     }
 
     // the fused op chains of the Inkling 2 graph
@@ -15345,6 +15418,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 1, 1, 64, 128,  16, 32, 1, 1, 1, 0, 0));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 64,  16, 16, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 2, 2, 32,  64,  16, 16, 1, 2, 2, 0, 0, 1, 1, true));
+    // ArifiLabs RQ-24: small-Cout halo-tiled CONV_2D[_ADD] (OC=1..8, incl. ACE-Music 7x7 M=2 head)
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 7, 7, 128, 2, 67, 43, 1, 1, 1, 3, 3));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 7, 7, 128, 2, 67, 43, 1, 1, 1, 3, 3));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 7, 7,  17, 1, 35, 19, 2, 1, 1, 3, 3));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 5, 5,  33, 4, 41,  6, 1, 1, 1, 2, 2)); // OH <= 8 tile
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 7, 7,  16, 8, 259, 1, 1, 1, 1, 3, 3)); // 1D OH == 1 tile
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 3, 3,   3, 8,  11, 25, 2, 1, 1, 1, 1)); // narrow OW <= 16, small IC
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 1, 1,  64, 2,  37, 29, 1, 1, 1, 0, 0)); // 1x1 small-Cout
+
+    // ArifiLabs RQ-24: Large-N CoopMat1 MUL_MAT + bias/residual ADD(+ADD) epilogue parity
+    for (int m : {0, 1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_F16,   192, 131, 256, 1, m));
+        test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q8_0,  192, 131, 256, 1, m));
+        test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q4_K,  192, 131, 256, 1, m));
+    }
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_F32,    261,  67, 128, 1, 2));
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q6_K,   256, 144, 256, 1, 2));
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_IQ4_NL, 256, 128, 256, 1, 0));
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_MXFP4,  256, 128, 256, 1, 2));
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_F16,    128,  96, 128, 2, 2)); // batched full+bias
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q8_0,   128,  96, 128, 2, 4)); // batched in-place residual
 
     // ArifiLabs T1-37 #3: Fused NORM -> MUL -> ADD (AdaLN-Zero) parity
     test_cases.emplace_back(new test_norm_affine({384, 64, 8, 1},  {384, 1, 1, 1},  {384, 1, 1, 1},  1e-5f, true,  true));
@@ -17901,6 +17995,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3,  64,  64, 255, 1024, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 3, 3, 128, 128, 128,  512, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 1, 1,  64,  64, 255, 1024, 1, 1, 1, 0, 0));
+    // ArifiLabs RQ-24 perf cases: ACE-Music 7x7 M=2 head, MOSS-SFX DiT bias, DeFormer-S bias+residual
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F32, 7, 7, 128, 2, 1024, 1000, 1, 1, 1, 3, 3));
+    test_cases.emplace_back(new test_conv_2d_bias(GGML_TYPE_F16, 7, 7, 128, 2, 1024, 1000, 1, 1, 1, 3, 3));
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_F16,  8960, 3000, 1536, 1, 0)); // MOSS-SFX F16 bias
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q8_0, 8960, 3000, 1536, 1, 0)); // MOSS-SFX Q8_0 bias
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q4_K, 4608, 3000, 1536, 1, 0)); // MOSS-SFX Q4_K bias
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_F16,  1536, 30624, 1536, 1, 2)); // DeFormer-S F16 bias+res
+    test_cases.emplace_back(new test_mul_mat_add_large_n(GGML_TYPE_Q8_0, 1536, 30624, 1536, 1, 2)); // DeFormer-S Q8_0 bias+res
     // ArifiLabs T1-37 #3 perf cases: Overtone 48 kHz AdaLN-Zero (NORM+MUL+ADD) & Gated Residual (MUL+ADD) on [384, 255, 68, 1]
     test_cases.emplace_back(new test_norm_affine({384, 255, 68, 1}, {384, 1, 1, 1},  {384, 1, 1, 1},  1e-5f, true, true));
     test_cases.emplace_back(new test_norm_affine({384, 255, 68, 1}, {384, 1, 68, 1}, {384, 1, 68, 1}, 1e-5f, true, true));
@@ -18187,6 +18289,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
+    // ACE-Music 48 kHz dim-0 Snake2D perf case
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {128, 1024, 32, 1}, 0));
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16416, 1, 128, {8,  1}, {4, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 1, 16416, {8,  1}, {4, 1}, {0, 1, 2, 3}, 2*16416));

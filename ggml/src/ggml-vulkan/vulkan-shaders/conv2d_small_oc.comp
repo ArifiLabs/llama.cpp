@@ -1,0 +1,176 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#ifdef FLOAT16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+// ArifiLabs RQ-24: Halo-tiled FP32-FMA CONV_2D[_ADD] for small output channel counts (1 <= OC <= 8).
+// Eliminates 97-98% wasted BS_K=64/128 GEMM padding and KW*KH DRAM re-reads on large-kernel heads
+// (e.g. ACE-Music 7x7 M=2, IC=128, 1024x1000). 100% portable (no coopmat required).
+
+layout(binding = 0) readonly  buffer A    { A_TYPE knl_data[];  };
+layout(binding = 1) readonly  buffer B    { float  src_data[];  };
+layout(binding = 2) writeonly buffer D    { float  dst_data[];  };
+layout(binding = 3) readonly  buffer Bias { float  bias_data[]; };
+
+#include "conv2d_push_constants.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1)  const uint TX      = 16;
+layout(constant_id = 2)  const uint TY      = 8;
+layout(constant_id = 3)  const uint PX_X    = 2;  // 1 or 2
+layout(constant_id = 4)  const uint PX_Y    = 2;  // 1 or 2
+layout(constant_id = 5)  const uint OC_TILE = 2;  // exact OC (1..8)
+layout(constant_id = 6)  const uint BS_C    = 4;  // 1, 2, or 4
+layout(constant_id = 7)  const uint KW      = 7;
+layout(constant_id = 8)  const uint KH      = 7;
+layout(constant_id = 9)  const uint PAD_W   = 3;
+layout(constant_id = 10) const uint PAD_H   = 3;
+
+const uint WG_SIZE    = TX * TY;
+const uint TILE_W     = TX * PX_X;
+const uint TILE_H     = TY * PX_Y;
+const uint HALO_W     = TILE_W + KW - 1u;
+const uint HALO_H     = TILE_H + KH - 1u;
+// Odd row pitch when PX_X == 2 puts even rows on even LDS banks and odd rows on odd banks (0 conflicts on wave32).
+const uint HALO_W_PAD = (PX_X == 2u) ? (HALO_W | 1u) : ((HALO_W % 32u == 0u) ? (HALO_W + 16u) : HALO_W);
+const uint HALO_PLANE = HALO_H * HALO_W_PAD;
+const uint TAPS       = KW * KH;
+const uint W_SLICE    = BS_C * OC_TILE * TAPS;
+
+shared float sh_in[BS_C * HALO_PLANE];
+shared float sh_w[W_SLICE];
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint tx    = tid % TX;
+    const uint ty    = tid / TX;
+    const uint ow0   = gl_WorkGroupID.x * TILE_W;
+    const uint oh0   = gl_WorkGroupID.y * TILE_H;
+    const uint batch = gl_WorkGroupID.z;
+
+    if (batch >= p.N || ow0 >= p.OW || oh0 >= p.OH) {
+        return;
+    }
+
+    float acc00[OC_TILE];
+    float acc01[OC_TILE];
+    float acc10[OC_TILE];
+    float acc11[OC_TILE];
+
+    [[unroll]] for (uint oc = 0u; oc < OC_TILE; ++oc) {
+        const float b = (p.has_bias != 0u && oc < p.OC) ? bias_data[p.bias_offset + oc] : 0.0f;
+        acc00[oc] = b;
+        if (PX_X == 2u) { acc01[oc] = b; }
+        if (PX_Y == 2u) { acc10[oc] = b; }
+        if (PX_Y == 2u && PX_X == 2u) { acc11[oc] = b; }
+    }
+
+    const uint HALO_TOTAL = BS_C * HALO_H * HALO_W;
+    const uint src_batch  = p.src_offset + batch * p.nb13;
+
+    for (uint c0 = 0u; c0 < p.IC; c0 += BS_C) {
+        // Cooperatively load filter slice [BS_C, KH, KW, OC_TILE] into LDS
+        for (uint i = tid; i < W_SLICE; i += WG_SIZE) {
+            const uint oc = i % OC_TILE;
+            const uint t0 = i / OC_TILE;
+            const uint kw = t0 % KW;
+            const uint t1 = t0 / KW;
+            const uint kh = t1 % KH;
+            const uint cl = t1 / KH;
+            const uint c  = c0 + cl;
+            float wv = 0.0f;
+            if (c < p.IC && oc < p.OC) {
+                wv = float(knl_data[p.knl_offset + oc * p.nb03 + c * p.nb02 + kh * p.nb01 + kw]);
+            }
+            sh_w[i] = wv;
+        }
+
+        // Cooperatively load halo-padded input tile [BS_C, HALO_H, HALO_W] into LDS (100% coalesced along hx)
+        for (uint i = tid; i < HALO_TOTAL; i += WG_SIZE) {
+            const uint hx = i % HALO_W;
+            const uint t0 = i / HALO_W;
+            const uint hy = t0 % HALO_H;
+            const uint cl = t0 / HALO_H;
+            const uint c  = c0 + cl;
+            const int  iw = int(ow0) + int(hx) - int(PAD_W);
+            const int  ih = int(oh0) + int(hy) - int(PAD_H);
+            float v = 0.0f;
+            if (c < p.IC && uint(iw) < p.IW && uint(ih) < p.IH) {
+                v = src_data[src_batch + c * p.nb12 + uint(ih) * p.nb11 + uint(iw)];
+            }
+            sh_in[cl * HALO_PLANE + hy * HALO_W_PAD + hx] = v;
+        }
+
+        barrier();
+
+        for (uint cl = 0u; cl < BS_C; ++cl) {
+            const uint c_base = cl * HALO_PLANE;
+            for (uint kh = 0u; kh < KH; ++kh) {
+                const uint row_base0 = c_base + (ty + kh) * HALO_W_PAD + tx * PX_X;
+                const uint row_base1 = (PX_Y == 2u) ? (c_base + (ty + TY + kh) * HALO_W_PAD + tx * PX_X) : 0u;
+                float r0_0 = sh_in[row_base0];
+                float r0_1 = (PX_X == 2u) ? sh_in[row_base0 + 1u] : 0.0f;
+                float r1_0 = (PX_Y == 2u) ? sh_in[row_base1] : 0.0f;
+                float r1_1 = (PX_Y == 2u && PX_X == 2u) ? sh_in[row_base1 + 1u] : 0.0f;
+
+                for (uint kw = 0u; kw < KW; ++kw) {
+                    if (kw > 0u) {
+                        if (PX_X == 2u) {
+                            r0_0 = r0_1;
+                            r0_1 = sh_in[row_base0 + kw + 1u];
+                            if (PX_Y == 2u) {
+                                r1_0 = r1_1;
+                                r1_1 = sh_in[row_base1 + kw + 1u];
+                            }
+                        } else {
+                            r0_0 = sh_in[row_base0 + kw];
+                            if (PX_Y == 2u) {
+                                r1_0 = sh_in[row_base1 + kw];
+                            }
+                        }
+                    }
+
+                    const uint w_base = ((cl * KH + kh) * KW + kw) * OC_TILE;
+                    [[unroll]] for (uint oc = 0u; oc < OC_TILE; ++oc) {
+                        const float w = sh_w[w_base + oc];
+                        acc00[oc] = fma(w, r0_0, acc00[oc]);
+                        if (PX_X == 2u) {
+                            acc01[oc] = fma(w, r0_1, acc01[oc]);
+                        }
+                        if (PX_Y == 2u) {
+                            acc10[oc] = fma(w, r1_0, acc10[oc]);
+                            if (PX_X == 2u) {
+                                acc11[oc] = fma(w, r1_1, acc11[oc]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    const uint oy0 = oh0 + ty;
+    const uint oy1 = oh0 + ty + TY;
+    const uint ox0 = ow0 + tx * PX_X;
+    const uint ox1 = ox0 + 1u;
+    const uint dst_batch = p.dst_offset + batch * p.nb3;
+
+    [[unroll]] for (uint oc = 0u; oc < OC_TILE; ++oc) {
+        if (oc < p.OC) {
+            const uint dst_c = dst_batch + oc * p.nb2;
+            if (oy0 < p.OH) {
+                if (ox0 < p.OW) { dst_data[dst_c + oy0 * p.nb1 + ox0] = acc00[oc]; }
+                if (PX_X == 2u && ox1 < p.OW) { dst_data[dst_c + oy0 * p.nb1 + ox1] = acc01[oc]; }
+            }
+            if (PX_Y == 2u && oy1 < p.OH) {
+                if (ox0 < p.OW) { dst_data[dst_c + oy1 * p.nb1 + ox0] = acc10[oc]; }
+                if (PX_X == 2u && ox1 < p.OW) { dst_data[dst_c + oy1 * p.nb1 + ox1] = acc11[oc]; }
+            }
+        }
+    }
+}

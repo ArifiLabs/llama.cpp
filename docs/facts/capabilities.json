@@ -160,6 +160,34 @@
       ]
     },
     {
+      "id": "vulkan-voice-studio-hotspots",
+      "area": "L2 Vulkan Compute Kernels (SisLlama Voice/Studio)",
+      "user_promise": "Accelerate voice, music, and diffusion audio pipelines on Vulkan with generalized 1-axis/dim-0 Snake2D fusion, portable small-Cout (1..8) halo-tiled CONV_2D[_ADD], and large-N CoopMat1 MUL_MAT + bias/residual ADD(+ADD) epilogue fusion at exact 0.0000 LLM PPL parity.",
+      "requirements": {
+        "snake_axes": ["dim0", "dim1", "dim2", "scalar"],
+        "conv2d_small_oc_max_oc": 8,
+        "mm_add_large_n_preserves_add_rms_norm": true,
+        "ppl_parity_delta": 0.0
+      },
+      "owner_files": [
+        "ggml/src/ggml-vulkan/vulkan-shaders/snake.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/conv2d_small_oc.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp",
+        "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+        "tests/test-backend-ops.cpp"
+      ],
+      "checks": [
+        {
+          "mode": "quick",
+          "kind": "bin",
+          "target": "test-backend-ops",
+          "args": ["test", "-b", "Vulkan0", "-o", "SNAKE_FUSE,CONV_2D_BIAS,MUL_MAT_ADD_LARGE_N"],
+          "expect_regex": "Backend Vulkan0: OK"
+        }
+      ]
+    },
+    {
       "id": "speculative-adaptive-ocyroe-sam",
       "area": "L4 Speculative Decoding",
       "user_promise": "Accelerate decode losslessly across DFlash2, D-MTP, 0-KV DFly2, DSpark, DSpine, SoloSpec, Ocyroe 2-branch trees, and 1M lazy SAM suffix matching with tile-cliff-aware adaptive n_max.",

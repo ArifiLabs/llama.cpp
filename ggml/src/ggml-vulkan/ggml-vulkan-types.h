@@ -304,10 +304,11 @@ struct vk_matmul_pipeline_key {
     bool stream_k = false;
     bool fused_gu = false;
     bool fused_hc_pre = false;
+    bool fused_add = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, fused_gu, fused_hc_pre)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.fused_gu, o.fused_hc_pre);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, fused_gu, fused_hc_pre, fused_add)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.fused_gu, o.fused_hc_pre, o.fused_add);
     }
 };
 
@@ -503,6 +504,8 @@ struct vk_xe_fa_pipeline_state {
 
 // See vk_conv_halo_params::key() for the order of the specialization values.
 typedef std::array<uint32_t, 12> vk_conv_halo_key;
+// { tx, ty, px_x, px_y, oc_tile, bs_c, kw, kh, pad_w, pad_h }
+typedef std::array<uint32_t, 10> vk_conv_small_oc_key;
 
 struct vk_conv2d_pipeline_state {
     vk_conv2d_pipeline_state(uint32_t s0, uint32_t s1, uint32_t p0, uint32_t p1, uint32_t d0, uint32_t d1, uint32_t KW, uint32_t KH, uint32_t aligned, uint32_t split_k)
@@ -1442,6 +1445,8 @@ struct vk_device_struct {
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv2d_halo_f16_f32;
     std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv3d_halo_f16_f32;
+    std::map<vk_conv_small_oc_key, vk_pipeline> pipeline_conv2d_small_oc_f32;
+    std::map<vk_conv_small_oc_key, vk_pipeline> pipeline_conv2d_small_oc_f16_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
@@ -1994,6 +1999,7 @@ struct ggml_backend_vk_context {
     bool fused_gate_up_swiglu_cm1 {};
     bool fused_gate_up_swiglu_wmma {};
     bool fused_mm_hc_pre_gated {};
+    bool fused_mm_add {};
     bool fused_group_norm {};
     bool fused_conv2d_bias {};
     const ggml_tensor * fused_conv2d_node {};

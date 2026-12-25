@@ -145,6 +145,9 @@ layout (binding = 3) readonly buffer AUp_PACKED32 {A_TYPE_PACKED32 data_a_up_pac
 layout (binding = 4) readonly buffer WS {float data_ws[];};
 layout (binding = 5) readonly buffer WS_UP {float data_ws_up[];};
 #endif
+#elif defined(ARIFI_MM_FUSE_ADD)
+layout (binding = 3) readonly buffer ADD0 {float data_add0[];};
+layout (binding = 4) readonly buffer ADD1 {float data_add1[];};
 #else
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
@@ -209,6 +212,7 @@ layout (push_constant) uniform parameter
     uint div_Ls1;
     uint weight_scale_mode;
     float glu_limit;
+    uint add_flags;
 #endif
 } p;
 
@@ -266,7 +270,11 @@ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
 #ifdef COOPMAT
+#ifdef ARIFI_MM_FUSE_ADD
+shared D_TYPE coopmat_stage[TM * TN * NUM_WARPS];
+#else
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
+#endif
 #endif
 
 #if defined(DATA_A_PTQ1_0)
@@ -644,7 +652,7 @@ void main() {
             }
         }
     }
-#elif defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+#elif (defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)) && !defined(ARIFI_MM_FUSE_ADD)
     if (p.weight_scale_mode == 1u
 #ifdef MUL_MAT_ID
         || p.weight_scale_mode == 2u
@@ -711,6 +719,80 @@ void main() {
         }
     }
 #else
+#ifdef ARIFI_MM_FUSE_ADD
+    const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        const uint add_row_g = dr + cm_row * TM + store_r;
+        const bool row_in_bounds = dr + (cm_row + 1) * TM <= p.M;
+        float row_bias0 = 0.0f;
+        float row_bias1 = 0.0f;
+        if (add_row_g < p.M) {
+            if ((p.add_flags & 1u) != 0u) {
+                row_bias0 = data_add0[add_row_g];
+            }
+            if ((p.add_flags & 4u) != 0u) {
+                row_bias1 = data_add1[add_row_g];
+            }
+        }
+        // Broadcast 16-element bias once per cm_row into a single coopmat register so the cm_col loop
+        // runs 100% direct hardware coopMatLoad/coopMatStore with minimum VGPR pressure.
+        const bool has_bias = (p.add_flags & 5u) != 0u;
+        const float combined_bias = ((p.add_flags & 5u) == 5u)
+            ? (row_bias0 + row_bias1)
+            : (((p.add_flags & 1u) != 0u) ? row_bias0 : row_bias1);
+        coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_bias;
+        if (is_aligned && row_in_bounds && has_bias) {
+            [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+                coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r] = D_TYPE(combined_bias);
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            coopMatLoad(cm_bias, coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            const bool is_in_bounds = row_in_bounds && dc + (cm_col + 1) * TN <= p.N;
+            if (is_aligned && is_in_bounds) {
+                const uint base_d = offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM;
+                coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype =
+                    coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
+                if ((p.add_flags & 1u) != 0u) {
+                    cm_dtype += cm_bias;
+                }
+                if ((p.add_flags & 2u) != 0u) {
+                    coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_r;
+                    coopMatLoad(cm_r, data_add0, base_d, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+                    cm_dtype += cm_r;
+                }
+                if ((p.add_flags & 5u) == 4u) {
+                    cm_dtype += cm_bias;
+                }
+                if ((p.add_flags & 8u) != 0u) {
+                    coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_r;
+                    coopMatLoad(cm_r, data_add1, base_d, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+                    cm_dtype += cm_r;
+                }
+                coopMatStore(cm_dtype, data_d, base_d, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+            } else if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
+                coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype =
+                    coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
+                coopMatStore(cm_dtype, coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+                    if (dr + cm_row * TM + store_r < p.M && dc + cm_col * TN + col + store_c < p.N) {
+                        const uint out_idx = offsets + (dc + cm_col * TN + col + store_c) * p.stride_d + dr + cm_row * TM + store_r;
+                        float val = float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                        if ((p.add_flags & 1u) != 0u) { val += row_bias0; }
+                        if ((p.add_flags & 2u) != 0u) { val += data_add0[out_idx]; }
+                        if ((p.add_flags & 4u) != 0u) { val += row_bias1; }
+                        if ((p.add_flags & 8u) != 0u) { val += data_add1[out_idx]; }
+                        data_d[out_idx] = D_TYPE(val);
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+    }
+#else
     [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
         [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
             coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> cm_dtype = coopmat<D_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(sums[cm_col * cms_per_row + cm_row]);
@@ -772,6 +854,7 @@ void main() {
             }
         }
     }
+#endif // ARIFI_MM_FUSE_ADD
 #endif // MUL_MAT_ID
 #else
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
@@ -810,17 +893,20 @@ void main() {
 #else
                     if (stream_k) {
                         const uint scratch_offset = group_idx * BM * BN + (dc_warp + cc - ic * BN) * BM + dr_warp + 2 * cr - ir * BM;
+#ifndef ARIFI_MM_FUSE_ADD
                         if (stream_k_store_scratch) {
                             data_s[scratch_offset] = D_TYPE(sums[sums_idx].x);
                             data_s[scratch_offset + 1] = D_TYPE(sums[sums_idx].y);
-                        } else {
+                        } else
+#endif
+                        {
                             data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
                             data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
                         }
                     } else {
                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
                             float vx = float(sums[sums_idx].x);
-#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+#if (defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)) && !defined(ARIFI_MM_FUSE_ADD)
                             if (p.weight_scale_mode == 2u) {
                                 vx *= data_ws[dr_warp + 2 * cr];
                             }
@@ -829,7 +915,7 @@ void main() {
                         }
                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
                             float vy = float(sums[sums_idx].y);
-#if defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)
+#if (defined(DATA_A_NVFP4) || defined(DATA_A_F8_E4M3)) && !defined(ARIFI_MM_FUSE_ADD)
                             if (p.weight_scale_mode == 2u) {
                                 vy *= data_ws[dr_warp + 2 * cr + 1];
                             }

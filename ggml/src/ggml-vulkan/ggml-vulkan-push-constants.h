@@ -26,6 +26,7 @@ struct vk_mat_mat_push_constants {
     uint32_t div_Ls1;
     uint32_t weight_scale_mode;
     float    glu_limit = 0.0f;
+    uint32_t add_flags = 0u;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -829,8 +830,18 @@ struct vk_op_conv_transpose_1d_push_constants {
 };
 
 struct vk_op_snake_push_constants {
+    uint32_t ne;
     uint32_t ne0;
     uint32_t ne1;
+    uint32_t ne2;
+    uint32_t b_dim; // 0: [ne0,1,1,1], 1: [1,ne1,1,1], 2: [1,1,ne2,1], 3: [1,1,1,1]
+    uint32_t ne0_mp; uint32_t ne0_L;
+    uint32_t ne1_mp; uint32_t ne1_L;
+    uint32_t ne2_mp; uint32_t ne2_L;
+    uint32_t x_off;
+    uint32_t a_off;
+    uint32_t b_off;
+    uint32_t d_off;
 };
 
 struct vk_op_moe_weighted_sum_push_constants {

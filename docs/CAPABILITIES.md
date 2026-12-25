@@ -5,7 +5,7 @@
 
 - **Branch:** `v1.3.1-dev`
 - **License:** `MITNC-1.0 (ArifiLabs additions) over upstream MIT`
-- **Total Verified Capabilities:** `10`
+- **Total Verified Capabilities:** `11`
 
 | ID | Area | User Promise | Owner Files | Automated Checks |
 |---|---|---|---|---|
@@ -14,6 +14,7 @@
 | `df11-lossless-bf16-ple-simd` | L1 Compression & SIMD | Decode lossless DF11 BF16 PLE tables with 0 bit error across scalar, AVX2, AVX-512 (split-TU on MSVC/GCC), and ARM64 NEON plus 3-slot async lookahead. | `src/llama-df11.h`, `src/arifi/df11_simd.h`, `src/arifi/df11_simd_avx2.cpp`, `src/arifi/df11_simd_avx512.cpp` (+1) | `test-df11` (quick) |
 | `portable-cpu-variants-and-simd` | L2/L6 Portability & CPU SIMD | Ship portable multi-variant CPU plugins (GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS with OSXSAVE/XCR0 gating) plus AVX-512 ZMM Q5_0/Q8_0/Q4_K vec_dot, ARM64 NEON quantize_row_q8_K, and SIMD GroupNorm/IM2COL/Conv2D. | `ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp`, `ggml/src/ggml-cpu/arch/x86/quants.c`, `ggml/src/ggml-cpu/arch/arm/quants.c`, `ggml/src/ggml-cpu/ops.cpp` (+2) | `test-backend-ops` (quick), `test-backend-ops` (full), `test-backend-ops` (full) |
 | `vulkan-cross-vendor-and-device-lost` | L2/L6 Vulkan Reliability | Scope RDNA3/4-specific Vulkan heuristics to AMD vendor ID (leaving Intel Arc/NVIDIA clean) and return GGML_STATUS_FAILED cleanly on VK_ERROR_DEVICE_LOST without SIGSEGV. | `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | `test-backend-ops` (full) |
+| `vulkan-voice-studio-hotspots` | L2 Vulkan Compute Kernels (SisLlama Voice/Studio) | Accelerate voice, music, and diffusion audio pipelines on Vulkan with generalized 1-axis/dim-0 Snake2D fusion, portable small-Cout (1..8) halo-tiled CONV_2D[_ADD], and large-N CoopMat1 MUL_MAT + bias/residual ADD(+ADD) epilogue fusion at exact 0.0000 LLM PPL parity. | `ggml/src/ggml-vulkan/vulkan-shaders/snake.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/conv2d_small_oc.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp` (+2) | `test-backend-ops` (quick) |
 | `speculative-adaptive-ocyroe-sam` | L4 Speculative Decoding | Accelerate decode losslessly across DFlash2, D-MTP, 0-KV DFly2, DSpark, DSpine, SoloSpec, Ocyroe 2-branch trees, and 1M lazy SAM suffix matching with tile-cliff-aware adaptive n_max. | `common/speculative.cpp`, `common/speculative-adaptive.h`, `common/arifi-sam.h`, `src/models/dflash2.cpp` (+3) | `test-speculative-adaptive` (quick), `test-backend-ops` (quick), `test-backend-ops` (quick) |
 | `nested-moe-and-nvme-pool` | L3 Memory & Offload | Stream 220B-763B MoEs off NVMe with SLRU + async L+1 lookahead + 1536 MiB WDDM host-RAM floor, slice prefix experts zero-copy via --max-experts, and apply shape-matched --slim-trunk quantized overlays without re-writing MoE experts. | `src/llama-moe-pool.cpp`, `src/llama-moe-pool.h`, `src/llama-model-loader.cpp`, `common/arg.cpp` (+1) | `llama-server` (quick), `llama-server` (quick), `llama-server` (quick) |
 | `nvme-kv-rs-checkpoints-and-akvc` | L3/L5 Persistent NVMe KV & Recurrent State | Persist full KV + recurrent-state (GDN/Mamba) + speculative checkpoints to NVMe via crash-safe async FIFO --cache-disk-dir (.akvc) and 5-second llama_state_seq_save_file/load_file checkpoints (scripts/kv_checkpoint_bench.py + abba_bench.py --ckpt) so 32K-1M benches and multi-turn agents never re-prefill from scratch. | `tools/server/server-context.cpp`, `src/llama-context.cpp`, `common/arg.cpp` | `llama-server` (quick) |
@@ -46,6 +47,11 @@
 - **Promise:** Scope RDNA3/4-specific Vulkan heuristics to AMD vendor ID (leaving Intel Arc/NVIDIA clean) and return GGML_STATUS_FAILED cleanly on VK_ERROR_DEVICE_LOST without SIGSEGV.
 - **Requirements:** `{"amd_vendor_scoped_defaults": ["mmvq_a_hoist", "cm1_int_min_n", "MMID_BN32", "MMID_L_BS256", "moe_packed_effective_maxn"], "device_lost_no_segfault": true, "zero_driver_bug_workarounds": true}`
 - **Owner files:** `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/ggml-vulkan-types.h`
+
+### `vulkan-voice-studio-hotspots` (L2 Vulkan Compute Kernels (SisLlama Voice/Studio))
+- **Promise:** Accelerate voice, music, and diffusion audio pipelines on Vulkan with generalized 1-axis/dim-0 Snake2D fusion, portable small-Cout (1..8) halo-tiled CONV_2D[_ADD], and large-N CoopMat1 MUL_MAT + bias/residual ADD(+ADD) epilogue fusion at exact 0.0000 LLM PPL parity.
+- **Requirements:** `{"conv2d_small_oc_max_oc": 8, "mm_add_large_n_preserves_add_rms_norm": true, "ppl_parity_delta": 0.0, "snake_axes": ["dim0", "dim1", "dim2", "scalar"]}`
+- **Owner files:** `ggml/src/ggml-vulkan/vulkan-shaders/snake.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/conv2d_small_oc.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp`, `ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp`, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `tests/test-backend-ops.cpp`
 
 ### `speculative-adaptive-ocyroe-sam` (L4 Speculative Decoding)
 - **Promise:** Accelerate decode losslessly across DFlash2, D-MTP, 0-KV DFly2, DSpark, DSpine, SoloSpec, Ocyroe 2-branch trees, and 1M lazy SAM suffix matching with tile-cliff-aware adaptive n_max.
