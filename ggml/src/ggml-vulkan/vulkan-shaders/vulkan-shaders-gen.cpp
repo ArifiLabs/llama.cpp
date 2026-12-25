@@ -1323,6 +1323,7 @@ void process_shaders() {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     string_to_spv("exl3_mul_mat_vec_dp4a_n1",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "1"}, {"USE_DP4A", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"}, {"WY", "2"}, {"USE_DP4A", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n6",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "6"},  {"WY", "1"}, {"USE_DP4A", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n8",                 "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "1"}, {"USE_DP4A", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n8_wide",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "2"}, {"USE_DP4A", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n16",                "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "1"}, {"USE_DP4A", "1"}});
@@ -1335,6 +1336,7 @@ void process_shaders() {
     string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide_shfl",       "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n1_fused_shfl",      "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n1_wide_fused_shfl", "exl3_mul_mat_vec.comp",    {{"N_MAX", "1"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}, {"FUSED_HAD_IN", "1"}});
+    string_to_spv("exl3_mul_mat_vec_dp4a_n6_shfl",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "6"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n8_shfl",            "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n8_wide_shfl",       "exl3_mul_mat_vec.comp",    {{"N_MAX", "8"},  {"WY", "2"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_vec_dp4a_n16_shfl",           "exl3_mul_mat_vec.comp",    {{"N_MAX", "16"}, {"WY", "1"}, {"USE_DP4A", "1"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
@@ -1354,6 +1356,8 @@ void process_shaders() {
     string_to_spv("exl3_mul_mat_id_gu_grp16_shfl",            "exl3_mul_mat_id_gu.comp",  {{"WY", "1"}, {"MODE_GROUPED", "1"}, {"CHUNK", "16"}, {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_gu_n1",                       "exl3_mul_mat_gu.comp",     {{"N_MAX", "1"}});
     string_to_spv("exl3_mul_mat_gu_n1_shfl",                  "exl3_mul_mat_gu.comp",     {{"N_MAX", "1"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
+    string_to_spv("exl3_mul_mat_gu_n6",                       "exl3_mul_mat_gu.comp",     {{"N_MAX", "6"}});
+    string_to_spv("exl3_mul_mat_gu_n6_shfl",                  "exl3_mul_mat_gu.comp",     {{"N_MAX", "6"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_gu_n8",                       "exl3_mul_mat_gu.comp",     {{"N_MAX", "8"}});
     string_to_spv("exl3_mul_mat_gu_n8_shfl",                  "exl3_mul_mat_gu.comp",     {{"N_MAX", "8"},  {"USE_SUBGROUP_SHUFFLE", "1"}});
     string_to_spv("exl3_mul_mat_gu_n16",                      "exl3_mul_mat_gu.comp",     {{"N_MAX", "16"}});
